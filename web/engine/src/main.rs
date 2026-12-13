@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use fln_core::expr::{BinderInfo, Expr, ExprNode, Literal};
 use fln_core::level::{Level, LevelView};
-use fln_core::name::Name;
+use fln_core::name::{LeafView, Name};
 use fln_core::outcome::Outcome;
 use fln_env::environment::{DeclarationBudget, DeclarationCommitted, Environment};
 use fln_env::pmap::CollisionBudget;
@@ -402,14 +402,22 @@ fn brackets(info: BinderInfo) -> (&'static str, &'static str) {
     }
 }
 
-/// The name a new binder is printed with. A name already in scope gets a `_1`, `_2`, … suffix, so a
-/// variable never reads as a different, shadowed one.
+/// The name a new binder is printed with: its own name when that is one plain identifier, else `x`.
+/// The elaborator also names binders it generates with a number, the anonymous name or a hygienic
+/// macro scope, none of which reads as a variable (`fun (4 : Nat)`). A name already in scope gets a
+/// `_1`, `_2`, … suffix, so a variable never reads as a different, shadowed one.
 fn binder(name: &Name, names: &[String]) -> String {
-    let shown = name.to_display_string();
-    let base = if shown.is_empty() || shown.contains("_@") || shown.contains('.') {
-        String::from("x")
-    } else {
-        shown
+    let base = match name.leaf_view() {
+        LeafView::Str(s)
+            if name.parent().is_anonymous()
+                && !name.has_macro_scopes()
+                && s.chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_') =>
+        {
+            s.to_owned()
+        }
+        _ => String::from("x"),
     };
     if !names.contains(&base) {
         return base;
