@@ -388,6 +388,86 @@ fn reducibility_attribute(
     Ok(Some(status))
 }
 
+/// Validated attributes attached to a `let rec` or `where` local helper
+/// (`Lean/Elab/LetRec.lean`, `Lean/ReducibilityAttrs.lean`, `Lean/Compiler/InlineAttrs.lean`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::source) struct LocalAttributes {
+    pub reducibility: Option<crate::reducibility::Reducibility>,
+    pub inlining: bool,
+    pub macro_inline: bool,
+    pub macro_inline_requested: bool,
+}
+
+/// Parse and validate the optional `@[...]` attribute slot on a `Term.letRecDecl`.
+/// Mirrors the pin's reducibility transition table (starting from `semireducible`)
+/// and accepts pure compiler hints (`inline`, `noinline`, `always_inline`,
+/// `inline_if_reduce`, `macro_inline`, `specialize`, `never_extract`,
+/// `nospecialize`, `weak_specialize`), refusing unknown, scoped/local, or
+/// top-level-only attributes (`expose`, `no_expose`, `simp`, `extern`, etc.).
+pub(in crate::source) fn local_attributes(
+    slot: &fln_syntax::tree::Syntax,
+) -> Result<LocalAttributes, crate::NatDefinitionElabError> {
+    use super::executable::Attribute as ExecutableAttribute;
+    use crate::reducibility::Reducibility;
+
+    let refuse = |expected| crate::NatDefinitionElabError::UnexpectedSyntax { expected };
+    let mut parsed = LocalAttributes::default();
+    let mut status = Reducibility::Semireducible;
+    for attribute in super::visibility::attributes(slot)? {
+        if let Some(next) = reducibility_attribute(attribute)? {
+            let allowed = match next {
+                Reducibility::Reducible | Reducibility::InstanceReducible => {
+                    status == Reducibility::Semireducible
+                }
+                Reducibility::ImplicitReducible => matches!(
+                    status,
+                    Reducibility::Semireducible | Reducibility::InstanceReducible
+                ),
+                Reducibility::Irreducible => matches!(
+                    status,
+                    Reducibility::Semireducible
+                        | Reducibility::ImplicitReducible
+                        | Reducibility::InstanceReducible
+                ),
+                Reducibility::Semireducible => false,
+            };
+            if !allowed {
+                return Err(refuse(
+                    "a reducibility attribute the local declaration's status admits",
+                ));
+            }
+            status = next;
+            parsed.reducibility = Some(next);
+            continue;
+        }
+        if let Some(hint) = compiler_hint(attribute)? {
+            match hint {
+                CompilerHint::Inlining { macro_inline } => {
+                    parsed.inlining = true;
+                    parsed.macro_inline = macro_inline;
+                    parsed.macro_inline_requested |= macro_inline;
+                }
+                CompilerHint::Specialize => {}
+            }
+            continue;
+        }
+        if matches!(
+            super::executable::attribute(attribute)?,
+            Some(
+                ExecutableAttribute::NeverExtract
+                    | ExecutableAttribute::NoSpecialize
+                    | ExecutableAttribute::WeakSpecialize
+            )
+        ) {
+            continue;
+        }
+        return Err(refuse(
+            "a supported attribute on a local recursive declaration",
+        ));
+    }
+    Ok(parsed)
+}
+
 /// The reducibility status a declaration's attributes give it, validated in order as the pin's
 /// `validate` does for a global attribute on a declaration of this file:
 /// - only a definition takes one ("is not a definition");

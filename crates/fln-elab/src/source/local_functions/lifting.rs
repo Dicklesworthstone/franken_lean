@@ -27,6 +27,7 @@ pub(in crate::source) struct Lifting {
     matrix_rows: HashSet<Name>,
     pub active_matrix_row: Option<Name>,
     pub(super) closed: Vec<Closed>,
+    pub(super) reducibilities: Vec<(Name, crate::reducibility::Reducibility)>,
 }
 
 #[derive(Clone)]
@@ -34,6 +35,7 @@ pub(super) struct Closed {
     pub name: Name,
     pub term: Typed,
     pub context: LocalContext,
+    pub attributes: scope::simp::LocalAttributes,
 }
 
 impl Lifting {
@@ -151,6 +153,7 @@ impl Context {
             name,
             term,
             context,
+            attributes,
         } in closed
         {
             self.tick()?;
@@ -217,12 +220,26 @@ impl Context {
                 .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
             let proof = matches!(self.whnf(&sort)?.node(), ExprNode::Sort { level } if level.is_always_zero());
             if proof && safety == DefinitionSafety::Safe {
+                if attributes.reducibility.is_some() || attributes.inlining {
+                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "reducibility or inlining attribute on a data local definition",
+                    });
+                }
                 result.push(Declaration::Thm(fln_env::constants::TheoremVal {
                     base,
                     value: term.value,
                     all: vec![name],
                 }));
             } else {
+                if attributes.macro_inline {
+                    term.value =
+                        self.mark_source_recursors(&term.value, &self.source_recursors.clone())?;
+                }
+                if let Some(status) = attributes.reducibility {
+                    self.local_function_lifting
+                        .reducibilities
+                        .push((name.clone(), status));
+                }
                 result.push(Declaration::Defn(DefinitionVal {
                     base,
                     value: term.value,
@@ -291,5 +308,11 @@ impl Context {
             result.push(Declaration::Mutual(vec![companion]));
         }
         Ok(result)
+    }
+
+    pub(in crate::source) fn take_local_function_reducibilities(
+        &mut self,
+    ) -> Vec<(Name, crate::reducibility::Reducibility)> {
+        std::mem::take(&mut self.local_function_lifting.reducibilities)
     }
 }

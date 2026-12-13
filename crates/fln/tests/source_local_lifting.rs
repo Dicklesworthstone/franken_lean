@@ -376,3 +376,152 @@ fn lifted_helpers_roundtrip_through_independent_olean_import() {
         fln_vm::interpreter::ValueKind::Ctor(1)
     );
 }
+
+#[test]
+fn lifted_let_rec_and_where_attributes_validate_and_register_reducibility() {
+    use fln::source_check::modules::SourceModuleCheckLimits;
+    use fln::{OleanWriteBudget, SourceModuleInput};
+    use fln_elab::reducibility::{Reducibility, table};
+
+    let base = check(
+        &engine(),
+        r#"
+def sumImpl (n : Nat) : Nat :=
+  let rec @[implicit_reducible] loop : Nat → Nat → Nat
+    | 0, acc => acc
+    | Nat.succ k, acc => loop k (acc + 1)
+  loop n 0
+
+def redHelper (n : Nat) : Nat :=
+  let rec @[reducible] step : Nat → Nat
+    | Nat.zero => Nat.zero
+    | Nat.succ k => step k
+  step n
+
+def irredHelper (n : Nat) : Nat :=
+  let rec @[irreducible] hold : Nat → Nat
+    | 0 => 0
+    | Nat.succ k => hold k
+  hold n
+
+def specHelper (n : Nat) : Nat :=
+  let rec @[specialize, inline] go : Nat → Nat
+    | 0 => 0
+    | Nat.succ k => go k
+  go n
+
+def macroNonRec (n : Nat) : Nat :=
+  let rec @[macro_inline] wrap (x : Nat) : Nat := x
+  wrap n
+
+def whereImpl (n : Nat) : Nat := go n
+where
+  @[implicit_reducible] go : Nat → Nat
+    | 0 => 0
+    | Nat.succ k => go k
+
+def implThenIrred (n : Nat) : Nat :=
+  let rec @[implicit_reducible, irreducible] freeze : Nat → Nat
+    | 0 => 0
+    | Nat.succ k => freeze k
+  freeze n
+
+example : redHelper.step Nat.zero = Nat.zero := by with_reducible rfl
+"#,
+    );
+    let statuses = table(base.environment()).unwrap();
+    assert_eq!(
+        statuses.status(&Name::from_components(["sumImpl", "loop"])),
+        Reducibility::ImplicitReducible
+    );
+    assert_eq!(
+        statuses.status(&Name::from_components(["redHelper", "step"])),
+        Reducibility::Reducible
+    );
+    assert_eq!(
+        statuses.status(&Name::from_components(["irredHelper", "hold"])),
+        Reducibility::Irreducible
+    );
+    assert_eq!(
+        statuses.status(&Name::from_components(["specHelper", "go"])),
+        Reducibility::Semireducible
+    );
+    assert_eq!(
+        statuses.status(&Name::from_components(["whereImpl", "go"])),
+        Reducibility::ImplicitReducible
+    );
+    assert_eq!(
+        statuses.status(&Name::from_components(["implThenIrred", "freeze"])),
+        Reducibility::Irreducible
+    );
+
+    let root = base.logical_root(&KVMap::new());
+    for bad in [
+        "example : irredHelper.hold 0 = 0 := rfl",
+        "def bad (n : Nat) : Nat := let rec @[semireducible] g : Nat → Nat | 0 => 0 | Nat.succ k => g k; g n",
+        "def bad (n : Nat) : Nat := let rec @[reducible, reducible] g : Nat → Nat | 0 => 0 | Nat.succ k => g k; g n",
+        "def bad (n : Nat) : Nat := let rec @[reducible, irreducible] g : Nat → Nat | 0 => 0 | Nat.succ k => g k; g n",
+        "def bad (n : Nat) : Nat := let rec @[local reducible] g : Nat → Nat | 0 => 0 | Nat.succ k => g k; g n",
+        "def bad (n : Nat) : Nat := let rec @[macro_inline] g : Nat → Nat | 0 => 0 | Nat.succ k => g k; g n",
+        "theorem bad (n : Nat) : n = n := let rec @[reducible] g (k : Nat) : k = k := rfl; g n",
+        "theorem bad (n : Nat) : n = n := let rec @[inline] g (k : Nat) : k = k := rfl; g n",
+        "partial def bad (n : Nat) : Nat := let rec @[reducible] g (k : Nat) : Nat := match k with | 0 => 0 | Nat.succ m => g m; g n",
+        "def bad (n : Nat) : Nat := let rec @[no_such_attr_xyz] g : Nat → Nat | 0 => 0 | Nat.succ k => g k; g n",
+    ] {
+        assert!(
+            base.check_source_files(
+                &[bad.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(EngineAdmissionLimits::new(budget())),
+            )
+            .is_err(),
+            "must refuse invalid local attribute case: {bad}"
+        );
+        assert_eq!(base.logical_root(&KVMap::new()), root);
+    }
+
+    // Exposed module `let rec @[implicit_reducible]` exports its helper's reducibility
+    // into both the public `.olean` interface and downstream importers.
+    let empty = Engine::builder().build_empty();
+    let lib = Name::from_components(["Lib"]);
+    let client = Name::from_components(["Client"]);
+    let input = [
+        SourceModuleInput {
+            name: &lib,
+            source: br#"module
+prelude
+@[expose] public section
+inductive Nat where | zero | succ (n : Nat)
+@[implicit_reducible]
+def walk (n : Nat) : Nat :=
+  let rec @[implicit_reducible] loop
+    | Nat.zero, r => r
+    | Nat.succ k, r => loop k (Nat.succ r)
+  loop n Nat.zero
+end
+"#,
+        },
+        SourceModuleInput {
+            name: &client,
+            source: b"module\nprelude\npublic import Lib\npublic section\ndef useLoop : Nat := walk.loop Nat.zero Nat.zero\nend\n",
+        },
+    ];
+    let built = empty
+        .compile_source_modules(
+            &input,
+            &client,
+            &KVMap::new(),
+            SourceModuleCheckLimits::new(SourceCheckLimits::new(EngineAdmissionLimits::new(
+                budget(),
+            ))),
+            OleanWriteBudget::default(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let client_statuses = table(built.checked.checked.engine.environment()).unwrap();
+    assert_eq!(
+        client_statuses.status(&Name::from_components(["walk", "loop"])),
+        Reducibility::ImplicitReducible
+    );
+}

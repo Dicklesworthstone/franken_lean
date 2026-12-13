@@ -159,6 +159,7 @@ pub fn elaborate_definition(
     context.native = scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
+    let local_function_reducibilities = context.take_local_function_reducibilities();
     let traces = context.observations()?;
     let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(ObservedDeclaration {
@@ -171,6 +172,7 @@ pub fn elaborate_definition(
             compiled_value,
             compiled_sunfold,
             local_functions,
+            local_function_reducibilities,
             irreducible: context.well_founded_definition,
             noncomputable: context.noncomputable_definition,
         },

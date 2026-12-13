@@ -247,6 +247,13 @@ impl Context {
         {
             return Err(failure(SourceInferenceError::Scope));
         }
+        for local in &pending {
+            if local.attributes.reducibility.is_some() || local.attributes.macro_inline_requested {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "reducibility or macro_inline attribute only on a non-partial local definition",
+                });
+            }
+        }
         pending.sort_by_key(|local| {
             state
                 .locals

@@ -21,6 +21,7 @@ pub(super) struct Deferred {
     pub lift_context: LocalContext,
     pub partial_marker: Option<FVarId>,
     pub capture_names: std::collections::HashMap<FVarId, Name>,
+    pub attributes: scope::simp::LocalAttributes,
 }
 
 #[derive(Clone)]
@@ -34,6 +35,7 @@ pub(super) struct Binding<'a> {
     pub value: &'a Syntax,
     pub body: &'a Syntax,
     pub termination: Option<recursion::StructuralHint<'a>>,
+    pub attributes: scope::simp::LocalAttributes,
 }
 
 #[derive(Clone)]
@@ -291,6 +293,7 @@ impl Context {
         value: Typed,
         lift_name: Option<Name>,
         partial_marker: Option<FVarId>,
+        attributes: scope::simp::LocalAttributes,
     ) -> Result<Typed, NatDefinitionElabError> {
         let locals = self.txn.lctx.decls().to_vec();
         let mut capture_names = std::collections::HashMap::new();
@@ -368,6 +371,7 @@ impl Context {
             lift_context: self.txn.lctx.clone(),
             partial_marker,
             capture_names,
+            attributes,
         });
         Ok(Typed {
             value: reference,
@@ -413,7 +417,30 @@ impl Context {
                     name,
                     term: pending.value,
                     context: pending.lift_context,
+                    attributes: pending.attributes,
                 });
+            } else if pending.attributes.reducibility.is_some() || pending.attributes.inlining {
+                let mut closed_type = self.instantiate(&pending.value.type_)?;
+                for local in pending.captures.iter().rev() {
+                    self.tick()?;
+                    closed_type = Expr::forall_e(
+                        local.user_name.clone(),
+                        self.instantiate(&local.type_)?,
+                        closed_type
+                            .abstract_fvar(&local.id, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        local.binder_info,
+                    );
+                }
+                if !closed_type.has_fvar()
+                    && !closed_type.has_loose_bvars()
+                    && let Some(sort) = self.known_type(&closed_type)?
+                    && matches!(self.whnf(&sort)?.node(), ExprNode::Sort { level } if level.is_always_zero())
+                {
+                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "reducibility or inlining attribute on a data local definition",
+                    });
+                }
             }
             self.txn
                 .mvars
@@ -920,6 +947,7 @@ mod tests {
             value: &missing,
             body: &missing,
             termination: None,
+            attributes: scope::simp::LocalAttributes::default(),
         };
         let build = Build {
             binding,

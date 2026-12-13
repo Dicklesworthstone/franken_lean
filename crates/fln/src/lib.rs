@@ -2757,6 +2757,7 @@ impl Engine {
                 let admitted = match self.finish_local_function_admission(
                     admitted,
                     &elaborated.local_functions,
+                    &elaborated.local_function_reducibilities,
                     options,
                     limits,
                 )? {
@@ -5114,6 +5115,7 @@ impl Engine {
                                     compiled_value: None,
                                     compiled_sunfold: None,
                                     local_functions: Vec::new(),
+                                    local_function_reducibilities: Vec::new(),
                                     irreducible: false,
                                     noncomputable: false,
                                 },
@@ -5298,6 +5300,7 @@ impl Engine {
                     compiled_value: _,
                     compiled_sunfold: _,
                     local_functions,
+                    local_function_reducibilities,
                     irreducible,
                     noncomputable,
                 } = elaborated;
@@ -5593,6 +5596,7 @@ impl Engine {
                     let mut admission = match engine.finish_local_function_batch(
                         admission,
                         &local_functions,
+                        &local_function_reducibilities,
                         options,
                         limits.admission(),
                     )? {
@@ -7043,6 +7047,19 @@ impl Engine {
                         elaborated.equation_info.as_ref(),
                         options,
                     )?;
+                    for (helper_name, status) in &elaborated.local_function_reducibilities {
+                        if matches!(
+                            execution.engine.environment().find(helper_name),
+                            Some(ConstantInfo::Defn(_))
+                        ) {
+                            execution.engine.environment = source_records::set_reducibility(
+                                &execution.engine,
+                                helper_name,
+                                *status,
+                            )?;
+                            execution.result_logical_root = execution.engine.logical_root(options);
+                        }
+                    }
                     let scope = scope
                         .for_declaration(parsed.syntax())
                         .map_err(DefinitionFrontendError::Elaborate)
@@ -7890,6 +7907,7 @@ impl Engine {
         let admission = match self.finish_local_function_admission(
             admission,
             helpers,
+            &[],
             options,
             limits.admission(),
         )? {

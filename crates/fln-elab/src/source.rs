@@ -6297,6 +6297,16 @@ impl Context {
                                 {
                                     checkpoint.complete_source_body();
                                 }
+                                let used_recursion = build.binding.recursive
+                                    && (build.partial
+                                        || build.course_parameter.is_some()
+                                        || self.recursion.is_some());
+                                if used_recursion && build.binding.attributes.macro_inline_requested
+                                {
+                                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                                        expected: "macro_inline only on a nonrecursive local definition",
+                                    });
+                                }
                                 let value = self.close_local_function(&build, value)?;
                                 if let Some(index) = build.checkpoint {
                                     if index + 1 != attempts.len() {
@@ -6321,6 +6331,7 @@ impl Context {
                                         value,
                                         build.lift_name,
                                         build.partial.then_some(build.marker).flatten(),
+                                        build.binding.attributes,
                                     )?
                                 } else {
                                     value
@@ -7213,7 +7224,7 @@ impl Context {
         opaque: bool,
         recursive: bool,
     ) -> Result<local_functions::Binding<'a>, NatDefinitionElabError> {
-        let (declaration, separator, body, termination) = if recursive {
+        let (declaration, separator, body, termination, attributes) = if recursive {
             let [keywords, declarations, separator, body] = parts else {
                 return Err(failure(SourceInferenceError::Scope));
             };
@@ -7263,9 +7274,9 @@ impl Context {
                     });
                 }
             }
-            expect_empty_null(&declaration[1], "absent local attributes")?;
+            let attributes = scope::simp::local_attributes(&declaration[1])?;
             let termination = recursion::structural_hint(&declaration[3])?;
-            (&declaration[2], separator, body, termination)
+            (&declaration[2], separator, body, termination, attributes)
         } else {
             let [keyword, config, declaration, separator, body] = parts else {
                 return Err(failure(SourceInferenceError::Scope));
@@ -7288,7 +7299,13 @@ impl Context {
                 "let config",
             )?;
             expect_empty_null(&config[0], "empty let config")?;
-            (declaration, separator, body, None)
+            (
+                declaration,
+                separator,
+                body,
+                None,
+                scope::simp::LocalAttributes::default(),
+            )
         };
         let wrapper = expect_node(
             declaration,
@@ -7348,6 +7365,7 @@ impl Context {
             value: &declaration[4],
             body,
             termination,
+            attributes,
         })
     }
 
@@ -7783,6 +7801,8 @@ pub struct PublicInstance {
     pub compiled_sunfold: Option<Box<DefinitionVal>>,
     /// Independently checked local helpers, kept in the selected body world.
     pub local_functions: Vec<Declaration>,
+    /// Validated reducibility overrides declared on lifted local helpers.
+    pub local_function_reducibilities: Vec<(Name, crate::reducibility::Reducibility)>,
     pub proof_valued: bool,
     pub hidden_body: bool,
     pub irreducible: bool,
@@ -7804,6 +7824,7 @@ pub fn elaborate_public_instance(
     context.native = worlds.public_scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
+    let local_function_reducibilities = context.take_local_function_reducibilities();
     let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(PublicInstance {
         auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
@@ -7813,6 +7834,7 @@ pub fn elaborate_public_instance(
         compiled_value,
         compiled_sunfold,
         local_functions,
+        local_function_reducibilities,
         proof_valued: matches!(&declaration, Declaration::Thm(_)),
         hidden_body: context.private_instance_body,
         irreducible: context.well_founded_definition,
@@ -7875,6 +7897,7 @@ pub fn elaborate_public_theorem(
     context.native = worlds.public_scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
+    let local_function_reducibilities = context.take_local_function_reducibilities();
     Ok(ElaboratedDeclaration {
         declaration,
         auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
@@ -7884,6 +7907,7 @@ pub fn elaborate_public_theorem(
         compiled_value: None,
         compiled_sunfold: None,
         local_functions,
+        local_function_reducibilities,
         irreducible: false,
         noncomputable: context.noncomputable_definition,
     })
@@ -8064,6 +8088,8 @@ pub struct ElaboratedDeclaration {
     /// Closed local recursive helpers. They grant no authority: callers must
     /// admit every helper and the owner atomically through both checkers.
     pub local_functions: Vec<Declaration>,
+    /// Validated reducibility overrides declared on lifted local helpers.
+    pub local_function_reducibilities: Vec<(Name, crate::reducibility::Reducibility)>,
     /// The definition actually used well-founded lowering. A source spelling or
     /// a body mentioning `WellFounded.Nat.fix` does not set this effect.
     pub irreducible: bool,
@@ -8181,6 +8207,7 @@ fn definition_scoped_elaboration(
         None => definition_in_context_named(syntax, &mut context, None, None)?,
     };
     let local_functions = context.lift_local_functions(&declaration)?;
+    let local_function_reducibilities = context.take_local_function_reducibilities();
     let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(ElaboratedDeclaration {
         declaration,
@@ -8191,6 +8218,7 @@ fn definition_scoped_elaboration(
         compiled_value,
         compiled_sunfold,
         local_functions,
+        local_function_reducibilities,
         irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
     })

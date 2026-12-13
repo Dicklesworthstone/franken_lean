@@ -796,6 +796,7 @@ impl Engine {
                             compiled_value: instance.compiled_value,
                             compiled_sunfold: instance.compiled_sunfold,
                             local_functions: instance.local_functions,
+                            local_function_reducibilities: instance.local_function_reducibilities,
                             irreducible: instance.irreducible,
                             noncomputable: instance.noncomputable,
                         },
@@ -910,6 +911,7 @@ impl Engine {
         let private_implementation = match self.finish_local_function_batch(
             private_implementation,
             &candidate.local_functions,
+            &candidate.local_function_reducibilities,
             options,
             limits,
         )? {
@@ -926,6 +928,7 @@ impl Engine {
                 false,
                 None,
                 false,
+                Vec::new(),
                 Vec::new(),
                 options,
                 limits,
@@ -1119,6 +1122,7 @@ impl Engine {
         equation_info: Option<fln_elab::source::equation_theorems::journal::Record>,
         inferred_noncomputable: bool,
         local_functions: Vec<Declaration>,
+        local_function_reducibilities: Vec<(Name, fln_elab::reducibility::Reducibility)>,
         options: &KVMap,
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
@@ -1130,6 +1134,7 @@ impl Engine {
             equation_info,
             inferred_noncomputable,
             local_functions,
+            local_function_reducibilities,
             options,
             limits,
             scope,
@@ -1146,6 +1151,7 @@ impl Engine {
         equation_info: Option<fln_elab::source::equation_theorems::journal::Record>,
         inferred_noncomputable: bool,
         local_functions: Vec<Declaration>,
+        local_function_reducibilities: Vec<(Name, fln_elab::reducibility::Reducibility)>,
         options: &KVMap,
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
@@ -1419,6 +1425,7 @@ impl Engine {
                 let batch = match self.finish_local_function_batch(
                     batch,
                     &local_functions,
+                    &local_function_reducibilities,
                     options,
                     limits,
                 )? {
@@ -1488,6 +1495,7 @@ impl Engine {
             elaborated.equation_info,
             elaborated.noncomputable,
             elaborated.local_functions,
+            elaborated.local_function_reducibilities,
             options,
             limits,
             scope,

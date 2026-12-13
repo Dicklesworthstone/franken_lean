@@ -35,10 +35,18 @@ impl Engine {
         &self,
         batch: DeclarationBatchAdmission,
         helpers: &[Declaration],
+        helper_reducibilities: &[(Name, fln_elab::reducibility::Reducibility)],
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
-        self.finish_local_function_batch_with_noncomputable(batch, helpers, options, limits, false)
+        self.finish_local_function_batch_with_noncomputable(
+            batch,
+            helpers,
+            helper_reducibilities,
+            options,
+            limits,
+            false,
+        )
     }
 
     /// A hidden public owner receives its metadata in the later atomic public
@@ -48,6 +56,7 @@ impl Engine {
         &self,
         mut batch: DeclarationBatchAdmission,
         helpers: &[Declaration],
+        helper_reducibilities: &[(Name, fln_elab::reducibility::Reducibility)],
         options: &KVMap,
         limits: EngineAdmissionLimits,
         owner_noncomputable: bool,
@@ -119,6 +128,15 @@ impl Engine {
                 }
                 admitted.result_logical_root = admitted.engine.logical_root(options);
             }
+            if let Declaration::Defn(definition) = &admitted.declaration
+                && let Some((_, status)) = helper_reducibilities
+                    .iter()
+                    .find(|(name, _)| *name == definition.base.name)
+            {
+                admitted.engine.environment =
+                    set_reducibility(&admitted.engine, &definition.base.name, *status)?;
+                admitted.result_logical_root = admitted.engine.logical_root(options);
+            }
             batch.engine = admitted.engine.clone();
             batch.admissions.push(admitted);
         }
@@ -130,6 +148,7 @@ impl Engine {
         &self,
         primary: DeclarationAdmission,
         helpers: &[Declaration],
+        helper_reducibilities: &[(Name, fln_elab::reducibility::Reducibility)],
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<SourceDeclarationAdmission>, EngineExecutionError> {
@@ -146,7 +165,7 @@ impl Engine {
             local_named_simp: Vec::new(),
         };
         Ok(self
-            .finish_local_function_batch(batch, helpers, options, limits)?
+            .finish_local_function_batch(batch, helpers, helper_reducibilities, options, limits)?
             .map_complete(|batch| SourceDeclarationAdmission {
                 engine: batch.engine,
                 declaration,

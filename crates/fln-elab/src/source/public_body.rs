@@ -25,6 +25,7 @@ pub fn elaborate_public_definition(
     context.native = worlds.public_scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
+    let local_function_reducibilities = context.take_local_function_reducibilities();
     let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(ElaboratedDeclaration {
         declaration,
@@ -35,6 +36,7 @@ pub fn elaborate_public_definition(
         compiled_value,
         compiled_sunfold,
         local_functions,
+        local_function_reducibilities,
         irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
     })
