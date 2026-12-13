@@ -75,10 +75,10 @@ impl Preparation<'_> {
         &mut self,
         requested: &Name,
     ) -> Result<Option<Name>, IngressError> {
-        // The String decision's applied `decide` form has its own adapter;
-        // this is the same contract for the decision used as a value.
-        if requested == &name("String.decEq") {
-            return self.native_string_decision_target(requested);
+        // Reuse the applied equality model when the decision itself escapes
+        // as a function or is consumed by a constructor match.
+        if requested == &name("String.decEq") || requested == &name("instDecidableEqChar") {
+            return self.native_text_decision_target(requested);
         }
         let (index, suffix) = match requested.leaf_view() {
             LeafView::Str("decEq") => (0, "decEq"),

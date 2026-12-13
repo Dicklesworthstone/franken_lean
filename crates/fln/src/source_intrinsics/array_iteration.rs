@@ -100,6 +100,44 @@ pub(crate) fn matches_inventory(
     visited: &mut usize,
     limits: IngressLimits,
 ) -> Result<(), IngressError> {
+    match execution_inventory(
+        inventory,
+        environment,
+        implementations,
+        initializers,
+        externs,
+        visited,
+        limits,
+    )? {
+        Selection::Pinned => Ok(()),
+        Selection::Initializer => Err(IngressError::UnsupportedNode {
+            kind: "Array iteration dependency requires runtime initialization",
+        }),
+        Selection::Replacement => Err(IngressError::UnsupportedNode {
+            kind: "Array iteration dependency has a different selected implementation",
+        }),
+    }
+}
+
+/// Callers selecting an optional adapter can leave an explicit replacement
+/// or initializer to the ordinary compiler. Mandatory adapters refuse both.
+pub(crate) enum Selection {
+    Pinned,
+    Initializer,
+    Replacement,
+}
+
+/// Compare journal entries without resolving them through another adapter.
+/// The extracted rows also cover the implementation bodies and companions.
+pub(crate) fn execution_inventory(
+    inventory: &str,
+    environment: &Environment,
+    implementations: &fln_elab::implemented_by::ImplementedByTable,
+    initializers: Option<&BTreeSet<Name>>,
+    externs: &mut Option<fln_elab::externs::ExternTable>,
+    visited: &mut usize,
+    limits: IngressLimits,
+) -> Result<Selection, IngressError> {
     if inventory.trim().is_empty() {
         return Err(IngressError::UnsupportedNode {
             kind: "Array iteration requires its exact dependency inventory",
@@ -127,9 +165,7 @@ pub(crate) fn matches_inventory(
             });
         }
         if initializers.is_some_and(|names| names.contains(&dependency)) {
-            return Err(IngressError::UnsupportedNode {
-                kind: "Array iteration dependency requires runtime initialization",
-            });
+            return Ok(Selection::Initializer);
         }
         let selected = if implementation == "-" {
             None
@@ -137,9 +173,7 @@ pub(crate) fn matches_inventory(
             Some(dependency_name(implementation, visited, limits)?)
         };
         if implementations.get(&dependency) != selected.as_ref() {
-            return Err(IngressError::UnsupportedNode {
-                kind: "Array iteration dependency has a different selected implementation",
-            });
+            return Ok(Selection::Replacement);
         }
         let has_logical_body = match environment.find(&dependency) {
             Some(ConstantInfo::Defn(value)) => value.safety == DefinitionSafety::Safe,
@@ -176,5 +210,5 @@ pub(crate) fn matches_inventory(
             "fixed Array dependency extern flag",
         );
     }
-    Ok(())
+    Ok(Selection::Pinned)
 }

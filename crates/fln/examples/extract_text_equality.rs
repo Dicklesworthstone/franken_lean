@@ -21,10 +21,27 @@ fn n(text: &str) -> Name {
     Name::from_components(text.split('.'))
 }
 
-fn dependencies(environment: &Environment, root: &str) -> Result<BTreeSet<Name>, String> {
-    dependency_closure(
+fn dependencies(
+    environment: &Environment,
+    implementations: &BTreeMap<Name, Name>,
+    root: &str,
+) -> Result<BTreeSet<Name>, String> {
+    // The executable adapter constructs and eliminates Decidable even when
+    // the selected logical operation itself only projects its Bool field.
+    dependency_closure_ex(
         environment,
-        vec![n("Decidable.decide"), n(root), n("Bool"), n("Nat.beq")],
+        Some(implementations),
+        vec![
+            n("Decidable.decide"),
+            n("Decidable.rec"),
+            n("Decidable.isTrue"),
+            n("Decidable.isFalse"),
+            n(root),
+            n("Bool"),
+            n("Nat.beq"),
+        ],
+        false,
+        true,
     )
 }
 
@@ -480,26 +497,35 @@ fn format_two_col(env: &Environment, names: &BTreeSet<Name>) -> String {
 }
 
 fn format_five_col(universe: &InitUniverse, names: &BTreeSet<Name>) -> String {
+    execution_rows(
+        &universe.environment,
+        &universe.implementations,
+        names,
+        |n| universe.externs.contains_key(n),
+    )
+}
+
+fn execution_rows(
+    environment: &Environment,
+    implementations: &BTreeMap<Name, Name>,
+    names: &BTreeSet<Name>,
+    has_extern: impl Fn(&Name) -> bool,
+) -> String {
     let mut rows = BTreeMap::new();
     for label in names {
         let key = encoded(label);
-        let digest = universe.environment.entry(label).unwrap().digest().to_hex();
-        let impl_col = universe
-            .implementations
+        let digest = environment.entry(label).unwrap().digest().to_hex();
+        let impl_col = implementations
             .get(label)
             .map(encoded)
             .unwrap_or_else(|| "-".to_owned());
-        let extern_col = if universe.externs.contains_key(label) {
-            "extern"
-        } else {
-            "-"
-        };
-        let info = universe.environment.find(label).unwrap();
+        let extern_col = if has_extern(label) { "extern" } else { "-" };
+        let info = environment.find(label).unwrap();
         let has_body = matches!(info, ConstantInfo::Defn(v) if v.safety == DefinitionSafety::Safe)
             || matches!(info, ConstantInfo::Opaque(v) if !v.is_unsafe);
         let companion_col = if has_body {
             let candidate = Name::str(label.clone(), "_unsafe_rec");
-            if universe.environment.contains(&candidate) {
+            if environment.contains(&candidate) {
                 encoded(&candidate)
             } else {
                 "-".to_owned()
@@ -1051,6 +1077,16 @@ fn main() -> Result<(), String> {
                 .into_complete()
                 .expect("the actual Prelude must be council-admitted");
             let environment = imported.engine.environment();
+            let table = fln_elab::implemented_by::ImplementedByTable::read(environment)
+                .map_err(|e| format!("invalid Prelude implementation journal: {e:?}"))?;
+            let implementations = environment
+                .constants()
+                .filter_map(|(name, _)| {
+                    table.get(name).map(|target| (name.clone(), target.clone()))
+                })
+                .collect::<BTreeMap<_, _>>();
+            let externs = fln_elab::externs::ExternTable::read(environment)
+                .map_err(|e| format!("invalid Prelude extern journal: {e:?}"))?;
             let roots = if carrier == "Nat" {
                 vec![
                     "Nat.decEq".to_owned(),
@@ -1064,26 +1100,27 @@ fn main() -> Result<(), String> {
             // must not leave a partial inventory that looks complete.
             let groups = roots
                 .into_iter()
-                .map(|root| dependencies(environment, &root).map(|found| (root, found)))
+                .map(|root| {
+                    dependencies(environment, &implementations, &root).map(|found| (root, found))
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            for (root, found) in groups {
+            for (index, (root, found)) in groups.into_iter().enumerate() {
                 eprintln!(
-                    "{root}: {} complete type/body/structural dependencies",
+                    "{root}: {} logical and executable dependencies",
                     found.len()
                 );
                 if carrier == "Nat" {
+                    if index != 0 {
+                        println!();
+                    }
                     println!("@{root}");
                 }
-                for label in found {
-                    println!(
-                        "{}\t{}",
-                        encoded(&label),
-                        environment.entry(&label).unwrap().digest().to_hex()
-                    );
-                }
-                if carrier == "Nat" {
-                    println!();
-                }
+                print!(
+                    "{}",
+                    execution_rows(environment, &implementations, &found, |label| {
+                        externs.get(label).is_some()
+                    })
+                );
             }
             Ok(())
         })
