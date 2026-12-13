@@ -32,6 +32,8 @@ const LANE_NAME: &str = "leanchecker_witness";
 const SELF: &str = "crates/fln-conformance/tests/witness_lane.rs";
 const RECEIPTS: &str = "crates/fln-conformance/evidence/leanchecker_witness";
 const C3: &str = "tribunal/fixtures/c3";
+// Init itself is an aggregator. Only the other two C3 fixtures carry declarations.
+const WITNESSED: [&str; 2] = ["Init.BinderNameHint", "Init.SizeOfLemmas"];
 
 // ---- the execution side ---------------------------------------------------------------
 
@@ -437,8 +439,31 @@ fn digest(bytes: &[u8]) -> String {
     hash(Domain::Fixture, bytes).to_hex()
 }
 
+fn covers_c3(witnesses: &[&str]) -> bool {
+    witnesses.len() == WITNESSED.len()
+        && WITNESSED.iter().all(|&module| {
+            let fixture = format!("{module}.olean");
+            witnesses.iter().any(|line| {
+                field(line, "module") == Some(module)
+                    && field(line, "fixture") == Some(fixture.as_str())
+            })
+        })
+}
+
+#[test]
+fn the_witness_set_cannot_drop_duplicate_or_relabel_a_fixture() {
+    let a = r#"{"module":"Init.BinderNameHint","fixture":"Init.BinderNameHint.olean"}"#;
+    let b = r#"{"module":"Init.SizeOfLemmas","fixture":"Init.SizeOfLemmas.olean"}"#;
+    let wrong = r#"{"module":"Init.SizeOfLemmas","fixture":"Init.BinderNameHint.olean"}"#;
+    assert!(covers_c3(&[b, a]));
+    assert!(!covers_c3(&[a]));
+    assert!(!covers_c3(&[a, a]));
+    assert!(!covers_c3(&[a, b, b]));
+    assert!(!covers_c3(&[a, wrong]));
+}
+
 /// The receipt header binding a run to the bytes it ran on.
-fn header(root: &Path, pin_tag: &str, pin_commit: &str, fixtures: &[String]) -> String {
+fn header(root: &Path, pin_tag: &str, pin_commit: &str) -> String {
     let lane = std::fs::read(root.join(LANE)).expect("the lane script is readable");
     let mut text = format!(
         "{{\"schema\":\"fln.witness-lane-receipt/1\",\"bead\":\"franken_lean-z8j.1.17\",\
@@ -448,8 +473,10 @@ fn header(root: &Path, pin_tag: &str, pin_commit: &str, fixtures: &[String]) -> 
 pinned leanchecker, plus its nonexistent-module control\"",
         digest(&lane)
     );
-    for fixture in fixtures {
-        let bytes = std::fs::read(root.join(C3).join(fixture)).expect("a C3 fixture is readable");
+    for module in WITNESSED {
+        let fixture = format!("{module}.olean");
+        let bytes = std::fs::read(root.join(C3).join(pin_tag).join(&fixture))
+            .expect("a C3 fixture for the pinned release is readable");
         text.push_str(&format!(
             ",\"fixture_digest:{fixture}\":\"{}\"",
             digest(&bytes)
@@ -471,27 +498,20 @@ fn the_witness_lane_receipt_is_a_real_run_on_these_inputs() {
          cargo test -p fln-conformance --test witness_lane the_witness_lane_receipt"
     );
 
-    if let Some(run_dir) = std::env::var_os("FLN_WITNESS_LANE_RECEIPT_FROM") {
-        let run = std::fs::read_to_string(Path::new(&run_dir).join("run.ndjson"))
+    let run_dir = std::env::var_os("FLN_WITNESS_LANE_RECEIPT_FROM");
+    let expected = header(&root, &pin_tag, &pin_commit);
+    let receipt = if let Some(run_dir) = &run_dir {
+        let run = std::fs::read_to_string(Path::new(run_dir).join("run.ndjson"))
             .expect("the run directory holds run.ndjson");
-        let fixtures: Vec<String> = run
-            .lines()
-            .filter(|line| field(line, "step") == Some("witness"))
-            .filter_map(|line| field(line, "fixture").map(str::to_owned))
-            .collect();
-        let mut text = header(&root, &pin_tag, &pin_commit, &fixtures);
-        text.push('\n');
-        text.push_str(&run);
-        std::fs::create_dir_all(path.parent().expect("receipt directory")).expect("mkdir");
-        std::fs::write(&path, text).expect("write the receipt");
-    }
-
-    let receipt = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!(
-            "no witness-lane receipt for {pin_tag} at {}; {rerun}",
-            path.display()
-        )
-    });
+        format!("{expected}\n{run}")
+    } else {
+        std::fs::read_to_string(&path).unwrap_or_else(|_| {
+            panic!(
+                "no witness-lane receipt for {pin_tag} at {}; {rerun}",
+                path.display()
+            )
+        })
+    };
     let mut lines = receipt.lines();
     let first = lines.next().unwrap_or_default();
     let run: Vec<&str> = lines.collect();
@@ -504,16 +524,20 @@ fn the_witness_lane_receipt_is_a_real_run_on_these_inputs() {
 
     // The run itself: started, Reference provenance at the pinned commit, every named
     // fixture accepted, the control rejected, and a passing end.
-    assert_eq!(step("run_start").len(), 1, "one run per receipt");
+    let starts = step("run_start");
+    assert_eq!(starts.len(), 1, "one run per receipt");
+    let id = field(starts[0], "run_id").expect("witness run has an identity");
+    assert!(!id.is_empty() && run.iter().all(|line| field(line, "run_id") == Some(id)));
     let provenance = step("provenance");
     assert!(
         provenance.len() == 1
             && field(provenance[0], "status") == Some("passed")
+            && field(provenance[0], "pin_tag") == Some(pin_tag.as_str())
             && field(provenance[0], "oracle").is_some_and(|oracle| oracle.contains(&pin_commit)),
         "the run's oracle is not the pinned Reference at {pin_commit}: {provenance:?}"
     );
     let witnesses = step("witness");
-    assert!(!witnesses.is_empty(), "the run witnessed no module");
+    assert!(covers_c3(&witnesses), "wrong C3 coverage: {witnesses:?}");
     for line in &witnesses {
         assert!(
             field(line, "status") == Some("passed") && field(line, "verdict") == Some("accepted"),
@@ -524,6 +548,7 @@ fn the_witness_lane_receipt_is_a_real_run_on_these_inputs() {
     assert!(
         control.len() == 1
             && field(control[0], "status") == Some("passed")
+            && field(control[0], "module") == Some("Init.__fln_no_such_module__")
             && field(control[0], "verdict") == Some("rejected"),
         "the nonexistent-module control did not discriminate: {control:?}"
     );
@@ -535,19 +560,13 @@ fn the_witness_lane_receipt_is_a_real_run_on_these_inputs() {
 
     // The binding: the receipt describes these bytes. A moved lane script, fixture or pin
     // expires it rather than letting an old run vouch for new inputs.
-    let fixtures: Vec<String> = witnesses
-        .iter()
-        .filter_map(|line| field(line, "fixture").map(str::to_owned))
-        .collect();
-    assert_eq!(
-        fixtures.len(),
-        witnesses.len(),
-        "a witness row names no fixture"
-    );
-    let expected = header(&root, &pin_tag, &pin_commit, &fixtures);
     assert_eq!(
         first, expected,
         "the witness-lane receipt no longer describes this tree (lane script, C3 fixtures or \
          pin moved); {rerun}"
     );
+    if run_dir.is_some() {
+        std::fs::create_dir_all(path.parent().expect("receipt directory")).expect("mkdir");
+        std::fs::write(&path, receipt).expect("retain the validated receipt");
+    }
 }

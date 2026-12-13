@@ -58,6 +58,7 @@ TC="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG"
 CHECKER="$TC/bin/leanchecker"
 LEAN="$TC/bin/lean"
 LIB="$TC/lib/lean"
+C3_DIR="$ROOT/tribunal/fixtures/c3/$PIN_TAG"
 
 if [ ! -x "$CHECKER" ] || [ ! -x "$LEAN" ] || [ ! -d "$LIB" ]; then
   # Typed, honest skip: the Reference oracle is a real external binary; without
@@ -81,7 +82,7 @@ note "oracle: $VERSION (leanchecker)"
 export PATH="$TC/bin:$PATH"
 export LEAN_PATH="$LIB"
 
-# witness <module> -> prints "accepted"/"rejected", writes stderr artifact
+# A timeout, signal or setup failure cannot satisfy the missing-module control.
 witness() { # witness <module> <artifact-basename>
   local module="$1" base="$2" out rc
   out="$ART_DIR/$base"
@@ -93,8 +94,10 @@ witness() { # witness <module> <artifact-basename>
   # olean, kernel rejection) it prints an "uncaught exception"/"error" line.
   if [ "$rc" -eq 0 ] && ! grep -qiE 'uncaught exception|error' "$out.err" "$out.out"; then
     echo "accepted"
-  else
+  elif [ "$rc" -eq 1 ] && grep -Fq "Could not find any oleans for: $module" "$out.err"; then
     echo "rejected"
+  else
+    echo "unverified"
   fi
 }
 
@@ -112,7 +115,7 @@ for module in "${!C3_MODULES[@]}"; do
   # decoder's fixture. leanchecker reads from LEAN_PATH; confirm the fixture we
   # decode is byte-identical to the pinned olean the oracle will read.
   pinned_olean="$LIB/${module//.//}.olean"
-  if ! cmp -s "$pinned_olean" "$ROOT/tribunal/fixtures/c3/$fixture"; then
+  if ! cmp -s "$pinned_olean" "$C3_DIR/$fixture"; then
     emit cross_ref failed "\"module\":\"$module\",\"reason\":\"fixture_differs_from_pinned_olean\""
     note "FAIL: C3 fixture $fixture is not byte-identical to the pinned $module olean"
     exit 1
@@ -120,7 +123,7 @@ for module in "${!C3_MODULES[@]}"; do
   verdict="$(witness "$module" "witness_${module//./_}")"
   if [ "$verdict" != "accepted" ]; then
     emit witness failed "\"module\":\"$module\",\"verdict\":\"$verdict\",\"artifact\":\"witness_${module//./_}.err\""
-    note "FAIL: Reference kernel oracle REJECTED $module — the replay premise is violated"
+    note "FAIL: oracle result for $module was $verdict"
     exit 1
   fi
   witnessed=$((witnessed + 1))
@@ -134,7 +137,7 @@ note "control: a nonexistent module must be reported rejected"
 neg_verdict="$(witness Init.__fln_no_such_module__ witness_negative)"
 if [ "$neg_verdict" != "rejected" ]; then
   emit discriminate failed "\"module\":\"Init.__fln_no_such_module__\",\"verdict\":\"$neg_verdict\",\"expected\":\"rejected\""
-  note "FAIL: witness accepted a nonexistent module — it is a rubber stamp, not a check"
+  note "FAIL: missing-module control returned $neg_verdict"
   exit 1
 fi
 emit discriminate passed "\"module\":\"Init.__fln_no_such_module__\",\"verdict\":\"rejected\""
