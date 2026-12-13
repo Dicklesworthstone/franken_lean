@@ -354,6 +354,23 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
             },
             _ => ("elaboration", false, 1),
         },
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::UnexpectedSyntax { .. },
+        )) => ("capability", false, 5),
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::InvalidGeneratedEvaluationName
+            | NatDefinitionElabError::InvalidGeneratedCheckName,
+        )) => ("internal-fault", false, 4),
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::TooManyParameters,
+        )) => ("resource", false, 3),
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::AnonymousDeclarationName
+            | NatDefinitionElabError::AnonymousReferenceName
+            | NatDefinitionElabError::InvalidNaturalLiteral
+            | NatDefinitionElabError::InvalidScientificLiteral
+            | NatDefinitionElabError::InvalidStringLiteral,
+        )) => ("input", false, 1),
         // The `lean` front door's `CAPABILITY_NOT_IMPLEMENTED_EXIT`: not a verdict.
         EngineExecutionError::NotImplemented { .. } => ("capability", false, 5),
         EngineExecutionError::EvaluationDependsOnSorry => ("elaboration", false, 1),
@@ -2257,6 +2274,46 @@ mod classify_tests {
                 classify(&wrap(rejection.clone())),
                 ("elaboration", false, 1),
                 "tactic rejection must keep elaboration exit 1: {rejection:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_inference_elab_errors_classify_by_fl_inv_07_disposition() {
+        let wrap_elab = |error: NatDefinitionElabError| {
+            EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error))
+        };
+        assert_eq!(
+            classify(&wrap_elab(NatDefinitionElabError::UnexpectedSyntax {
+                expected: "an inlined local without parameters",
+            })),
+            ("capability", false, 5),
+        );
+        for fault in [
+            NatDefinitionElabError::InvalidGeneratedEvaluationName,
+            NatDefinitionElabError::InvalidGeneratedCheckName,
+        ] {
+            assert_eq!(
+                classify(&wrap_elab(fault.clone())),
+                ("internal-fault", false, 4),
+                "{fault:?}"
+            );
+        }
+        assert_eq!(
+            classify(&wrap_elab(NatDefinitionElabError::TooManyParameters)),
+            ("resource", false, 3),
+        );
+        for input in [
+            NatDefinitionElabError::AnonymousDeclarationName,
+            NatDefinitionElabError::AnonymousReferenceName,
+            NatDefinitionElabError::InvalidNaturalLiteral,
+            NatDefinitionElabError::InvalidScientificLiteral,
+            NatDefinitionElabError::InvalidStringLiteral,
+        ] {
+            assert_eq!(
+                classify(&wrap_elab(input.clone())),
+                ("input", false, 1),
+                "{input:?}"
             );
         }
     }

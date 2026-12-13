@@ -137,17 +137,19 @@ fn applicative_notations_are_the_pins_applications() {
             assert_eq!(code, 1, "the pin rejects {program}");
         }
         let (code, stdout, stderr) = ours(&lib, &root, &entry);
-        assert_eq!(code, 1, "{program}: {stdout}{stderr}");
-        let positioned = stdout.starts_with(&format!("{}:", entry.display()))
+        let positioned = code == 1
+            && stdout.starts_with(&format!("{}:", entry.display()))
             && stdout.contains(": error")
             && stderr.is_empty();
-        // `UnexpectedSyntax` is an elaborator shape stop tracked by
-        // `fln-elab-unexpected-syntax-exit-class-gsah`, not a Lean diagnostic.
-        let unexpected_syntax =
-            stdout.is_empty() && stderr.contains("elaboration refused source: unexpected syntax");
+        // `UnexpectedSyntax` is an elaborator shape stop (`fln-elab-unexpected-syntax-exit-class-gsah`),
+        // classified as a capability nonanswer (exit 5), never a source rejection.
+        let unexpected_syntax = code == 5
+            && stdout.is_empty()
+            && stderr.contains("capability:")
+            && stderr.contains("elaboration refused source: unexpected syntax");
         assert!(
             positioned || unexpected_syntax,
-            "{program}: {stdout}{stderr}",
+            "{program}: exit={code} {stdout}{stderr}",
         );
     }
 }
@@ -217,17 +219,19 @@ fn init_control_operators_elaborate_with_the_pins_argument_order_and_hygiene() {
             assert_eq!(code, 1, "the pin rejects {program}");
         }
         let (code, stdout, stderr) = ours(&lib, &root, &entry);
-        assert_eq!(code, 1, "{program}: {stdout}{stderr}");
-        let positioned = stdout.starts_with(&format!("{}:", entry.display()))
+        let positioned = code == 1
+            && stdout.starts_with(&format!("{}:", entry.display()))
             && stdout.contains(": error")
             && stderr.is_empty();
-        // `UnexpectedSyntax` is an elaborator shape stop tracked by
-        // `fln-elab-unexpected-syntax-exit-class-gsah`, not a Lean diagnostic.
-        let unexpected_syntax =
-            stdout.is_empty() && stderr.contains("elaboration refused source: unexpected syntax");
+        // `UnexpectedSyntax` is an elaborator shape stop (`fln-elab-unexpected-syntax-exit-class-gsah`),
+        // classified as a capability nonanswer (exit 5), never a source rejection.
+        let unexpected_syntax = code == 5
+            && stdout.is_empty()
+            && stderr.contains("capability:")
+            && stderr.contains("elaboration refused source: unexpected syntax");
         assert!(
             positioned || unexpected_syntax,
-            "{program}: {stdout}{stderr}",
+            "{program}: exit={code} {stdout}{stderr}",
         );
     }
 }

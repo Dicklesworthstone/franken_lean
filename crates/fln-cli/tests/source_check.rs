@@ -3788,3 +3788,97 @@ fn lean_door_continues_after_refused_commands_and_reports_every_error() {
     assert_eq!(limited.exit_code, 3, "{limited:?}");
     assert!(limited.stderr.starts_with("lean: resource:"), "{limited:?}");
 }
+
+#[test]
+fn unexpected_syntax_shape_stop_classifies_as_capability_exit_5_not_rejection() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+
+    // Valid Lean accepted by the pin (exit 0) that hits our elaborator's
+    // `UnexpectedSyntax` shape boundary: FL-INV-07 requires capability exit 5.
+    let path = root.join("UnexpectedSyntaxCapability.lean");
+    std::fs::write(
+        &path,
+        "prelude\ninductive T where | mk\ndef f : T := letI g (x : T) : T := x; g T.mk\n",
+    )
+    .unwrap();
+    let pin = Command::new(&pinned)
+        .arg(&path)
+        .env("LEAN_PATH", &empty_lib)
+        .env("LEAN_BACKTRACE", "0")
+        .output()
+        .unwrap();
+    assert_eq!(pin.status.code(), Some(0), "pin moved: {pin:?}");
+
+    let lean = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&path)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(lean.status.code(), Some(5), "lean door: {lean:?}");
+    assert!(lean.stdout.is_empty(), "lean door stdout: {lean:?}");
+    let lean_stderr = String::from_utf8_lossy(&lean.stderr);
+    assert!(
+        lean_stderr.starts_with("lean: capability:")
+            && lean_stderr
+                .contains("unexpected syntax; expected an inlined local without parameters"),
+        "lean door stderr: {lean_stderr}"
+    );
+
+    let check = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["check-source", "--json"])
+        .arg(&path)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(5), "check-source: {check:?}");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        check_stderr.contains("\"outcome\":\"capability\"")
+            && check_stderr.contains("\"authority\":false"),
+        "check-source stderr: {check_stderr}"
+    );
+
+    // Composition with multi-command continuation (uyyc + gsah): an earlier
+    // exit-1 refusal followed by an UnexpectedSyntax capability stop preserves
+    // the earlier diagnostic on stdout and exits 5 (never downgrading to 1).
+    let mixed = root.join("MixedErrorThenCapability.lean");
+    std::fs::write(
+        &mixed,
+        "prelude\ninductive T where | mk\ndef a : T := missing1\ndef f : T := letI g (x : T) : T := x; g T.mk\n",
+    )
+    .unwrap();
+    let mixed_out = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&mixed)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(mixed_out.status.code(), Some(5), "mixed: {mixed_out:?}");
+    let mixed_stdout = String::from_utf8_lossy(&mixed_out.stdout);
+    let mixed_stderr = String::from_utf8_lossy(&mixed_out.stderr);
+    assert!(
+        mixed_stdout
+            .contains(":3:13: error(lean.unknownIdentifier): Unknown identifier `missing1`"),
+        "earlier exit-1 diagnostic lost: {mixed_stdout}"
+    );
+    assert!(
+        mixed_stderr.starts_with("lean: capability:"),
+        "later capability stop lost: {mixed_stderr}"
+    );
+}
