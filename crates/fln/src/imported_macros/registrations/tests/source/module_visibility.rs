@@ -382,9 +382,55 @@ theorem value : unpack (MacroTree.leaf 11) = 11 := by rfl",
         );
     }
     assert_eq!(report.attempts.len(), 4);
+    // Ordinary mutual definitions are legal. Legacy imports can unfold
+    // both expanded bodies, while module imports get just their signatures.
+    let definitions = "module\nprelude\npublic import SourceLibrary\nmutual\npublic def first : Nat := 7 + 11\npublic def second : Nat := 13 + 17\nend";
+    let legacy = check(
+        &imported,
+        &code,
+        &[("Main", "prelude\nimport Api"), ("Api", definitions)],
+        MacroTreeLimits::default(),
+        None,
+    );
+    let full = &succeeded(&legacy).checked.engine;
+    assert_declared_value(full, "first", 11);
+    assert_declared_value(full, "second", 17);
+    let projected = check(
+        &imported,
+        &code,
+        &[
+            ("Main", "module\nprelude\npublic import Api"),
+            ("Api", definitions),
+        ],
+        MacroTreeLimits::default(),
+        None,
+    );
+    let public = succeeded(&projected).checked.engine.environment();
+    for member in ["first", "second"] {
+        assert!(matches!(public.find(&name(member)),
+            Some(ConstantInfo::Axiom(interface))
+                if !interface.is_unsafe && interface.base.type_ == Expr::const_(name("Nat"), vec![])));
+    }
+    // Each '+' first hits an unsupported candidate, then selects its
+    // right operand. Public projection must not run either macro again.
+    for report in [&legacy, &projected] {
+        assert_eq!(
+            report
+                .attempts
+                .iter()
+                .map(|attempt| attempt.declaration.clone())
+                .collect::<Vec<_>>(),
+            [
+                name("SourceLibrary.skip"),
+                name("SourceLibrary.right"),
+                name("SourceLibrary.skip"),
+                name("SourceLibrary.right"),
+            ]
+        );
+    }
     for invalid in [
         "mutual\npublic inductive Exposed where\n  | make (n : Bool + Nat)\ninductive Hidden where\n  | make\nend",
-        "mutual\npublic def first : Nat := 7 + 11\npublic def second : Nat := 13 + 17\nend",
+        "mutual\npublic def first : Nat := 7 + 11\npublic def second : Bool := 13 + 17\nend",
     ] {
         let invalid = format!("module\nprelude\npublic import SourceLibrary\n{invalid}");
         let report = check(
