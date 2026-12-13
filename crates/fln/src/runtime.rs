@@ -8,7 +8,9 @@ mod array_iteration;
 mod arrays;
 mod callables;
 mod compiler_types;
-pub(super) use compiler_types::check as check_source_compiler_prerequisites;
+pub(super) use compiler_types::{
+    PreludeDiagnostic, check as check_source_compiler_prerequisites, check_prelude_constructions,
+};
 mod computed_fields;
 mod conditionals;
 mod data_recursion;

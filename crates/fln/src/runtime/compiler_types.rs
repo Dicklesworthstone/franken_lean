@@ -58,6 +58,181 @@ impl Marker {
     }
 }
 
+/// Positioned Lean-door diagnostic emitted after an inductive or definition
+/// has been admitted into the environment (`tx8x`), mirroring Lean's
+/// post-`addDecl` auxiliary construction (`CtorIdx`/`CtorElim`) and LCNF
+/// lowering (`ToMono.lean`) checks without rolling back the admitted constant.
+pub(crate) struct PreludeDiagnostic {
+    pub(crate) at_decl_name: bool,
+    pub(crate) tag: &'static str,
+    pub(crate) message: String,
+    pub(crate) missing_constant: Option<Name>,
+}
+
+/// Check post-admission `ctorIdx`/`ctorElim` and `Nat` LCNF lowering
+/// prerequisites in partial `prelude` worlds (`fln-prelude-world-missing-pieces-tx8x`).
+///
+/// Ordinary imported `Init.Prelude` worlds define `PUnit`, `Nat`, `cond`,
+/// `Nat.decEq`, `Nat.add`, and `getObjTagNat` and return in O(1).
+pub(crate) fn check_prelude_constructions(
+    environment: &Environment,
+    admission: &DeclarationBatchAdmission,
+    limits: IngressLimits,
+    noncomputable_section: bool,
+    gen_ctor_idx: bool,
+) -> Result<(Vec<usize>, Vec<PreludeDiagnostic>), EngineExecutionError> {
+    let nat_name = name("Nat");
+    if !environment.contains(&nat_name) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let has_cond = environment.contains(&name("cond"));
+    let has_nat_dec_eq = environment.contains(&name("Nat.decEq"));
+    let has_nat_add = environment.contains(&name("Nat.add"));
+    let has_get_obj_tag_nat = environment.contains(&name("getObjTagNat"));
+    let has_punit = environment.contains(&name("PUnit"));
+    if has_cond && has_nat_dec_eq && has_nat_add && has_get_obj_tag_nat && has_punit {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut noncomputable = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut preparation = Preparation::new(environment, limits);
+    preparation.compiler_signature_type_aliases = true;
+    let auxiliaries = preparation
+        .compiler_aux_recursors()
+        .map_err(EngineExecutionError::Ingress)?;
+    let uncompiled_structure_helpers = preparation
+        .uncompiled_structure_helpers(
+            admission
+                .admissions
+                .iter()
+                .filter_map(|admitted| match &admitted.declaration {
+                    Declaration::Inductive(block) => Some(block.types.iter()),
+                    _ => None,
+                })
+                .flatten(),
+        )
+        .map_err(EngineExecutionError::Ingress)?;
+    let admitted_ctor_idxs: BTreeSet<Name> = admission
+        .admissions
+        .iter()
+        .filter_map(|admitted| match &admitted.declaration {
+            Declaration::Defn(definition)
+                if matches!(
+                    definition.base.name.leaf_view(),
+                    fln_core::name::LeafView::Str("ctorIdx")
+                ) =>
+            {
+                Some(definition.base.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
+    for (index, admitted) in admission.admissions.iter().enumerate() {
+        match &admitted.declaration {
+            Declaration::Inductive(block) => {
+                for inductive in &block.types {
+                    if preparation
+                        .type_parameter_sort(&inductive.base.type_)
+                        .map_err(EngineExecutionError::Ingress)?
+                        .is_some_and(|level| level.is_zero())
+                    {
+                        continue;
+                    }
+                    let ctor_idx_name = Name::str(inductive.base.name.clone(), "ctorIdx");
+                    let cases_on_name = Name::str(inductive.base.name.clone(), "casesOn");
+                    if gen_ctor_idx && !environment.contains(&ctor_idx_name) {
+                        if !environment.contains(&cases_on_name) {
+                            diagnostics.push(PreludeDiagnostic {
+                                at_decl_name: false,
+                                tag: "error",
+                                message: format!(
+                                    "failed to construct `T.ctorIdx` for `{}`:\n  Unknown constant `{}`",
+                                    inductive.base.name.to_display_string(),
+                                    cases_on_name.to_display_string(),
+                                ),
+                                missing_constant: None,
+                            });
+                        }
+                        continue;
+                    }
+                    if admitted_ctor_idxs.contains(&ctor_idx_name) && inductive.ctors.len() > 1 {
+                        if !has_cond {
+                            diagnostics.push(PreludeDiagnostic {
+                                at_decl_name: false,
+                                tag: "error(lean.unknownIdentifier)",
+                                message: "Unknown constant `cond`".to_owned(),
+                                missing_constant: Some(name("cond")),
+                            });
+                        }
+                        if inductive.base.name == nat_name {
+                            if !has_nat_dec_eq {
+                                diagnostics.push(PreludeDiagnostic {
+                                    at_decl_name: false,
+                                    tag: "error(lean.unknownIdentifier)",
+                                    message: "Unknown constant `Nat.decEq`".to_owned(),
+                                    missing_constant: Some(name("Nat.decEq")),
+                                });
+                            }
+                        } else if !is_runtime_builtin_type(&inductive.base.name)
+                            && !has_get_obj_tag_nat
+                        {
+                            diagnostics.push(PreludeDiagnostic {
+                                at_decl_name: false,
+                                tag: "error",
+                                message: "(kernel) unknown constant 'getObjTagNat'".to_owned(),
+                                missing_constant: None,
+                            });
+                        }
+                    }
+                }
+            }
+            Declaration::Defn(definition) if !has_nat_add || !has_nat_dec_eq => {
+                if admitted_ctor_idxs.contains(&definition.base.name)
+                    || auxiliaries.contains(&definition.base.name)
+                    || uncompiled_structure_helpers.contains(&definition.base.name)
+                    || preparation
+                        .is_noncomputable_name(&definition.base.name)
+                        .map_err(EngineExecutionError::Ingress)?
+                    || preparation
+                        .compiler_irrelevant_type(&definition.base.type_)
+                        .map_err(EngineExecutionError::Ingress)?
+                    || preparation
+                        .compiler_macro_inline(&definition.base.name)
+                        .map_err(EngineExecutionError::Ingress)?
+                    || preparation
+                        .implementations()
+                        .map_err(EngineExecutionError::Ingress)?
+                        .get(&definition.base.name)
+                        .is_some()
+                {
+                    continue;
+                }
+                if let Some(missing) = preparation
+                    .missing_nat_lowering_constant(&definition.value, has_nat_add, has_nat_dec_eq)
+                    .map_err(EngineExecutionError::Ingress)?
+                {
+                    if noncomputable_section {
+                        reserve(&mut noncomputable, limits.max_nodes)
+                            .map_err(EngineExecutionError::Ingress)?;
+                        noncomputable.push(index);
+                    } else {
+                        diagnostics.push(PreludeDiagnostic {
+                            at_decl_name: true,
+                            tag: "error(lean.unknownIdentifier)",
+                            message: format!("Unknown constant `{}`", missing.to_display_string()),
+                            missing_constant: Some(missing),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((noncomputable, diagnostics))
+}
+
 pub(crate) fn check(
     environment: &Environment,
     admission: &DeclarationBatchAdmission,
@@ -158,6 +333,119 @@ impl Preparation<'_> {
         preparation.compiler_signature_type_aliases = true;
         let irrelevant = preparation.compiler_irrelevant_type(type_)?;
         Ok((irrelevant, preparation.visited))
+    }
+
+    /// Walk computationally relevant value positions of a definition body to
+    /// detect LCNF `ToMono.lean` `Nat` lowerings (`Nat.succ` -> `Nat.add` at
+    /// `ToMono.lean:318-321` and `Nat.casesOn` -> `Nat.decEq` at
+    /// `ToMono.lean:148`) when those lowering helpers are absent in a partial
+    /// `prelude` world.
+    fn missing_nat_lowering_constant(
+        &mut self,
+        value: &Expr,
+        has_nat_add: bool,
+        has_nat_dec_eq: bool,
+    ) -> Result<Option<Name>, IngressError> {
+        let nat_succ = name("Nat.succ");
+        let nat_cases_on = name("Nat.casesOn");
+        let mut stack = vec![value.clone()];
+        while let Some(expr) = stack.pop() {
+            self.tick()?;
+            match expr.node() {
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                    reserve(&mut stack, self.limits.max_nodes)?;
+                    stack.push(expr.clone());
+                }
+                ExprNode::Lam { body, .. } => {
+                    reserve(&mut stack, self.limits.max_nodes)?;
+                    stack.push(body.clone());
+                }
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => {
+                    reserve(&mut stack, self.limits.max_nodes)?;
+                    stack.push(body.clone());
+                    if !self.compiler_irrelevant_type(type_)? {
+                        reserve(&mut stack, self.limits.max_nodes)?;
+                        stack.push(value.clone());
+                    }
+                }
+                ExprNode::Const { name: constant, .. } => {
+                    if !has_nat_add && constant == &nat_succ {
+                        return Ok(Some(name("Nat.add")));
+                    }
+                    if !has_nat_dec_eq && constant == &nat_cases_on {
+                        return Ok(Some(name("Nat.decEq")));
+                    }
+                }
+                ExprNode::App { .. } => {
+                    let mut head = &expr;
+                    let mut args = Vec::new();
+                    while let ExprNode::App { f, a } = head.node() {
+                        self.tick()?;
+                        args.push(a);
+                        head = f;
+                    }
+                    args.reverse();
+                    if let ExprNode::Const {
+                        name: constant,
+                        levels,
+                    } = head.node()
+                    {
+                        if !has_nat_add && constant == &nat_succ {
+                            return Ok(Some(name("Nat.add")));
+                        }
+                        if !has_nat_dec_eq && constant == &nat_cases_on {
+                            return Ok(Some(name("Nat.decEq")));
+                        }
+                        if let Some(info) = self.environment.find(constant) {
+                            let const_val = info.constant_val();
+                            let const_type = const_val.type_.clone();
+                            let level_params = const_val.level_params.clone();
+                            if self.compiler_irrelevant_type(&const_type)? {
+                                continue;
+                            }
+                            let mut current_ty =
+                                self.universe_instance(&const_type, &level_params, levels)?;
+                            let mut relevant_args = Vec::new();
+                            for arg in args {
+                                self.tick()?;
+                                let normal = self.type_head(&current_ty)?;
+                                if let ExprNode::ForallE {
+                                    binder_type, body, ..
+                                } = normal.node()
+                                {
+                                    if !self.compiler_irrelevant_type(binder_type)? {
+                                        relevant_args.push((*arg).clone());
+                                    }
+                                    current_ty = self.substitution(body, arg)?;
+                                } else {
+                                    relevant_args.push((*arg).clone());
+                                }
+                            }
+                            for arg in relevant_args.into_iter().rev() {
+                                reserve(&mut stack, self.limits.max_nodes)?;
+                                stack.push(arg);
+                            }
+                            continue;
+                        }
+                    }
+                    for arg in args.into_iter().rev() {
+                        reserve(&mut stack, self.limits.max_nodes)?;
+                        stack.push((*arg).clone());
+                    }
+                    reserve(&mut stack, self.limits.max_nodes)?;
+                    stack.push(head.clone());
+                }
+                ExprNode::BVar { .. }
+                | ExprNode::FVar { .. }
+                | ExprNode::MVar { .. }
+                | ExprNode::Sort { .. }
+                | ExprNode::ForallE { .. }
+                | ExprNode::Lit { .. } => {}
+            }
+        }
+        Ok(None)
     }
 
     fn compiler_irrelevant_type(&mut self, type_: &Expr) -> Result<bool, IngressError> {

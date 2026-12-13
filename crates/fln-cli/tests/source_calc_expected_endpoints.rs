@@ -267,3 +267,156 @@ fn calc_deferred_tactics_and_congruence_pending_synthesis_work_without_imports()
         }
     }
 }
+
+/// Bead `fln-prelude-world-missing-pieces-tx8x`: in a `prelude` world that declares
+/// `Nat` without `Init.Prelude`'s auxiliary/compiler pieces (`PUnit`, `cond`,
+/// `Nat.decEq`, `Nat.add`, `getObjTagNat`), the `lean` door reports the pin's exact
+/// diagnostics while keeping the same admitted declarations in the environment, and
+/// `CONGRUENCE_PRELUDE` (with `set_option genCtorIdx false in` and `noncomputable
+/// section`) stays accepted at both.
+#[test]
+fn prelude_world_missing_pieces_match_the_pin_verdicts_and_environments() {
+    let Some(lib) = reference_lib() else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+        );
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let root = workspace();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir(&empty_lib).unwrap();
+
+    // A1 from tx8x: CONGRUENCE_PRELUDE without `set_option genCtorIdx false in`
+    // and without `noncomputable section`.
+    let a1 = CONGRUENCE_PRELUDE
+        .replace("BASE_ONE", "Nat.succ Nat.zero")
+        .replace("set_option genCtorIdx false in\n", "")
+        .replace("noncomputable section\n", "")
+        .replace("end\n", "");
+
+    let a1_no_punit = "\
+prelude
+universe u
+unsafe axiom lcErased : Type
+unsafe axiom lcAny : Type
+unsafe axiom lcVoid : Type
+inductive Nat where
+  | zero : Nat
+  | succ : Nat → Nat
+#check Nat.ctorIdx
+#check Nat.casesOn
+";
+
+    let bool_with_nat = "\
+prelude
+universe u
+unsafe axiom lcErased : Type
+unsafe axiom lcAny : Type
+unsafe axiom lcVoid : Type
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort u where
+  | unit : PUnit
+set_option genCtorIdx false in
+inductive Nat where
+  | zero : Nat
+  | succ : Nat → Nat
+inductive Bool where
+  | false : Bool
+  | true : Bool
+";
+
+    let def_one_nat_succ = "\
+prelude
+universe u
+unsafe axiom lcErased : Type
+unsafe axiom lcAny : Type
+unsafe axiom lcVoid : Type
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort u where
+  | unit : PUnit
+set_option genCtorIdx false in
+inductive Nat where
+  | zero : Nat
+  | succ : Nat → Nat
+def one : Nat := Nat.succ Nat.zero
+#check one
+";
+
+    for (name, program) in [
+        ("A1", a1.as_str()),
+        ("A1_no_punit", a1_no_punit),
+        ("Bool_with_nat", bool_with_nat),
+        ("Def_one_nat_succ", def_one_nat_succ),
+    ] {
+        let entry = root.join(format!("{name}.lean"));
+        std::fs::write(&entry, program).unwrap();
+        let (pin_code, pin_stdout) =
+            pinned(&lib, &entry).expect("pinned Reference lean executable must exist");
+        let (ours_code, ours_stdout, ours_stderr) = ours(&empty_lib, &root, &entry);
+        assert_eq!(pin_code, 1, "{name} pin: {pin_stdout}");
+        assert_eq!(ours_code, 1, "{name} ours: {ours_stdout}{ours_stderr}");
+        assert!(ours_stderr.is_empty(), "{name} ours stderr: {ours_stderr}");
+        assert_eq!(ours_stdout, pin_stdout, "{name}: stdout diverged from pin");
+    }
+
+    // Verify environment preservation on A1: Nat.ctorIdx, Nat.casesOn, and instBaseNat
+    // all remain admitted after the failed auxiliary/compilation diagnostics, matching the pin.
+    let a1_check_decls =
+        format!("{a1}\n#check Nat.ctorIdx\n#check Nat.casesOn\n#check instBaseNat\n");
+    let a1_check_path = root.join("A1_check_decls.lean");
+    std::fs::write(&a1_check_path, &a1_check_decls).unwrap();
+    let (pin_code, pin_stdout) =
+        pinned(&lib, &a1_check_path).expect("pinned Reference lean executable must exist");
+    let (ours_code, ours_stdout, ours_stderr) = ours(&empty_lib, &root, &a1_check_path);
+    assert_eq!(pin_code, 1, "A1_check_decls pin: {pin_stdout}");
+    assert_eq!(
+        ours_code, 1,
+        "A1_check_decls ours: {ours_stdout}{ours_stderr}"
+    );
+    assert!(
+        ours_stderr.is_empty(),
+        "A1_check_decls stderr: {ours_stderr}"
+    );
+    for expected in [
+        ":9:0: error(lean.unknownIdentifier): Unknown constant `cond`",
+        ":9:0: error(lean.unknownIdentifier): Unknown constant `Nat.decEq`",
+        ":16:0: error(lean.unknownIdentifier): Unknown constant `Nat.add`",
+        "Nat.ctorIdx",
+        "Nat.casesOn",
+        "instBaseNat : Base Nat",
+    ] {
+        assert!(
+            pin_stdout.contains(expected),
+            "pin missing {expected}: {pin_stdout}"
+        );
+        assert!(
+            ours_stdout.contains(expected),
+            "ours missing {expected}: {ours_stdout}"
+        );
+    }
+    assert!(
+        !ours_stdout.contains("Unknown constant `Nat.ctorIdx`")
+            && !ours_stdout.contains("Unknown constant `Nat.casesOn`")
+            && !ours_stdout.contains("Unknown constant `instBaseNat`"),
+        "A1_check_decls rolled back admitted declarations: {ours_stdout}"
+    );
+
+    // Negative control: `-o` on A1 must fail and publish no `.olean` artifact.
+    let a1_path = root.join("A1.lean");
+    let olean_out = root.join("A1.olean");
+    let compile = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg("-o")
+        .arg(&olean_out)
+        .arg(&a1_path)
+        .env("LEAN_PATH", &empty_lib)
+        .env("FLN_IMPORT_REUSE_DIR", root.join("records"))
+        .output()
+        .expect("run installed lean -o");
+    assert_eq!(compile.status.code(), Some(1), "A1 -o: {compile:?}");
+    assert!(
+        !olean_out.exists(),
+        "failed prelude constructions must not emit an .olean artifact"
+    );
+}

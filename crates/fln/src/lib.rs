@@ -3294,9 +3294,12 @@ impl Engine {
                                  index: usize,
                                  at: fln_parse::BytePos,
                                  scope: &fln_elab::source::scope::SourceScope|
-         -> Result<Vec<usize>, EngineExecutionError> {
+         -> Result<
+            (Vec<usize>, Vec<runtime::PreludeDiagnostic>),
+            EngineExecutionError,
+        > {
             if presentation == EvaluationPresentation::Lean && source_module.is_some() {
-                runtime::check_source_compiler_prerequisites(
+                let mut noncomputable = runtime::check_source_compiler_prerequisites(
                     environment,
                     admission,
                     limits.ingress,
@@ -3306,9 +3309,72 @@ impl Engine {
                     index,
                     error: Box::new(error),
                     at: Some(at),
-                })
+                })?;
+                let gen_ctor_idx_opt = Name::from_components(["genCtorIdx"]);
+                let gen_ctor_idx = scope
+                    .options
+                    .get_bool(&gen_ctor_idx_opt, options.get_bool(&gen_ctor_idx_opt, true));
+                let (extra_noncomputable, diagnostics) = runtime::check_prelude_constructions(
+                    environment,
+                    admission,
+                    limits.ingress,
+                    scope.noncomputable_section,
+                    gen_ctor_idx,
+                )
+                .map_err(|error| EngineExecutionError::BatchCommand {
+                    index,
+                    error: Box::new(error),
+                    at: Some(at),
+                })?;
+                for idx in extra_noncomputable {
+                    if !noncomputable.contains(&idx) {
+                        noncomputable.push(idx);
+                    }
+                }
+                Ok((noncomputable, diagnostics))
             } else {
-                Ok(Vec::new())
+                Ok((Vec::new(), Vec::new()))
+            }
+        };
+        let record_prelude_diagnostics = |command_errors: &mut Vec<SourceWarning>,
+                                          diagnostics: Vec<runtime::PreludeDiagnostic>,
+                                          source: &[u8],
+                                          index: usize,
+                                          at: fln_parse::BytePos,
+                                          guarded: bool|
+         -> Result<(), EngineExecutionError> {
+            if diagnostics.is_empty() {
+                return Ok(());
+            }
+            if continue_on_command_error && !guarded {
+                for diagnostic in diagnostics {
+                    let diag_at = if diagnostic.at_decl_name {
+                        lean_declaration_name_offset(source, at.0).unwrap_or(at.0)
+                    } else {
+                        at.0
+                    };
+                    command_errors.push(SourceWarning {
+                        command_index: index,
+                        at: fln_parse::BytePos(diag_at),
+                        message: diagnostic.message,
+                        severity: SourceSeverity::CommandError(diagnostic.tag),
+                        follows_output: false,
+                    });
+                }
+                Ok(())
+            } else {
+                let first = diagnostics.into_iter().next().expect("non-empty");
+                let inner = match first.missing_constant {
+                    Some(name) => EngineExecutionError::MissingCompilerConstant { name },
+                    None => EngineExecutionError::ScopeTransition {
+                        message: first.message,
+                    },
+                };
+                Err(EngineExecutionError::BatchCommand {
+                    index,
+                    error: Box::new(inner),
+                    at: Some(at),
+                })
             }
         };
         let retain_noncomputable = |admission: &mut DeclarationBatchAdmission,
@@ -4599,7 +4665,7 @@ impl Engine {
                             original_offset,
                             !is_async_theorem,
                         )?;
-                        let noncomputable = check_compilation(
+                        let (noncomputable, prelude_diagnostics) = check_compilation(
                             next.environment(),
                             &admission,
                             command_index,
@@ -4663,6 +4729,17 @@ impl Engine {
                                 admission,
                             },
                         );
+                        let guarded = guards
+                            .last()
+                            .is_some_and(|guard| guard.command_index == command_index);
+                        record_prelude_diagnostics(
+                            &mut command_errors,
+                            prelude_diagnostics,
+                            source_files[source_file].0,
+                            command_index,
+                            original_offset,
+                            guarded,
+                        )?;
                         return Ok(Outcome::Complete(()));
                     }
                     let admission_batch = match &expanded {
@@ -4720,7 +4797,7 @@ impl Engine {
                                 return Ok(Outcome::InternalFault(fault));
                             }
                         };
-                        let noncomputable = check_compilation(
+                        let (noncomputable, prelude_diagnostics) = check_compilation(
                             admission.engine.environment(),
                             &admission,
                             command_index,
@@ -4745,6 +4822,17 @@ impl Engine {
                                 admission,
                             },
                         );
+                        let guarded = guards
+                            .last()
+                            .is_some_and(|guard| guard.command_index == command_index);
+                        record_prelude_diagnostics(
+                            &mut command_errors,
+                            prelude_diagnostics,
+                            source_files[source_file].0,
+                            command_index,
+                            original_offset,
+                            guarded,
+                        )?;
                         return Ok(Outcome::Complete(()));
                     }
                     let parsed = match expanded.take() {
@@ -5275,7 +5363,7 @@ impl Engine {
                             original_offset,
                             Some(&grammar.notations()),
                         )?;
-                        let noncomputable = check_compilation(
+                        let (noncomputable, prelude_diagnostics) = check_compilation(
                             admission.engine.environment(),
                             &admission,
                             command_index,
@@ -5300,6 +5388,17 @@ impl Engine {
                                 admission,
                             },
                         );
+                        let guarded = guards
+                            .last()
+                            .is_some_and(|guard| guard.command_index == command_index);
+                        record_prelude_diagnostics(
+                            &mut command_errors,
+                            prelude_diagnostics,
+                            source_files[source_file].0,
+                            command_index,
+                            original_offset,
+                            guarded,
+                        )?;
                         if let Some(message) = guarded_compile_error.take() {
                             guarded_errors.push(SourceWarning {
                                 command_index,
@@ -6005,7 +6104,7 @@ impl Engine {
                             admission.base_logical_root = matched.base_logical_root;
                             admission.admissions.splice(0..0, matched.admissions);
                         }
-                        let noncomputable = check_compilation(
+                        let (noncomputable, prelude_diagnostics) = check_compilation(
                             admission.engine.environment(),
                             &admission,
                             command_index,
@@ -6030,6 +6129,17 @@ impl Engine {
                                 admission,
                             },
                         );
+                        let guarded = guards
+                            .last()
+                            .is_some_and(|guard| guard.command_index == command_index);
+                        record_prelude_diagnostics(
+                            &mut command_errors,
+                            prelude_diagnostics,
+                            source_files[source_file].0,
+                            command_index,
+                            original_offset,
+                            guarded,
+                        )?;
                         if let Some((warning, _)) = pending_continuation_error {
                             command_errors.push(warning);
                         }
