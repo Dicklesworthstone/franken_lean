@@ -831,3 +831,84 @@ fn exported_foreign_private_congruence_theorems_project_checked_imported_matcher
         "{error:?}"
     );
 }
+
+#[test]
+fn exported_fun_induction_theorems_project_checked_unary_helpers_but_not_axioms() {
+    let unary_def = definition(
+        name("Work.go._unary"),
+        constant(name("Nat")),
+        natural(0),
+        DefinitionSafety::Safe,
+    );
+    let unary_helper = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("Work.go._unary.induct_unfolding"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(name("True.intro")),
+        all: vec![name("Work.go._unary.induct_unfolding")],
+    });
+    let exported = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("Work.go.induct_unfolding"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(name("Work.go._unary.induct_unfolding")),
+        all: vec![name("Work.go.induct_unfolding")],
+    });
+    let valid = receipt(
+        &[unary_def.clone(), exported.clone()],
+        &[unary_def.clone(), unary_helper, exported.clone()],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    let projected = project(&valid).unwrap().into_complete().unwrap();
+    assert!(
+        projected
+            .checked
+            .engine
+            .environment()
+            .contains(&name("Work.go.induct_unfolding"))
+    );
+    assert!(
+        !projected
+            .checked
+            .engine
+            .environment()
+            .contains(&name("Work.go._unary.induct_unfolding"))
+    );
+
+    // A `_unary.induct_unfolding` helper backed by a private axiom stays refused.
+    let secret_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: private("secret"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        is_unsafe: false,
+    });
+    let bad_unary_helper = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("Work.go._unary.induct_unfolding"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(private("secret")),
+        all: vec![name("Work.go._unary.induct_unfolding")],
+    });
+    let invalid = receipt(
+        &[unary_def.clone(), exported.clone()],
+        &[unary_def, secret_axiom, bad_unary_helper, exported],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    missing(
+        project(&invalid).unwrap_err(),
+        &name("Work.go.induct_unfolding"),
+        &private("secret"),
+    );
+}

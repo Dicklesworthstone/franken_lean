@@ -1135,6 +1135,20 @@ impl ImportContexts {
             }
             false
         }
+        fn is_unary_fun_induction_helper(owner: &Name, candidate: &Name) -> bool {
+            let matches_leaf = matches!(
+                (owner.leaf_view(), candidate.leaf_view()),
+                (
+                    fln_core::name::LeafView::Str(owner_leaf @ ("induct" | "induct_unfolding")),
+                    fln_core::name::LeafView::Str(candidate_leaf),
+                ) if owner_leaf == candidate_leaf
+            );
+            if !matches_leaf {
+                return false;
+            }
+            let owner_parent = owner.parent();
+            !owner_parent.is_anonymous() && candidate.parent() == Name::str(owner_parent, "_unary")
+        }
         let private_root = Name::from_components(["_private"]);
         let private_prefix = Name::num(private_root.append_core(name), 0);
         let module_entries: BTreeMap<&Name, &ConstantInfo> = module
@@ -1284,7 +1298,17 @@ impl ImportContexts {
                         missing.insert(dependency);
                         continue;
                     }
-                    ConstantInfo::Thm(thm) if !is_private_decl => {
+                    ConstantInfo::Thm(thm)
+                        if !is_private_decl
+                            && !(module_entries.contains_key(&dependency)
+                                && is_unary_fun_induction_helper(constant.name(), &dependency)
+                                && {
+                                    let unary = dependency.parent();
+                                    module_entries.contains_key(&unary)
+                                        || names.contains(&unary)
+                                        || engine.environment().contains(&unary)
+                                }) =>
+                    {
                         let _ = thm;
                         missing.insert(dependency);
                         continue;

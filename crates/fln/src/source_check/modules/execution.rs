@@ -450,6 +450,7 @@ impl imported::SourceOleanImport {
             bytes: 0,
             limits: limits.modules,
         };
+        let mut imports = Meter::for_imports(limits.modules);
         let plan = graph::Plan::with_implicit_init(
             modules,
             entry,
@@ -478,7 +479,7 @@ impl imported::SourceOleanImport {
                 self.contexts.complete.environment(),
                 |module| {
                     let index = *indices.get(module).expect("planned source module");
-                    let steps = self.contexts.order(index, &plan, modules, &mut meter)?;
+                    let steps = self.contexts.order(index, &plan, modules, &mut imports)?;
                     self.contexts.require_syntax_views(&steps)?;
                     let imports: Vec<_> = steps
                         .iter()
@@ -505,11 +506,11 @@ impl imported::SourceOleanImport {
                     "source-program/before-module",
                 )));
             }
-            let steps = self.contexts.order(index, &plan, modules, &mut meter)?;
+            let steps = self.contexts.order(index, &plan, modules, &mut imports)?;
             let mut engine =
                 match self
                     .contexts
-                    .project(&steps, options, &mut meter, cancellation)?
+                    .project(&steps, options, &mut imports, cancellation)?
                 {
                     Outcome::Complete(engine) => engine,
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -534,7 +535,7 @@ impl imported::SourceOleanImport {
                     engine,
                     modules[*dependency].name,
                     options,
-                    &mut meter,
+                    &mut imports,
                     cancellation,
                 )? {
                     Outcome::Complete(engine) => engine,
@@ -548,7 +549,7 @@ impl imported::SourceOleanImport {
                         name,
                         *private,
                         engine,
-                        &mut meter,
+                        &mut imports,
                         cancellation,
                     )?,
                     contexts::Step::Source(dependency, private) => exports
@@ -558,7 +559,7 @@ impl imported::SourceOleanImport {
                         .replay_metadata(
                             engine,
                             modules[*dependency].name,
-                            &mut meter,
+                            &mut imports,
                             cancellation,
                         )?,
                 };
@@ -581,7 +582,7 @@ impl imported::SourceOleanImport {
                     exported_roots: false,
                 },
                 |dependency| &exports[&dependency],
-                &mut meter,
+                &mut imports,
             )? {
                 Outcome::Complete(engine) => engine,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -614,7 +615,7 @@ impl imported::SourceOleanImport {
                     modules,
                     |dependency| &exports[&dependency],
                     options,
-                    &mut meter,
+                    &mut imports,
                     cancellation,
                 )? {
                     Outcome::Complete((engine, _)) => Some(engine),
