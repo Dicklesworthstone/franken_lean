@@ -3749,6 +3749,22 @@ fn lean_door_continues_after_refused_commands_and_reports_every_error() {
             "check-error-check-crlf",
             "prelude\r\n#check Type\r\n#check Missing\r\n#check Prop\r\n",
         ),
+        (
+            "open-in-failure-still-runs-body-and-keeps-outer-section",
+            "prelude\nsection\nopen NoSuchNs in\n#check Prop\nend\n#check Prop\n",
+        ),
+        (
+            "open-in-failure-with-failing-body-reports-both",
+            "prelude\nopen NoSuchNs in\ndef bad := Missing\n#check Prop\n",
+        ),
+        (
+            "module-public-world-rolls-back-failed-decl",
+            "module\nprelude\nprivate def secret := Prop\npublic def bad (x : secret) := x\npublic def good := Prop\n#check good\n",
+        ),
+        (
+            "open-in-failure-keeps-missing-docs-on-good-body",
+            "prelude\nset_option linter.missingDocs true in\nopen NoSuchNs in\ndef f := Prop\n",
+        ),
     ] {
         let path = root.join(format!("Continue_{label}.lean"));
         std::fs::write(&path, source).unwrap();

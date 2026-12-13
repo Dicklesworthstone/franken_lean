@@ -11,6 +11,12 @@ mod deriving;
 /// are checked against the exported predecessor. A private-named constructor
 /// may remain in an exported inductive's kernel family; its presence grants no
 /// source access and does not expose private projections or helper bodies.
+pub(crate) struct PublicWorldSnapshot {
+    engine: Engine,
+    scope: fln_elab::source::scope::SourceScope,
+    declarations_len: usize,
+}
+
 pub(crate) struct PublicWorld<'a> {
     module: Name,
     initial: Environment,
@@ -79,6 +85,20 @@ impl<'a> PublicWorld<'a> {
     /// public declarations. Its activation anchors belong to this engine only.
     pub(crate) fn retain_scope(&mut self, scope: fln_elab::source::scope::SourceScope) {
         self.scope = scope;
+    }
+
+    pub(crate) fn snapshot(&self) -> PublicWorldSnapshot {
+        PublicWorldSnapshot {
+            engine: self.engine.clone(),
+            scope: self.scope.clone(),
+            declarations_len: self.declarations.len(),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: PublicWorldSnapshot) {
+        self.engine = snapshot.engine;
+        self.scope = snapshot.scope;
+        self.declarations.truncate(snapshot.declarations_len);
     }
 
     /// A syntax command generates a public meta definition at the pin. Its

@@ -14686,7 +14686,10 @@ fn emit_lean_warning(
     if let fln::SourceSeverity::CommandError(tag) = warning.severity {
         return match sink {
             WarningSink::Print { file, source } => {
-                let clamped = warning.at.0.min(source.len());
+                let mut clamped = warning.at.0.min(source.len());
+                while clamped > 0 && source_position_at(source, clamped).is_none() {
+                    clamped -= 1;
+                }
                 let Some(position) = source_position_at(source, clamped) else {
                     return Err(source_failure(
                         "internal-fault",
@@ -14696,9 +14699,17 @@ fn emit_lean_warning(
                         4,
                     ));
                 };
+                let message = BoundedText::new(warning.message.clone());
                 stdout.push_str(&format!(
-                    "{file}:{}:{}: {tag}: {}\n",
-                    position.line, position.column, warning.message
+                    "{file}:{}:{}: {tag}: {}{}\n",
+                    position.line,
+                    position.column,
+                    message.text(),
+                    if message.truncated() {
+                        " [detail truncated]"
+                    } else {
+                        ""
+                    },
                 ));
                 Ok(())
             }

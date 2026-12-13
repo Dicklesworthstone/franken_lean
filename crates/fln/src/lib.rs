@@ -3440,12 +3440,27 @@ impl Engine {
                 file_base.clone(),
             )
         });
-        let mut command_snapshot: Option<(
-            usize,
-            Engine,
-            source_check::scopes::Scopes,
-            Environment,
-        )> = None;
+        struct StepSnapshot<'s> {
+            engine: Engine,
+            scopes: source_check::scopes::Scopes,
+            file_base: Environment,
+            public: Option<source_check::modules::visibility::PublicWorldSnapshot>,
+            grammar: Option<source_check::grammar::SourceGrammarSnapshot>,
+            executions_len: usize,
+            evaluation_indices_len: usize,
+            outputs_len: usize,
+            checks_len: usize,
+            source_admissions_len: usize,
+            trace_messages_len: usize,
+            deprecations_len: usize,
+            instance_attribute_warnings_len: usize,
+            macro_pattern_warnings_len: usize,
+            syntax_documentation_warnings_len: usize,
+            had_simp_arg_lint_sink: bool,
+            warning_site: Option<(fln_parse::BytePos, &'s [u8], bool)>,
+            lint_site_members: usize,
+            command_stderr_capture: Option<(usize, bool)>,
+        }
         let stream_result: Result<Outcome<()>, EngineExecutionError> = (|| {
             while let Some(step) = queue.pop_front() {
                 if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
@@ -3477,14 +3492,40 @@ impl Engine {
                 }
                 let step_command_index = step.command_index();
                 let step_offset = step.offset();
-                if continue_on_command_error && matches!(&step, Step::Command(_, _, _, true)) {
-                    command_snapshot = Some((
-                        step_command_index,
-                        engine.clone(),
-                        scopes.clone(),
-                        file_base.clone(),
-                    ));
-                }
+                let step_opens_temp_section = matches!(
+                    &step,
+                    Step::Scope(_, _, fln_parse::command_scope::ScopeCommand::Section(None))
+                );
+                let step_snapshot = continue_on_command_error.then(|| {
+                    let step_grammar = match &step {
+                        Step::Command(_, _, source, _) => grammar.snapshot_if_declaring(source),
+                        Step::Scope(..) => None,
+                    };
+                    StepSnapshot {
+                        engine: engine.clone(),
+                        scopes: scopes.clone(),
+                        file_base: file_base.clone(),
+                        public: public.as_deref().map(|world| world.snapshot()),
+                        grammar: step_grammar,
+                        executions_len: executions.len(),
+                        evaluation_indices_len: evaluation_indices.len(),
+                        outputs_len: outputs.len(),
+                        checks_len: checks.len(),
+                        source_admissions_len: source_admissions.len(),
+                        trace_messages_len: trace_messages.len(),
+                        deprecations_len: deprecations.len(),
+                        instance_attribute_warnings_len: instance_attribute_warnings.len(),
+                        macro_pattern_warnings_len: macro_pattern_warnings.len(),
+                        syntax_documentation_warnings_len: syntax_documentation_warnings.len(),
+                        had_simp_arg_lint_sink: simp_arg_lint_sinks
+                            .contains_key(&step_command_index),
+                        warning_site: warning_sites.get(&step_command_index).copied(),
+                        lint_site_members: lint_sites
+                            .range((step_command_index, 0)..=(step_command_index, usize::MAX))
+                            .count(),
+                        command_stderr_capture,
+                    }
+                });
                 let step_result: Result<Outcome<()>, EngineExecutionError> = (|| {
                     let (command_index, original_offset, command_source, top_level) = match step {
                         Step::Command(index, offset, source, top_level) => {
@@ -3814,6 +3855,9 @@ impl Engine {
                                                 command_source,
                                                 body,
                                             )
+                                        })
+                                        .map_err(|error| {
+                                            error.with_original_offset(original_offset)
                                         })
                                         .map_err(|error| EngineExecutionError::BatchCommand {
                                             index: command_index,
@@ -6159,65 +6203,81 @@ impl Engine {
                             if let Some((at, tag, message)) = error
                                 .lean_command_diagnostic(source_files[source_file].0, step_offset)
                             {
-                                if let Some((saved_index, saved_engine, saved_scopes, saved_base)) =
-                                    command_snapshot.take()
-                                    && saved_index == step_command_index
-                                {
-                                    engine = saved_engine;
-                                    scopes = saved_scopes;
-                                    file_base = saved_base;
+                                if let Some(saved) = step_snapshot {
+                                    engine = saved.engine;
+                                    scopes = saved.scopes;
+                                    file_base = saved.file_base;
+                                    if let (Some(world), Some(public_saved)) =
+                                        (public.as_deref_mut(), saved.public)
+                                    {
+                                        world.restore(public_saved);
+                                    }
+                                    if let Some(grammar_saved) = saved.grammar {
+                                        grammar.restore(grammar_saved);
+                                    }
+                                    executions.truncate(saved.executions_len);
+                                    execution_command_indices.truncate(saved.executions_len);
+                                    evaluation_indices.truncate(saved.evaluation_indices_len);
+                                    outputs.truncate(saved.outputs_len);
+                                    checks.truncate(saved.checks_len);
+                                    source_admissions.truncate(saved.source_admissions_len);
+                                    trace_messages.truncate(saved.trace_messages_len);
+                                    deprecations.truncate(saved.deprecations_len);
+                                    instance_attribute_warnings
+                                        .truncate(saved.instance_attribute_warnings_len);
+                                    macro_pattern_warnings
+                                        .truncate(saved.macro_pattern_warnings_len);
+                                    syntax_documentation_warnings
+                                        .truncate(saved.syntax_documentation_warnings_len);
+                                    match saved.warning_site {
+                                        Some(previous) => {
+                                            warning_sites.insert(step_command_index, previous);
+                                        }
+                                        None => {
+                                            warning_sites.remove(&step_command_index);
+                                        }
+                                    }
+                                    if !saved.had_simp_arg_lint_sink {
+                                        simp_arg_lint_sinks.remove(&step_command_index);
+                                    }
+                                    lint_sites.retain(|(command, member), _| {
+                                        *command != step_command_index
+                                            || *member < saved.lint_site_members
+                                    });
+                                    command_stderr_capture = saved.command_stderr_capture;
                                 }
                                 let _ = deprecation_sink.take();
                                 elaborated_command = None;
-                                command_stderr_capture = None;
-                                while queue
-                                    .front()
-                                    .is_some_and(|next| next.command_index() == step_command_index)
-                                {
-                                    if let Some(Step::Scope(
-                                        _,
-                                        _,
-                                        fln_parse::command_scope::ScopeCommand::End(None),
-                                    )) = queue.pop_front()
+                                // If an `... in` temporary `Section(None)` itself failed to open,
+                                // skip through its matching `End(None)` so the unbalanced closer
+                                // cannot pop an enclosing user section. Other failed `... in`
+                                // steps (e.g., `open NoSuchNs in <body>`) leave the temporary
+                                // section open so the body and its `End(None)` still run, matching
+                                // pinned Lean v4.36.0.
+                                if step_opens_temp_section {
+                                    let mut depth = 1usize;
+                                    while depth > 0
+                                        && queue.front().is_some_and(|next| {
+                                            next.command_index() == step_command_index
+                                        })
                                     {
-                                        grammar.observe(
-                                            &fln_parse::command_scope::ScopeCommand::End(None),
-                                        );
+                                        match queue.pop_front() {
+                                            Some(Step::Scope(
+                                                _,
+                                                _,
+                                                fln_parse::command_scope::ScopeCommand::Section(
+                                                    None,
+                                                ),
+                                            )) => depth += 1,
+                                            Some(Step::Scope(
+                                                _,
+                                                _,
+                                                fln_parse::command_scope::ScopeCommand::End(None),
+                                            )) => depth -= 1,
+                                            _ => {}
+                                        }
                                     }
                                 }
-                                let retained_executions = execution_command_indices
-                                    .partition_point(|index| *index < step_command_index);
-                                executions.truncate(retained_executions);
-                                execution_command_indices.truncate(retained_executions);
-                                evaluation_indices.retain(|index| *index < retained_executions);
-                                outputs
-                                    .retain(|output| output.command_index() < step_command_index);
-                                let retained_checks = outputs
-                                    .iter()
-                                    .filter(|output| {
-                                        matches!(
-                                            output,
-                                            SourceCommandOutput::Check { .. }
-                                                | SourceCommandOutput::Example { .. }
-                                        )
-                                    })
-                                    .count();
-                                checks.truncate(retained_checks);
-                                source_admissions
-                                    .retain(|row| row.command_index < step_command_index);
-                                trace_messages
-                                    .retain(|trace| trace.command_index < step_command_index);
-                                deprecations
-                                    .retain(|warning| warning.command_index < step_command_index);
-                                instance_attribute_warnings
-                                    .retain(|warning| warning.command_index < step_command_index);
-                                macro_pattern_warnings
-                                    .retain(|warning| warning.command_index < step_command_index);
-                                syntax_documentation_warnings
-                                    .retain(|warning| warning.command_index < step_command_index);
-                                warning_sites.remove(&step_command_index);
-                                lint_sites.retain(|(command, _), _| *command != step_command_index);
-                                simp_arg_lint_sinks.remove(&step_command_index);
                                 command_errors.push(SourceWarning {
                                     command_index: step_command_index,
                                     at,
@@ -6575,6 +6635,7 @@ impl Engine {
                     // The pin runs no linter after a command that logged an error.
                     let errored = guarded_errors
                         .iter()
+                        .chain(&command_errors)
                         .any(|error| error.command_index == command);
                     if !errored
                         && !sorry_commands.contains(&command)
@@ -6699,6 +6760,7 @@ impl Engine {
                 {
                     if guarded_errors
                         .iter()
+                        .chain(&command_errors)
                         .any(|error| error.command_index == command)
                     {
                         continue;
@@ -10064,6 +10126,11 @@ fn batch_command_error(
     scope: &fln_elab::source::scope::SourceScope,
     notations: Option<&fln_parse::extensions::Notations>,
 ) -> EngineExecutionError {
+    if let EngineExecutionError::Frontend(DefinitionFrontendError::Parse(parse)) = error {
+        error = EngineExecutionError::Frontend(DefinitionFrontendError::Parse(
+            parse.with_original_offset(at),
+        ));
+    }
     attach_lean_elaboration_diagnostics_with_notations(&mut error, env, scope, notations);
     EngineExecutionError::BatchCommand {
         index,
@@ -11569,21 +11636,11 @@ impl EngineExecutionError {
             unwrapped = error;
         }
         if let Self::ScopeTransition { message } = unwrapped {
-            let (tag, target) = if let Some(rest) = message.strip_prefix("Unknown constant `")
-                && let Some(target) = rest.strip_suffix('`')
-            {
-                ("error(lean.unknownIdentifier)", Some(target))
-            } else if let Some(rest) = message.strip_prefix("unknown namespace `")
-                && let Some(target) = rest.strip_suffix('`')
-            {
-                ("error", Some(target))
-            } else {
-                ("error", None)
-            };
-            let at = target
-                .and_then(|target| lean_scope_target_offset(source, cmd_start, target))
-                .unwrap_or(cmd_start);
-            return Some((fln_parse::BytePos(at), tag, message.clone()));
+            return Some(lean_scope_diagnostic(
+                source,
+                fln_parse::BytePos(cmd_start),
+                message,
+            ));
         }
         if class == "elaboration"
             && let Some((at, mut tag, message)) = self.lean_source_diagnostic(fallback_start)
@@ -11613,30 +11670,63 @@ impl EngineExecutionError {
                 format!("Unknown constant `{}`", name.to_display_string()),
             ));
         }
-        if let Self::Frontend(DefinitionFrontendError::Parse(parse_error)) = unwrapped {
-            let (at, tag, message) = match parse_error {
-                fln_parse::NatDefinitionParseError::GeneratedParser { at, error }
-                    if matches!(
-                        error,
-                        fln_parse::builtin_interpreter::ParserFailure::Syntax { .. }
-                            | fln_parse::builtin_interpreter::ParserFailure::Recovered { .. }
-                    ) =>
-                {
-                    (at.0.max(cmd_start), "error", error.to_string())
-                }
-                fln_parse::NatDefinitionParseError::ModuleHeader { at, reason } => {
-                    (at.0.max(cmd_start), "error", reason.to_string())
-                }
-                fln_parse::NatDefinitionParseError::Lexical { diagnostics } => {
-                    let first = diagnostics.first()?;
-                    (first.at.0.max(cmd_start), "error", first.message.to_owned())
-                }
-                _ => return None,
-            };
-            return Some((fln_parse::BytePos(at), tag, message));
+        if let Self::Frontend(DefinitionFrontendError::Parse(parse_error)) = unwrapped
+            && let Some((at, tag, message)) = lean_parse_diagnostic(parse_error)
+        {
+            return Some((fln_parse::BytePos(at.0.max(cmd_start)), tag, message));
         }
         None
     }
+}
+
+/// Authoritative parse rejections that Lean prints as positioned `error:` lines
+/// on stdout. Engine-side stops (`OutsideSeedGrammar`, `NotUtf8`, `Build`,
+/// parser resource/boundary stops) return `None` to keep operational reporting.
+pub fn lean_parse_diagnostic(
+    error: &fln_parse::NatDefinitionParseError,
+) -> Option<(fln_parse::BytePos, &'static str, String)> {
+    match error {
+        fln_parse::NatDefinitionParseError::GeneratedParser { at, error }
+            if matches!(
+                error,
+                fln_parse::builtin_interpreter::ParserFailure::Syntax { .. }
+                    | fln_parse::builtin_interpreter::ParserFailure::Recovered { .. }
+            ) =>
+        {
+            Some((*at, "error", error.to_string()))
+        }
+        fln_parse::NatDefinitionParseError::ModuleHeader { at, reason } => {
+            Some((*at, "error", reason.to_string()))
+        }
+        fln_parse::NatDefinitionParseError::Lexical { diagnostics } => diagnostics
+            .first()
+            .map(|first| (first.at, "error", first.message.to_owned())),
+        _ => None,
+    }
+}
+
+/// Convert a Lean scope-transition refusal (`open`, `export`, `attribute`) at
+/// `command_start` into its positioned `(at, tag, message)` diagnostic.
+pub fn lean_scope_diagnostic(
+    source: &[u8],
+    command_start: fln_parse::BytePos,
+    message: &str,
+) -> (fln_parse::BytePos, &'static str, String) {
+    let (tag, target) = if let Some(rest) = message.strip_prefix("Unknown constant `")
+        && let Some(target) = rest.strip_suffix('`')
+    {
+        ("error(lean.unknownIdentifier)", Some(target))
+    } else if let Some(rest) = message.strip_prefix("unknown namespace `")
+        && let Some(target) = rest.strip_suffix('`')
+    {
+        ("error", Some(target))
+    } else {
+        ("error", None)
+    };
+    let at = target
+        .and_then(|target| lean_scope_target_offset(source, command_start.0, target))
+        .unwrap_or(command_start.0);
+    (fln_parse::BytePos(at), tag, message.to_owned())
 }
 
 fn lean_skip_trivia(bytes: &[u8], i: &mut usize) {

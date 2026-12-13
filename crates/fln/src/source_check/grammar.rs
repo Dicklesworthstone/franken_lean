@@ -142,6 +142,16 @@ const BINDING: [&str; 15] = [
     "namedPattern",
 ];
 
+pub(crate) struct SourceGrammarSnapshot {
+    file: FileGrammar,
+    rule_sources: BTreeMap<Name, Arc<[u8]>>,
+    own_macros_len: usize,
+    category_quotations_len: usize,
+    meta_parsers: BTreeSet<Name>,
+    declared_syntax: bool,
+    complete_parser_data: bool,
+}
+
 pub(crate) struct SourceGrammar {
     file: FileGrammar,
     rule_sources: BTreeMap<Name, Arc<[u8]>>,
@@ -944,6 +954,41 @@ impl SourceGrammar {
     /// Advance past one scope command.
     pub(crate) fn observe(&mut self, scope: &ScopeCommand) {
         self.file.apply(scope);
+    }
+
+    /// Snapshot mutable grammar state before a command that may declare syntax,
+    /// returning `None` for ordinary commands to avoid cloning `FileGrammar`.
+    pub(crate) fn snapshot_if_declaring(&self, command: &[u8]) -> Option<SourceGrammarSnapshot> {
+        may_declare(command).then(|| SourceGrammarSnapshot {
+            file: self.file.clone(),
+            rule_sources: self.rule_sources.clone(),
+            own_macros_len: self.own_macros.len(),
+            category_quotations_len: self.category_quotations.len(),
+            meta_parsers: self.meta_parsers.clone(),
+            declared_syntax: self.declared_syntax,
+            complete_parser_data: self.complete_parser_data,
+        })
+    }
+
+    /// Restore grammar state after a syntax-declaring command fails with an
+    /// exit-1 diagnostic during multi-command continuation.
+    pub(crate) fn restore(&mut self, snapshot: SourceGrammarSnapshot) {
+        self.file = snapshot.file;
+        self.rule_sources = snapshot.rule_sources;
+        self.macro_warnings.clear();
+        self.declared_command = None;
+        self.declared_parser = None;
+        self.declared_category = None;
+        self.pending_macros.clear();
+        self.pending_coercions.clear();
+        self.pending_kind_literals.clear();
+        self.pending_raw_results.clear();
+        self.own_macros.truncate(snapshot.own_macros_len);
+        self.category_quotations
+            .truncate(snapshot.category_quotations_len);
+        self.meta_parsers = snapshot.meta_parsers;
+        self.declared_syntax = snapshot.declared_syntax;
+        self.complete_parser_data = snapshot.complete_parser_data;
     }
 
     /// Recheck executable primitive evidence after preceding source attributes.
