@@ -16895,14 +16895,46 @@ mod tests {
         );
 
         let uncached = Engine::from_environment(engine.environment().clone());
-        let cited = admit(
-            &uncached,
-            theorem(
-                "again",
-                Expr::const_(proposition, Vec::new()),
-                Expr::const_(Name::from_components(["proved"]), Vec::new()),
-            ),
+        let statement = Expr::const_(proposition, Vec::new());
+        let proof = Expr::const_(Name::from_components(["proved"]), Vec::new());
+        let again = Name::from_components(["again"]);
+        let before = uncached.logical_root(&options);
+        let wrong = uncached
+            .admit_declaration(
+                theorem("again", statement.clone(), statement.clone()),
+                &options,
+                limits,
+            )
+            .expect_err("the proposition itself cannot serve as its proof");
+        assert!(matches!(
+            wrong,
+            EngineAdmissionError::KernelRejected {
+                class: RejectClass::DefinitionTypeMismatch,
+                ..
+            }
+        ));
+        assert_eq!(uncached.logical_root(&options), before);
+        assert!(!uncached.environment().contains(&again));
+
+        let admission = uncached
+            .admit_declaration(
+                theorem("again", statement.clone(), proof.clone()),
+                &options,
+                limits,
+            )
+            .expect("the cited theorem proves the statement")
+            .into_complete()
+            .expect("the council must answer");
+        assert_eq!(
+            admission.checker.ground,
+            CheckerAdmissionGround::BodyCheckedAgainstDeclaredType
         );
+        let cited = admission.engine;
+        let Some(ConstantInfo::Thm(published)) = cited.environment().find(&again) else {
+            panic!("the admitted candidate must be published as a theorem");
+        };
+        assert_eq!(published.base.type_, statement);
+        assert_eq!(published.value, proof);
         let projection = cited
             .checker_environment
             .as_ref()
@@ -16918,6 +16950,7 @@ mod tests {
             .find(&wire("proved"))
             .expect("the cited theorem is projected");
         assert_eq!(proved.kind(), super::CheckerConstantKind::Theorem);
+        assert!(proved.has_elided_theorem_body());
         assert!(
             proved.body_value().is_none(),
             "a base theorem is projected without its proof"
@@ -16927,13 +16960,14 @@ mod tests {
             "a constant reached only through a base proof is not projected"
         );
         assert!(projection.find(&wire("P")).is_some());
-        assert!(
-            projection
-                .find(&wire("again"))
-                .and_then(|again| again.body_value())
-                .is_some(),
-            "the admitted candidate itself keeps its checked body"
-        );
+        // A checked candidate becomes a base entry for the next admission.
+        // Its retained projection must identify a hydratable theorem, while
+        // the authoritative environment above keeps the exact checked proof.
+        let retained = projection.find(&wire("again")).expect("retained candidate");
+        assert_eq!(retained.kind(), super::CheckerConstantKind::Theorem);
+        assert_eq!(retained.type_(), proved.type_());
+        assert!(retained.has_elided_theorem_body());
+        assert!(retained.body_value().is_none());
     }
 
     #[test]
