@@ -2879,6 +2879,11 @@ impl Context {
             ConditionalBranch(Box<matching::ConditionalBuild<'a>>),
             Ascription(&'a Syntax, Option<Expr>, bool),
             AscribedValue(Expr, Option<Expr>, bool),
+            /// `(e :)` (`elabTypeAscription`, empty type slot): insert ordinary
+            /// trailing implicits on non-`@` terms, synthesize `e`'s own instance
+            /// goals without postponing, restore outer pending goals, then ensure
+            /// the outer expected type.
+            EmptyAscription(&'a Syntax, Option<Expr>, Vec<MVarId>),
             Noindex,
             Borrowed,
             /// `↑e`'s value, made to have the expected type.
@@ -4114,17 +4119,36 @@ impl Context {
                                         let parts =
                                             expect_node(syntax, kind, 5, "term ascription")?;
                                         expect_atom(&parts[2], ":", "ascription colon")?;
-                                        let [annotation] =
-                                            expect_null_args(&parts[3], "ascribed type")?
-                                        else {
-                                            return Err(failure(SourceInferenceError::Scope));
-                                        };
-                                        tasks.push(Task::Ascription(&parts[1], expected, false));
-                                        tasks.push(Task::Visit(
-                                            annotation,
-                                            Some(self.type_expected()?),
-                                            true,
-                                        ));
+                                        match expect_null_args(&parts[3], "ascribed type")? {
+                                            [annotation] => {
+                                                tasks.push(Task::Ascription(
+                                                    &parts[1], expected, false,
+                                                ));
+                                                tasks.push(Task::Visit(
+                                                    annotation,
+                                                    Some(self.type_expected()?),
+                                                    true,
+                                                ));
+                                            }
+                                            [] => {
+                                                // `(e :)` (`elabTypeAscription`,
+                                                // Lean/Elab/BuiltinNotation.lean:433-435):
+                                                // elaborate `e` without an expected type under
+                                                // `withSynthesize (postpone := .no)`, then check
+                                                // against the outer expected type.
+                                                let saved_goals =
+                                                    std::mem::take(&mut self.instance_goals);
+                                                tasks.push(Task::EmptyAscription(
+                                                    &parts[1],
+                                                    expected,
+                                                    saved_goals,
+                                                ));
+                                                tasks.push(Task::Visit(&parts[1], None, true));
+                                            }
+                                            _ => {
+                                                return Err(failure(SourceInferenceError::Scope));
+                                            }
+                                        }
                                         continue;
                                     }
                                     if kind == &parser_kind(&["Term", "structInst"]) {
@@ -4530,10 +4554,14 @@ impl Context {
                                         }
                                         // `(a : α) × β a` is the pin's dependent pair
                                         // (`Init/NotationExtra.lean:93`, `Sigma`/`PSigma`), not
-                                        // `Prod` of an ascription.
+                                        // `Prod` of an ascription; `(Nat :) × Nat` has an empty
+                                        // type slot and remains `Prod`.
                                         if matches!(intrinsic.spelling(), "×" | "×'")
-                                            && matches!(&parts[0], Syntax::Node { kind, .. }
-                                            if kind == &parser_kind(&["Term", "typeAscription"]))
+                                            && matches!(&parts[0], Syntax::Node { kind, args, .. }
+                                            if kind == &parser_kind(&["Term", "typeAscription"])
+                                                && args.get(3).is_some_and(|slot| {
+                                                    matches!(slot, Syntax::Node { args, .. } if !args.is_empty())
+                                                }))
                                         {
                                             return Err(NatDefinitionElabError::UnexpectedSyntax {
                                                 expected: "a product of types, not a dependent pair",
@@ -4879,6 +4907,32 @@ impl Context {
                                 // Coerce outside the assertion: its inner annotation
                                 // must remain checked even if a conversion discards it.
                                 values.push(self.finish_term(ascribed, expected.as_ref())?);
+                            }
+                            Task::EmptyAscription(inner_syntax, expected, mut saved_goals) => {
+                                let term = values.pop().expect("empty ascription term visit");
+                                let result = (|| -> Result<Typed, NatDefinitionElabError> {
+                                    let (_, explicit) =
+                                        self.explicit_application_head(inner_syntax)?;
+                                    let term = if explicit {
+                                        term
+                                    } else {
+                                        self.insert_implicits(
+                                            term,
+                                            ImplicitInsertion::ApplicationEnd,
+                                        )?
+                                    };
+                                    self.resolve_instances_with_defaults()?;
+                                    self.resolve_instances(true)?;
+                                    self.flush(false)?;
+                                    Ok(Typed {
+                                        value: self.instantiate(&term.value)?,
+                                        type_: self.instantiate(&term.type_)?,
+                                    })
+                                })();
+                                saved_goals.extend(std::mem::take(&mut self.instance_goals));
+                                self.instance_goals = saved_goals;
+                                let term = result?;
+                                values.push(self.finish_term(term, expected.as_ref())?);
                             }
                             Task::RecordType(parts, expected) => {
                                 let type_ = values.pop().expect("record type visit");

@@ -172,3 +172,66 @@ fn substitution_does_not_treat_convertible_heads_or_bare_holes_as_occurrences() 
     let result = check(source);
     assert!(matches!(result, Ok(Outcome::Complete(_))), "{result:?}");
 }
+
+/// `(e :)` (`elabTypeAscription`, `Lean/Elab/BuiltinNotation.lean:433-435`) drops the
+/// outer expected type, synthesizes `e`'s own instance goals without postponing, and
+/// checks the resulting term against the outer expected type.
+#[test]
+fn empty_type_ascription_drops_expected_type_and_synthesizes_locally() {
+    for source in [
+        // Exact `Init/Prelude.lean` `Nat.decLe` shape: `(h' ▸ h :)` drops the
+        // polymorphic expected equality so `▸` rewrites `h` directly.
+        "theorem falseOfTrueEqFalse : true = false → False := by intro h; contradiction\ntheorem t (a : Bool) (h1 : a = true) (h2 : a = false) : False := falseOfTrueEqFalse (h1 ▸ h2 :)",
+        "def okNat : Nat := (1 :)",
+        "def okNested : Nat := ((42 :) :)",
+        "def okFun : Nat → Nat := (fun x => x :)",
+        "def okCdot : Nat → Nat := (· + 1 :)",
+        "def myId {α : Sort u} (a : α) : α := a\ndef okApplied : Nat := (myId :) 1\ndef okUnapplied : Nat → Nat := (myId :)",
+        "theorem okRfl : 1 = 1 := (rfl :)",
+        "theorem okExplicitRfl : 1 = 1 := (@Eq.refl Nat 1 :)",
+        "def okCtor : Bool := (Bool.true :)",
+        "structure Prod (α : Type u) (β : Type v) where\n  fst : α\n  snd : β\ndef okProd : (Nat :) × Nat := (1, 2)",
+        "def okPolyAdd [Add α] (a b : α) : α := (a + b :)",
+        // Pending outer `OfNat` goals remain untouched when `(1 :)` synthesizes locally.
+        "structure Tiny where\n  v : Nat\ninstance : OfNat Tiny 2 := ⟨⟨2⟩⟩\ndef takeAfter (x : Nat) (y : Tiny) : Tiny := y\ndef takeBefore (y : Tiny) (x : Nat) : Tiny := y\ndef okAfter : Tiny := takeAfter (1 :) 2\ndef okBefore : Tiny := takeBefore 2 (1 :)",
+    ] {
+        let result = check(source);
+        assert!(
+            matches!(result, Ok(Outcome::Complete(_))),
+            "{source}: {result:?}"
+        );
+    }
+    // Default `Nat` synthesis followed by coercion to the outer expected type.
+    let coe_source = "structure Wrap where\n  v : Nat\ninstance : Coe Nat Wrap := ⟨Wrap.mk⟩\ndef okCoe : Wrap := (1 :)";
+    let coe_result = Engine::with_coercion_seed(limits())
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .check_source_files(
+            &[coe_source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+    assert!(
+        matches!(coe_result, Ok(Outcome::Complete(_))),
+        "{coe_source}: {coe_result:?}"
+    );
+}
+
+#[test]
+fn empty_type_ascription_refuses_expected_dependent_terms_and_stuck_instances() {
+    for source in [
+        // `1` defaults to `Nat` inside `(1 :)`, so a non-coercible target fails even
+        // when `OfNat Tiny 1` exists.
+        "structure Tiny where\n  v : Nat\ninstance : OfNat Tiny 1 := ⟨⟨1⟩⟩\ndef bad : Tiny := (1 :)",
+        "def bad : Bool := (1 :)",
+        "def bad : Bool := (.true :)",
+        "structure Pair (α β : Type) where\n  a : α\n  b : β\ndef bad : Pair Nat Nat := (⟨1, 2⟩ :)",
+        // `withSynthesize (postpone := .no)` rejects stuck typeclass goals instead of
+        // waiting for the outer expected type to instantiate `?α`.
+        "class MyCls (α : Type) where\n  val : α\ndef getVal {α : Type} [MyCls α] : α := MyCls.val\ninstance : MyCls Nat := ⟨1⟩\ndef bad : Nat := (getVal :)",
+    ] {
+        let error = check(source).expect_err(source);
+        assert_eq!(error.disposition().0, "elaboration", "{source}: {error}");
+    }
+}
