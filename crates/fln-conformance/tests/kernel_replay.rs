@@ -1950,10 +1950,10 @@ const DEFAULT_LEANCHECKER_TIMEOUT: Duration = Duration::from_secs(300);
 /// used to expand to all 8,264 modules at once: the pinned process exceeded 30
 /// minutes and peaked above 150 GiB RSS. Even a 139-module AlgebraicGeometry
 /// prefix peaked at 186 GiB. The whole-corpus lane therefore gives an exact
-/// module list to the Tribunal driver, which runs eight replay tasks at a time,
-/// while these outer batches retain bounded deadlines and durable resume
-/// points. The 256 is a checkpoint/process interval, not the concurrency.
-const WHOLE_MATHLIB_ORACLE_MODULES_PER_PROCESS: usize = 256;
+/// module list to the Tribunal driver. One process owns a single window of
+/// imports. Reclaim its regions at exit, after validating each module, then
+/// checkpoint the completed batch. The total deadline covers every window.
+const EXACT_ORACLE_WINDOW: usize = 8;
 const WHOLE_MATHLIB_ORACLE_PROCESS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const WHOLE_MATHLIB_ORACLE_TOTAL_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const ORACLE_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
@@ -2711,7 +2711,7 @@ fn leanchecker_batches_for_required(
         return Err("present-olean corpus produced no declaration-bearing targets".to_string());
     }
     Ok(required_modules
-        .chunks(max_modules)
+        .chunks(max_modules.min(EXACT_ORACLE_WINDOW))
         .map(|modules| LeancheckerBatch {
             targets: modules.iter().map(|module| (*module).to_string()).collect(),
             matched_modules: modules.len(),
@@ -2804,6 +2804,31 @@ fn finite_leanchecker_batches_are_exact_and_preserve_every_required_module() {
     assert!(batches.iter().all(|batch| {
         batch.mode == LeancheckerBatchMode::Exact && batch.targets.len() == batch.matched_modules
     }));
+
+    // A request for the former 256-module interval must still release the
+    // interpreter before starting each new window. Preserve the short tail.
+    let names = (0..17).map(|i| format!("Test.M{i}")).collect::<Vec<_>>();
+    let targets = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let windows = leanchecker_batches_for_required(&inventory, &targets, 256).unwrap();
+    assert_eq!(
+        windows
+            .iter()
+            .map(|b| b.matched_modules)
+            .collect::<Vec<_>>(),
+        [8, 8, 1]
+    );
+    assert!(
+        windows
+            .iter()
+            .all(|b| b.mode == LeancheckerBatchMode::Exact)
+    );
+    assert_eq!(
+        windows
+            .into_iter()
+            .flat_map(|b| b.targets)
+            .collect::<Vec<_>>(),
+        names
+    );
 
     let compact = leanchecker_batches(&inventory, usize::MAX)
         .expect("retain the ordinary corpus's compact one-process cover");
@@ -3013,6 +3038,7 @@ fn run_reference_replay_command(
         });
     }
     let packaging_or_setup = [
+        "exact_leanchecker process window exceeded",
         "does not exist",
         "failed to read module data",
         "incompatible header",
@@ -3155,6 +3181,41 @@ fn exact_module_driver_replays_one_real_pinned_module() {
             assert!(stderr.is_empty(), "live exact driver stderr: {stderr}");
         }
         other => panic!("live exact-module Reference replay did not accept: {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "on-demand live process check against the SUITE.lock-pinned Reference"]
+fn exact_module_driver_enforces_the_process_window_before_replay() {
+    let lib = reference_lib().expect("pinned Reference library required");
+    let mut targets = [
+        "Init.GetElem",
+        "Init.Data.Array.Int",
+        "Init.Data.Array.Nat",
+        "Init.Data.List.Erase",
+        "Init.Data.List.Impl",
+        "Init.Data.List.Perm",
+        "Init.Data.List.TakeDrop",
+        "Init.Data.List.ToArray",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let replay = |targets: &[String]| {
+        run_exact_leanchecker_with_search_roots(&lib, &[&lib], targets, DEFAULT_LEANCHECKER_TIMEOUT)
+            .expect("launch pinned exact replay driver")
+    };
+    let accepted = replay(&targets);
+    assert!(
+        matches!(accepted, ReferenceCorpusVerdict::Accepted { .. }),
+        "{accepted:?}"
+    );
+    targets.push("Init.Prelude".to_owned());
+    match replay(&targets) {
+        ReferenceCorpusVerdict::NoAnswer { stdout, stderr, .. } => {
+            assert!(exact_completion_modules(&stdout).unwrap().is_empty());
+            assert!(stderr.contains("exact_leanchecker process window exceeded"));
+        }
+        other => panic!("oversized replay must return no answer: {other:?}"),
     }
 }
 
@@ -16500,7 +16561,7 @@ fn whole_mathlib_kernel_differential() {
             compared_floor: mathlib_oracle_applicable,
             oracle_total_timeout: WHOLE_MATHLIB_ORACLE_TOTAL_TIMEOUT,
             oracle_process_timeout: WHOLE_MATHLIB_ORACLE_PROCESS_TIMEOUT,
-            oracle_modules_per_process: WHOLE_MATHLIB_ORACLE_MODULES_PER_PROCESS,
+            oracle_modules_per_process: EXACT_ORACLE_WINDOW,
             label: "pinned-whole-mathlib",
             receipt: Some(CorpusReceiptSpec {
                 bead: "franken_lean-t6r7",
@@ -16548,7 +16609,7 @@ fn pinned_init_coe_kernel_differential() {
             compared_floor: 2_445,
             oracle_total_timeout: DEFAULT_LEANCHECKER_TIMEOUT,
             oracle_process_timeout: DEFAULT_LEANCHECKER_TIMEOUT,
-            oracle_modules_per_process: 8,
+            oracle_modules_per_process: EXACT_ORACLE_WINDOW,
             label: "pinned-init-coe",
             receipt: None,
             expected_context_skips: Some(&[]),

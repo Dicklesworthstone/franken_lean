@@ -7,7 +7,8 @@ pinned `leanchecker` executable treats every positional argument as a namespace
 prefix and eagerly starts one task for every matching module.  That interface
 cannot check a declaration-bearing namespace module independently of all of its
 descendants.  This driver deliberately calls the same `Lean.Replay` operation
-for exact module names in bounded windows.
+for exact module names in one bounded window per process. The Tribunal
+launches the next process only after validating every completion.
 
 It is never a FrankenLean runtime component.  `kernel_replay.rs` invokes it only
 through the pinned Reference binary, as a differential oracle under D8.
@@ -17,7 +18,7 @@ import Lean.Replay
 
 open Lean
 
-unsafe def replayExactModule (module : Name) : IO Unit := do
+def replayExactModule (module : Name) : IO Unit := do
   let moduleFile ← findOLean module
   unless (← moduleFile.pathExists) do
     throw <| IO.userError s!"object file '{moduleFile}' of module {module} does not exist"
@@ -42,12 +43,14 @@ unsafe def replayExactModule (module : Name) : IO Unit := do
     for name in parts[parts.size - 1].1.constNames,
         constantInfo in parts[parts.size - 1].1.constants do
       newConstants := newConstants.insert name constantInfo
-    let checked ← environment.replay newConstants
-    checked.freeRegions
+    -- The interpreter can still hold references to imported objects after
+    -- replay. Explicitly freeing those regions crashed mixed Mathlib windows
+    -- on v4.36.0, even serially. Exit releases the whole window together.
+    discard <| environment.toKernelEnv.replay newConstants
 
 def exactWindowSize : Nat := 8
 
-unsafe def replayExactWindow (args : List String) : IO Unit := do
+def replayExactWindow (args : List String) : IO Unit := do
   let mut tasks := #[]
   for arg in args do
     let module := arg.toName
@@ -60,15 +63,11 @@ unsafe def replayExactWindow (args : List String) : IO Unit := do
       throw error
     IO.println s!"replayed exact module {module}"
 
-unsafe def replayExactWindows (args : List String) : IO Unit := do
-  if args.isEmpty then
-    return
-  replayExactWindow (args.take exactWindowSize)
-  replayExactWindows (args.drop exactWindowSize)
-
-unsafe def main (args : List String) : IO UInt32 := do
+def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
   if args.isEmpty then
     throw <| IO.userError "exact_leanchecker requires at least one module"
-  replayExactWindows args
+  if args.length > exactWindowSize then
+    throw <| IO.userError "exact_leanchecker process window exceeded"
+  replayExactWindow args
   return 0
