@@ -1447,7 +1447,7 @@ fn lake_personality_build_and_check_build() {
         .args(["--dir", pkg_dir.to_str().unwrap(), "build"])
         .output()
         .expect("run lake build 1");
-    assert_eq!(build1.status.code(), Some(1));
+    assert_eq!(build1.status.code(), Some(5));
     let build1_stdout = String::from_utf8(build1.stdout).expect("utf8 stdout");
     assert!(build1_stdout.is_empty());
     assert!(String::from_utf8_lossy(&build1.stderr).contains("unavailable"));
@@ -1458,7 +1458,7 @@ fn lake_personality_build_and_check_build() {
         .args(["--dir", pkg_dir.to_str().unwrap(), "build"])
         .output()
         .expect("run lake build 2");
-    assert_eq!(build2.status.code(), Some(1));
+    assert_eq!(build2.status.code(), Some(5));
     let build2_stdout = String::from_utf8(build2.stdout).expect("utf8 stdout");
     assert!(build2_stdout.is_empty());
 
@@ -1467,7 +1467,7 @@ fn lake_personality_build_and_check_build() {
         .args(["--dir", pkg_dir.to_str().unwrap(), "--json", "build"])
         .output()
         .expect("run lake build --json");
-    assert_eq!(build_json.status.code(), Some(1));
+    assert_eq!(build_json.status.code(), Some(5));
     let build_json_stdout = String::from_utf8(build_json.stdout).expect("utf8 stdout");
     assert!(build_json_stdout.is_empty());
     let build_json_stderr = String::from_utf8(build_json.stderr).unwrap();

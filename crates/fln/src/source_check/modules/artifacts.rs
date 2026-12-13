@@ -1333,11 +1333,32 @@ impl ArtifactData {
         base_addr: u64,
         budget: OleanWriteBudget,
         compiler_signatures: &[CompilerSignature],
+        embedded_ir: &[fln_olean::ir::IrDecl],
     ) -> Result<fln_olean::write::EncodedModule, SourceModuleBuildError> {
         // Meta data producers already own real code and signatures in every
         // logical companion. A later runtime compilation adds signatures; it
         // must not replace the complete compile-time ABI with its runtime slice.
         let mut metadata = self.metadata.clone();
+        if !embedded_ir.is_empty() {
+            let mut embedded = BTreeMap::new();
+            for declaration in metadata.meta_ir.iter().chain(embedded_ir) {
+                if let Some(previous) =
+                    embedded.insert(declaration.name().clone(), declaration.clone())
+                    && previous != *declaration
+                {
+                    return Err(SourceModuleBuildError::Encode {
+                        module: self.name.clone(),
+                        error: OleanWriteError::Contract {
+                            what: "conflicting embedded IR declarations for a module",
+                        },
+                    });
+                }
+            }
+            metadata.meta_ir = embedded.into_values().collect();
+            metadata
+                .meta_ir
+                .sort_by(|left, right| left.name().quick_cmp(right.name()));
+        }
         let mut signatures = BTreeMap::new();
         for signature in metadata
             .compiler_signatures
@@ -1509,9 +1530,28 @@ impl PendingArtifact {
 
     pub(super) fn encode_with_compiler_signatures(
         &self,
+        budget: OleanWriteBudget,
+        public_signatures: &[CompilerSignature],
+        private_signatures: &[CompilerSignature],
+    ) -> Result<SourceModuleArtifact, SourceModuleBuildError> {
+        self.encode_with_compiler_payload(budget, public_signatures, private_signatures, &[])
+    }
+
+    pub(super) fn encode_with_embedded_ir(
+        &self,
+        budget: OleanWriteBudget,
+        signatures: &[CompilerSignature],
+        embedded_ir: &[fln_olean::ir::IrDecl],
+    ) -> Result<SourceModuleArtifact, SourceModuleBuildError> {
+        self.encode_with_compiler_payload(budget, signatures, signatures, embedded_ir)
+    }
+
+    fn encode_with_compiler_payload(
+        &self,
         mut budget: OleanWriteBudget,
         public_signatures: &[CompilerSignature],
         private_signatures: &[CompilerSignature],
+        embedded_ir: &[fln_olean::ir::IrDecl],
     ) -> Result<SourceModuleArtifact, SourceModuleBuildError> {
         let is_module = self.private.is_some();
         // Native placement policy for self-contained companion regions. Keep
@@ -1524,7 +1564,7 @@ impl PendingArtifact {
         };
         let public = self
             .public
-            .encode(is_module, base, budget, public_signatures)?;
+            .encode(is_module, base, budget, public_signatures, embedded_ir)?;
         let companions = if let Some(private) = &self.private {
             let spend = |budget: &mut OleanWriteBudget,
                          base: &mut u64,
@@ -1545,9 +1585,11 @@ impl PendingArtifact {
                 Ok(())
             };
             spend(&mut budget, &mut base, public.report)?;
-            let server = self.public.encode(true, base, budget, public_signatures)?;
+            let server = self
+                .public
+                .encode(true, base, budget, public_signatures, &[])?;
             spend(&mut budget, &mut base, server.report)?;
-            let private = private.encode(true, base, budget, private_signatures)?;
+            let private = private.encode(true, base, budget, private_signatures, &[])?;
             Some(SourceModuleCompanions {
                 server: server.bytes,
                 private: private.bytes,

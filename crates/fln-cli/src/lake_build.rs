@@ -57,12 +57,13 @@ impl Failure {
         self.render_as(json, "fln.lake-build/2", "lake build")
     }
     fn render_as(self, json: bool, schema: &str, command: &str) -> MultiplexerOutput {
-        // Cancellation, resource stops and internal faults are nonanswers on
-        // both command surfaces, never ordinary rejection (FL-INV-07).
+        // Cancellation, resource stops, unsupported capabilities, and internal
+        // faults are nonanswers on both command surfaces, never ordinary
+        // rejection (FL-INV-07).
         let (status, exit) = match self.class {
             "cancelled" | "resource" | "inconclusive" => ("inconclusive", 3),
             "internal-fault" => ("internal-fault", 4),
-            "unsupported" => ("unsupported", 1),
+            "unsupported" => ("unsupported", CAPABILITY_NOT_IMPLEMENTED_EXIT),
             _ => ("error", 1),
         };
         let detail = BoundedText::new(self.detail);
@@ -696,46 +697,71 @@ pub(super) fn publish_lean_artifacts(
                     fln::EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
                 );
                 limits.writer.container.max_bytes = MAX_ARTIFACT_BYTES as u64;
-                let compiled = artifact.compile_ir(limits).map_err(|error| {
-                    let (class, authority, _) = error.disposition();
-                    Failure {
-                        class,
-                        authority,
-                        detail: error.to_string(),
-                    }
-                })?;
-                let ir = match compiled {
-                    Outcome::Complete(encoded) => encoded.bytes,
-                    Outcome::Inconclusive(reason) => {
-                        return Err(Failure::new(
-                            "inconclusive",
-                            format!("module IR compilation exhausted its resources: {reason:?}"),
-                        ));
-                    }
-                    Outcome::InternalFault(fault) => {
-                        return Err(Failure::new(
-                            "internal-fault",
-                            format!("module IR compilation faulted: {fault:?}"),
-                        ));
-                    }
-                };
-                let ir_sig = if artifact.companions.is_some() {
-                    Some(
-                        fln::source_check::modules::empty_ir_sig_bytes(
-                            &artifact.name,
-                            MAX_ARTIFACT_BYTES as u64,
-                        )
-                        .map_err(|error| {
-                            let (class, authority, _) = error.disposition();
-                            Failure {
-                                class,
-                                authority,
-                                detail: error.to_string(),
-                            }
-                        })?,
+                let (ir_sig, ir) = if artifact.companions.is_some() {
+                    let compiled = artifact.compile_ir(limits).map_err(|error| {
+                        let (class, authority, _) = error.disposition();
+                        Failure {
+                            class,
+                            authority,
+                            detail: error.to_string(),
+                        }
+                    })?;
+                    let ir = match compiled {
+                        Outcome::Complete(encoded) => encoded.bytes,
+                        Outcome::Inconclusive(reason) => {
+                            return Err(Failure::new(
+                                "inconclusive",
+                                format!(
+                                    "module IR compilation exhausted its resources: {reason:?}"
+                                ),
+                            ));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Err(Failure::new(
+                                "internal-fault",
+                                format!("module IR compilation faulted: {fault:?}"),
+                            ));
+                        }
+                    };
+                    let ir_sig = fln::source_check::modules::empty_ir_sig_bytes(
+                        &artifact.name,
+                        MAX_ARTIFACT_BYTES as u64,
                     )
+                    .map_err(|error| {
+                        let (class, authority, _) = error.disposition();
+                        Failure {
+                            class,
+                            authority,
+                            detail: error.to_string(),
+                        }
+                    })?;
+                    (Some(ir_sig), Some(ir))
                 } else {
-                    None
+                    let compiled = artifact.compile_embedded_ir(limits).map_err(|error| {
+                        let (class, authority, _) = error.disposition();
+                        Failure {
+                            class,
+                            authority,
+                            detail: error.to_string(),
+                        }
+                    })?;
+                    match compiled {
+                        Outcome::Complete(()) => (None, None),
+                        Outcome::Inconclusive(reason) => {
+                            return Err(Failure::new(
+                                "inconclusive",
+                                format!(
+                                    "legacy IR compilation exhausted its resources: {reason:?}"
+                                ),
+                            ));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Err(Failure::new(
+                                "internal-fault",
+                                format!("legacy IR compilation faulted: {fault:?}"),
+                            ));
+                        }
+                    }
                 };
                 Some(ModuleArtifacts {
                     exported: artifact.bytes,
@@ -744,7 +770,7 @@ pub(super) fn publish_lean_artifacts(
                         private: parts.private,
                     }),
                     ir_sig,
-                    ir: Some(ir),
+                    ir,
                     ilean: None,
                 })
             }

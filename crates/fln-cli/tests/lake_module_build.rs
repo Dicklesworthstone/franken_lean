@@ -920,7 +920,7 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
         ),
     ] {
         package.write("Lib/Top.lean", format!("{source}{unsupported}"));
-        let refused = failure(&build());
+        let refused = unsupported_failure(&build());
         assert!(refused.contains(reason), "{refused}");
         assert_eq!(family_bytes(&package, "Lib.Top"), previous);
         assert_eq!(std::fs::read(&ir_path).unwrap(), bytes);
@@ -938,6 +938,11 @@ fn success(output: &Output) -> String {
 }
 fn failure(output: &Output) -> String {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+fn unsupported_failure(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     String::from_utf8(output.stderr.clone()).unwrap()
 }
@@ -1492,7 +1497,7 @@ fn source_file_targets_preserve_explicit_owner_and_refuse_conflicting_modules() 
     assert!(inspected.contains("fromDependency"));
     assert!(!inspected.contains("fromRoot"));
     assert!(!package.artifact("Shared").exists());
-    let error = failure(&file_target_command(
+    let error = unsupported_failure(&file_target_command(
         &package,
         &package.0,
         "build",
@@ -1810,7 +1815,7 @@ fn boxed_data_ir_facets_build_import_and_execute_payloads() {
         // Generated auxiliaries may be omitted; unsupported ordinary functions
         // with the same suffix must still fail without replacing any artifacts.
         package.write("Lib/Top.lean", replacement);
-        let report = failure(&build());
+        let report = unsupported_failure(&build());
         assert!(report.contains(reason), "{report}");
         assert!(report.contains(declaration), "{report}");
         for (index, name) in ["Lib.Base", "Lib.Top"].into_iter().enumerate() {
@@ -1866,7 +1871,7 @@ fn unsupported_ir_facet_preserves_the_previous_admission_artifacts() {
         .into_iter()
         .map(|name| family_bytes(&package, name))
         .collect();
-    let report = failure(&package.build(&["+Lib.Top:ir"]));
+    let report = unsupported_failure(&package.build(&["+Lib.Top:ir"]));
     assert!(report.contains("source export carrier"), "{report}");
     for (name, original) in ["Lib.Base", "Lib.Top"].into_iter().zip(previous) {
         assert_eq!(family_bytes(&package, name), original);
@@ -1896,7 +1901,7 @@ fn legacy_nat_modules_refuse_unusable_standalone_ir_without_replacing_artifacts(
     let previous = std::fs::read(&artifact).unwrap();
     let snapshot = package.0.join(".lake/build/fln-build.snapshot");
     let previous_snapshot = std::fs::read(&snapshot).unwrap();
-    let report = failure(&package.build(&["+Lib.Top:ir"]));
+    let report = unsupported_failure(&package.build(&["+Lib.Top:ir"]));
     assert!(
         report.contains("standalone IR requires a module-system file"),
         "{report}"
@@ -2222,7 +2227,11 @@ fn native_ir_facets_build_dependencies_and_execute_in_the_pinned_reference() {
     ] {
         package.write("Lib/Top.lean", source);
         let failed = build();
-        let report = failure(&failed);
+        let report = if unsupported_export {
+            unsupported_failure(&failed)
+        } else {
+            failure(&failed)
+        };
         if unsupported_export {
             assert!(report.contains("source export carrier"), "{report}");
             assert!(report.contains("\"class\":\"unsupported\""), "{report}");
@@ -2367,7 +2376,7 @@ fn opaque_module_ir_preserves_opacity_and_executes_in_the_pinned_reference() {
         "Lib/Top.lean",
         format!("{source}public unsafe opaque Lib.unsafeValue : Nat := 9\n"),
     );
-    let refused = failure(&build());
+    let refused = unsupported_failure(&build());
     assert!(
         refused.contains("unsafe or partial source export"),
         "{refused}"
@@ -2547,7 +2556,10 @@ fn module_family_failures_preserve_all_previous_parts_and_ir() {
         "Lib/Base.lean",
         "prelude\ndef replacement (P : Prop) (h : P) : P := h\n",
     );
-    assert!(failure(&package.build(&["+Lib.Base:olean"])).contains("coordinated replacement"));
+    assert!(
+        unsupported_failure(&package.build(&["+Lib.Base:olean"]))
+            .contains("coordinated replacement")
+    );
     assert_eq!(family_bytes(&package, "Lib.Base"), base);
     package.write("Lib/Base.lean", MODULE_BASE);
     let ir = package.artifact("Lib.Base").with_extension("ir");
@@ -2841,7 +2853,7 @@ fn refuses_incomplete_facets_unhandled_settings_and_missing_implicit_init() {
         vec!["+Lib.Top:c"],
         vec!["+Lib.Top:olean", "--no-build"],
     ] {
-        let error = failure(&package.build(&args));
+        let error = unsupported_failure(&package.build(&args));
         assert!(error.contains("unavailable"), "{error}");
         assert!(!package.0.join(".lake").exists());
     }
@@ -2850,7 +2862,7 @@ fn refuses_incomplete_facets_unhandled_settings_and_missing_implicit_init() {
         "lakefile.toml",
         CONFIG.replace("[\"Library\"]", "[\"+Lib.Top:olean\"]"),
     );
-    failure(&package.build(&[]));
+    unsupported_failure(&package.build(&[]));
     assert!(!package.0.join(".lake").exists());
     package.write("lakefile.toml", CONFIG);
     package.write("Lib/Base.lean", "def plain (A : Type) (a : A) : A := a\n");
@@ -2865,7 +2877,7 @@ fn refuses_incomplete_facets_unhandled_settings_and_missing_implicit_init() {
         "moreLeanArgs = [\"-DautoImplicit=false\"]",
     ] {
         package.write("lakefile.toml", format!("{CONFIG}{setting}\n"));
-        let error = failure(&package.build(&["+Lib.Top:olean"]));
+        let error = unsupported_failure(&package.build(&["+Lib.Top:olean"]));
         assert!(error.contains("unsupported"), "{error}");
         assert!(!package.0.join(".lake").exists());
     }
@@ -3352,9 +3364,9 @@ fn executable_module_facets_build_checked_dependencies_and_reuse_their_records()
         explanation.contains("\"name\":\"Shared.Base\""),
         "{explanation}"
     );
-    assert!(failure(&package.build(&["runner:olean"])).contains("select the module"));
+    assert!(unsupported_failure(&package.build(&["runner:olean"])).contains("select the module"));
     assert!(failure(&package.build(&["+App.Main.Child:olean"])).contains("declared lean_lib"));
-    assert!(failure(&package.build(&["runner"])).contains("unavailable"));
+    assert!(unsupported_failure(&package.build(&["runner"])).contains("unavailable"));
     assert!(!package.0.join("products/bin/runner").exists());
     assert!(
         !package
@@ -3417,7 +3429,7 @@ fn explicit_executable_roots_do_not_replace_library_import_sources() {
         ["+App.Main:olean", "+App.Use:olean"],
         ["+App.Use:olean", "+App.Main:olean"],
     ] {
-        let error = failure(&package.build(&targets));
+        let error = unsupported_failure(&package.build(&targets));
         assert!(
             error.contains("different build-target and library-import"),
             "{error}"

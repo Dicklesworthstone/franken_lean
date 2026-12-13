@@ -118,11 +118,11 @@ impl SourceModuleIrError {
     pub fn disposition(&self) -> (&'static str, bool, u8) {
         match self {
             Self::Limit { .. } => ("resource", false, 3),
-            Self::Unsupported { .. } => ("unsupported", false, 1),
+            Self::Unsupported { .. } => ("unsupported", false, 5),
             Self::Compile { error, .. } => match error.as_ref() {
                 DefinitionCompileError::Engine(error) => crate::source_check::classify(error),
                 DefinitionCompileError::Ir(error) => match error {
-                    CompileError::Unsupported { .. } => ("unsupported", false, 1),
+                    CompileError::Unsupported { .. } => ("unsupported", false, 5),
                     CompileError::Limit | CompileError::Allocation => ("resource", false, 3),
                     CompileError::Lowering(error) if error.is_resource_exhaustion() => {
                         ("resource", false, 3)
@@ -130,7 +130,7 @@ impl SourceModuleIrError {
                     CompileError::Lowering(error) if error.is_internal_fault() => {
                         ("internal-fault", false, 4)
                     }
-                    CompileError::Lowering(_) => ("unsupported", false, 1),
+                    CompileError::Lowering(_) => ("unsupported", false, 5),
                     CompileError::Validation(error) if error.is_resource() => {
                         ("resource", false, 3)
                     }
@@ -143,7 +143,7 @@ impl SourceModuleIrError {
                 IrWriteError::Limit { .. }
                 | IrWriteError::Write(OleanWriteError::Budget { .. }) => ("resource", false, 3),
                 IrWriteError::Write(OleanWriteError::Unsupported { .. }) => {
-                    ("unsupported", false, 1)
+                    ("unsupported", false, 5)
                 }
                 _ => ("internal-fault", false, 4),
             },
@@ -539,36 +539,17 @@ fn check_runtime_phase(
     Ok(())
 }
 
+struct CompiledIrDeclarations {
+    module: IrModule,
+    public_signatures: Vec<CompilerSignature>,
+    signatures: Vec<CompilerSignature>,
+}
+
 impl SourceModuleArtifact {
-    /// Compile every computable definition owned by this module and encode the
-    /// pinned `.ir` companion. The compiler sees the exact checked implementation
-    /// world, including private definitions, on cold, reused and persisted builds.
-    /// On success, refresh all logical companions with the exact compiler
-    /// signatures needed by downstream Lean compilation. Both code and logical
-    /// products come from the saved checked snapshots, never caller-edited bytes.
-    /// No runtime evaluation occurs, no partially compiled module is returned,
-    /// and failure leaves every member of this artifact unchanged.
-    ///
-    /// This supports module-system files with checked scalar, enum and boxed-data
-    /// signatures. Legacy files require IR embedded in their `.olean`, so a
-    /// standalone companion is refused. Unsupported executable definitions refuse
-    /// the entire facet. Safe opaque bodies use their checked implementation
-    /// without changing the logical declaration. Proofs, type formers,
-    /// declaration-only constants, tagged auxiliary recursors and exactly
-    /// reconstructed logical inductive auxiliaries need no standalone
-    /// executable entries; explicit
-    /// `noncomputable` definitions are omitted as at the pin. A checked extern
-    /// declaration retains its native signature and attribute entries without
-    /// compiling or evaluating its logical body. Externs take precedence over
-    /// `implemented_by`; other replacement owners have no executable entry and
-    /// their owned implementations compile under their own names and conventions.
-    /// An implementation's compiler signatures may be exported without exposing
-    /// its logical declaration.
-    /// Ordinary `.olean` compilation does not require this facet.
-    pub fn compile_ir(
-        &mut self,
+    fn compile_ir_declarations(
+        &self,
         limits: SourceModuleIrLimits,
-    ) -> Result<Outcome<fln_olean::write::EncodedModule>, SourceModuleIrError> {
+    ) -> Result<Outcome<CompiledIrDeclarations>, SourceModuleIrError> {
         let input = &self.compiler;
         let refuse = |declaration: &Name, reason| SourceModuleIrError::Unsupported {
             module: input.name.clone(),
@@ -583,12 +564,6 @@ impl SourceModuleArtifact {
             return Err(refuse(
                 &self.name,
                 "artifact name differs from its checked compiler input",
-            ));
-        }
-        if !input.is_module {
-            return Err(refuse(
-                &input.name,
-                "standalone IR requires a module-system file; legacy modules require executable entries embedded in their .olean",
             ));
         }
         if let Some(family) = &input.owned_computed_family {
@@ -984,7 +959,62 @@ impl SourceModuleArtifact {
             }
         }
         module.decls.sort_by(|a, b| a.name().quick_cmp(b.name()));
-        let extra_names: Vec<_> = module
+        Ok(Outcome::Complete(CompiledIrDeclarations {
+            module,
+            public_signatures,
+            signatures,
+        }))
+    }
+
+    /// Compile every computable definition owned by this module and encode the
+    /// pinned `.ir` companion. The compiler sees the exact checked implementation
+    /// world, including private definitions, on cold, reused and persisted builds.
+    /// On success, refresh all logical companions with the exact compiler
+    /// signatures needed by downstream Lean compilation. Both code and logical
+    /// products come from the saved checked snapshots, never caller-edited bytes.
+    /// No runtime evaluation occurs, no partially compiled module is returned,
+    /// and failure leaves every member of this artifact unchanged.
+    ///
+    /// This supports module-system files with checked scalar, enum and boxed-data
+    /// signatures. Legacy files require IR embedded in their `.olean`
+    /// ([`Self::compile_embedded_ir`]), so a standalone companion is refused.
+    /// Unsupported executable definitions refuse the entire facet. Safe opaque
+    /// bodies use their checked implementation without changing the logical
+    /// declaration. Proofs, type formers, declaration-only constants, tagged
+    /// auxiliary recursors and exactly reconstructed logical inductive
+    /// auxiliaries need no standalone executable entries; explicit
+    /// `noncomputable` definitions are omitted as at the pin. A checked extern
+    /// declaration retains its native signature and attribute entries without
+    /// compiling or evaluating its logical body. Externs take precedence over
+    /// `implemented_by`; other replacement owners have no executable entry and
+    /// their owned implementations compile under their own names and conventions.
+    /// An implementation's compiler signatures may be exported without exposing
+    /// its logical declaration.
+    /// Ordinary `.olean` compilation does not require this facet.
+    pub fn compile_ir(
+        &mut self,
+        limits: SourceModuleIrLimits,
+    ) -> Result<Outcome<fln_olean::write::EncodedModule>, SourceModuleIrError> {
+        let input = &self.compiler;
+        if !input.is_module {
+            return Err(SourceModuleIrError::Unsupported {
+                module: input.name.clone(),
+                declaration: input.name.clone(),
+                reason: "standalone IR requires a module-system file; legacy modules require executable entries embedded in their .olean",
+            });
+        }
+        let compiled = match self.compile_ir_declarations(limits)? {
+            Outcome::Complete(compiled) => compiled,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let input = &self.compiler;
+        let limit = |resource| SourceModuleIrError::Limit {
+            module: input.name.clone(),
+            resource,
+        };
+        let extra_names: Vec<_> = compiled
+            .module
             .decls
             .iter()
             .map(|declaration| declaration.name().clone())
@@ -997,7 +1027,7 @@ impl SourceModuleArtifact {
                     constants: &[],
                     extra_const_names: &extra_names,
                 },
-                declarations: &module.decls,
+                declarations: &compiled.module.decls,
                 initializers: &[],
                 additional_extensions: &[],
             },
@@ -1029,10 +1059,52 @@ impl SourceModuleArtifact {
             compiler: Arc::clone(&self.compiler),
         };
         let rebuilt = pending
-            .encode_with_compiler_signatures(budget, &public_signatures, &signatures)
+            .encode_with_compiler_signatures(
+                budget,
+                &compiled.public_signatures,
+                &compiled.signatures,
+            )
             .map_err(SourceModuleIrError::Logical)?;
         *self = rebuilt;
         Ok(Outcome::Complete(encoded))
+    }
+
+    /// Compile every computable definition of a legacy (non-`module`) file and
+    /// embed its IR declarations and compiler signatures directly inside its
+    /// single `.olean` artifact (`Lean.IR.declMapExt` + `Lean.Compiler.LCNF.impureSigExt`),
+    /// matching `lean -o` on legacy files at the pin.
+    pub fn compile_embedded_ir(
+        &mut self,
+        limits: SourceModuleIrLimits,
+    ) -> Result<Outcome<()>, SourceModuleIrError> {
+        let input = &self.compiler;
+        if input.is_module {
+            return Err(SourceModuleIrError::Unsupported {
+                module: input.name.clone(),
+                declaration: input.name.clone(),
+                reason: "embedded .olean IR applies only to legacy (non-module) files",
+            });
+        }
+        let compiled = match self.compile_ir_declarations(limits)? {
+            Outcome::Complete(compiled) => compiled,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let input = &self.compiler;
+        let pending = PendingArtifact {
+            public: Arc::clone(&input.public),
+            private: None,
+            compiler: Arc::clone(&self.compiler),
+        };
+        let rebuilt = pending
+            .encode_with_embedded_ir(
+                limits.writer.container,
+                &compiled.signatures,
+                &compiled.module.decls,
+            )
+            .map_err(SourceModuleIrError::Logical)?;
+        *self = rebuilt;
+        Ok(Outcome::Complete(()))
     }
 }
 

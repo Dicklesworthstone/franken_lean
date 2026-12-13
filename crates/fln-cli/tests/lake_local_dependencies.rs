@@ -119,7 +119,11 @@ fn reference() -> Option<(PathBuf, PathBuf)> {
 fn refusal(output: Output, class: &str, detail: &str) {
     assert_eq!(
         output.status.code(),
-        Some(if class == "resource" { 3 } else { 1 }),
+        Some(match class {
+            "resource" => 3,
+            "unsupported" => 5,
+            _ => 1,
+        }),
         "{output:?}"
     );
     assert!(output.stdout.is_empty(), "{output:?}");
@@ -763,7 +767,11 @@ fn lake_lean_rejects_invalid_requests_before_loading_configuration() {
         let mut json_args = vec!["--json"];
         json_args.extend(args);
         let output = workspace.run(&json_args, None);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(if class == "unsupported" { 5 } else { 1 }),
+            "{output:?}"
+        );
         assert!(output.stdout.is_empty(), "{output:?}");
         let error = std::str::from_utf8(&output.stderr).unwrap();
         let status = if class == "unsupported" {
@@ -1094,19 +1102,24 @@ fn package_names_take_precedence_over_unqualified_module_names() {
 #[test]
 fn qualified_module_and_executable_selectors_cannot_fall_back_to_another_package() {
     let workspace = artifact_workspace();
-    for (target, detail) in [
-        ("@missing/+Feature.Right:olean", "unknown package"),
+    for (target, detail, expected_exit) in [
+        ("@missing/+Feature.Right:olean", "unknown package", 1),
         (
             "@name_overridden_by_requirement/+Feature.Right:olean",
             "unknown package",
+            1,
         ),
-        ("@right/+Feature.Left:olean", "in package `right`"),
-        ("@left/+Feature.Right:olean", "in package `left`"),
-        ("@right/nested/+Feature.Right:olean", "package separator"),
-        ("@right:olean", "package target"),
+        ("@right/+Feature.Left:olean", "in package `right`", 1),
+        ("@left/+Feature.Right:olean", "in package `left`", 1),
+        ("@right/nested/+Feature.Right:olean", "package separator", 1),
+        ("@right:olean", "package target", 5),
     ] {
         let output = workspace.run(&["--json", "build", target], None);
-        assert_eq!(output.status.code(), Some(1), "{target}: {output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(expected_exit),
+            "{target}: {output:?}"
+        );
         assert!(output.stdout.is_empty(), "{target}: {output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(detail),

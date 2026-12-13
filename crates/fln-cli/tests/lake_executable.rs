@@ -267,7 +267,7 @@ fn checked_lean_configuration_computes_executable_roots_and_refuses_invalid_valu
     let presence = package.run(&["check-build"], Some(reference));
     assert!(presence.status.success(), "{presence:?}");
     let unavailable = package.run(&["build"], Some(reference));
-    assert_eq!(unavailable.status.code(), Some(1), "{unavailable:?}");
+    assert_eq!(unavailable.status.code(), Some(5), "{unavailable:?}");
     assert!(
         text(&unavailable.stderr).contains("default library and executable facets are unavailable"),
         "{unavailable:?}",
@@ -301,27 +301,46 @@ fn checked_lean_configuration_computes_executable_roots_and_refuses_invalid_valu
     assert_eq!(text(&changed.stdout), "other\n", "{changed:?}");
     assert!(changed.stderr.is_empty(), "{changed:?}");
 
-    for invalid in [
-        LEAN_CONFIG.replace("root := entryName \"Main\"", "root := (42 : Nat)"),
-        LEAN_CONFIG.replace(
-            "root := entryName \"Main\"",
-            "root := Lean.Name.str Lean.Name.anonymous \"../escape\"",
+    for (invalid, expected_exit) in [
+        (
+            LEAN_CONFIG.replace("root := entryName \"Main\"", "root := (42 : Nat)"),
+            1,
         ),
-        LEAN_CONFIG.replace(
-            "root := entryName \"Main\"",
-            "root := Lean.Name.num Lean.Name.anonymous 1",
+        (
+            LEAN_CONFIG.replace(
+                "root := entryName \"Main\"",
+                "root := Lean.Name.str Lean.Name.anonymous \"../escape\"",
+            ),
+            5,
         ),
-        format!(
-            "{LEAN_CONFIG}lean_exe other where\n  root := entryName \"Main\"\n  srcDir := \"other\"\n"
+        (
+            LEAN_CONFIG.replace(
+                "root := entryName \"Main\"",
+                "root := Lean.Name.num Lean.Name.anonymous 1",
+            ),
+            5,
         ),
-        LEAN_CONFIG.replace(
-            "srcDir := FilePath.mk (\"appli\" ++ \"cation\")",
-            "srcDir := FilePath.mk (\"appli\" ++ \"cation\")\n  moreLinkArgs := #[\"-unexpected\"]",
+        (
+            format!(
+                "{LEAN_CONFIG}lean_exe other where\n  root := entryName \"Main\"\n  srcDir := \"other\"\n"
+            ),
+            1,
+        ),
+        (
+            LEAN_CONFIG.replace(
+                "srcDir := FilePath.mk (\"appli\" ++ \"cation\")",
+                "srcDir := FilePath.mk (\"appli\" ++ \"cation\")\n  moreLinkArgs := #[\"-unexpected\"]",
+            ),
+            5,
         ),
     ] {
         package.write("lakefile.lean", &invalid);
         let refused = package.run(&["exe", "runner", "must not print"], Some(reference));
-        assert_eq!(refused.status.code(), Some(1), "{invalid}\n{refused:?}");
+        assert_eq!(
+            refused.status.code(),
+            Some(expected_exit),
+            "{invalid}\n{refused:?}"
+        );
         assert!(refused.stdout.is_empty(), "{invalid}\n{refused:?}");
         assert!(!package.0.join("artifacts").exists());
     }
@@ -592,7 +611,7 @@ fn source_cycles_and_directory_escape_never_execute() {
         "name = \"escape\"\nsrcDir = \"..\"\n[[lean_exe]]\nname = \"runner\"\nroot = \"Main\"\n",
     );
     let escaped = package.run(&["exe", "runner"], None);
-    assert_eq!(escaped.status.code(), Some(1), "{escaped:?}");
+    assert_eq!(escaped.status.code(), Some(5), "{escaped:?}");
     assert!(
         text(&escaped.stderr).contains("must stay within the package"),
         "{escaped:?}"
@@ -994,7 +1013,11 @@ fn driver_selection_is_root_scoped_and_refuses_missing_or_unsupported_drivers() 
             ),
         );
         let refused = package.run(&["--json", "test"], None);
-        assert_eq!(refused.status.code(), Some(1), "{selector}: {refused:?}");
+        assert_eq!(
+            refused.status.code(),
+            Some(if class == "unsupported" { 5 } else { 1 }),
+            "{selector}: {refused:?}"
+        );
         assert!(refused.stdout.is_empty(), "{refused:?}");
         assert!(
             text(&refused.stderr).contains(diagnostic),
@@ -1027,7 +1050,7 @@ fn driver_selection_is_root_scoped_and_refuses_missing_or_unsupported_drivers() 
         "import Lake\nopen Lake DSL\npackage scripts\n@[test_driver] script check := return 0\n",
     );
     let refused = script.run(&["--json", "test"], None);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
     assert!(refused.stdout.is_empty(), "{refused:?}");
     assert!(
         text(&refused.stderr).contains("\"class\":\"unsupported\""),

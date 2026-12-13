@@ -639,3 +639,91 @@ unsafe def main : IO Unit := do
     succeeds(&output);
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
 }
+
+#[test]
+fn lean_compiles_legacy_files_with_embedded_ir_and_the_pin_executes_them() {
+    let directory = Directory::new();
+    let legacy = concat!(
+        "prelude\n",
+        "inductive Value where | no | yes\n",
+        "def identity (value : Value) : Value := value\n",
+    );
+    let source = directory.write("Legacy.lean", legacy);
+    let olean = directory.0.join("Legacy.olean");
+    succeeds(&compile(&directory, &source, &olean));
+    assert!(olean.is_file());
+    for absent in [
+        olean.with_extension("olean.server"),
+        olean.with_extension("olean.private"),
+        olean.with_extension("ir"),
+        olean.with_extension("ir.sig"),
+    ] {
+        assert!(
+            !absent.exists(),
+            "legacy lean -o must emit only .olean, not {}",
+            absent.display()
+        );
+    }
+    let bytes = std::fs::read(&olean).unwrap();
+    let decoded = fln::decode_ir_artifact(&bytes, 16 << 20).unwrap();
+    assert!(
+        decoded
+            .decls
+            .iter()
+            .any(|decl| decl.name().to_display_string() == "identity"),
+        "legacy .olean must embed compiled IR for identity: {:?}",
+        decoded.decls
+    );
+
+    let Some(lean) = pinned_reference() else {
+        return;
+    };
+    std::fs::rename(&source, directory.0.join("Legacy.source.saved")).unwrap();
+    directory.write(
+        "Consumer.lean",
+        "prelude\nimport Legacy\ndef selected : Value := identity Value.yes\n",
+    );
+    let compiled = Command::new(&lean)
+        .current_dir(&directory.0)
+        .env("LEAN_PATH", &directory.0)
+        .args(["-j1", "-o", "Consumer.olean", "Consumer.lean"])
+        .output()
+        .unwrap();
+    succeeds(&compiled);
+    directory.write(
+        "Driver.lean",
+        r#"import Lean.Environment
+import Lean.ImportingFlag
+import Legacy
+unsafe def main : IO Unit := do
+  let env ← Lean.importModules #[{ module := `Consumer, isMeta := true }] {} 1024
+  let value ← IO.ofExcept (env.evalConst Value {} `selected)
+  IO.println (unsafeCast value : UInt8)
+"#,
+    );
+    let output = Command::new(&lean)
+        .current_dir(&directory.0)
+        .env("LEAN_PATH", &directory.0)
+        .args(["-j1", "--run", "Driver.lean"])
+        .output()
+        .unwrap();
+    succeeds(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+
+    // An admitted module whose compiled ABI is outside the native IR exporter
+    // must fail as a nonanswer capability stop (exit 5, `lean: unsupported:`),
+    // never as an authoritative exit-1 rejection (FL-INV-07).
+    let unsupported_source = directory.write(
+        "UnsupportedCarrier.lean",
+        "prelude\ninductive Value where | no | yes (f : Prop -> Value)\ndef identity (value : Value) : Value := value\n",
+    );
+    let unsupported_olean = directory.0.join("UnsupportedCarrier.olean");
+    let refused = compile(&directory, &unsupported_source, &unsupported_olean);
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).starts_with("lean: unsupported:"),
+        "{refused:?}"
+    );
+    assert!(!unsupported_olean.exists());
+}

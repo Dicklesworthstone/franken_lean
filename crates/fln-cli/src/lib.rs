@@ -17472,7 +17472,14 @@ fn lake_operation_failure(
     } else {
         format!("{detail}\n")
     };
-    MultiplexerOutput::failure(stderr, 1)
+    MultiplexerOutput::failure(
+        stderr,
+        if unsupported {
+            CAPABILITY_NOT_IMPLEMENTED_EXIT
+        } else {
+            1
+        },
+    )
 }
 
 fn run_lean_with_optional_input(

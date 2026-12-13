@@ -213,7 +213,7 @@ fn query_empty_targets_and_unavailable_requests_never_invent_products() {
         ["--json", "query", "--no-build", "+App.Top:olean"],
     ] {
         let output = workspace.run(&arguments, None);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         let error = std::str::from_utf8(&output.stderr).unwrap();
         assert!(error.contains("\"schema\":\"fln.lake-query/1\""), "{error}");

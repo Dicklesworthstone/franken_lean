@@ -50,7 +50,7 @@ fn unsupported_default_facets_never_report_compilation_success() {
                 cmd.arg("--json");
             }
             let out = cmd.arg("build").output().unwrap();
-            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert_eq!(out.status.code(), Some(5), "{out:?}");
             assert!(out.stdout.is_empty(), "{out:?}");
             let err = String::from_utf8(out.stderr).unwrap();
             assert!(err.contains("unavailable"), "{err}");
@@ -85,7 +85,7 @@ fn stale_or_forged_artifacts_cannot_authorize_builds_or_cache_reports() {
                 .args(["--json", "build", "Honest"])
                 .output()
                 .unwrap();
-            assert_eq!(build.status.code(), Some(1), "{build:?}");
+            assert_eq!(build.status.code(), Some(5), "{build:?}");
             assert!(build.stdout.is_empty());
             for faithful in [false, true] {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_fln"));
@@ -152,7 +152,7 @@ fn lean_configuration_is_not_invented_from_directory_name() {
             .arg(command)
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
         assert!(out.stdout.is_empty());
         assert!(
             String::from_utf8_lossy(&out.stderr)

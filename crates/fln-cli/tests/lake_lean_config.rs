@@ -105,6 +105,17 @@ fn failure(output: Output) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
+fn unsupported_failure(output: Output) -> String {
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert!(
+        output.stdout.is_empty(),
+        "partial output escaped: {output:?}"
+    );
+    let report = String::from_utf8(output.stderr).unwrap();
+    assert!(report.contains("\"status\":\"unsupported\""), "{report}");
+    report
+}
+
 fn resource_failure(output: Output) -> String {
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert!(
@@ -188,7 +199,7 @@ fn configuration_byte_limit_is_inconclusive_and_preserves_previous_outputs() {
         let report = if oversized {
             resource_failure(output)
         } else {
-            failure(output)
+            unsupported_failure(output)
         };
         assert_eq!(
             report.contains("65536-byte input limit"),
@@ -304,37 +315,71 @@ fn checked_lean_configuration_builds_real_modules_and_refuses_atomically() {
     let base = std::fs::read(package.artifact("Demo.Base")).unwrap();
     let top = std::fs::read(package.artifact("Demo")).unwrap();
     let support = std::fs::read(package.artifact("Support")).unwrap();
-    for (case, invalid) in [
-        changed_config.replace("srcDir := ◆ \"second\"", "srcDir := (42 : Nat)"),
-        format!("{changed_config}\ndef invalidUnused : Nat := \"wrong\"\n"),
-        changed_config.replace("products \"native\"", "FilePath.mk \"../escape\""),
-        changed_config.replace("roots := rootNames \"mo\"", "roots := #[\"Demo\"]"),
-        changed_config.replace("roots := rootNames \"mo\"", "roots := #[]"),
-        changed_config.replace(
-            "roots := rootNames \"mo\"",
-            "roots := #[Lean.Name.str Lean.Name.anonymous \"Demo.Base\"]",
+    for (case, (invalid, unsupported)) in [
+        (
+            changed_config.replace("srcDir := ◆ \"second\"", "srcDir := (42 : Nat)"),
+            false,
         ),
-        changed_config.replace(
-            "srcDir := ◆ \"second\"",
-            "srcDir := ◆ \"second\"\n  moreLeanArgs := #[\"--unexpected\"]",
+        (
+            format!("{changed_config}\ndef invalidUnused : Nat := \"wrong\"\n"),
+            false,
         ),
-        format!("{changed_config}\nlean_exe Main where\n  moreLinkArgs := #[\"-unexpected\"]\n"),
-        changed_config
-            .replace(
-                "package native where",
-                "unsafe def unavailable : FilePath := FilePath.mk \"sources/second\"\npackage native where",
-            )
-            .replace("srcDir := ◆ \"second\"", "srcDir := unavailable"),
-        changed_config
-            .replace(
-                "package native where",
-                "@[extern \"foreign\"] def unavailable : FilePath := FilePath.mk \"sources/second\"\npackage native where",
-            )
-            .replace("srcDir := ◆ \"second\"", "srcDir := unavailable"),
+        (
+            changed_config.replace("products \"native\"", "FilePath.mk \"../escape\""),
+            true,
+        ),
+        (
+            changed_config.replace("roots := rootNames \"mo\"", "roots := #[\"Demo\"]"),
+            false,
+        ),
+        (
+            changed_config.replace("roots := rootNames \"mo\"", "roots := #[]"),
+            false,
+        ),
+        (
+            changed_config.replace(
+                "roots := rootNames \"mo\"",
+                "roots := #[Lean.Name.str Lean.Name.anonymous \"Demo.Base\"]",
+            ),
+            true,
+        ),
+        (
+            changed_config.replace(
+                "srcDir := ◆ \"second\"",
+                "srcDir := ◆ \"second\"\n  moreLeanArgs := #[\"--unexpected\"]",
+            ),
+            true,
+        ),
+        (
+            format!("{changed_config}\nlean_exe Main where\n  moreLinkArgs := #[\"-unexpected\"]\n"),
+            true,
+        ),
+        (
+            changed_config
+                .replace(
+                    "package native where",
+                    "unsafe def unavailable : FilePath := FilePath.mk \"sources/second\"\npackage native where",
+                )
+                .replace("srcDir := ◆ \"second\"", "srcDir := unavailable"),
+            false,
+        ),
+        (
+            changed_config
+                .replace(
+                    "package native where",
+                    "@[extern \"foreign\"] def unavailable : FilePath := FilePath.mk \"sources/second\"\npackage native where",
+                )
+                .replace("srcDir := ◆ \"second\"", "srcDir := unavailable"),
+            false,
+        ),
     ].into_iter().enumerate() {
         eprintln!("[lake-lean-config] atomic refusal case {case}");
         package.write("lakefile.lean", invalid);
-        failure(package.lake(&["build", "+Demo:olean"]));
+        if unsupported {
+            unsupported_failure(package.lake(&["build", "+Demo:olean"]));
+        } else {
+            failure(package.lake(&["build", "+Demo:olean"]));
+        }
         assert_eq!(std::fs::read(package.artifact("Demo.Base")).unwrap(), base);
         assert_eq!(std::fs::read(package.artifact("Demo")).unwrap(), top);
         assert_eq!(std::fs::read(package.artifact("Support")).unwrap(), support);

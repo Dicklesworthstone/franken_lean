@@ -358,7 +358,7 @@ fn lake_env_checks_workspace_before_starting_child_and_preserves_native_paths() 
         .env("LEAN_PATH", &ambient)
         .output()
         .unwrap();
-    assert_eq!(listing.status.code(), Some(1), "{listing:?}");
+    assert_eq!(listing.status.code(), Some(5), "{listing:?}");
     assert!(listing.stdout.is_empty(), "{listing:?}");
 
     workspace.write(
