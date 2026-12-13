@@ -61,8 +61,9 @@
 //! * **Universe judgments.** [`fln_core::level::Level::is_equiv`],
 //!   `normalize`, `normalize_fixpoint`, `is_zero`. These are not helpers; they
 //!   *are* judgments of the type theory, and `fln-kernel` returns their result
-//!   directly as its verdict — `tc.rs:5393` answers KR-303 sort definitional
-//!   equality with `lt.is_equiv(ls)`, and `tc.rs:5318`/`6019`/`7756` decide
+//!   directly as its verdict — `tc.rs:5397` answers KR-303 sort definitional
+//!   equality with `lt.is_equiv(ls)`. The checks at `tc.rs:5322`, `tc.rs:6024`,
+//!   `tc.rs:6027` and `tc.rs:7760` decide
 //!   "is this a Prop?" (the KR-974 theorem check) with
 //!   `level.is_equiv(&Level::zero())`. A checker that calls `is_equiv` does not
 //!   check universe equivalence at all. `imax`/`max` fixpoint normalization is
@@ -72,9 +73,9 @@
 //!   `loose_bvar_range`, `has_fvar`, `has_expr_mvar`, `has_level_mvar`,
 //!   `has_level_param`, `approx_depth`. These are precomputed answers that the
 //!   kernel *skips work* on: `instantiate` returns early when
-//!   `loose_bvar_range() <= k` (`tc.rs:3142`), and the iterative
+//!   `loose_bvar_range() <= k` (`tc.rs:3146`), and the iterative
 //!   `abstract_fvar_set` and `lower_loose_bvars` paths return early when
-//!   `!has_fvar()` (`tc.rs:7253`) or `s1 >= e.loose_bvar_range()` (`tc.rs:7460`). An under-reporting flag makes
+//!   `!has_fvar()` (`tc.rs:7257`) or `s1 >= e.loose_bvar_range()` (`tc.rs:7464`). An under-reporting flag makes
 //!   substitution silently skip a subterm that needed rewriting. Shared, both
 //!   engines skip the same subterm and agree for the same wrong reason.
 //! * **Hashing that feeds a decision.** [`fln_core::lean_hash`] and the
@@ -402,13 +403,14 @@
 //! that the prose reading the site is sound.
 //!
 //! ```text
-//! cite crates/fln-kernel/src/tc.rs:5393 :: lt.is_equiv(ls)
-//! cite crates/fln-kernel/src/tc.rs:5318 :: ExprNode::Sort { level } @@ fn major_to_cnstr_when_structure
-//! cite crates/fln-kernel/src/tc.rs:6019 :: ExprNode::Sort { level } @@ fn is_prop
-//! cite crates/fln-kernel/src/tc.rs:7756 :: ExprNode::Sort { level } @@ fn finish_infer_proj
-//! cite crates/fln-kernel/src/tc.rs:3142 :: e.loose_bvar_range() <= k @@ fn instantiate
-//! cite crates/fln-kernel/src/tc.rs:7253 :: !e.has_fvar() || active == 0
-//! cite crates/fln-kernel/src/tc.rs:7460 :: if s1 >= e.loose_bvar_range() {
+//! cite crates/fln-kernel/src/tc.rs:5397 :: lt.is_equiv(ls)
+//! cite crates/fln-kernel/src/tc.rs:5322 :: level.is_equiv(&Level::zero()) @@ fn major_to_cnstr_when_structure
+//! cite crates/fln-kernel/src/tc.rs:6024 :: return Ok(level.is_equiv(&Level::zero())) @@ fn is_prop
+//! cite crates/fln-kernel/src/tc.rs:6027 :: level.is_equiv(&Level::zero()) @@ fn is_prop
+//! cite crates/fln-kernel/src/tc.rs:7760 :: level.is_equiv(&Level::zero()) @@ fn finish_infer_proj
+//! cite crates/fln-kernel/src/tc.rs:3146 :: e.loose_bvar_range() <= k @@ fn instantiate
+//! cite crates/fln-kernel/src/tc.rs:7257 :: !e.has_fvar() || active == 0
+//! cite crates/fln-kernel/src/tc.rs:7464 :: if s1 >= e.loose_bvar_range() {
 //! cite crates/fln-hash/src/canon.rs:1400 :: impl Canonical for Expr
 //! cite crates/fln-hash/src/canon.rs:889 :: pub trait Canonical: Sized
 //! cite crates/fln-core/src/expr.rs:565 :: impl PartialEq for Expr
