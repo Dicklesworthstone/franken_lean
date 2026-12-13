@@ -12,7 +12,9 @@
 //! persist both trivial-structure caches. Erased fields, wider scalars, annotated
 //! field domains, aliases, dependencies and mutual families are excluded.
 //! The metadata path additionally covers Nat, String, uniform parameters and
-//! wrappers with provably erased fields. These do not authorize FIR lowering.
+//! wrappers with provably erased fields. It also projects dictionaries over
+//! unary type constructors, including their methods and checked parents.
+//! These do not authorize FIR lowering.
 //! Object fields precede Bool scalar bytes; each group preserves source order.
 //! The layout records are extracted from `ToImpureType.lean` and `Irrelevant.lean`.
 //! A separate metadata-only projection covers computed implementations with
@@ -190,6 +192,182 @@ fn proof_domain<'a, E>(
         signature = body;
     }
     Ok(matches!(signature.node(), ExprNode::Sort { level } if level.is_zero()))
+}
+
+fn type_sort(ty: &Expr) -> bool {
+    matches!(ty.node(), ExprNode::Sort { level } if level.is_never_zero())
+}
+
+fn unary_constructor(ty: &Expr) -> bool {
+    matches!(ty.node(), ExprNode::ForallE { binder_type, body, .. }
+        if type_sort(binder_type) && type_sort(body))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MethodBinder {
+    Type,
+    Unary,
+    Value,
+}
+
+// outParam and semiOutParam influence instance search. They disappear
+// during type reduction only if the checked definition is the identity.
+fn parameter_kind<'a>(
+    mut ty: &Expr,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+) -> MethodBinder {
+    if let ExprNode::App { f, a } = ty.node()
+        && let ExprNode::Const { name, levels } = f.node()
+        && levels.len() == 1
+        && (name == &Name::from_components(["outParam"])
+            || name == &Name::from_components(["semiOutParam"]))
+        && let Some(ConstantInfo::Defn(def)) = find(name)
+        && def.base.name == *name
+        && def.safety == DefinitionSafety::Safe
+        && let [u] = def.base.level_params.as_slice()
+        && let ExprNode::Lam {
+            binder_type, body, ..
+        } = def.value.node()
+        && matches!(binder_type.node(), ExprNode::Sort { level }
+            if matches!(level.view(), LevelView::Param(n) if n == u))
+        && matches!(body.node(), ExprNode::BVar { idx: 0 })
+    {
+        ty = a;
+    }
+    if type_sort(ty) {
+        MethodBinder::Type
+    } else if unary_constructor(ty) {
+        MethodBinder::Unary
+    } else {
+        MethodBinder::Value
+    }
+}
+
+// The Unit abbreviation in thunk arguments reduces to PUnit.{1}. Check
+// both declarations before dropping the universe from the mono type.
+fn unit_mono<'a>(
+    name: &Name,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+) -> Option<Expr> {
+    if name != &Name::from_components(["Unit"]) {
+        return None;
+    }
+    let ConstantInfo::Defn(alias) = find(name)? else {
+        return None;
+    };
+    let ExprNode::Const {
+        name: target,
+        levels,
+    } = alias.value.node()
+    else {
+        return None;
+    };
+    if alias.base.name != *name
+        || !alias.base.level_params.is_empty()
+        || alias.safety != DefinitionSafety::Safe
+        || alias.hints != ReducibilityHints::Abbrev
+        || !matches!(alias.base.type_.node(), ExprNode::Sort { level } if *level == Level::one())
+        || target != &Name::from_components(["PUnit"])
+        || levels.as_slice() != [Level::one()]
+    {
+        return None;
+    }
+    let ConstantInfo::Induct(unit) = find(target)? else {
+        return None;
+    };
+    let ctor_name = Name::str(target.clone(), "unit");
+    (unit.base.name == *target
+        && unit.ctors.as_slice() == std::slice::from_ref(&ctor_name)
+        && sort_singleton(unit, find))
+    .then(|| Expr::const_(target.clone(), vec![]))
+}
+
+// A universe-polymorphic singleton such as PUnit : Sort u compiles to
+// a single tag. Sort u alone does not imply a runtime representation.
+fn sort_singleton<'a>(
+    family: &InductiveVal,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+) -> bool {
+    let ([param], [ctor]) = (family.base.level_params.as_slice(), family.ctors.as_slice()) else {
+        return false;
+    };
+    !family.is_unsafe
+        && !family.is_rec
+        && family.num_params == 0
+        && family.num_indices == 0
+        && family.num_nested == 0
+        && family.all.as_slice() == std::slice::from_ref(&family.base.name)
+        && matches!(family.base.type_.node(), ExprNode::Sort { level }
+            if matches!(level.view(), LevelView::Param(n) if n == param))
+        && matches!(find(ctor), Some(ConstantInfo::Ctor(c))
+            if c.induct == family.base.name && c.base.name == *ctor && c.num_fields == 0
+                && c.num_params == 0 && c.cidx == 0 && !c.is_unsafe
+                && c.base.level_params == family.base.level_params
+                && matches!(c.base.type_.node(), ExprNode::Const { name, levels }
+                    if *name == family.base.name && matches!(levels.as_slice(), [u]
+                        if matches!(u.view(), LevelView::Param(n) if n == param))))
+}
+
+/// MonoTypes.toMonoType substitutes lcAny under each method binder. Only
+/// type variables and saturated applications of a family parameter may be
+/// erased this way. Track value binders too so a reference to an earlier
+/// field or a dependent value never masquerades as a type parameter.
+fn method_mono<'a, E>(
+    ty: &Expr,
+    scope: &mut Vec<MethodBinder>,
+    depth: usize,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<Expr>, E> {
+    charge(1)?;
+    if depth >= 64 {
+        return Ok(None);
+    }
+    match ty.node() {
+        ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => {
+            let is_type = type_sort(binder_type);
+            let domain = if is_type {
+                Expr::const_(Name::from_components(["lcErased"]), vec![])
+            } else {
+                let Some(domain) = method_mono(binder_type, scope, depth + 1, find, charge)? else {
+                    return Ok(None);
+                };
+                domain
+            };
+            scope.push(if is_type {
+                MethodBinder::Type
+            } else {
+                MethodBinder::Value
+            });
+            let result = method_mono(body, scope, depth + 1, find, charge);
+            scope.pop();
+            let result = result?;
+            Ok(result.map(|body| Expr::forall_e(binder_name.clone(), domain, body, *binder_info)))
+        }
+        ExprNode::BVar { idx }
+            if scope.iter().rev().nth(*idx as usize) == Some(&MethodBinder::Type) =>
+        {
+            Ok(Some(Expr::const_(Name::from_components(["lcAny"]), vec![])))
+        }
+        ExprNode::App { f, .. }
+            if matches!(f.node(), ExprNode::BVar { idx }
+            if scope.iter().rev().nth(*idx as usize) == Some(&MethodBinder::Unary)) =>
+        {
+            Ok(Some(Expr::const_(Name::from_components(["lcAny"]), vec![])))
+        }
+        ExprNode::Const { name, levels } if levels.is_empty() => {
+            if name == &Name::from_components(["Nat"]) || name == &Name::from_components(["Bool"]) {
+                return Ok(Some(ty.clone()));
+            }
+            Ok(unit_mono(name, find))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn is_opt_param(definition: &fln_env::constants::DefinitionVal) -> bool {
@@ -491,6 +669,7 @@ impl CompilerData {
         let nat = metadata && name == &Name::from_components(["Nat"]);
         let string = metadata && name == &Name::from_components(["String"]);
         let parametric = metadata && inductive.num_params != 0;
+        let singleton = metadata && sort_singleton(inductive, find);
         if name.is_anonymous()
             || (runtime_special_family(name) && !computed_name && !nat && !string)
             || (string
@@ -498,6 +677,7 @@ impl CompilerData {
                     || inductive.is_rec
                     || inductive.ctors.as_slice() != [Name::str(name.clone(), "ofByteArray")]))
             || (!parametric
+                && !singleton
                 && (!inductive.base.level_params.is_empty() || inductive.num_params != 0))
             || inductive.num_indices != 0
             || inductive.num_nested != 0
@@ -513,6 +693,7 @@ impl CompilerData {
         // relevant field itself, not a dependent family application.
         let mut result = without_metadata(&inductive.base.type_, charge)?;
         let mut domains = Vec::new();
+        let mut scope = Vec::new();
         let mut wrapper_only = false;
         let mut mono_family = Expr::const_(name.clone(), Vec::new());
         for _ in 0..inductive.num_params {
@@ -523,7 +704,9 @@ impl CompilerData {
             else {
                 return Ok(None);
             };
-            if !matches!(binder_type.node(), ExprNode::Sort { level } if level.is_never_zero()) {
+            let kind = parameter_kind(binder_type, find);
+            scope.push(kind);
+            if kind == MethodBinder::Value {
                 wrapper_only = true;
                 let mut range = binder_type;
                 while let ExprNode::ForallE { body, .. } = range.node() {
@@ -545,10 +728,11 @@ impl CompilerData {
             );
             result = body;
         }
+        let dictionary = parametric && !wrapper_only;
         let ExprNode::Sort { level } = result.node() else {
             return Ok(None);
         };
-        if !(level == &Level::one() || (parametric && level.is_never_zero())) {
+        if !(singleton || level == &Level::one() || (parametric && level.is_never_zero())) {
             return Ok(None);
         }
         charge(inductive.ctors.len())?;
@@ -557,6 +741,7 @@ impl CompilerData {
         let mut trivial = None;
         for (index, ctor_name) in inductive.ctors.iter().enumerate() {
             charge(1)?;
+            scope.truncate(domains.len());
             let Some(ConstantInfo::Ctor(ctor)) = find(ctor_name) else {
                 return Ok(None);
             };
@@ -657,6 +842,71 @@ impl CompilerData {
                             Expr::const_(Name::from_components(["lcErased"]), vec![]),
                         )
                     }
+                    ExprNode::ForallE { .. } if dictionary => {
+                        let Some(mono) = method_mono(field_type, &mut scope, 0, find, charge)?
+                        else {
+                            return Ok(None);
+                        };
+                        // ToImpureType.isAnyProducingType looks through all
+                        // arrows. A function returning Bool is always boxed.
+                        let mut result = &mono;
+                        while let ExprNode::ForallE { body, .. } = result.node() {
+                            charge(1)?;
+                            result = body;
+                        }
+                        let any = matches!(result.node(), ExprNode::Const { name, .. }
+                            if name == &Name::from_components(["lcAny"]));
+                        (if any { IrType::TObject } else { IrType::Object }, mono)
+                    }
+                    ExprNode::App { f, .. }
+                        if dictionary
+                            && matches!(f.node(), ExprNode::BVar { idx }
+                            if scope.iter().rev().nth(*idx as usize) == Some(&MethodBinder::Unary)) =>
+                    {
+                        (
+                            IrType::TObject,
+                            Expr::const_(Name::from_components(["lcAny"]), vec![]),
+                        )
+                    }
+                    ExprNode::App { f, a }
+                        if dictionary
+                            && let ExprNode::Const { name, levels } = f.node()
+                            && matches!(a.node(), ExprNode::BVar { idx }
+                            if scope.iter().rev().nth(*idx as usize) == Some(&MethodBinder::Unary)) =>
+                    {
+                        // A checked parent applied to one of our parameters.
+                        // Its sole relevant field, if any, replaces the
+                        // entire parent in the mono type and in the layout.
+                        charge(1)?;
+                        let Some(ConstantInfo::Induct(parent)) = find(name) else {
+                            return Ok(None);
+                        };
+                        if parent.base.name != *name
+                            || parent.base.level_params.len() != levels.len()
+                            || parent.num_params != 1
+                            || !matches!(parent.base.type_.node(), ExprNode::ForallE { binder_type, .. }
+                                if unary_constructor(binder_type))
+                        {
+                            return Ok(None);
+                        }
+                        let Some(data) = Self::project(parent, find, charge, profile, visited)?
+                        else {
+                            return Ok(None);
+                        };
+                        if !matches!(data.carrier, IrType::Object | IrType::TObject) {
+                            return Ok(None);
+                        }
+                        let mono = data.trivial.map_or_else(
+                            || {
+                                Expr::app(
+                                    Expr::const_(name.clone(), vec![]),
+                                    Expr::const_(Name::from_components(["lcAny"]), vec![]),
+                                )
+                            },
+                            |field| field.mono_type,
+                        );
+                        (data.carrier, mono)
+                    }
                     ExprNode::BVar { idx }
                         if let Some(offset) = (*idx as usize).checked_sub(fields.len())
                             && let Some(domain) = domains.iter().rev().nth(offset)
@@ -750,6 +1000,7 @@ impl CompilerData {
                     return Ok(None);
                 }
                 fields.push(field);
+                scope.push(MethodBinder::Value);
                 binders.push((binder_name.clone(), mono_field_type, *binder_info));
                 ty = body;
             }

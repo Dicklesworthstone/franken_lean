@@ -933,6 +933,44 @@ fn erased_fields_keep_source_indices_without_consuming_runtime_slots() {
 }
 
 #[test]
+fn method_projection_distinguishes_types_values_and_saturated_parameters() {
+    let mut scope = vec![MethodBinder::Unary, MethodBinder::Type, MethodBinder::Value];
+    let project = |ty: &Expr, scope: &mut Vec<_>| {
+        method_mono(ty, scope, 0, &mut |_| None, &mut |_| Ok::<_, ()>(())).unwrap()
+    };
+    let var = |i| Expr::bvar(i).unwrap();
+    let any = Expr::const_(name("lcAny"), vec![]);
+    assert_eq!(project(&var(1), &mut scope), Some(any.clone()));
+    assert_eq!(project(&Expr::app(var(2), var(1)), &mut scope), Some(any));
+    for ty in [
+        var(0),
+        var(2),
+        var(3),
+        Expr::app(var(0), var(1)),
+        Expr::app(var(1), var(1)),
+        Expr::app(Expr::app(var(2), var(1)), var(1)),
+        Expr::sort(Level::zero()),
+    ] {
+        assert!(project(&ty, &mut scope).is_none(), "{ty:?}");
+    }
+    let arrow = |domain, body| Expr::forall_e(name("x"), domain, body, BinderInfo::Default);
+    let dependent = arrow(var(1), var(0));
+    assert!(project(&dependent, &mut scope).is_none());
+    let mut remaining = 2usize;
+    assert_eq!(
+        method_mono(&dependent, &mut scope, 0, &mut |_| None, &mut |work| {
+            remaining = remaining.checked_sub(work).ok_or("budget")?;
+            Ok(())
+        }),
+        Err("budget")
+    );
+    assert_eq!(scope.len(), 3);
+    // The bound applies to domains as well as to a long return telescope.
+    let deep = (0..64).fold(var(1), |domain, _| arrow(domain, var(2)));
+    assert!(project(&deep, &mut scope).is_none());
+}
+
+#[test]
 fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
     let Some(root) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from) else {
         assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
@@ -988,6 +1026,23 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
         "Fin",
         "ULift",
         "Lean.ParserDescr",
+        "Bind",
+        "Pure",
+        "Functor",
+        "Seq",
+        "SeqLeft",
+        "SeqRight",
+        "Applicative",
+        "Monad",
+        "MonadLiftT",
+        "MonadLift",
+        "MonadFunctor",
+        "PUnit",
+        "BEq",
+        "Add",
+        "HAdd",
+        "NatPow",
+        "OrElse",
     ] {
         let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
             panic!("missing pin inductive {family}");
@@ -1006,21 +1061,34 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
             CompilerData::from_inductive_metadata(ind, find, |_| Err("budget")).unwrap_err(),
             "budget"
         );
-        // The primitive String cache requires its checked representation
-        // and validity predicate. Neither is inferred from String's name.
-        if family == "String" {
-            for absent in ["ByteArray", "ByteArray.IsValidUTF8"] {
-                let absent = name(absent);
-                assert!(
-                    CompilerData::from_inductive_metadata(
-                        ind,
-                        |n| find(n).filter(|info| info.name() != &absent),
-                        |_| Ok::<_, ()>(()),
-                    )
-                    .unwrap()
-                    .is_none()
-                );
-            }
+        // Remove one dependency at a time, including transitive parents.
+        let required: &[&str] = match family {
+            "String" => &["ByteArray", "ByteArray.IsValidUTF8"],
+            "Monad" => &[
+                "Bind",
+                "Applicative",
+                "Pure.mk",
+                "Seq",
+                "Unit",
+                "PUnit",
+                "PUnit.unit",
+            ],
+            "HAdd" => &["outParam"],
+            "MonadLift" => &["semiOutParam"],
+            _ => &[],
+        };
+        for absent in required {
+            let absent = name(absent);
+            assert!(
+                CompilerData::from_inductive_metadata(
+                    ind,
+                    |n| find(n).filter(|info| info.name() != &absent),
+                    |_| Ok::<_, ()>(()),
+                )
+                .unwrap()
+                .is_none(),
+                "{family} projected without {absent:?}"
+            );
         }
     }
     // Indexed inductives and unsupported runtime carriers remain excluded.
@@ -1050,7 +1118,7 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
     let expected = maps(&pin, &keep);
     assert_eq!(
         expected.iter().map(BTreeMap::len).collect::<Vec<_>>(),
-        [11, 11, 38, 11, 27]
+        [28, 28, 72, 28, 44]
     );
     assert_eq!(maps(&native, &keep), expected);
 }
