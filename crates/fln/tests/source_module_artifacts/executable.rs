@@ -1433,6 +1433,53 @@ pub(super) fn execute_native_ir(
 }
 
 #[test]
+fn unused_unary_exports_keep_the_pins_void_entry_and_boxed_adapter() {
+    use fln_olean::ir::{IrDecl, IrType};
+
+    let source = r#"prelude
+axiom lcVoid : Type
+axiom lcErased : Type
+inductive Bool where | false | true
+inductive Choice where | no | yes
+def discard (_x : Choice) : Choice := Choice.yes
+def erased (_A : Type) : Choice := Choice.no
+def keep (x : Choice) : Choice := x
+"#;
+    let mut built = compiled(&[("Main", source)]);
+    built.artifacts[0]
+        .compile_embedded_ir(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let ir = decode_executable_ir(&built.artifacts[0].bytes);
+    for (owner, expected) in [("discard", 1), ("erased", 0)] {
+        let reduced = name(&format!("{owner}._redArg"));
+        let boxed = Name::str(reduced.clone(), "_boxed");
+        for (entry, argument, output) in [
+            (&reduced, IrType::Void, IrType::UInt8),
+            (&boxed, IrType::Tagged, IrType::Tagged),
+        ] {
+            assert!(
+                ir.decls.iter().any(|decl| matches!(
+                    decl,
+                    IrDecl::Function { name, params, result, .. }
+                        if name == entry && result == &output
+                            && matches!(params.as_slice(), [p] if p.ty == argument && !p.borrow)
+                )),
+                "{entry:?}"
+            );
+        }
+        assert_eq!(
+            execute_native_ir(&ir, &boxed, &[0]),
+            fln::ClosedVmValue::Scalar(expected),
+        );
+    }
+    for absent in ["keep._redArg", "keep._redArg._boxed"] {
+        assert!(!ir.decls.iter().any(|d| d.name() == &name(absent)));
+    }
+}
+
+#[test]
 fn private_unsafe_definitions_export_checked_ir_without_changing_logical_safety() {
     use fln_env::constants::{ConstantInfo, DefinitionSafety};
     use fln_olean::ir::{IrDecl, IrType};

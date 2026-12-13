@@ -3207,11 +3207,20 @@ fn source_signature(
     if params.len() != erasures.len() {
         return Err(invariant("source erasure arity"));
     }
-    // The pin preserves a wholly unused telescope, and a unary telescope has
-    // no strictly smaller nonempty form. Avoid imposing a reduction analysis
-    // on unary enum matches that cannot need a reduced entry.
-    let reduced = if params.len() > 1 {
-        let mut used = if let Some(parameters) = recursive_parameters {
+    // ReduceArity keeps a function even when it drops the entire telescope.
+    // A unary lambda with a closed body is enough to prove that case without
+    // running the multi-parameter use analysis on arbitrary unary matches.
+    // The adapter needs a concrete argument to call the original entry. It
+    // cannot synthesize a callback for a higher-order domain.
+    let closed_unary = matches!(function_parameters.as_slice(), [false])
+        && matches!(
+            source_without_metadata(&definition.value, meter)?.node(),
+            ExprNode::Lam { body, .. } if !body.has_loose_bvars()
+        );
+    let reduced = if params.len() > 1 || closed_unary {
+        let mut used = if closed_unary {
+            vec![false]
+        } else if let Some(parameters) = recursive_parameters {
             let used = &parameters.used;
             if used.len() != params.len() {
                 return Err(invariant("recursive source use arity"));
@@ -4152,8 +4161,7 @@ pub(crate) fn compile_checked_source_definition(
             &mut meter,
         )
         .map_err(DefinitionCompileError::Ir)?;
-        // A unary function has no smaller nonempty calling convention. With
-        // several slots, the wrapper's syntactic uses are not the companion's:
+        // With several slots, the wrapper's syntactic uses are not the companion's:
         // unchanged self-call arguments are ignored by the pin's ReduceArity.
         if arity > 1 {
             recursive_parameters = Some(
