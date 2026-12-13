@@ -1229,7 +1229,7 @@ impl Engine {
         let mut engine = self.clone();
         let mut count = 0;
         let mut theorems = 0;
-        let mut final_scope = engine.base_source_scope();
+        let mut final_scope = engine.source_scope_with_options(options);
         for (file, source) in sources.iter().enumerate() {
             let (original, source_offset) =
                 original_source.unwrap_or((source, fln_parse::BytePos(0)));
@@ -1238,7 +1238,7 @@ impl Engine {
             // Global reducibility attributes may change only definitions authored
             // in this file, never declarations supplied by its predecessor.
             let file_base = engine.environment.clone();
-            let mut scopes = scopes::Scopes::new(&engine);
+            let mut scopes = scopes::Scopes::new(&engine, options);
             scopes.current.private_module = private_module.cloned();
             scopes.current.source_module = source_module.cloned();
             scopes.current.import_all_modules = import_all_modules.to_vec();
@@ -1373,7 +1373,7 @@ impl Engine {
                     && cancellation.is_none()
                     && macros.is_none()
                     && !grammar.has_declared_syntax()
-                    && scopes.is_default_scope(&engine)
+                    && scopes.is_default_scope(&engine, options)
                     && !source_records::may_name_equation_theorems(command)
                     && let Some(first_name) =
                         grammar.enter(|| crate::parallel_elab::is_declaration_only_source(command))

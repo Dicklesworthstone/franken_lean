@@ -511,7 +511,7 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
         if let Some(name) = declared.clone() {
             ordered_decl_names.push(name);
         }
-        let scope = engine.base_source_scope();
+        let scope = engine.source_scope_with_options(options);
 
         let elab_fn = Arc::new(
             move |env: &fln_env::environment::Environment,
@@ -628,7 +628,7 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
             })?;
         result_engine = match source_outcome(result_engine.freeze_source_equation_policy(
             declaration,
-            &engine.base_source_scope(),
+            &engine.source_scope_with_options(options),
             options,
             limits.kernel,
         )) {

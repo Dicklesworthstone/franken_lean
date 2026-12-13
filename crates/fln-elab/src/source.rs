@@ -106,6 +106,16 @@ pub struct InstanceSynthesisFailure {
     recovery_goal: Option<MVarId>,
 }
 
+/// The pin's explanatory Note appended to `lean.unknownIdentifier` diagnostics
+/// when auto-binding was disallowed by options or when a matching private
+/// declaration exists in the current module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownIdentifierNote {
+    AutoImplicitDisabled,
+    RelaxedAutoImplicitDisabled,
+    PrivateDeclarationInCurrentModule,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourceInferenceError {
     NameScope(scope::ScopeError),
@@ -116,11 +126,13 @@ pub enum SourceInferenceError {
     Deriving(deriving::DerivingError),
     EvaluationPrinting(evaluation::PrintingError),
     UnknownConstant(Name),
-    /// Like [`Self::UnknownConstant`], positioned at the syntax node that named it
-    /// (relative byte offset within the command).
+    /// Like [`Self::UnknownConstant`], optionally positioned at the syntax node
+    /// that named it (relative byte offset within the command) and carrying an
+    /// explanatory Note matching the pin.
     UnknownConstantAt {
         name: Name,
-        offset: BytePos,
+        offset: Option<BytePos>,
+        note: Option<UnknownIdentifierNote>,
     },
     /// Explicit quotation metadata cannot be replaced by lookup of its spelling.
     /// Unsupported metadata is a capability boundary, never an alternate resolution.
@@ -396,6 +408,39 @@ fn interpretation_name(name: &Name) -> String {
         format!("_root_.{}", name.to_display_string())
     } else {
         name.to_display_string()
+    }
+}
+
+impl SourceInferenceError {
+    /// The pin's full `lean.unknownIdentifier` message body, including any
+    /// trailing `Note:` paragraph for disabled auto-implicits or inaccessible
+    /// private declarations.
+    pub fn unknown_identifier_lean_message(&self) -> Option<String> {
+        match self {
+            Self::UnknownConstant(name) => {
+                Some(format!("Unknown identifier `{}`", name.to_display_string()))
+            }
+            Self::UnknownConstantAt { name, note, .. } => {
+                let displayed = name.to_display_string();
+                let base = format!("Unknown identifier `{displayed}`");
+                Some(match note {
+                    None => base,
+                    Some(UnknownIdentifierNote::AutoImplicitDisabled) => format!(
+                        "{base}\n\nNote: It is not possible to treat `{displayed}` as an implicitly bound variable here because the `autoImplicit` option is set to `Bool.false`."
+                    ),
+                    Some(UnknownIdentifierNote::RelaxedAutoImplicitDisabled) => format!(
+                        "{base}\n\nNote: It is not possible to treat `{displayed}` as an implicitly bound variable here because it has multiple characters while the `relaxedAutoImplicit` option is set to `Bool.false`."
+                    ),
+                    Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule) => format!(
+                        "{base}\n\nNote: A private declaration `{displayed}` (from the current module) exists but would need to be public to access here."
+                    ),
+                })
+            }
+            Self::UnknownMemberConstant(name) | Self::UnknownMemberConstantAt { name, .. } => {
+                Some(format!("Unknown constant `{}`", name.to_display_string()))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1420,8 +1465,21 @@ impl Context {
         };
         match error {
             NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstant(name)) => {
-                failure(SourceInferenceError::UnknownConstantAt { name, offset })
+                failure(SourceInferenceError::UnknownConstantAt {
+                    name,
+                    offset: Some(offset),
+                    note: None,
+                })
             }
+            NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstantAt {
+                name,
+                offset: existing,
+                note,
+            }) => failure(SourceInferenceError::UnknownConstantAt {
+                name,
+                offset: existing.or(Some(offset)),
+                note,
+            }),
             NatDefinitionElabError::Inference(SourceInferenceError::UnknownMemberConstant(
                 name,
             )) => failure(SourceInferenceError::UnknownMemberConstantAt { name, offset }),
@@ -1672,10 +1730,19 @@ impl Context {
                 });
             }
         }
-        if let Syntax::Ident { val: name, .. } = syntax {
+        if let Syntax::Ident {
+            info,
+            raw_val,
+            val: name,
+            ..
+        } = syntax
+        {
             if name.is_anonymous() {
                 return Err(NatDefinitionElabError::AnonymousReferenceName);
             }
+            let synthetic_root = scope::is_root_qualified(name)
+                && !matches!(info, fln_syntax::source::SourceInfo::Original { .. })
+                && raw_val.span().is_empty();
             let column = self.matrix_field_aliases.get(name).cloned();
             let name = column.as_ref().unwrap_or(name);
             if let Some(local) = self
@@ -1798,9 +1865,35 @@ impl Context {
                 }
             }
             self.note_deprecated(&resolved, deprecated::syntax_span(syntax))?;
-            return self
-                .constant(&resolved)
-                .map_err(|error| self.with_syntax_offset(error, syntax));
+            return match self.constant(&resolved) {
+                Ok(term) => Ok(term),
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstant(
+                    missing,
+                ))) if synthetic_root => {
+                    let stripped = scope::strip_root_prefix(&missing).unwrap_or(missing);
+                    Err(self.with_syntax_offset(
+                        failure(SourceInferenceError::UnknownMemberConstant(stripped)),
+                        syntax,
+                    ))
+                }
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstant(
+                    missing,
+                ))) => {
+                    let note = self
+                        .auto_bound_name_is_private(&missing)?
+                        .then_some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule);
+                    let offset = self.syntax_original_offset(syntax);
+                    Err(failure(match (offset, note) {
+                        (None, None) => SourceInferenceError::UnknownConstant(missing),
+                        (offset, note) => SourceInferenceError::UnknownConstantAt {
+                            name: missing,
+                            offset,
+                            note,
+                        },
+                    }))
+                }
+                Err(error) => Err(self.with_syntax_offset(error, syntax)),
+            };
         }
         let value = elaborate_atom(syntax, &[], true, Some(&self.txn.env))?;
         let type_ = match value.node() {
@@ -1809,7 +1902,18 @@ impl Context {
             } => nat_const(),
             ExprNode::Lit {
                 literal: Literal::Str(_),
-            } => string_const(),
+            } => {
+                // A string literal needs the global type, even if a header
+                // auto-bound a local parameter with the same spelling.
+                let string = Name::from_components(["String"]);
+                if !self.txn.env.contains(&string) {
+                    return Err(self.with_syntax_offset(
+                        failure(SourceInferenceError::UnknownMemberConstant(string)),
+                        syntax,
+                    ));
+                }
+                string_const()
+            }
             _ => return Err(failure(SourceInferenceError::ExpectedType)),
         };
         Ok(Typed { value, type_ })
@@ -8278,6 +8382,19 @@ fn recover_structure_instance(
 /// by digits, subscripts, `_` or `'` (`isSubScriptAlnum`, Init/Meta/Defs.lean).
 /// Existing constants are resolved before this test; inference and ordinary
 /// admission still determine whether the resulting complete telescope is valid.
+fn is_strict_auto_bound_name(spelled: &str) -> bool {
+    let subscript = |c: char| {
+        let c = u32::from(c);
+        (0x2080..=0x2089).contains(&c)
+            || (0x2090..=0x209c).contains(&c)
+            || (0x1d62..=0x1d6a).contains(&c)
+            || c == 0x2c7c
+    };
+    let mut chars = spelled.chars();
+    chars.next().is_some()
+        && chars.all(|c| c.is_ascii_digit() || subscript(c) || c == '_' || c == '\'')
+}
+
 fn auto_bound_name(name: &Name, options: &KVMap) -> bool {
     if !options.get_bool(&Name::from_components(["autoImplicit"]), true)
         || name.has_macro_scopes()
@@ -8294,16 +8411,28 @@ fn auto_bound_name(name: &Name, options: &KVMap) -> bool {
     if options.get_bool(&Name::from_components(["relaxedAutoImplicit"]), true) {
         return true;
     }
-    let subscript = |c: char| {
-        let c = u32::from(c);
-        (0x2080..=0x2089).contains(&c)
-            || (0x2090..=0x209c).contains(&c)
-            || (0x1d62..=0x1d6a).contains(&c)
-            || c == 0x2c7c
+    is_strict_auto_bound_name(spelled)
+}
+
+fn auto_bound_refusal_note(name: &Name, options: &KVMap) -> Option<UnknownIdentifierNote> {
+    if name.has_macro_scopes() || !name.parent().is_anonymous() {
+        return None;
+    }
+    let LeafView::Str(spelled) = name.leaf_view() else {
+        return None;
     };
-    let mut chars = spelled.chars();
-    chars.next().is_some()
-        && chars.all(|c| c.is_ascii_digit() || subscript(c) || c == '_' || c == '\'')
+    if spelled.is_empty() {
+        return None;
+    }
+    if !options.get_bool(&Name::from_components(["autoImplicit"]), true) {
+        return Some(UnknownIdentifierNote::AutoImplicitDisabled);
+    }
+    if !options.get_bool(&Name::from_components(["relaxedAutoImplicit"]), true)
+        && !is_strict_auto_bound_name(spelled)
+    {
+        return Some(UnknownIdentifierNote::RelaxedAutoImplicitDisabled);
+    }
+    None
 }
 
 impl Context {
@@ -8381,24 +8510,38 @@ impl Context {
                     error @ (SourceInferenceError::UnknownConstant(_)
                     | SourceInferenceError::UnknownConstantAt { .. }),
                 )) => {
-                    let (found, offset) = match error {
-                        SourceInferenceError::UnknownConstant(name) => (name, None),
-                        SourceInferenceError::UnknownConstantAt { name, offset } => {
-                            (name, Some(offset))
+                    let (found, offset, existing_note) = match error {
+                        SourceInferenceError::UnknownConstant(name) => (name, None, None),
+                        SourceInferenceError::UnknownConstantAt { name, offset, note } => {
+                            (name, offset, note)
                         }
                         _ => unreachable!(),
                     };
+                    let is_private = existing_note
+                        == Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
+                        || self.auto_bound_name_is_private(&found)?;
                     if own_names.contains(&found)
                         || autos.iter().any(|auto| auto.user_name == found)
+                        || is_private
                         || !auto_bound_name(&found, &self.txn.options)
-                        || self.auto_bound_name_is_private(&found)?
                     {
-                        return Err(failure(match offset {
-                            Some(offset) => SourceInferenceError::UnknownConstantAt {
+                        let note = if is_private {
+                            Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
+                        } else if own_names.contains(&found)
+                            || autos.iter().any(|auto| auto.user_name == found)
+                        {
+                            existing_note
+                        } else {
+                            existing_note
+                                .or_else(|| auto_bound_refusal_note(&found, &self.txn.options))
+                        };
+                        return Err(failure(match (offset, note) {
+                            (None, None) => SourceInferenceError::UnknownConstant(found),
+                            (offset, note) => SourceInferenceError::UnknownConstantAt {
                                 name: found,
                                 offset,
+                                note,
                             },
-                            None => SourceInferenceError::UnknownConstant(found),
                         }));
                     }
                     let spent = self.txn.budget.heartbeats_consumed;
@@ -10170,7 +10313,25 @@ fn query_elaboration(
             context.check_deprecated = check_deprecated && !names_constant;
             let term = context.term(argument, None);
             context.check_deprecated = check_deprecated;
-            term?
+            match term {
+                Ok(term) => term,
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstant(
+                    name,
+                ))) if printed.is_some() => {
+                    return Err(failure(SourceInferenceError::UnknownMemberConstant(name)));
+                }
+                Err(NatDefinitionElabError::Inference(
+                    SourceInferenceError::UnknownConstantAt { name, offset, .. },
+                )) if printed.is_some() => {
+                    return Err(failure(match offset {
+                        Some(offset) => {
+                            SourceInferenceError::UnknownMemberConstantAt { name, offset }
+                        }
+                        None => SourceInferenceError::UnknownMemberConstant(name),
+                    }));
+                }
+                Err(error) => return Err(error),
+            }
         }
     };
     if evaluate {

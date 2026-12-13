@@ -361,7 +361,12 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
-        self.admit_source_command_in_scope(source, options, limits, &self.base_source_scope())
+        self.admit_source_command_in_scope(
+            source,
+            options,
+            limits,
+            &self.source_scope_with_options(options),
+        )
     }
 
     pub(crate) fn admit_source_command_in_scope(

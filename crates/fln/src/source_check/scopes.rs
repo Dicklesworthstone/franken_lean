@@ -711,9 +711,9 @@ impl Scopes {
 
     /// A file's initial lexical scope retains the engine's native capabilities
     /// and its mode's code generation permissions.
-    pub fn new(engine: &Engine) -> Self {
+    pub fn new(engine: &Engine, options: &KVMap) -> Self {
         let mut scopes = Self {
-            current: engine.base_source_scope(),
+            current: engine.source_scope_with_options(options),
             ..Self::default()
         };
         for (name, _) in engine.environment().constants() {
@@ -929,14 +929,14 @@ impl Scopes {
     }
 
     /// Whether no namespace, section, open, variable, option, computability,
-    /// or module-system scope diverges from `engine.base_source_scope()`.
-    pub(crate) fn is_default_scope(&self, engine: &Engine) -> bool {
+    /// or module-system scope diverges from the worker's initial scope.
+    pub(crate) fn is_default_scope(&self, engine: &Engine, options: &KVMap) -> bool {
         if !self.stack.is_empty() || self.imported_macros.is_some() {
             return false;
         }
         let mut normalized = self.current.clone();
         normalized.source_site = None;
-        normalized == engine.base_source_scope()
+        normalized == engine.source_scope_with_options(options)
     }
     pub fn check_limits(&self, command: &ScopeCommand) -> Result<(), (&'static str, usize)> {
         const MAX_DEPTH: usize = 256;

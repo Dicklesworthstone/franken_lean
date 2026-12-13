@@ -1831,6 +1831,15 @@ impl Engine {
         }
     }
 
+    /// Each source entry starts with the caller's options. Lexical overrides
+    /// belong to that command or file and must not affect the next one.
+    fn source_scope_with_options(&self, options: &KVMap) -> fln_elab::source::scope::SourceScope {
+        fln_elab::source::scope::SourceScope {
+            options: options.clone(),
+            ..self.base_source_scope()
+        }
+    }
+
     /// The reproducibility profile (Standard or Certified).
     pub fn reproducibility(&self) -> ReproducibilityProfile {
         self.reproducibility
@@ -2499,7 +2508,7 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<SourceDeclarationAdmission>, EngineExecutionError> {
-        let mut scope = self.base_source_scope();
+        let mut scope = self.source_scope_with_options(options);
         scope.source_site = Some(source_check::source_site(source)?);
         let elaborated = match source_records::elaboration_outcome(
             fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
@@ -2905,7 +2914,7 @@ impl Engine {
             options,
             limits,
             command_index,
-            &self.base_source_scope(),
+            &self.source_scope_with_options(options),
         )
     }
 
@@ -3135,7 +3144,7 @@ impl Engine {
     fn empty_source_command_execution(&self, options: &KVMap) -> SourceCommandBatchExecution {
         let root = self.logical_root(options);
         SourceCommandBatchExecution {
-            scope: self.base_source_scope(),
+            scope: self.source_scope_with_options(options),
             batch: DefinitionBatchExecution {
                 engine: self.clone(),
                 base_logical_root: root,
@@ -3331,7 +3340,7 @@ impl Engine {
         }
         let mut file_base = engine.environment.clone();
         let mut file_starts = file_starts.iter().copied().peekable();
-        let mut scopes = source_check::scopes::Scopes::new(&engine);
+        let mut scopes = source_check::scopes::Scopes::new(&engine, options);
         scopes.current.private_module = private_module.cloned();
         scopes.current.source_module = source_module.cloned();
         if let Some(session) = macros.as_deref() {
@@ -3498,7 +3507,7 @@ impl Engine {
                     }
                     source_file += 1;
                     file_base = engine.environment.clone();
-                    scopes = source_check::scopes::Scopes::new(&engine);
+                    scopes = source_check::scopes::Scopes::new(&engine, options);
                     scopes.current.private_module = private_module.cloned();
                     scopes.current.source_module = source_module.cloned();
                     grammar = grammar_for_file(
@@ -6584,7 +6593,7 @@ impl Engine {
         let query_engine = definition_prefix
             .as_ref()
             .map_or(self, |completed| &completed.engine);
-        let mut query_scope = query_engine.base_source_scope();
+        let mut query_scope = query_engine.source_scope_with_options(options);
         query_scope.source_site =
             Some(source_check::source_site(source)?.at_offset(terminal_offset));
         let checked = grammar
@@ -6753,7 +6762,7 @@ impl Engine {
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
         let query_index = completed.executions.len() + completed.source_admissions.len();
-        let mut query_scope = completed.engine.base_source_scope();
+        let mut query_scope = completed.engine.source_scope_with_options(options);
         query_scope.source_module = Some(entry.clone());
         query_scope.source_site =
             Some(source_check::source_site(original_source)?.at_offset(query_offset));
@@ -6946,7 +6955,7 @@ impl Engine {
         options: &KVMap,
         limits: EngineExecutionLimits,
     ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
-        let mut scope = self.base_source_scope();
+        let mut scope = self.source_scope_with_options(options);
         scope.source_site = Some(source_check::source_site(&parsed.reconstruct_original())?);
         if fln_elab::source::scope::simp::registration(parsed.syntax())
             .map_err(DefinitionFrontendError::Elaborate)
@@ -9583,6 +9592,11 @@ fn guarded_elaboration_error(
             {
                 return Some(message);
             }
+            if let fln_elab::NatDefinitionElabError::Inference(inference) = error
+                && let Some(message) = inference.unknown_identifier_lean_message()
+            {
+                return Some(message);
+            }
             if let fln_elab::NatDefinitionElabError::Inference(
                 fln_elab::source::SourceInferenceError::InvalidFieldReceiver(refusal),
             ) = error
@@ -11140,12 +11154,16 @@ impl EngineExecutionError {
         }
         let (tag, message) = match frontend {
             NatDefinitionFrontendError::Elaborate(error) => match error {
-                fln_elab::NatDefinitionElabError::Inference(
-                    fln_elab::source::SourceInferenceError::UnknownConstant(_)
-                    | fln_elab::source::SourceInferenceError::UnknownConstantAt { .. }
-                    | fln_elab::source::SourceInferenceError::UnknownMemberConstant(_)
-                    | fln_elab::source::SourceInferenceError::UnknownMemberConstantAt { .. },
-                ) => ("error(lean.unknownIdentifier)", error.to_string()),
+                fln_elab::NatDefinitionElabError::Inference(inference)
+                    if inference.unknown_identifier_lean_message().is_some() =>
+                {
+                    (
+                        "error(lean.unknownIdentifier)",
+                        inference
+                            .unknown_identifier_lean_message()
+                            .expect("checked unknown identifier message"),
+                    )
+                }
                 fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::Tactic(
                         fln_elab::source::TacticError::NoGoals { .. },
@@ -11521,6 +11539,55 @@ mod tests {
             .expect("the Nat seed council does not reject")
             .into_complete()
             .expect("the bounded Nat seed council answers completely")
+    }
+
+    fn strict_header_options() -> KVMap {
+        let mut options = KVMap::new();
+        options.insert(
+            Name::from_components(["autoImplicit"]),
+            DataValue::OfBool(false),
+        );
+        options
+    }
+
+    #[test]
+    fn caller_options_reach_source_headers_and_file_local_overrides_do_not_leak() {
+        let engine = seeded_engine();
+        let strict = strict_header_options();
+        let limits = test_limits();
+        let implicit = b"def identitySeed (x : SeedType) : SeedType := x";
+        let before = engine.logical_root(&strict);
+        let expected = Some("Unknown identifier `SeedType`");
+        let declaration = engine
+            .admit_source_declaration(implicit, &strict, limits.admission())
+            .unwrap_err();
+        assert_eq!(unknown_name_message(&declaration).as_deref(), expected);
+        let command = engine
+            .admit_source_command(implicit, &strict, limits.admission())
+            .unwrap_err();
+        assert_eq!(unknown_name_message(&command).as_deref(), expected);
+        let local = b"set_option autoImplicit true\ndef localId (x : LocalType) : LocalType := x";
+        let batch = engine
+            .execute_source_definitions(&[local, implicit], &strict, limits)
+            .unwrap_err();
+        assert_eq!(
+            unknown_name_message(&batch).as_deref(),
+            expected,
+            "{batch:?}"
+        );
+        for jobs in [1, 4] {
+            let files = engine.check_source_files_with_jobs(
+                &[local, implicit],
+                &strict,
+                crate::SourceCheckLimits::new(limits.admission()),
+                jobs,
+            );
+            let Err(crate::SourceCheckError::Command { file: 1, error, .. }) = files else {
+                panic!("only the second file should refuse at {jobs} workers: {files:?}");
+            };
+            assert_eq!(unknown_name_message(&error).as_deref(), expected);
+        }
+        assert_eq!(engine.logical_root(&strict), before);
     }
 
     fn engine_with_string_type() -> Engine {
@@ -17645,21 +17712,24 @@ mod tests {
     fn checked_string_source_batch_reaches_the_existing_runtime_catalog() {
         let options = KVMap::new();
         let nat_only = seeded_engine();
+        // The pin can auto-bind the annotation but a literal still requires
+        // the global String declaration. Strict mode stops at the annotation.
+        let source = b"def message : String := \"not seeded\"";
         let missing_type = nat_only
-            .execute_source_definition(
-                b"def message : String := \"not seeded\"",
-                &options,
-                test_limits(),
-            )
+            .execute_source_definition(source, &options, test_limits())
             .expect_err("the Nat-only constructor must not silently invent String authority");
-        // An elaboration error. The pin's `prelude` analog (only `Nat` declared) reports
-        // `Unknown constant `String`` at the literal, having auto-bound the unknown annotation
-        // `String` as an implicit; this door has no auto-bound implicits and stops at the
-        // annotation.
         assert_eq!(
             unknown_name_message(&missing_type).as_deref(),
-            Some("Unknown identifier `String`"),
+            Some("Unknown constant `String`"),
             "{missing_type:?}"
+        );
+        let missing_annotation = nat_only
+            .execute_source_definition(source, &strict_header_options(), test_limits())
+            .expect_err("the strict header requires an existing type");
+        assert_eq!(
+            unknown_name_message(&missing_annotation).as_deref(),
+            Some("Unknown identifier `String`"),
+            "{missing_annotation:?}"
         );
 
         let engine = Engine::with_source_seed(EngineAdmissionLimits::new(test_budget()))
@@ -18961,16 +19031,24 @@ mod tests {
             "{missing:?}"
         );
         assert_eq!(nat_only.logical_root(&options), base_root);
+        let equality = b"def equal : Bool := 40 == 42";
         let missing_equality = nat_only
-            .execute_source_definition(b"def equal : Bool := 40 == 42", &options, test_limits())
+            .execute_source_definition(equality, &options, test_limits())
             .expect_err("notation must not invent Nat.beq authority");
-        // An elaboration error at the first missing name, the annotation's `Bool`. The pin has
-        // no faithful analog: without `Init`, `==` is not even a token (a `prelude` file
-        // declaring only `Nat` gets `Unknown constant `OfNat`` and `expected token`).
+        // The Nat-only seed knows the token but lacks the operation. With
+        // auto-binding off the absent annotation is the first missing name.
         assert_eq!(
             unknown_name_message(&missing_equality).as_deref(),
-            Some("Unknown identifier `Bool`"),
+            Some("Unknown constant `Nat.beq`"),
             "{missing_equality:?}"
+        );
+        let missing_annotation = nat_only
+            .execute_source_definition(equality, &strict_header_options(), test_limits())
+            .expect_err("strict annotations must not invent Bool authority");
+        assert_eq!(
+            unknown_name_message(&missing_annotation).as_deref(),
+            Some("Unknown identifier `Bool`"),
+            "{missing_annotation:?}"
         );
         assert_eq!(nat_only.logical_root(&options), base_root);
 
