@@ -911,6 +911,9 @@ struct Context {
     // Owned imported autoParam tactic trees may enter nested term evaluators.
     // Keep this host nesting bounded independently of each proof worklist.
     auto_param_depth: usize,
+    // Per-snapshot cache of the checked runtime implementation view and its
+    // extern/implemented_by journals for closed autoParam quotation decoding.
+    auto_param_runtime_cache: Option<std::sync::Arc<optional::AutoParamRuntimeCache>>,
     // Term macro dispatch is active inside by proofs, including native tactics.
     tactic_macro_terms: usize,
     // Rejection-model checks observe actual macro expansions without executing
@@ -1218,6 +1221,7 @@ impl Context {
             simp_discharge_depth: 0,
             tactic_macro_depth: 0,
             auto_param_depth: 0,
+            auto_param_runtime_cache: None,
             tactic_macro_terms: 0,
             application_syntax: pattern_typing::ApplicationSyntax::default(),
             opaque_locals: std::collections::HashSet::new(),

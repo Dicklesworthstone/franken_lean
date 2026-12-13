@@ -1650,6 +1650,11 @@ impl Engine<'_> {
         if self.try_definition_congruence(&left, &right, locals)? {
             return Ok(());
         }
+        if let Some(id) = self.preserve_pending_opaque_equation(&left, &right)? {
+            return Err(UnificationError::Deferred(
+                UnificationDeferred::OpaqueMetavariable(id),
+            ));
+        }
         if let Some((left, right)) = self.lazy_delta(&left, &right, locals)? {
             pending.push_front((left, right, locals.clone()));
             return Ok(());

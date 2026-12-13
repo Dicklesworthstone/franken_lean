@@ -1163,6 +1163,12 @@ impl Environment {
         self.constants.is_same_structure(&other.constants)
     }
 
+    /// Whether the immutable extension maps share the same root. This is a
+    /// conservative O(1) cache-reuse test, analogous to [`Self::has_same_declarations`].
+    pub fn has_same_extensions(&self, other: &Self) -> bool {
+        self.extensions.is_same_structure(&other.extensions)
+    }
+
     /// Whether both snapshots retain the same imported metadata validation
     /// context by construction. This is a conservative O(1) cache test; it
     /// never substitutes a declaration count or journal digest for identity.
@@ -1172,6 +1178,19 @@ impl Environment {
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
+    }
+
+    /// Conservative O(1) cache-reuse test across declarations, extensions,
+    /// imported metadata validation, and provisional assumptions.
+    pub fn has_same_snapshot(&self, other: &Self) -> bool {
+        self.has_same_declarations(other)
+            && self.has_same_extensions(other)
+            && self.has_same_metadata_validation(other)
+            && match (&self.assumptions, &other.assumptions) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
     }
 
     /// Bind exact imported public metadata to its checked complete implementation.

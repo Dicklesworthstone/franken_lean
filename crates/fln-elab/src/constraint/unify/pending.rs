@@ -26,6 +26,13 @@ pub struct PendingAnswer {
 
 /// The owner of instance holes, consulted as the pin consults `synthPending`.
 pub trait PendingSynthesis {
+    /// Whether `goal` is a pending synthesis hole owned by this callback.
+    /// Unowned `SyntheticOpaque` holes (such as tactic goals) return `false`
+    /// so ordinary structural rules still apply to them.
+    fn owns_pending(&self, _goal: &MVarId) -> bool {
+        true
+    }
+
     /// Synthesize the instance hole `goal` against `state`, the batch's working
     /// transaction; its new assignments are validated only when the batch ends.
     /// `spent` heartbeats of the caller's budget are already used by this batch.
@@ -75,6 +82,54 @@ impl<'a> PendingState<'a> {
 }
 
 impl Engine<'_> {
+    /// Before unfolding a definition or expanding structure-eta against a bare
+    /// unassigned `SyntheticOpaque` instance hole owned by `pending`, postpone
+    /// the equation so fixed-point `synthesize_pending` can solve the instance
+    /// directly from its class inputs instead of exploding nested record-eta
+    /// trials over default class methods (e.g. `Monad.mk (Applicative.mk ...)`).
+    pub(super) fn preserve_pending_opaque_equation(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Option<MVarId>, UnificationError> {
+        if self.pending.owner.is_none() {
+            return Ok(None);
+        }
+        let generation = self.generation();
+        for (candidate, other) in [(left, right), (right, left)] {
+            let ExprNode::MVar { id } = candidate.node() else {
+                continue;
+            };
+            if self.work.mvars.is_assigned(id) {
+                continue;
+            }
+            let Some(declaration) = self.work.mvars.get_decl(id) else {
+                continue;
+            };
+            if declaration.kind != MetavarKind::SyntheticOpaque
+                || declaration.depth > self.budget.max_metavar_depth
+            {
+                continue;
+            }
+            let owned = self
+                .pending
+                .owner
+                .as_deref()
+                .is_some_and(|owner| owner.owns_pending(id));
+            if !owned {
+                continue;
+            }
+            if self.pending.generation == Some(generation) && self.pending.declined.contains(id) {
+                continue;
+            }
+            if other.has_expr_mvar() && self.instantiate(other)?.has_expr_mvar() {
+                continue;
+            }
+            return Ok(Some(id.clone()));
+        }
+        Ok(None)
+    }
+
     /// Keep a reduction-blocked application available to `synthPending` before
     /// rigid congruence can discard its projection receiver. Ordinary patterns
     /// have already had their chance. Matching heads retain argument congruence,

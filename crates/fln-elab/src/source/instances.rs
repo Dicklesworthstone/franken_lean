@@ -112,6 +112,12 @@ impl<'c> PendingInstances<'c> {
 }
 
 impl crate::constraint::unify::PendingSynthesis for PendingInstances<'_> {
+    fn owns_pending(&self, goal: &MVarId) -> bool {
+        self.fault.is_none()
+            && (self.context.instance_goals.contains(goal)
+                || self.context.pending_synth_holes.contains(goal))
+    }
+
     fn synthesize(
         &mut self,
         state: &ElabTxn,

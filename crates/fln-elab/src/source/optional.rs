@@ -6,7 +6,7 @@ use fln_syntax::source::{ByteSpan, SourceInfo};
 
 mod quotation;
 mod tactic;
-pub(super) use tactic::AutoParameter;
+pub(super) use tactic::{AutoParamRuntimeCache, AutoParameter};
 
 fn null(args: Vec<Syntax>) -> Syntax {
     Syntax::node(Name::from_components(["null"]), args)

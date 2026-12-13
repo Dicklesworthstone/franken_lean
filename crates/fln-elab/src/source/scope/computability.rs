@@ -1,10 +1,12 @@
 //! Checked implementation availability at the source compiler boundary.
 //!
 //! Modern imports can expose a logical axiom while retaining checked executable
-//! code. Only compiler dependency analysis may borrow that implementation view.
-//! The provider does not grant name resolution, reduction, instance search or
-//! declaration admission access to private constants, and it does not authorize
-//! native execution. The runtime independently verifies its own capabilities.
+//! code. Compiler dependency analysis and closed `autoParam` `Lean.Syntax`
+//! quotation decoding may borrow that implementation view. The provider does
+//! not grant name resolution, logical reduction, instance search, tactic
+//! elaboration, or declaration admission access to private constants, and it
+//! does not authorize native execution. The runtime independently verifies its
+//! own capabilities.
 
 use std::sync::Arc;
 

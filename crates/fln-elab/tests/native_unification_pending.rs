@@ -342,3 +342,171 @@ fn an_unknown_argument_of_a_neutral_function_is_not_a_synthesis_blocker() {
     assert!(synthesis.asked.is_empty());
     unchanged(&txn, &before);
 }
+
+#[test]
+fn owned_opaque_hole_defers_before_unfolding_ground_definition_while_unowned_keeps_eta() {
+    use fln_core::level::Level;
+    use fln_elab::records::{RecordBudget, RecordSpec, record_declarations};
+    use fln_env::constants::{ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints};
+    use fln_env::environment::{DeclarationBudget, DeclarationCommitted};
+    use fln_env::pmap::CollisionBudget;
+    use fln_kernel::Declaration;
+    use fln_kernel::capability::admit;
+    use fln_kernel::council::{Council, CouncilOutcome, convene};
+
+    let mut txn = transaction();
+    let publish = |env: &fln_env::environment::Environment, decl: Declaration| {
+        let Outcome::Complete(admitted) = admit(env, decl, budget().kernel) else {
+            panic!("fixture admission did not complete");
+        };
+        let checked = match convene(&Council::nobody_was_asked(), admitted) {
+            CouncilOutcome::Agreed(checked) => checked,
+            CouncilOutcome::KernelRejected { class, .. } => {
+                panic!("fixture admission rejected: {class:?}")
+            }
+            CouncilOutcome::Halted(_) => panic!("fixture admission halted"),
+        };
+        match checked.publish(
+            DeclarationBudget::default(),
+            CollisionBudget::default(),
+            None,
+        ) {
+            Outcome::Complete(fln_kernel::capability::Published::BlockCommitted(p)) => {
+                p.environment
+            }
+            Outcome::Complete(fln_kernel::capability::Published::Committed(
+                DeclarationCommitted::Published(p),
+            )) => p.environment,
+            other => panic!("fixture publication: {other:?}"),
+        }
+    };
+
+    // Build a deep chain behind a regular `Defn` so unfolding it without first
+    // consulting `PendingSynthesis` would exceed a tiny step cap.
+    txn.env = publish(
+        &txn.env,
+        Declaration::Axiom(fln_env::constants::AxiomVal {
+            base: ConstantVal {
+                name: name("step"),
+                level_params: Vec::new(),
+                type_: Expr::forall_e(name("n"), nat(), nat(), BinderInfo::Default),
+            },
+            is_unsafe: false,
+        }),
+    );
+    let mut big = numeral(0);
+    let step = Expr::const_(name("step"), Vec::new());
+    for _ in 0..80 {
+        big = Expr::app(step.clone(), big);
+    }
+    txn.env = publish(
+        &txn.env,
+        Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: name("expensiveInst"),
+                level_params: Vec::new(),
+                type_: nat(),
+            },
+            value: big,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: vec![name("expensiveInst")],
+        }),
+    );
+
+    let inst_hole = hole(&mut txn, "ownedInst", MetavarKind::SyntheticOpaque);
+    let inst_const = Expr::const_(name("expensiveInst"), Vec::new());
+    let mut tight = budget();
+    tight.transparency = fln_elab::constraint::unify::UnificationTransparency::Default;
+    tight.max_steps = 200;
+    let mut synthesis = owner(|_: &ElabTxn, goal: &MVarId| {
+        assert_eq!(goal, &inst_hole);
+        PendingAnswer {
+            result: Ok(Some((inst_const.clone(), name("Nat")))),
+            spent: 1,
+        }
+    });
+    let report = txn
+        .unify_many_with_pending(
+            &[(inst_const.clone(), Expr::mvar(inst_hole.clone()))],
+            tight,
+            &|| false,
+            &mut synthesis,
+        )
+        .expect("owned opaque hole must defer before lazy_delta unfolds expensiveInst");
+    assert!(
+        report.unifier_steps < 80,
+        "expected defer before unfolding expensiveInst (80 apps), got {} steps",
+        report.unifier_steps
+    );
+    assert_eq!(synthesis.asked, vec![inst_hole.clone()]);
+    assert_eq!(txn.mvars.get_assigned_expr(&inst_hole), Some(&inst_const));
+
+    // Negative control: an unowned `SyntheticOpaque` hole (such as a tactic
+    // goal) must NOT be deferred ahead of `lazy_delta` + `unit_like_eta`. A
+    // 0-field `Type`-valued structure definition unified against an unowned
+    // opaque hole still succeeds via `lazy_delta` -> `unit_like_eta`, without
+    // ever asking the pending synthesis owner.
+    let mut txn2 = transaction();
+    let unit_box = RecordSpec {
+        name: name("UnitWrap"),
+        level_params: Vec::new(),
+        parameters: Vec::new(),
+        fields: Vec::new(),
+        result_level: Level::one(),
+        is_class: false,
+    };
+    for decl in record_declarations(&unit_box, RecordBudget::default()).unwrap() {
+        txn2.env = publish(&txn2.env, decl);
+    }
+    txn2.env = publish(
+        &txn2.env,
+        Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: name("wrapDef"),
+                level_params: Vec::new(),
+                type_: Expr::const_(name("UnitWrap"), Vec::new()),
+            },
+            value: Expr::const_(Name::from_components(["UnitWrap", "mk"]), Vec::new()),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: vec![name("wrapDef")],
+        }),
+    );
+    let tactic_hole = MVarId(name("unownedTacticHole"));
+    txn2.mvars.declare(
+        tactic_hole.clone(),
+        tactic_hole.0.clone(),
+        Expr::const_(name("UnitWrap"), Vec::new()),
+        txn2.lctx.clone(),
+        MetavarKind::SyntheticOpaque,
+        0,
+        None,
+    );
+    struct UnownedOnly {
+        asked: usize,
+    }
+    impl PendingSynthesis for UnownedOnly {
+        fn owns_pending(&self, _goal: &MVarId) -> bool {
+            false
+        }
+        fn synthesize(&mut self, _: &ElabTxn, _: &MVarId, _: u64) -> PendingAnswer {
+            self.asked += 1;
+            declined()
+        }
+    }
+    let mut unowned = UnownedOnly { asked: 0 };
+    let mut default_budget = budget();
+    default_budget.transparency = fln_elab::constraint::unify::UnificationTransparency::Default;
+    txn2.unify_many_with_pending(
+        &[(
+            Expr::const_(name("wrapDef"), Vec::new()),
+            Expr::mvar(tactic_hole),
+        )],
+        default_budget,
+        &|| false,
+        &mut unowned,
+    )
+    .expect("unowned opaque hole must still take lazy_delta + unit_like_eta");
+    assert_eq!(unowned.asked, 0);
+}

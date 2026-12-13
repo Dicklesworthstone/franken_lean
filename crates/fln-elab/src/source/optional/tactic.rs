@@ -14,6 +14,14 @@ pub(in crate::source) struct AutoParameter {
     tactic: Syntax,
 }
 
+pub(in crate::source) struct AutoParamRuntimeCache {
+    logical: Environment,
+    provider: Option<scope::computability::ComputabilityProvider>,
+    runtime: Environment,
+    externs: crate::externs::ExternTable,
+    implementations: crate::implemented_by::ImplementedByTable,
+}
+
 impl AutoParameter {
     pub(in crate::source) fn value(&self) -> Expr {
         Expr::mvar(self.id.clone())
@@ -27,6 +35,65 @@ fn invalid() -> NatDefinitionElabError {
 }
 
 impl Context {
+    fn auto_param_runtime_cache(
+        &mut self,
+    ) -> Result<std::sync::Arc<AutoParamRuntimeCache>, NatDefinitionElabError> {
+        let provider = self.source_scope.computability.clone();
+        if let Some(cache) = self.auto_param_runtime_cache.as_ref()
+            && cache.logical.has_same_snapshot(&self.txn.env)
+            && cache.provider == provider
+        {
+            return Ok(std::sync::Arc::clone(cache));
+        }
+        let logical = self.txn.env.clone();
+        let runtime = match &provider {
+            Some(provider) => {
+                let mut charge = |amount| {
+                    for _ in 0..amount {
+                        self.tick()?;
+                    }
+                    Ok(())
+                };
+                provider.0.environment(&logical, &mut charge)?
+            }
+            None => logical.clone(),
+        };
+        let externs = crate::externs::ExternTable::read_metered(&runtime, |amount| {
+            for _ in 0..amount {
+                self.tick()?;
+            }
+            Ok(())
+        })
+        .map_err(|error| match error {
+            crate::externs::ExternReadError::Registry(error) => {
+                failure(SourceInferenceError::ExternJournal(error))
+            }
+            crate::externs::ExternReadError::Budget(error) => error,
+        })?;
+        let implementations =
+            crate::implemented_by::ImplementedByTable::read_metered(&runtime, |amount| {
+                for _ in 0..amount {
+                    self.tick()?;
+                }
+                Ok(())
+            })
+            .map_err(|error| match error {
+                crate::implemented_by::ImplementedByReadError::Registry(error) => {
+                    failure(SourceInferenceError::ImplementedByJournal(error))
+                }
+                crate::implemented_by::ImplementedByReadError::Budget(error) => error,
+            })?;
+        let cache = std::sync::Arc::new(AutoParamRuntimeCache {
+            logical,
+            provider,
+            runtime,
+            externs,
+            implementations,
+        });
+        self.auto_param_runtime_cache = Some(std::sync::Arc::clone(&cache));
+        Ok(cache)
+    }
+
     pub(in crate::source) fn defer_auto_parameter(
         &mut self,
         tactic: &Expr,
@@ -47,33 +114,11 @@ impl Context {
         }
         // The pin executes this constant when reading its quotation. A
         // runtime replacement would make its logical value insufficient.
-        let environment = self.txn.env.clone();
-        let externs = crate::externs::ExternTable::read_metered(&environment, |amount| {
-            for _ in 0..amount {
-                self.tick()?;
-            }
-            Ok(())
-        })
-        .map_err(|error| match error {
-            crate::externs::ExternReadError::Registry(error) => {
-                failure(SourceInferenceError::ExternJournal(error))
-            }
-            crate::externs::ExternReadError::Budget(error) => error,
-        })?;
-        let implementations =
-            crate::implemented_by::ImplementedByTable::read_metered(&environment, |amount| {
-                for _ in 0..amount {
-                    self.tick()?;
-                }
-                Ok(())
-            })
-            .map_err(|error| match error {
-                crate::implemented_by::ImplementedByReadError::Registry(error) => {
-                    failure(SourceInferenceError::ImplementedByJournal(error))
-                }
-                crate::implemented_by::ImplementedByReadError::Budget(error) => error,
-            })?;
-        if externs.get(name).is_some() || implementations.get(name).is_some() {
+        // Module imports may also hide safe helper bodies (such as `Lean.mkAtom`
+        // in `Init.Prelude`) behind exported axioms while retaining their
+        // council-checked implementations in the computability overlay.
+        let cache = self.auto_param_runtime_cache()?;
+        if cache.externs.get(name).is_some() || cache.implementations.get(name).is_some() {
             return Err(invalid());
         }
         let type_ = self.instantiate_params(
@@ -89,7 +134,20 @@ impl Context {
         // hints. Their safe value is the quotation, not an opaque proof body.
         let value =
             self.instantiate_params(&definition.value, &definition.base.level_params, levels)?;
-        let tactic = self.auto_param_syntax(value)?;
+        let tactic = if cache.runtime.has_same_declarations(&self.txn.env) {
+            self.auto_param_syntax(value)?
+        } else {
+            // Decode closed `Lean.Syntax` data only; restore the logical
+            // environment and its caches unconditionally before elaboration.
+            let saved_env = std::mem::replace(&mut self.txn.env, cache.runtime.clone());
+            let saved_nat_sub = std::mem::take(&mut self.txn.nat_sub_model_cache);
+            let saved_registry = std::mem::take(&mut self.txn.registry_cache);
+            let decoded = self.auto_param_syntax(value);
+            self.txn.env = saved_env;
+            self.txn.nat_sub_model_cache = saved_nat_sub;
+            self.txn.registry_cache = saved_registry;
+            decoded?
+        };
         let tactic = Syntax::node(
             parser_kind(&["Term", "byTactic"]),
             vec![Syntax::atom(SourceInfo::None, "by"), tactic],

@@ -1106,3 +1106,97 @@ fn public_record_tactic_fields_keep_their_quotations_and_flat_defaults_after_imp
         );
     });
 }
+
+#[test]
+fn module_auto_param_decodes_unexposed_helpers_without_exposing_unexposed_quotes() {
+    fixture(|engine| {
+        let producer = name("AutoHiddenHelperMod");
+        let consumer = name("AutoHiddenHelperConsumer");
+        let producer_source = br#"module
+prelude
+public section
+def hiddenAtom (s : String) : Lean.Syntax :=
+  Lean.Syntax.atom Lean.SourceInfo.none s
+@[expose] def quoteWithHiddenHelper : Lean.Syntax :=
+  Lean.Syntax.node Lean.SourceInfo.none `Lean.Parser.Tactic.tacticSeq
+    (Array.mk [Lean.Syntax.node Lean.SourceInfo.none `Lean.Parser.Tactic.tacticSeq1Indented
+      (Array.mk [Lean.Syntax.node Lean.SourceInfo.none `null
+        (Array.mk [Lean.Syntax.node Lean.SourceInfo.none `Lean.Parser.Tactic.tacticRfl
+          (Array.mk [hiddenAtom "rfl"])])])])
+def unexposedTopQuote : Lean.Syntax :=
+  Lean.Syntax.node Lean.SourceInfo.none `Lean.Parser.Tactic.tacticSeq
+    (Array.mk [Lean.Syntax.node Lean.SourceInfo.none `Lean.Parser.Tactic.tacticSeq1Indented
+      (Array.mk [Lean.Syntax.node Lean.SourceInfo.none `null
+        (Array.mk [Lean.Syntax.node Lean.SourceInfo.none `Lean.Parser.Tactic.tacticRfl
+          (Array.mk [hiddenAtom "rfl"])])])])
+theorem useExposedQuote (n : Nat) (h : autoParam (n = n) quoteWithHiddenHelper) : n = n := h
+theorem useHiddenQuote (n : Nat) (h : autoParam (n = n) unexposedTopQuote) : n = n := h
+"#;
+        let consumer_source = br#"module
+prelude
+public import AutoHiddenHelperMod
+public section
+theorem ok1 (n : Nat) : n = n := useExposedQuote n
+theorem ok2 (n : Nat) : n = n := useExposedQuote n
+"#;
+        let inputs = [
+            fln::SourceModuleInput {
+                name: &producer,
+                source: producer_source,
+            },
+            fln::SourceModuleInput {
+                name: &consumer,
+                source: consumer_source,
+            },
+        ];
+        let checked = engine
+            .check_source_modules(
+                &inputs,
+                &consumer,
+                &KVMap::new(),
+                fln::source_check::modules::SourceModuleCheckLimits::new(limits()),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let imported = &checked.checked.engine;
+        theorem(imported, "ok1");
+        theorem(imported, "ok2");
+        // Logical visibility is preserved: `hiddenAtom` remains an exported
+        // axiom in the consumer's environment, never leaked into elaboration.
+        assert!(matches!(
+            imported.environment().find(&name("hiddenAtom")),
+            Some(ConstantInfo::Axiom(_))
+        ));
+        assert!(matches!(
+            imported.environment().find(&name("unexposedTopQuote")),
+            Some(ConstantInfo::Axiom(_))
+        ));
+
+        // Negative control 1: an unexposed top-level quote constant is still
+        // refused, matching Lean v4.36.0's refusal of non-meta unexposed quotes.
+        let rejected = error(
+            imported,
+            "theorem badHidden (n : Nat) : n = n := useHiddenQuote n\n",
+        );
+        assert!(
+            matches!(
+                rejected,
+                NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "closed quoted Lean.Syntax data for an autoParam tactic"
+                }
+            ),
+            "{rejected:?}"
+        );
+        // Negative control 2: logical reduction cannot unfold `hiddenAtom`.
+        let leak = imported.check_source_files(
+            &[b"theorem leakHidden : hiddenAtom \"rfl\" = Lean.Syntax.atom Lean.SourceInfo.none \"rfl\" := rfl\n"],
+            &KVMap::new(),
+            limits(),
+        );
+        assert!(
+            leak.is_err(),
+            "unexposed helper body must remain opaque logically"
+        );
+    });
+}
