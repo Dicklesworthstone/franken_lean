@@ -585,10 +585,42 @@ theorem conditionalPatternShadow_none : Eq (conditionalPatternShadow none 11) 11
     let registry = imported
         .prepare_imported_macros_deferred(compilation, MacroRegistryLimits::default())
         .unwrap();
-    // The exact pinned census has 284 distinct macro owners in this 51-module
-    // closure. Ordinary defaults must retain its complete table, including
-    // inactive scoped entries, instead of selecting only executable candidates.
-    assert_eq!(registry.owners.len(), 284);
+    // Read the final companion of every module independently of the import
+    // receipt. A count alone misses swapped keys, lost duplicates and entries
+    // placed in the wrong scope. Compare multiplicities before checking the
+    // candidate order for each operator below.
+    let mut expected = Vec::new();
+    for (module, parts) in &loaded {
+        let extensions = OleanView::parse_with_dependencies(&parts[2], &[&parts[0], &parts[1]])
+            .unwrap()
+            .extension_payloads(WalkBudget::default(), 32 * 1024 * 1024)
+            .unwrap();
+        for entry in macros::decode(&extensions, DecodeLimits::default()).unwrap() {
+            expected.push((module.clone(), entry.scope, entry.key, entry.declaration));
+        }
+    }
+    let mut actual = Vec::new();
+    let scoped = registry
+        .scoped
+        .iter()
+        .map(|(scope, table)| (Some(scope), table));
+    for (scope, table) in std::iter::once((None, registry.global.as_ref())).chain(scoped) {
+        for (key, chain) in table {
+            for entry in chain.iter() {
+                assert_eq!(entry.scope.as_ref(), scope);
+                actual.push((
+                    entry.module.clone(),
+                    entry.scope.clone(),
+                    key.clone(),
+                    entry.declaration.clone(),
+                ));
+            }
+        }
+    }
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected, "complete pinned macro journal");
+    assert_eq!(registry.owners.len(), 282, "v4.36.0 notation owners");
     let retained: BTreeSet<_> = registry
         .global
         .values()
