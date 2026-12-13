@@ -172,12 +172,17 @@ fn invalid_registration_and_activation_publish_nothing() {
         (Name::anonymous(), n("omega")),
         (n("Beta"), n("missing")),
         (n("Beta"), n("Pick")),
-        (n("Beta"), n("alpha")),
     ] {
-        assert!(scoped::register(&env, &namespace, &declaration, 1000).is_err());
+        assert!(
+            scoped::register(&env, &namespace, &declaration, 1000).is_err(),
+            "{namespace:?} {declaration:?}"
+        );
     }
-    assert!(instances::set_instance(&env, &n("alpha"), 1000).is_err());
-    assert!(instances::register_instance(&env, &n("alpha"), 1000).is_err());
+    // Strict registration is distinct from the global attribute update below.
+    assert!(matches!(
+        instances::register_instance(&env, &n("alpha"), 1000),
+        Err(instances::InstanceRegistryError::DuplicateInstance(name)) if name == n("alpha")
+    ));
     let mut active = scoped::ActiveScopes::default();
     assert!(active.activate(&env, &Name::anonymous()).is_err());
     assert_eq!(active, scoped::ActiveScopes::default());
@@ -190,6 +195,47 @@ fn checked(base: &Engine, source: &str) -> fln::SourceFileCheck {
         .unwrap_or_else(|error| panic!("{source}\n{error:?}"))
         .into_complete()
         .unwrap()
+}
+
+#[test]
+fn one_dictionary_can_be_reopened_in_either_namespace_or_promoted_globally() {
+    let dormant = checked(
+        &base(),
+        r#"
+namespace Alpha
+attribute [scoped instance] alpha
+end Alpha
+namespace Beta
+attribute [scoped instance] alpha
+end Beta
+"#,
+    )
+    .engine;
+    let root = scoped::ActiveScopes::default();
+    let theorem = "theorem selected : chosen = 2 := by rfl";
+    assert!(names(dormant.environment(), &root).is_empty());
+    assert!(
+        dormant
+            .check_source_files(&[theorem.as_bytes()], &KVMap::new(), limits())
+            .is_err()
+    );
+    for activation in [
+        "open scoped Alpha",
+        "open scoped Beta",
+        "open scoped Alpha Beta",
+        "attribute [instance] alpha",
+    ] {
+        let result = checked(&dormant, &format!("{activation}\n{theorem}"));
+        assert_eq!(result.theorems, 1);
+        let env = result.engine.environment();
+        assert_eq!(names(env, &result.scope.instance_scopes), [n("alpha")]);
+        if activation == "attribute [instance] alpha" {
+            assert_eq!(names(env, &root), [n("alpha")]);
+        } else {
+            assert!(names(env, &root).is_empty());
+        }
+    }
+    assert!(names(dormant.environment(), &root).is_empty());
 }
 
 #[test]
