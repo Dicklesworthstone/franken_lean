@@ -433,10 +433,63 @@ fn scalar_rule_export_does_not_erase_unsupported_pattern_structure() {
             "syntax (name := probe) \"probe! \" term : term",
             registration,
         );
-        assert!(
-            scalar_registration(&key, original.cases()).is_err(),
-            "{registration}"
+        // A whole separated sequence is supported, including inside a
+        // guarded list pattern in a fallback. It must never become a scalar.
+        let normalized = scalar_registration(&key, original.cases()).unwrap();
+        assert_eq!(normalized.fallbacks.len(), original.fallbacks.len());
+        let case = normalized.cases().last().unwrap();
+        let source = original.cases().last().unwrap();
+        assert_eq!(case.pattern, source.pattern);
+        assert_eq!(case.variables, source.variables);
+        let [(path, variable)] = case.variables.as_slice() else {
+            panic!("one sequence capture in {registration}");
+        };
+        assert_eq!(path, &[1, 1]);
+        let program = pattern_program(
+            &key,
+            case,
+            &mut Usage { work: 0, bytes: 0 },
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            program.guards.as_slice(),
+            [ScalarGuard::Kind { path, kind }] if path == &[1] && *kind == name("term[_]")
+        ));
+        assert_eq!(
+            program.sequences[variable].family,
+            sequences::SequenceFamily::Separated(",".into())
         );
+
+        // A fixed suffix after the pattern splice would require slice
+        // matching. Refuse the entire registration, even in a later clause.
+        let mut malformed = original;
+        let clause = if malformed.fallbacks.is_empty() {
+            &mut malformed
+        } else {
+            malformed.fallbacks.last_mut().unwrap()
+        };
+        let mut slot = clause.pattern.as_mut().unwrap();
+        for &index in path {
+            let Syntax::Node { args, .. } = slot else {
+                panic!("the list capture has a structural path");
+            };
+            slot = &mut args[index];
+        }
+        let Syntax::Node { args, .. } = slot else {
+            panic!("a whole sequence occupies a null node");
+        };
+        args.push(Syntax::atom(fln_syntax::source::SourceInfo::None, ","));
+        args.push(Syntax::node(
+            name("num"),
+            vec![Syntax::atom(fln_syntax::source::SourceInfo::None, "7")],
+        ));
+        assert!(matches!(
+            scalar_registration(&key, malformed.cases()),
+            Err(EngineExecutionError::NotImplemented {
+                feature: "an exported macro_rules pattern with repetition or escaped antiquotation",
+            })
+        ));
     }
     let (key, mut original) = rule(
         "syntax (name := binder) \"binder! \" term : term",

@@ -364,9 +364,32 @@ mod tests {
             }
             for label in ["Lean.TSyntaxArray.mk", "Lean.TSyntaxArray.raw"] {
                 let helper = name(label);
-                let altered =
-                    implemented_by::register(environment, &helper, &name("Changed.sequenceCast"))
-                        .unwrap();
+                let replacement = name("Changed.sequenceCast");
+                assert!(matches!(
+                    implemented_by::register(environment, &helper, &replacement),
+                    Err(implemented_by::ImplementedByError::UnknownDeclaration(missing))
+                        if missing == replacement
+                ));
+                // Give the replacement the checked logical body and exact
+                // signature of the opaque helper. Only changing its executable
+                // identity should invalidate the native macro model.
+                let Some(ConstantInfo::Opaque(original)) = environment.find(&helper) else {
+                    panic!("actual pinned opaque sequence helper {label}");
+                };
+                let mut copied = original.clone();
+                copied.base.name = replacement.clone();
+                let admitted = Engine::from_environment(environment.clone())
+                    .admit_declaration(
+                        Declaration::Opaque(copied),
+                        &KVMap::new(),
+                        EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)),
+                    )
+                    .unwrap()
+                    .into_complete()
+                    .unwrap();
+                let extended = admitted.engine.environment();
+                validate(extended, &BTreeSet::new(), usize::MAX).unwrap();
+                let altered = implemented_by::register(extended, &helper, &replacement).unwrap();
                 refused(&altered);
                 assert!(matches!(
                     validate(environment, &BTreeSet::from([helper]), usize::MAX),
