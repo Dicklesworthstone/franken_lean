@@ -237,11 +237,11 @@ impl Analysis<'_, '_> {
                     {
                         return Err(unsupported("recursive source dictionary definition"));
                     }
-                    self.checks.expression_work(&definition.value)?;
+                    self.checks.meter.charge_expression(&definition.value)?;
                     definition.value.clone()
                 }
                 ExprNode::Lam { body, .. } if !arguments.is_empty() => {
-                    self.checks.expression_work(body)?;
+                    self.checks.meter.charge_expression(body)?;
                     let argument = arguments.remove(0);
                     body.subst_loose(0, &[argument])
                         .map_err(|_| CompileError::Limit)?

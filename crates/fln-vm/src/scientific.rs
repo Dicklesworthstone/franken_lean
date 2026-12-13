@@ -1,8 +1,8 @@
 //! Bounded conversion of Lean scientific literals to their runtime bits.
 //!
-//! This follows the pinned `Init/Data/OfScientific.lean` integer algorithm,
-//! including its truncation to a 64-bit binary mantissa before rounding to
-//! Float or Float32. It is a compiler helper, not an additional extern row.
+//! Lean v4.36's `Init/Data/OfScientific.lean` uses the float model outside
+//! its exactly representable fast path. Round once at the target precision,
+//! including for subnormals. This helper adds no extern row.
 //! No decimal parser or platform math library participates in conversion.
 
 use fln_bignum::nat::{BigNat, BigNatView, MAX_LIMBS};
@@ -88,7 +88,7 @@ pub fn scientific_float_bits(
         .and_then(|value| u32::try_from(value).ok())
         .ok_or(ScientificFloatError::ExponentTooLarge)?;
     if exponent == 0 {
-        return Ok(binary_scientific_bits(mantissa, 0, width));
+        return Ok(binary_scientific_bits(mantissa, 0, false, width));
     }
 
     // 5^e < 2^(3e). Two spare limbs also cover the product allocations
@@ -119,10 +119,14 @@ pub fn scientific_float_bits(
             .ok_or(ScientificFloatError::BignumLimit {
                 operation: "mantissa shift",
             })?;
-        let quotient = shifted.div(&power);
+        // The shift above leaves at least 64 significant quotient bits:
+        // 5^e < 2^(3e). The remainder still distinguishes a midpoint from
+        // the value just above it, even after discarding quotient bits.
+        let (quotient, remainder) = shifted.div_rem(&power);
         Ok(binary_scientific_bits(
             quotient.as_view(),
             -4 * i64::from(exponent) - spare as i64,
+            !remainder.is_zero(),
             width,
         ))
     } else {
@@ -130,6 +134,7 @@ pub fn scientific_float_bits(
         Ok(binary_scientific_bits(
             product.as_view(),
             i64::from(exponent),
+            false,
             width,
         ))
     }
@@ -183,58 +188,50 @@ fn power_of_five(mut exponent: u32, limit: usize) -> Result<BigNat, ScientificFl
 fn binary_scientific_bits(
     mantissa: BigNatView<'_>,
     exponent: i64,
+    remainder: bool,
     width: ScientificFloatWidth,
 ) -> u64 {
     if mantissa.is_zero() {
         return 0;
     }
-    // `m.log2 - 63` is Nat subtraction. Extract the retained top 64 bits
-    // without allocating another large integer, exactly as `(m >>> s).toUInt64`.
-    let shift = mantissa.bit_length().saturating_sub(64);
-    let word = (shift / 64) as usize;
-    let offset = (shift % 64) as u32;
-    let limbs = mantissa.limbs_le();
-    let mut retained = limbs[word] >> offset;
-    if offset != 0 {
-        retained |= limbs.get(word + 1).copied().unwrap_or(0) << (64 - offset);
+    let (fraction, bias) = match width {
+        ScientificFloatWidth::Float => (52, 1023),
+        ScientificFloatWidth::Float32 => (23, 127),
+    };
+    let bits = mantissa.bit_length() as i64;
+    let leading = exponent + bits - 1;
+    if leading > bias {
+        return ((2 * bias + 1) as u64) << fraction;
     }
-    let exponent = exponent + shift as i64;
-    match width {
-        ScientificFloatWidth::Float => {
-            scale_positive_bits((retained as f64).to_bits(), exponent, 52, 11)
-        }
-        ScientificFloatWidth::Float32 => {
-            // The direct integer-to-f32 rounding precedes scaling in the pin.
-            // Rounding through f64 here changes values just above a midpoint.
-            scale_positive_bits(u64::from((retained as f32).to_bits()), exponent, 23, 8)
-        }
-    }
-}
-
-/// Exact power-of-two scaling of the finite, nonzero, positive normal value
-/// produced by converting a retained UInt64. Subnormal output receives one
-/// ties-to-even rounding, including the carry into the minimum normal value.
-fn scale_positive_bits(bits: u64, exponent: i64, fraction_bits: u32, exponent_bits: u32) -> u64 {
-    let exponent_mask = (1_u64 << exponent_bits) - 1;
-    let fraction_mask = (1_u64 << fraction_bits) - 1;
-    let original_exponent = (bits >> fraction_bits) & exponent_mask;
-    let scaled_exponent = original_exponent as i64 + exponent;
-    if scaled_exponent >= exponent_mask as i64 {
-        return exponent_mask << fraction_bits;
-    }
-    if scaled_exponent > 0 {
-        return ((scaled_exponent as u64) << fraction_bits) | (bits & fraction_mask);
-    }
-    let shift = 1 - scaled_exponent;
-    if shift > i64::from(fraction_bits + 1) {
+    // Subnormals share the spacing of the smallest positive normal.
+    let scale = leading.max(1 - bias);
+    let shift = scale - fraction - exponent;
+    if shift > bits {
         return 0;
     }
-    let shift = shift as u32;
-    let significand = (1_u64 << fraction_bits) | (bits & fraction_mask);
-    let quotient = significand >> shift;
-    let remainder = significand & ((1_u64 << shift) - 1);
-    let halfway = 1_u64 << (shift - 1);
-    quotient + u64::from(remainder > halfway || (remainder == halfway && quotient & 1 != 0))
+    let limbs = mantissa.limbs_le();
+    let rounded = if shift <= 0 {
+        // The entire integer fits the target significand in this case.
+        limbs[0] << -shift
+    } else {
+        // Extract the significand and one guard bit. All lower bits, including
+        // any nonzero division remainder, contribute to the sticky bit.
+        let guard = (shift - 1) as usize;
+        let word = guard / 64;
+        let offset = guard % 64;
+        let mut top = limbs[word] >> offset;
+        if offset != 0 {
+            top |= limbs.get(word + 1).copied().unwrap_or(0) << (64 - offset);
+        }
+        let sticky = remainder
+            || limbs[word] & ((1_u64 << offset) - 1) != 0
+            || limbs[..word].iter().any(|&limb| limb != 0);
+        let retained = top >> 1;
+        retained + u64::from(top & 1 != 0 && (sticky || retained & 1 != 0))
+    };
+    // The leading bit supplies the first exponent unit. Addition propagates
+    // a rounding carry into the next exponent, including the first normal.
+    (((scale + bias - 1) as u64) << fraction) + rounded
 }
 
 #[cfg(test)]
@@ -271,20 +268,20 @@ mod tests {
             ),
             0x5f00_0001
         );
-        // The pin discards bits below its retained 64-bit mantissa before
-        // rounding. A correctly rounded decimal parser would round this up.
-        assert_eq!(
-            scientific_float_bits(&[2049, 1], false, &[], ScientificFloatWidth::Float, 2).unwrap(),
-            0x43f0_0000_0000_0000
-        );
+        // Across 2^64 + 2048, the bit lost by truncating to a u64
+        // distinguishes a tie from a value that must round upward.
+        for (low, offset) in [(2047, 0), (2048, 0), (2049, 1), (6144, 2)] {
+            assert_eq!(
+                scientific_float_bits(&[low, 1], false, &[], ScientificFloatWidth::Float, 2)
+                    .unwrap(),
+                0x43f0_0000_0000_0000 + offset
+            );
+        }
     }
 
     #[test]
     fn scientific_literals_cover_subnormal_normal_and_overflow_boundaries() {
-        // 24703282292062328e-340 is mathematically above half of the
-        // minimum subnormal, but the pin first rounds its retained integer
-        // mantissa to Float. That rounds to the exact halfway value before
-        // scaleB rounds again to zero. The ...330 input survives both steps.
+        // Adjacent decimal inputs straddle half of the minimum subnormal.
         for (mantissa, negative, exponent, width, expected) in [
             (5, true, 324, ScientificFloatWidth::Float, 1),
             (2, true, 324, ScientificFloatWidth::Float, 0),
@@ -300,7 +297,7 @@ mod tests {
                 true,
                 340,
                 ScientificFloatWidth::Float,
-                0,
+                1,
             ),
             (
                 24_703_282_292_062_330,
@@ -334,6 +331,20 @@ mod tests {
             (7, true, 46, ScientificFloatWidth::Float32, 0),
             (8, true, 46, ScientificFloatWidth::Float32, 1),
             (
+                70_064_923_216_240_853,
+                true,
+                62,
+                ScientificFloatWidth::Float32,
+                0,
+            ),
+            (
+                70_064_923_216_240_854,
+                true,
+                62,
+                ScientificFloatWidth::Float32,
+                1,
+            ),
+            (
                 11_754_943_508_222_875,
                 true,
                 54,
@@ -360,6 +371,21 @@ mod tests {
 
     #[test]
     fn binary_scaling_rounds_subnormal_ties_once_and_carries_into_normal() {
+        // The inputs below are positive normal binary floats. Recover the
+        // exact integer and power of two before applying the test shift.
+        let scaled = |bits: u64, exponent, width| {
+            let (fraction, bias) = match width {
+                ScientificFloatWidth::Float => (52, 1023),
+                ScientificFloatWidth::Float32 => (23, 127),
+            };
+            let implicit = 1_u64 << fraction;
+            binary_scientific_bits(
+                BigNatView::from_limbs_le(&[implicit | (bits & (implicit - 1))]),
+                (bits >> fraction) as i64 - bias - fraction + exponent,
+                false,
+                width,
+            )
+        };
         for (bits, exponent, expected) in [
             (1.0_f64.to_bits(), -1075, 0),
             (1.0_f64.to_bits(), -1074, 1),
@@ -367,7 +393,10 @@ mod tests {
             (0x3fff_ffff_ffff_ffff, -1023, 0x0010_0000_0000_0000),
             (1.0_f64.to_bits(), 1024, 0x7ff0_0000_0000_0000),
         ] {
-            assert_eq!(scale_positive_bits(bits, exponent, 52, 11), expected);
+            assert_eq!(
+                scaled(bits, exponent, ScientificFloatWidth::Float),
+                expected
+            );
         }
         for (bits, exponent, expected) in [
             (1.0_f32.to_bits(), -150, 0),
@@ -377,9 +406,50 @@ mod tests {
             (1.0_f32.to_bits(), 128, 0x7f80_0000),
         ] {
             assert_eq!(
-                scale_positive_bits(u64::from(bits), exponent, 23, 8),
+                scaled(u64::from(bits), exponent, ScientificFloatWidth::Float32),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn scientific_rounding_agrees_with_independent_decimal_conversion() {
+        // Parse directly at each width. Going through f64 would mask a
+        // double-rounding error in the f32 path. Include exact midpoints,
+        // carries across limbs, and both extremes of the exponent range.
+        for digits in [
+            "1",
+            "9007199254740993",
+            "18446744073709553665",
+            "36893490346442375169",
+            "340282366920938463463374607431768211455",
+            "100000000000000011102230246251565404236316680908203125",
+            "100000000000000011102230246251565404236316680908203126",
+        ] {
+            let nat = BigNat::from_decimal(digits).unwrap();
+            for exp in (-360_i64..=315).step_by(7).chain([-53, 0]) {
+                let text = format!("{digits}e{exp}");
+                let bits = |width| {
+                    scientific_float_bits(
+                        nat.as_view().limbs_le(),
+                        exp < 0,
+                        &[exp.unsigned_abs()],
+                        width,
+                        256,
+                    )
+                    .unwrap()
+                };
+                assert_eq!(
+                    bits(ScientificFloatWidth::Float),
+                    text.parse::<f64>().unwrap().to_bits(),
+                    "{text}"
+                );
+                assert_eq!(
+                    bits(ScientificFloatWidth::Float32),
+                    u64::from(text.parse::<f32>().unwrap().to_bits()),
+                    "{text}"
+                );
+            }
         }
     }
 

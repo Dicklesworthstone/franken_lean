@@ -199,6 +199,7 @@ fn native_word_calls_box_results_and_unbox_scalar_arguments() {
         };
         let mut unboxes = 0;
         let mut boxes = 0;
+        let mut has_full_word = false;
         for declaration in &compiled.decls {
             let IrDecl::Function { body, .. } = declaration else {
                 continue;
@@ -206,6 +207,10 @@ fn native_word_calls_box_results_and_unbox_scalar_arguments() {
             for body in body.bodies() {
                 for statement in &body.stmts {
                     match statement {
+                        IrStmt::VDecl {
+                            expr: IrExpr::Lit(IrLit::Num(IrNat::Small(u64::MAX))),
+                            ..
+                        } => has_full_word = true,
                         IrStmt::VDecl {
                             ty,
                             expr: IrExpr::Unbox { .. },
@@ -226,6 +231,7 @@ fn native_word_calls_box_results_and_unbox_scalar_arguments() {
                 }
             }
         }
+        assert_eq!(has_full_word, wide);
         assert_eq!(boxes, 6);
         assert_eq!(unboxes, 7);
         assert!(matches!(
@@ -327,7 +333,7 @@ fn the_pin_executes_native_word_arithmetic_with_full_width_values() {
             .output()
             .unwrap();
         assert_probe(generated, &dir, "compile", "");
-        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+        let original = ReferenceIr::read(&dir);
         let probe = RuntimeProbe {
             ty: "Nat",
             application: "compiled",
@@ -515,7 +521,7 @@ fn the_pin_executes_source_hash_exports_with_checked_word_adapters() {
             let generated = Command::new(&lean).current_dir(&dir)
                 .args(["-j", "1", "-o", "NativeIrCase.olean", "NativeIrCase.lean"]).output().unwrap();
             assert_probe(generated, &dir, "compile", "");
-            let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+            let original = ReferenceIr::read(&dir);
             // The file read creates a fresh heap String. Reusing it after the
             // native hash call observes the caller's still-live borrowed owner.
             std::fs::write(dir.join("heap-input.txt"), "FrankenLean").unwrap();
@@ -571,7 +577,7 @@ fn the_pin_executes_multiargument_string_length_exports_and_preserves_heap_input
                 (
                     "discarded-length",
                     "String.length",
-                    "fun s n => let ignored := String.length s; n",
+                    "fun s n => let _ignored := String.length s; n",
                     "(compiled \"Hi\" 42, compiled \"λ🙂\" 42)",
                     "compiled saved 42",
                     true,
@@ -636,7 +642,7 @@ fn the_pin_executes_multiargument_string_length_exports_and_preserves_heap_input
                     "compile",
                     "",
                 );
-                let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+                let original = ReferenceIr::read(&dir);
                 std::fs::write(dir.join("heap-input.txt"), "λ🙂").unwrap();
                 let probe = RuntimeProbe {
                     ty,
@@ -686,11 +692,29 @@ fn the_pin_executes_binary_string_predicates_and_preserves_borrowed_aliases() {
             let base = imported_strings(&library, stack, "Init.Data.String.Length");
             let options = KVMap::new();
             let original_root = base.logical_root(&options);
+            // The imported instance returns Decidable (x = y). The pin also
+            // rejects the unprojected decision at a Boolean result type.
+            let invalid = b"def compiled : String -> String -> Bool := fun x y => String.decEq x y";
+            let Err(fln::SourceCheckError::Command { error, .. }) = base.check_source_files(
+                &[invalid],
+                &options,
+                fln::SourceCheckLimits::new(EngineAdmissionLimits::new(Budget::for_stack_bytes(stack))),
+            ) else {
+                panic!("a raw decision cannot inhabit Bool");
+            };
+            assert!(matches!(
+                error.as_ref(),
+                fln::EngineExecutionError::Frontend(fln_elab::DefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::Inference(
+                        fln_elab::source::SourceInferenceError::TypeMismatch { actual, expected }
+                    )
+                )) if actual.starts_with("Decidable") && expected == "Bool"
+            ), "{error:?}");
             for (label, native, expression, application, heap_call) in [
                 (
                     "dec-equality",
                     "String.decEq",
-                    "fun x y => String.decEq x y",
+                    "fun x y => @Decidable.decide (x = y) (String.decEq x y)",
                     "(compiled \"α\" \"α\", compiled \"α\" \"β\")",
                     "compiled saved saved",
                 ),
@@ -765,7 +789,7 @@ fn the_pin_executes_binary_string_predicates_and_preserves_borrowed_aliases() {
                         .output().unwrap(),
                     &dir, "compile", "",
                 );
-                let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+                let original = ReferenceIr::read(&dir);
                 std::fs::write(dir.join("heap-input.txt"), "α").unwrap();
                 let probe = RuntimeProbe {
                     ty,
@@ -805,9 +829,10 @@ fn the_pin_executes_binary_string_predicates_and_preserves_borrowed_aliases() {
                     &dir, "mutated",
                     "(false, false)\n(false, false)\n(false, \"α\")",
                 );
+            }
 
             for source in [
-                "def compiled (x y : String) : Bool := String.decEq x x",
+                "def compiled (x y : String) : Bool := @Decidable.decide (x = x) (String.decEq x x)",
                 "def compiled (x y : String) : Bool := String.Internal.isPrefixOf x x",
                 "def compiled (x y : String) : Bool := String.Internal.isPrefixOf x \"\"",
             ] {
@@ -831,7 +856,6 @@ fn the_pin_executes_binary_string_predicates_and_preserves_borrowed_aliases() {
                     "repeated or constant String operands must not claim a reduced ABI: {source}"
                 );
                 assert_eq!(base.logical_root(&options), original_root);
-            }
             }
         })
         .unwrap()
@@ -918,8 +942,17 @@ fn floating_program(
         ty,
         operation,
     };
-    let call = |id, args: &[u32]| Operation::Intrinsic {
-        intrinsic: intrinsic(id),
+    // Source order identifies the five operations below. FIR requires
+    // lexical row order, which varies with the selected float operation.
+    intrinsics.sort_unstable_by(|left, right| left.row.cmp(&right.row));
+    let mut slots = [intrinsic(0); 5];
+    for (index, decl) in intrinsics.iter_mut().enumerate() {
+        let id = intrinsic(index as u32);
+        slots[decl.id.get() as usize] = id;
+        decl.id = id;
+    }
+    let call = |id: usize, args: &[u32]| Operation::Intrinsic {
+        intrinsic: slots[id],
         args: args.iter().copied().map(value).collect(),
     };
     let bits = |bits| {
@@ -1328,7 +1361,7 @@ fn the_pin_executes_native_float_ir_and_observes_its_bit_results() {
                 "compile",
                 "",
             );
-            let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+            let original = ReferenceIr::read(&dir);
             let probe = RuntimeProbe {
                 ty: "Nat",
                 application: "compiled",

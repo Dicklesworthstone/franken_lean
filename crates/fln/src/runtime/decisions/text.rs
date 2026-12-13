@@ -45,6 +45,26 @@ pub(in crate::runtime) struct Store {
 }
 
 impl Preparation<'_> {
+    /// The exporter's parameter analysis sees the original checked term,
+    /// before execution preparation lowers the decision to a Boolean.
+    pub(crate) fn string_decision_contract(
+        environment: &Environment,
+        limits: IngressLimits,
+        visited: &mut usize,
+    ) -> Result<bool, IngressError> {
+        let mut preparation = Preparation::new(environment, limits);
+        let result = (|| {
+            for label in ["Decidable.decide", "String.decEq"] {
+                if preparation.csimp_target(&name(label))?.is_some() {
+                    return Ok(false);
+                }
+            }
+            preparation.text_equality_model(false)
+        })();
+        *visited = preparation.visited;
+        result
+    }
+
     pub(crate) fn text_equality_intrinsic_binding(
         &self,
         requested: &Name,

@@ -43,6 +43,9 @@ fn read_parts(library: &Path, module: &Name) -> [Vec<u8>; 3] {
 }
 
 fn actual_scientific_import(library: &Path) -> Engine {
+    // v4.36.0 uses the Float model in OfScientific. The pin's own
+    // importModules reports 203 modules including the root.
+    const MODULE_COUNT: usize = 203;
     let root = Name::from_components(["Init", "Data", "OfScientific"]);
     let mut pending = vec![(root.clone(), false)];
     let mut seen = BTreeSet::new();
@@ -57,7 +60,7 @@ fn actual_scientific_import(library: &Path) -> Engine {
             continue;
         }
         assert!(
-            seen.len() <= 100,
+            seen.len() <= MODULE_COUNT,
             "the fixed pinned closure remains bounded"
         );
         let parts = read_parts(library, &module);
@@ -69,7 +72,7 @@ fn actual_scientific_import(library: &Path) -> Engine {
     }
     assert_eq!(
         ordered.len(),
-        55,
+        MODULE_COUNT,
         "the exact pinned scientific-float closure"
     );
     let inputs: Vec<_> = ordered
@@ -106,7 +109,7 @@ fn actual_scientific_import(library: &Path) -> Engine {
         .expect("actual scientific-float closure passes the ordinary admission council")
         .into_complete()
         .expect("actual import completes within its explicit limits");
-    assert_eq!(imported.modules.len(), 55);
+    assert_eq!(imported.modules.len(), MODULE_COUNT);
     eprintln!(
         "admitted {} actual declarations and activated their source metadata",
         imported.engine.environment().constants().count()
@@ -179,10 +182,8 @@ def dynamicInt32 (n : Int) : Float32 := Float32.ofInt n
 #eval dynamicInt64 (Int.negSucc 41)
 #eval dynamicInt32 (Int.ofNat 125)
 "#;
-    // Pin semantics first retain 64 mantissa bits, then round to the requested
-    // width, then scale. The two subnormal cases distinguish that order from a
-    // correctly rounded decimal parser; the large Float32 input distinguishes
-    // direct UInt64-to-Float32 conversion from an intermediate Float cast.
+    // v4.36 rounds directly to the requested width. The first subnormal
+    // and large Nat both lose a decisive bit if rounded prematurely.
     let expected = [
         ClosedFloatValue::Float(0x4000_cccc_cccc_cccd),
         ClosedFloatValue::Float32(0x4006_6666),
@@ -190,12 +191,12 @@ def dynamicInt32 (n : Int) : Float32 := Float32.ofInt n
         ClosedFloatValue::Float(4_608_285_800_708_723_180),
         ClosedFloatValue::Float32(1_067_408_425),
         ClosedFloatValue::Float(0x4000_cccc_cccc_cccd),
-        ClosedFloatValue::Float(0),
+        ClosedFloatValue::Float(1),
         ClosedFloatValue::Float(1),
         ClosedFloatValue::Float32(1),
         ClosedFloatValue::Float(0x7ff0_0000_0000_0000),
         ClosedFloatValue::Float32(0x7f80_0000),
-        ClosedFloatValue::Float(0x43f0_0000_0000_0000),
+        ClosedFloatValue::Float(0x43f0_0000_0000_0001),
         ClosedFloatValue::Float32(0x5f00_0001),
         ClosedFloatValue::Float(42.0f64.to_bits()),
         ClosedFloatValue::Float32(42.0f32.to_bits()),

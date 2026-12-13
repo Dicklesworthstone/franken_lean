@@ -1870,6 +1870,40 @@ fn boxed_data_exports_preserve_source_layouts_and_reduced_arguments() {
 }
 
 #[test]
+fn unary_exports_distinguish_a_capture_from_the_argument() {
+    let base = base();
+    let options = KVMap::new();
+    for (body, reduced) in [
+        ("let saved := 42; fun _ => saved", true),
+        ("let saved := 42; fun x => Nat.add x saved", false),
+        ("let f := fun (x : Nat) => x; f", false),
+    ] {
+        let source = format!("def compiled : Nat -> Nat := {body}");
+        let (declaration, checked) = checked_definition(&base, &source);
+        let compiled = ir::compile_source_definition(
+            &base,
+            declaration,
+            &options,
+            limits(),
+            CompileLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error:?}"))
+        .into_complete()
+        .unwrap();
+        assert_definition_admission(&base, &checked, &compiled, &options);
+        assert_eq!(
+            compiled
+                .module
+                .decls
+                .iter()
+                .any(|d| d.name() == &name("compiled._redArg")),
+            reduced,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn source_exports_keep_source_arguments_and_compile_without_execution() {
     let base = base();
     let options = KVMap::new();
@@ -2167,7 +2201,7 @@ fn native_call_export_cases() -> Vec<NativeCallExportCase> {
             partial: "let f := compiled 99; f 7",
             result_type: "Nat",
             expected: "42",
-            reduced: None,
+            reduced: Some(("Unit -> Nat", "compiled ()")),
         },
         NativeCallExportCase {
             ty: "Nat -> Nat -> Nat",
@@ -2836,7 +2870,7 @@ fn natural_comparison_exports_keep_both_source_arguments_and_execute_native_ir()
             "compile",
             "",
         );
-        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+        let original = ReferenceIr::read(&dir);
         let application = format!(
             "(compiled {} {}, compiled {} {})",
             examples[0].0, examples[0].1, examples[1].0, examples[1].1,
@@ -3276,10 +3310,18 @@ fn admitted_definitions_compile_without_execution_and_keep_their_root() {
         .unwrap_or_else(|e| panic!("{source}: {e:?}"))
         .into_complete()
         .unwrap();
-        assert_eq!(
-            compiled.admission.result_logical_root,
-            run.result_logical_root
-        );
+        assert_definition_admission(&base, &run.engine, &compiled, &options);
+        assert_eq!(run.engine.logical_root(&options), run.result_logical_root);
+        assert_eq!(execution.result_logical_root, run.result_logical_root);
+        // The source command also records the default reducibility of
+        // generated. Reconstruct that exact journal transition on the
+        // independently checked declaration before comparing batch roots.
+        let published = fln_elab::reducibility::register_default(
+            compiled.admission.engine.environment(),
+            &name("generated"),
+        )
+        .unwrap();
+        assert_eq!(published.logical_root(&options), run.result_logical_root);
         assert_eq!(base.logical_root(&options), original);
         fln_olean::ir_validate::validate_ir(
             std::slice::from_ref(&compiled.module),
@@ -3378,8 +3420,22 @@ fn imported_strings(lib: &Path, stack: usize, module_root: &str) -> Engine {
             private_artifact: private.as_deref(),
         })
         .collect();
-    let mut admission =
-        SourceOleanImportLimits::new(OleanCheckLimits::new(stack, Budget::for_stack_bytes(stack)));
+    // A worker stack and the aggregate artifact byte budget are independent.
+    // v4.36 String.Length alone imports 182 modules across all three views.
+    let mut check = OleanCheckLimits::new(stack, Budget::for_stack_bytes(stack));
+    let bytes = artifacts
+        .values()
+        .map(|(public, server, private)| {
+            public.len()
+                + server.as_ref().map_or(0, Vec::len)
+                + private.as_ref().map_or(0, Vec::len)
+        })
+        .sum::<usize>();
+    assert!(bytes <= 256 * 1024 * 1024, "pinned closure exceeds 256 MiB");
+    check.max_total_bytes = bytes;
+    let mut admission = SourceOleanImportLimits::new(check);
+    // Captured extensions expand shared compacted nodes during decoding.
+    admission.max_capture_bytes = 2 * 256 * 1024 * 1024;
     admission.jobs = OleanFrontierJobs {
         threads: std::num::NonZeroUsize::new(1).unwrap(),
         worker_stack_bytes: stack,
@@ -3392,8 +3448,24 @@ fn imported_strings(lib: &Path, stack: usize, module_root: &str) -> Engine {
         .engine
 }
 
-fn encode(module: &fln_olean::ir::IrModule, original: &[u8]) -> Vec<u8> {
-    let view = OleanView::parse(original).unwrap();
+// The pin compacts .ir against .ir.sig. Keep both original regions alive
+// while the test substitutes native declarations and then its mutants.
+struct ReferenceIr {
+    bytes: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl ReferenceIr {
+    fn read(dir: &Path) -> Self {
+        Self {
+            bytes: std::fs::read(dir.join("NativeIrCase.ir")).unwrap(),
+            signature: std::fs::read(dir.join("NativeIrCase.ir.sig")).unwrap(),
+        }
+    }
+}
+
+fn encode(module: &fln_olean::ir::IrModule, original: &ReferenceIr) -> Vec<u8> {
+    let view = OleanView::parse_with_dependencies(&original.bytes, &[&original.signature]).unwrap();
     let metadata = view.module_data(WalkBudget::default()).unwrap();
     let blocks = view
         .extension_payloads(WalkBudget::default(), 64 * 1024 * 1024)
@@ -3630,8 +3702,8 @@ fn the_pin_executes_fieldless_enum_exports_and_observes_their_tags() {
             .output()
             .unwrap();
         assert_probe(generated, &dir, "compile", "");
-        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
-        std::fs::write(dir.join("original.ir"), &original).unwrap();
+        let original = ReferenceIr::read(&dir);
+        std::fs::write(dir.join("original.ir"), &original.bytes).unwrap();
         let expected = format!("{}\n{}", case.expected, case.expected);
         assert_probe(
             consume_enum_ir(
@@ -3823,11 +3895,11 @@ fn check_pin_boxed_data_exports(cases: Vec<BoxedExportCase>) {
             .output()
             .unwrap();
         assert_probe(generated, &dir, "compile", "");
-        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
-        std::fs::write(dir.join("original.ir"), &original).unwrap();
+        let original = ReferenceIr::read(&dir);
+        std::fs::write(dir.join("original.ir"), &original.bytes).unwrap();
         let expected = format!("{}\n{}", case.expected, case.expected);
         for (label, bytes) in [
-            ("original", original.clone()),
+            ("original", original.bytes.clone()),
             ("native", encode(&compiled.module, &original)),
         ] {
             std::fs::write(dir.join("NativeIrCase.ir"), bytes).unwrap();
@@ -4041,6 +4113,11 @@ fn check_pin_boxed_data_exports(cases: Vec<BoxedExportCase>) {
 
 fn reduced_case(index: usize) -> Option<(&'static str, &'static str)> {
     match index {
+        // v4.36 ReduceArity retains a dummy void parameter when no
+        // parameters survive. Pass Unit through the interpreter's box.
+        6 | 9 | 14 | 20 => Some(("Unit -> String", "compiled ()")),
+        17 | 18 => Some(("Unit -> Nat", "compiled ()")),
+        33 => Some(("Unit -> Bool", "compiled ()")),
         7 | 11 => Some(("Nat -> Nat", "compiled 184467440737095516160")),
         10 => Some(("Nat -> Nat", "compiled 42")),
         12 => Some(("String -> String", "compiled \"retained string\"")),
@@ -4166,8 +4243,8 @@ fn the_pin_executes_native_compiler_output_and_observes_changed_bodies() {
             String::from_utf8_lossy(&generated.stdout),
             String::from_utf8_lossy(&generated.stderr)
         );
-        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
-        std::fs::write(dir.join("original.ir"), &original).unwrap();
+        let original = ReferenceIr::read(&dir);
+        std::fs::write(dir.join("original.ir"), &original.bytes).unwrap();
         let bytes = encode(&compiled.module, &original);
         std::fs::write(dir.join("NativeIrCase.ir"), &bytes).unwrap();
         std::fs::write(
@@ -4376,8 +4453,8 @@ fn the_pin_executes_multiargument_calls_and_reduced_let_exports() {
                     String::from_utf8_lossy(&produced.stdout),
                     String::from_utf8_lossy(&produced.stderr)
                 );
-                let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
-                std::fs::write(dir.join("original.ir"), &original).unwrap();
+                let original = ReferenceIr::read(&dir);
+                std::fs::write(dir.join("original.ir"), &original.bytes).unwrap();
                 let bytes = encode(&compiled.module, &original);
                 let expected = format!("{}\n{}", case.expected, case.expected);
                 let mut probes = vec![
@@ -4409,7 +4486,7 @@ fn the_pin_executes_multiargument_calls_and_reduced_let_exports() {
                     });
                 }
                 for (producer, product) in [
-                    ("reference", original.as_slice()),
+                    ("reference", original.bytes.as_slice()),
                     ("native", bytes.as_slice()),
                 ] {
                     std::fs::write(dir.join("NativeIrCase.ir"), product).unwrap();
@@ -4676,8 +4753,8 @@ fn check_pin_string_exports(consuming_predicates: bool) {
                 assert!(generated.status.success(), "{source}: {} {}",
                     String::from_utf8_lossy(&generated.stdout),
                     String::from_utf8_lossy(&generated.stderr));
-                let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
-                std::fs::write(dir.join("original.ir"), &original).unwrap();
+                let original = ReferenceIr::read(&dir);
+                std::fs::write(dir.join("original.ir"), &original.bytes).unwrap();
                 // Heap input and the caller's retained alias exercise native
                 // ownership: append mixes consuming and borrowing arguments,
                 // while Bootstrap predicates consume both donated aliases.
@@ -4813,8 +4890,8 @@ fn check_pin_source_exports(case_indices: std::ops::Range<usize>) {
             "{source}: {}",
             String::from_utf8_lossy(&generated.stderr)
         );
-        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
-        std::fs::write(dir.join("original.ir"), &original).unwrap();
+        let original = ReferenceIr::read(&dir);
+        std::fs::write(dir.join("original.ir"), &original.bytes).unwrap();
         let bytes = encode(&compiled.module, &original);
         std::fs::write(dir.join("NativeIrCase.ir"), &bytes).unwrap();
         std::fs::write(dir.join("native.ir"), &bytes).unwrap();
@@ -4883,11 +4960,11 @@ fn check_pin_source_exports(case_indices: std::ops::Range<usize>) {
                 .iter()
                 .any(|d| d.name() == &name("compiled._redArg")),
             reduced_probe.is_some(),
-            "the independently specified reduced-entry cases must actually exist",
+            "the independently specified reduced-entry cases must actually exist for {index}: {source}",
         );
         // Check this evaluator against the pin's own IR with the same logical
         // companions and independently supplied types before judging our IR.
-        std::fs::write(dir.join("NativeIrCase.ir"), &original).unwrap();
+        std::fs::write(dir.join("NativeIrCase.ir"), &original.bytes).unwrap();
         assert_probe(
             consume_ir(&lean, &dir, "full", &full_probe),
             &dir,

@@ -381,10 +381,10 @@ fn the_pin_executes_alias_exports_with_heap_callbacks_and_reduced_entries() {
             .output()
             .unwrap();
         assert_probe(generated, &dir, "compile", "");
-        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+        let original = ReferenceIr::read(&dir);
         let expected = format!("{}\n{}", case.expected, case.expected);
         for (label, bytes) in [
-            ("reference", original.clone()),
+            ("reference", original.bytes.clone()),
             ("native", encode(&compiled.module, &original)),
         ] {
             std::fs::write(dir.join("NativeIrCase.ir"), bytes).unwrap();
@@ -644,6 +644,9 @@ fn check_alias_module(lib: PathBuf) {
     std::fs::write(dir.join("AliasExport.olean"), &artifact.bytes).unwrap();
     std::fs::write(dir.join("AliasExport.olean.server"), &companions.server).unwrap();
     std::fs::write(dir.join("AliasExport.olean.private"), &companions.private).unwrap();
+    let signature =
+        fln::source_check::modules::empty_ir_sig_bytes(&artifact.name, 1 << 20).unwrap();
+    std::fs::write(dir.join("AliasExport.ir.sig"), signature).unwrap();
     std::fs::write(dir.join("AliasExport.ir"), &encoded.bytes).unwrap();
     std::fs::write(dir.join("Consumer.lean"), concat!(
         "import Lean\nimport AliasExport\n",

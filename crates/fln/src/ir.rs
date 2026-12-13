@@ -93,6 +93,32 @@ impl Budget {
         self.0 = self.0.checked_sub(n as u64).ok_or(CompileError::Limit)?;
         Ok(())
     }
+
+    fn charge_expression(&mut self, expression: &fln_core::expr::Expr) -> Result<()> {
+        use fln_core::expr::ExprNode;
+        let mut pending = vec![expression];
+        while let Some(expression) = pending.pop() {
+            self.charge(1)?;
+            pending
+                .try_reserve(3)
+                .map_err(|_| CompileError::Allocation)?;
+            match expression.node() {
+                ExprNode::App { f, a } => pending.extend([f, a]),
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => pending.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => pending.extend([type_, value, body]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 fn carrier(ty: fir::ValueType, internal_constructors: bool) -> Result<()> {
@@ -705,10 +731,13 @@ fn compile_body(
                 }
                 I::NatBig { dst, limbs_le } => {
                     out.meter.charge(limbs_le.len())?;
-                    let v = out.bind(
-                        IrType::TObject,
-                        IrExpr::Lit(IrLit::Num(IrNat::Big(limbs_le.clone()))),
-                    )?;
+                    // FLBC boxes naturals above the tagged range. IR uses
+                    // the entire u64 range before switching to limbs.
+                    let nat = match limbs_le.as_slice() {
+                        [word] => IrNat::Small(*word),
+                        _ => IrNat::Big(limbs_le.clone()),
+                    };
+                    let v = out.bind(IrType::TObject, IrExpr::Lit(IrLit::Num(nat)))?;
                     out.set(*dst, v)?;
                 }
                 I::String { dst, value } => {
@@ -1882,32 +1911,6 @@ impl SourceUses<'_, '_> {
         Ok(())
     }
 
-    fn expression_work(&mut self, expression: &fln_core::expr::Expr) -> Result<()> {
-        use fln_core::expr::ExprNode;
-        let mut pending = vec![expression];
-        while let Some(expression) = pending.pop() {
-            self.meter.charge(1)?;
-            pending
-                .try_reserve(3)
-                .map_err(|_| CompileError::Allocation)?;
-            match expression.node() {
-                ExprNode::App { f, a } => pending.extend([f, a]),
-                ExprNode::Lam {
-                    binder_type, body, ..
-                }
-                | ExprNode::ForallE {
-                    binder_type, body, ..
-                } => pending.extend([binder_type, body]),
-                ExprNode::LetE {
-                    type_, value, body, ..
-                } => pending.extend([type_, value, body]),
-                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     fn ingress_error(error: fln_comp::ingress::IngressError) -> CompileError {
         if error.is_resource_exhaustion() {
             CompileError::Limit
@@ -1963,7 +1966,7 @@ impl SourceUses<'_, '_> {
         limits.max_nodes = limits
             .max_nodes
             .min(usize::try_from(self.meter.0).unwrap_or(usize::MAX));
-        let result = crate::executable_intrinsic_binding_cached(
+        let binding = crate::executable_intrinsic_binding_cached(
             self.environment,
             name,
             &mut visited,
@@ -1971,7 +1974,27 @@ impl SourceUses<'_, '_> {
             &mut self.externs,
         );
         self.meter.charge(visited)?;
-        if result.map_err(Self::ingress_error)?.is_none() {
+        let mut proved = binding.map_err(Self::ingress_error)?.is_some();
+        use crate::source_intrinsics::string_bootstrap::{self, Operation};
+        if !proved && name == &Operation::ByteSize.source_name() {
+            // The imported definition projects a ByteArray. Its native ABI
+            // requires the same closure and extern check as execution.
+            let mut visited = 0;
+            limits.max_nodes = limits
+                .max_nodes
+                .min(usize::try_from(self.meter.0).unwrap_or(usize::MAX));
+            let result = string_bootstrap::contract_matches(
+                self.environment,
+                Operation::ByteSize,
+                &mut Default::default(),
+                &mut self.externs,
+                &mut visited,
+                limits,
+            );
+            self.meter.charge(visited)?;
+            proved = result.map_err(Self::ingress_error)?;
+        }
+        if !proved {
             if !Self::floating(name) {
                 return Err(unsupported("unproved source operation contract"));
             }
@@ -2129,6 +2152,8 @@ impl SourceUses<'_, '_> {
 
     fn dictionary_name(name: &Name) -> bool {
         [
+            "OfNat.ofNat",
+            "instOfNatNat",
             "HAdd.hAdd",
             "Add.add",
             "instHAdd",
@@ -2223,6 +2248,7 @@ impl SourceUses<'_, '_> {
             }
             arguments.reverse();
             let next = match head.node() {
+                ExprNode::Lit { .. } if arguments.is_empty() => return Ok(head),
                 ExprNode::Const { name, .. } if Self::primitive(name) => return Ok(expression),
                 ExprNode::Const { name, .. }
                     if matches!(self.environment.find(name), Some(ConstantInfo::Ctor(_))) =>
@@ -2250,18 +2276,18 @@ impl SourceUses<'_, '_> {
                     {
                         return Err(unsupported("source operator dictionary definition"));
                     }
-                    self.expression_work(&definition.value)?;
+                    self.meter.charge_expression(&definition.value)?;
                     definition.value.clone()
                 }
                 ExprNode::Lam { body, .. } if !arguments.is_empty() => {
-                    self.expression_work(body)?;
+                    self.meter.charge_expression(body)?;
                     let argument = arguments.remove(0);
                     body.subst_loose(0, &[argument])
                         .map_err(|_| CompileError::Limit)?
                 }
                 ExprNode::LetE { value, body, .. } => {
-                    self.expression_work(body)?;
-                    self.expression_work(value)?;
+                    self.meter.charge_expression(body)?;
+                    self.meter.charge_expression(value)?;
                     body.subst_loose(0, std::slice::from_ref(value))
                         .map_err(|_| CompileError::Limit)?
                 }
@@ -2302,6 +2328,21 @@ impl SourceUses<'_, '_> {
         }
     }
 
+    // Numerals can be elaborated as dictionary applications. Compare the
+    // actual projected values: different syntax may still fold to equal arms.
+    fn literal_arm(&mut self, arm: &fln_core::expr::Expr) -> Result<fln_core::expr::Expr> {
+        use fln_core::expr::ExprNode;
+        let arm = source_without_metadata(arm, self.meter)?;
+        if !arm.has_loose_bvars()
+            && let Some((head, _)) = source_spine::<3>(arm, self.meter)?
+            && matches!(head.node(), ExprNode::Const { name, .. }
+                if name == &Name::from_components(["OfNat", "ofNat"]))
+        {
+            return self.dictionary(arm.clone(), 0);
+        }
+        Ok(arm.clone())
+    }
+
     fn unary_argument<'e>(
         &mut self,
         expression: &'e fln_core::expr::Expr,
@@ -2332,7 +2373,43 @@ impl SourceUses<'_, '_> {
         locals: &[SourceUseBinding],
     ) -> Result<Option<[&'e fln_core::expr::Expr; 2]>> {
         use fln_core::expr::{Expr, ExprNode, FVarId};
-        if let Some((head, arguments)) = source_spine::<2>(expression, self.meter)?
+        // In the imported environment String.decEq returns a decision, not
+        // a Bool. Only its checked projection on the same two slots has the
+        // dependency mask of the native equality primitive.
+        let binary = source_spine::<2>(expression, self.meter)?;
+        if let Some((head, [proposition, decision])) = binary
+            && matches!(head.node(), ExprNode::Const { name, levels }
+                if name == &Name::from_components(["Decidable", "decide"]) && levels.is_empty())
+            && let Some((equality, [ty, left, right])) = source_spine::<3>(proposition, self.meter)?
+            && matches!(equality.node(), ExprNode::Const { name, levels }
+                if name == &Name::from_components(["Eq"]) && levels.len() == 1)
+            && matches!(ty.node(), ExprNode::Const { name, levels }
+                if name == &Name::from_components(["String"]) && levels.is_empty())
+            && let Some((dictionary, arguments)) = source_spine::<2>(decision, self.meter)?
+            && matches!(dictionary.node(), ExprNode::Const { name, levels }
+                if name == &Name::from_components(["String", "decEq"]) && levels.is_empty())
+        {
+            self.dynamic_parameters(&arguments, locals)?;
+            if arguments != [left, right] {
+                return Err(unsupported("mismatched String equality operands"));
+            }
+            let mut limits = self.ingress;
+            limits.max_nodes = limits
+                .max_nodes
+                .min(usize::try_from(self.meter.0).unwrap_or(usize::MAX));
+            let mut visited = 0;
+            let matched = crate::runtime::Preparation::string_decision_contract(
+                self.environment,
+                limits,
+                &mut visited,
+            );
+            self.meter.charge(visited)?;
+            if !matched.map_err(Self::ingress_error)? {
+                return Err(unsupported("unproved String equality decision"));
+            }
+            return Ok(Some(arguments));
+        }
+        if let Some((head, arguments)) = binary
             && let ExprNode::Const { name, levels } = head.node()
             && levels.is_empty()
             && Self::primitive(name)
@@ -2556,7 +2633,7 @@ impl SourceUses<'_, '_> {
         }
         self.meter.charge(1)?;
         if !expression.has_loose_bvars() {
-            self.expression_work(expression)?;
+            self.meter.charge_expression(expression)?;
             return self.empty(false);
         }
         let expression = source_without_metadata(expression, self.meter)?;
@@ -2593,8 +2670,8 @@ impl SourceUses<'_, '_> {
                 if let Some([condition, no, yes]) =
                     source_boolean_case(expression, self.environment, self.ingress, self.meter)?
                 {
-                    let no = source_without_metadata(no, self.meter)?;
-                    let yes = source_without_metadata(yes, self.meter)?;
+                    let no = self.literal_arm(no)?;
+                    let yes = self.literal_arm(yes)?;
                     let literal = |part: &fln_core::expr::Expr| match part.node() {
                         ExprNode::Lit { .. } => true,
                         ExprNode::Const { name, levels } => {
@@ -2607,7 +2684,7 @@ impl SourceUses<'_, '_> {
                     // Distinct closed literal arms cannot fold into one while
                     // the scrutinee is dynamic. Other arms may be specialized
                     // to the same result; their source ABI stays unproved.
-                    if no == yes || !literal(no) || !literal(yes) {
+                    if no == yes || !literal(&no) || !literal(&yes) {
                         return Err(unsupported("specializable source Boolean arms"));
                     }
                     let used = self.value(condition, locals, depth + 1)?;
@@ -3129,6 +3206,26 @@ fn source_carrier(
     result.ok_or_else(|| invariant("source carrier"))
 }
 
+// Leading lets may bind captured values. Only index zero in the lambda
+// body denotes the argument. A value returning a function without an
+// explicit lambda gives no evidence that its argument can be dropped.
+fn unused_unary_argument(value: &fln_core::expr::Expr, meter: &mut Budget) -> Result<bool> {
+    use fln_core::expr::ExprNode;
+    let mut value = source_without_metadata(value, meter)?;
+    while let ExprNode::LetE { body, .. } = value.node() {
+        meter.charge(1)?;
+        value = source_without_metadata(body, meter)?;
+    }
+    let ExprNode::Lam { body, .. } = value.node() else {
+        return Ok(false);
+    };
+    if body.loose_bvar_range() <= 1 {
+        return Ok(!body.has_loose_bvars());
+    }
+    meter.charge_expression(body)?;
+    Ok(!body.has_loose_bvar(0))
+}
+
 fn source_signature(
     definition: &fln_env::constants::DefinitionVal,
     normalized_type: &fln_core::expr::Expr,
@@ -3208,17 +3305,14 @@ fn source_signature(
         return Err(invariant("source erasure arity"));
     }
     // ReduceArity keeps a function even when it drops the entire telescope.
-    // A unary lambda with a closed body is enough to prove that case without
-    // running the multi-parameter use analysis on arbitrary unary matches.
+    // Use a syntactic proof for unary lambdas so a used argument doesn't
+    // impose the multi-parameter analysis on arbitrary unary matches.
     // The adapter needs a concrete argument to call the original entry. It
     // cannot synthesize a callback for a higher-order domain.
-    let closed_unary = matches!(function_parameters.as_slice(), [false])
-        && matches!(
-            source_without_metadata(&definition.value, meter)?.node(),
-            ExprNode::Lam { body, .. } if !body.has_loose_bvars()
-        );
-    let reduced = if params.len() > 1 || closed_unary {
-        let mut used = if closed_unary {
+    let unused_unary = matches!(function_parameters.as_slice(), [false])
+        && unused_unary_argument(&definition.value, meter)?;
+    let reduced = if params.len() > 1 || unused_unary {
+        let mut used = if unused_unary {
             vec![false]
         } else if let Some(parameters) = recursive_parameters {
             let used = &parameters.used;

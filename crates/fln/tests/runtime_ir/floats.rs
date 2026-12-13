@@ -526,7 +526,7 @@ fn pin_case(lean: &Path, case: &Case, compiled: &IrModule) {
         "compile",
         "",
     );
-    let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+    let original = ReferenceIr::read(&dir);
     let imports = "import Lean.Environment\nimport Lean.ImportingFlag\nimport NativeIrCase";
     let probe = RuntimeProbe {
         ty: &case.ty,
@@ -538,7 +538,7 @@ fn pin_case(lean: &Path, case: &Case, compiled: &IrModule) {
     };
     let expected = format!("{}\n{}", case.expected, case.expected);
     for (label, bytes) in [
-        ("original", original.clone()),
+        ("original", original.bytes.clone()),
         ("native", encode(compiled, &original)),
     ] {
         std::fs::write(dir.join("NativeIrCase.ir"), bytes).unwrap();
@@ -770,7 +770,7 @@ fn the_pin_and_native_importer_agree_on_numeric_float_literal_rounding() {
             IrType::Float,
             "18446744073709553665",
             IrNat::Big(vec![2049, 1]),
-            0x43f0_0000_0000_0000,
+            0x43f0_0000_0000_0001,
         ),
         (
             "Float32",
@@ -782,7 +782,7 @@ fn the_pin_and_native_importer_agree_on_numeric_float_literal_rounding() {
     ] {
         // The original pin runs its actual ofNat. The replacement goes through
         // the IR interpreter's numeric-literal path, and the native replay uses
-        // our bounded importer. These cases detect the pin's mantissa truncation
+        // our bounded importer. These cases detect premature mantissa truncation
         // and a spurious intermediate binary64 conversion for Float32.
         let case = Case {
             label: "numeric-literal",

@@ -765,9 +765,8 @@ impl<'a> Builder<'a> {
         } else {
             ScientificFloatWidth::Float
         };
-        // The pinned IR interpreter calls Float[32].ofNat. That definition
-        // retains only the top 64 Nat bits before rounding and scaling; a
-        // direct host cast or decimal parse can therefore give another value.
+        // The pinned IR interpreter calls Float[32].ofNat. Preserve all
+        // significant limbs until the single rounding at the target width.
         let bits = scientific_float_bits(
             limbs,
             false,
