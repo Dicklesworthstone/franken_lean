@@ -235,14 +235,19 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
                 | fln_elab::source::scope::options::OptionRefusal::Unsupported { .. },
             ) => ("capability", false, 5),
             SourceInferenceError::Tactic(
-                fln_elab::source::TacticError::SimprocUnsupported(_)
+                fln_elab::source::TacticError::UnsupportedTactic(_)
+                | fln_elab::source::TacticError::AuxLemmaUnsupported(_)
+                | fln_elab::source::TacticError::UnfoldStuckMatch(_)
+                | fln_elab::source::TacticError::SplitMatchUnsupported
+                | fln_elab::source::TacticError::SplitBoundDecision
+                | fln_elab::source::TacticError::SplitDependentCondition
+                | fln_elab::source::TacticError::ConvUnsupported(_)
+                | fln_elab::source::TacticError::SimpSuggestionUnsupported(_)
+                | fln_elab::source::TacticError::SimprocUnsupported(_)
                 | fln_elab::source::TacticError::SimpSetUnsupported(_)
                 | fln_elab::source::TacticError::SimpTraceUnsupported(_)
                 | fln_elab::source::TacticError::ClearNamedPatternEquality,
             ) => ("capability", false, 5),
-            SourceInferenceError::Tactic(fln_elab::source::TacticError::AuxLemmaUnsupported(_)) => {
-                ("capability", false, 5)
-            }
             // A native evaluation this engine could not run is not a verdict on the source.
             SourceInferenceError::NativeEvaluation(
                 fln_elab::native::NativeEvaluationError::Fault(_),
@@ -2137,5 +2142,58 @@ fn command_error(
             .0
             .saturating_add(error.primary_source_offset().map_or(0, |at| at.0)),
         error: Box::new(error),
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+    use fln_elab::NatDefinitionElabError;
+    use fln_elab::source::{SourceInferenceError, TacticError};
+
+    fn wrap(tactic: TacticError) -> EngineExecutionError {
+        EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(tactic)),
+        ))
+    }
+
+    #[test]
+    fn tactic_capability_gaps_classify_as_nonanswer_exit_5_while_rejections_stay_exit_1() {
+        for gap in [
+            TacticError::UnsupportedTactic(Name::from_components([
+                "Lean", "Parser", "Tactic", "t",
+            ])),
+            TacticError::AuxLemmaUnsupported("test"),
+            TacticError::UnfoldStuckMatch(Name::from_components(["f"])),
+            TacticError::SplitMatchUnsupported,
+            TacticError::SplitBoundDecision,
+            TacticError::SplitDependentCondition,
+            TacticError::ConvUnsupported("test"),
+            TacticError::SimpSuggestionUnsupported("test"),
+            TacticError::SimprocUnsupported("test"),
+            TacticError::SimpSetUnsupported("test"),
+            TacticError::SimpTraceUnsupported("test"),
+            TacticError::ClearNamedPatternEquality,
+        ] {
+            assert_eq!(
+                classify(&wrap(gap.clone())),
+                ("capability", false, 5),
+                "tactic gap must classify as capability nonanswer: {gap:?}"
+            );
+        }
+
+        for rejection in [
+            TacticError::ExplicitFailure,
+            TacticError::UnsolvedGoals { count: 1 },
+            TacticError::RewriteNoMatch,
+            TacticError::NoGoals { offset: None },
+            TacticError::ConvFailure("pattern was not found".to_owned()),
+        ] {
+            assert_eq!(
+                classify(&wrap(rejection.clone())),
+                ("elaboration", false, 1),
+                "tactic rejection must keep elaboration exit 1: {rejection:?}"
+            );
+        }
     }
 }

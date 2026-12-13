@@ -359,7 +359,7 @@ import Init.WFTactics
 example : (measure id).rel 1 2 := by
   simp_wf
 "#,
-        1,
+        5,
         r#"refused source: elaboration refused source: unsupported tactic `tacticSimp_wf`"#,
     ),
     (
@@ -371,7 +371,7 @@ example (n : Nat) : n < n + 1 := by
   show k < n + 1
   simp_wf
 "#,
-        1,
+        5,
         r#"refused source: elaboration refused source: unsupported tactic `tacticSimp_wf`"#,
     ),
 ];
@@ -391,14 +391,10 @@ fn simp_wf_outside_its_fragment_is_refused_typed() {
         }
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, *expected, "{name}: {stdout}{stderr}");
-        let reason = reason
-            .strip_prefix("refused source: elaboration refused source: ")
-            .unwrap();
-        assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
+        assert!(stdout.is_empty(), "{name}: {stdout}");
         assert!(
-            stdout.trim_end().ends_with(&format!(": error: {reason}")),
-            "{name}: {stdout}"
+            stderr.contains("lean: capability:") && stderr.contains(reason),
+            "{name}: {stderr}"
         );
-        assert!(stderr.is_empty(), "{name}: {stderr}");
     }
 }

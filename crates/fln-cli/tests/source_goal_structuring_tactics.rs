@@ -600,7 +600,7 @@ example (a b : Nat) (h : Nat.succ a = Nat.succ b) : b = a := by
   injections k
   exact k.symm
 "#,
-    1,
+    5,
     r#"refused source: elaboration refused source: unsupported tactic `Lean.Parser.Tactic.injections`"#,
 )];
 
@@ -619,14 +619,10 @@ fn injection_names_are_refused_typed() {
         }
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, *expected, "{name}: {stdout}{stderr}");
-        let reason = reason
-            .strip_prefix("refused source: elaboration refused source: ")
-            .unwrap();
-        assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
+        assert!(stdout.is_empty(), "{name}: {stdout}");
         assert!(
-            stdout.trim_end().ends_with(&format!(": error: {reason}")),
-            "{name}: {stdout}"
+            stderr.contains("lean: capability:") && stderr.contains(reason),
+            "{name}: {stderr}"
         );
-        assert!(stderr.is_empty(), "{name}: {stderr}");
     }
 }

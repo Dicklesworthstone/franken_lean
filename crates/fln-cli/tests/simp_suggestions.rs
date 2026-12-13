@@ -318,13 +318,16 @@ fn a_call_outside_the_fragment_is_a_typed_refusal() {
     let (ours, pinned) = outputs(&lib, &root, "refused", REFUSED);
     assert_eq!(pinned.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&pinned.stdout).contains("Try this:"));
-    assert_ne!(ours.status.code(), Some(0));
-    // The refusal is this engine's reason as a Lean error, and no suggestion escapes it.
+    assert_eq!(ours.status.code(), Some(5));
+    // A capability stop is a typed nonanswer on stderr (FL-INV-07), never an
+    // exit-1 Lean rejection diagnostic, and no suggestion escapes it.
     let stdout = String::from_utf8_lossy(&ours.stdout);
+    let stderr = String::from_utf8_lossy(&ours.stderr);
+    assert!(stdout.is_empty(), "{stdout}");
     assert!(
-        stdout.contains(": error: simp suggestion outside the fragment this engine reproduces"),
-        "{stdout}"
+        stderr.contains("lean: capability:")
+            && stderr.contains("simp suggestion outside the fragment this engine reproduces"),
+        "{stderr}"
     );
-    assert!(!stdout.contains("Try this:"), "{stdout}");
-    assert!(ours.stderr.is_empty(), "{ours:?}");
+    assert!(!stderr.contains("Try this:"), "{stderr}");
 }
