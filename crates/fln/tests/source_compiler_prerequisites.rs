@@ -1,7 +1,7 @@
 //! Declaration admission and source-module compiler eligibility are distinct.
-//! The signature controls target the pinned Reference compiler at
-//! 8c9756b28d64dab099da31a4c09229a9e6a2ef35; import and budget tests also
-//! verify native authority isolation and resource-error classification.
+//! The original signature controls used v4.32.0. Constructor layout
+//! controls below distinguish v4.36.0 predicate and runtime families.
+//! Import and budget tests also verify native authority isolation.
 
 #![forbid(unsafe_code)]
 
@@ -590,15 +590,27 @@ fn inductive_constructor_fields_and_trivial_structure_unboxing_require_markers()
         accepted(source);
     }
 
-    // Polymorphic constructor fields require `lcAny`, even for `Prop` inductives
-    // and inside `noncomputable section` (`compileInductives` runs unconditionally).
+    // v4.36 compiles the family but skips constructor layouts for predicates.
+    // This includes single-constructor propositions whose sort was inferred.
+    for source in [
+        "prelude\nuniverse u\ninductive BoxP (A : Type u) : Prop | mk (val : A)\n",
+        "prelude\nuniverse u\ninductive Exists {α : Sort u} (p : α → Prop) : Prop | intro (w : α) (h : p w)\n",
+        "prelude\nuniverse u\naxiom lcAny : Type\ninductive Exists {α : Sort u} (p : α → Prop) : Prop | intro (w : α) (h : p w)\n",
+        "prelude\ninductive P : Prop | intro\ninductive Hold | mk (h : P)\n",
+        "prelude\ninductive Hold (P : Prop) | mk (h : P)\n",
+        "prelude\ninductive E | a\ninductive Dep (P : E → Prop) | mk (h : (e : E) → P e)\n",
+        "prelude\ninductive P : Prop | intro\nstructure Hold where proof : P\n",
+    ] {
+        accepted(source);
+    }
+
+    // Polymorphic runtime fields still need lcAny in noncomputable sections.
     for source in [
         "prelude\nuniverse u\ninductive Box (A : Type u) | mk (val : A)\n",
-        "prelude\nuniverse u\ninductive BoxP (A : Type u) : Prop | mk (val : A)\n",
+        "prelude\nuniverse u\ninductive BoxP (A : Type u) : Type u | mk (val : A)\n",
         "prelude\nuniverse u\nnoncomputable section\ninductive Box (A : Type u) | mk (val : A)\nend\n",
         "prelude\nuniverse u\nstructure Box (A : Type u) where val : A\n",
         "prelude\nuniverse u\nnoncomputable section\nstructure Box (A : Type u) where val : A\nend\n",
-        "prelude\nuniverse u\ninductive Exists {α : Sort u} (p : α → Prop) : Prop | intro (w : α) (h : p w)\n",
         "prelude\nuniverse u\nmutual\ninductive A (T : Type u) | mk (b : B T)\ninductive B (T : Type u) | mk (x : T)\nend\n",
     ] {
         missing(source, "lcAny");
@@ -607,12 +619,13 @@ fn inductive_constructor_fields_and_trivial_structure_unboxing_require_markers()
     // Erased constructor fields (`Prop` / `Type`), trivial-structure unboxing
     // (`Wrap Type`), and copied diamond parent projections require `lcErased`.
     for source in [
-        "prelude\ninductive P : Prop | intro\ninductive Hold | mk (h : P)\n",
+        "prelude\ninductive P : Prop | intro\ninductive Hold : Type | mk (h : P)\n",
+        "prelude\ninductive P : Prop | intro\nstructure Hold : Type where proof : P\n",
+        "prelude\ninductive P : Prop | intro\ninductive Hold | mk (h : P) | none\n",
         "prelude\ninductive Hold | mk (A : Type)\n",
-        "prelude\ninductive Hold (P : Prop) | mk (h : P)\n",
-        "prelude\ninductive E | a\ninductive Dep (P : E → Prop) | mk (h : (e : E) → P e)\n",
+        "prelude\ninductive Hold (P : Prop) : Type | mk (h : P)\n",
+        "prelude\ninductive E | a\ninductive Dep (P : E → Prop) : Type | mk (h : (e : E) → P e)\n",
         "prelude\nuniverse u\ninductive Exist | mk (A : Type u) (x : A)\n",
-        "prelude\nuniverse u\naxiom lcAny : Type\ninductive Exists {α : Sort u} (p : α → Prop) : Prop | intro (w : α) (h : p w)\n",
         "prelude\naxiom lcAny : Type\ninductive Wrap (A : Type 1) | mk (x : A)\ninductive Hold | mk (w : Wrap Type)\n",
         "prelude\naxiom lcAny : Type\ninductive E | a\ninductive Wrap (A : Type 1) | mk (x : A)\ndef f (w : Wrap Type) : E := E.a\n",
         "prelude\nuniverse u\naxiom lcAny : Type\nstructure A (T : Type u) where x : T\nstructure B (T : Type u) extends A T where y : T\nstructure C (T : Type u) extends A T where z : T\nstructure D (T : Type u) extends B T, C T where w : T\n",

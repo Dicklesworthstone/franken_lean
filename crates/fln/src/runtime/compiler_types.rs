@@ -84,9 +84,8 @@ pub(crate) fn check(
     for (index, admitted) in admission.admissions.iter().enumerate() {
         if let Declaration::Inductive(block) = &admitted.declaration {
             // `compileInductives` runs unconditionally in `PassManager.run`
-            // before `shouldGenerateCode`, even for `Prop` inductives and
-            // inside `noncomputable section` (`LCNF/Main.lean:130-138`,
-            // `LCNF/ToImpureType.lean:190-302`).
+            // before `shouldGenerateCode`, including in a noncomputable
+            // section. Only non-predicates need constructor layouts.
             if let Some(marker) = preparation
                 .missing_inductive_compiler_constant(block)
                 .map_err(EngineExecutionError::Ingress)?
@@ -218,6 +217,16 @@ impl Preparation<'_> {
         block: &fln_kernel::InductiveBlock,
     ) -> Result<Option<Marker>, IngressError> {
         for inductive in &block.types {
+            // v4.36 LCNF/ToImpureType.lean, compileInductives: the pin
+            // caches every constructor's mono type, but calls setCtorLayout
+            // only for a family whose result sort is not Prop. Check each
+            // admitted telescope separately, including in mutual blocks.
+            if self
+                .type_parameter_sort(&inductive.base.type_)?
+                .is_some_and(|level| level.is_zero())
+            {
+                continue;
+            }
             for ctor_name in &inductive.ctors {
                 let Some(ConstantInfo::Ctor(ctor)) = self.environment.find(ctor_name) else {
                     continue;
