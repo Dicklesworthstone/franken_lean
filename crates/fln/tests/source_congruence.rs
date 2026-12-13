@@ -244,3 +244,75 @@ fn arrow_congruence_retains_closed_elimination_terms_and_evidence_dependencies()
     assert!(!constants.contains(&Name::from_components(["sorryAx"])));
     assert!(!constants.contains(&Name::from_components(["propext"])));
 }
+
+#[test]
+fn congr_eliminates_dependent_decidable_subsingleton_instances_only() {
+    const PRELUDE: &str = "\
+class Subsingleton (α : Sort u) : Prop where
+  intro ::
+  allEq : (a b : α) → a = b
+protected theorem Subsingleton.elim {α : Sort u} [h : Subsingleton α] : (a b : α) → a = b := h.allEq
+instance instSubsingletonDecidable (p : Prop) : Subsingleton (Decidable p) :=
+  Subsingleton.intro fun a b =>
+    match a, b with
+    | Decidable.isTrue _, Decidable.isTrue _ => rfl
+    | Decidable.isFalse _, Decidable.isFalse _ => rfl
+    | Decidable.isTrue h, Decidable.isFalse hn => False.elim (hn h)
+    | Decidable.isFalse hn, Decidable.isTrue h => False.elim (hn h)
+axiom instSubsingletonForall {α : Sort u} {β : α → Sort v} [∀ a, Subsingleton (β a)] : Subsingleton (∀ a, β a)
+attribute [instance] instSubsingletonForall
+";
+    for source in [
+        // Homogeneous application with differing Decidable instances (ite_eq_ite shape).
+        format!(
+            "{PRELUDE}axiom choose : {{α : Type}} → (c : Prop) → [Decidable c] → α → α → α\ntheorem t (p : Prop) (h h' : Decidable p) (x y : Nat) : @choose Nat p h x y = @choose Nat p h' x y := by congr"
+        ),
+        // Dependent application where the proposition itself varies via an equality hypothesis.
+        format!(
+            "{PRELUDE}axiom choose : {{α : Type}} → (c : Prop) → [Decidable c] → α → α → α\ntheorem t (p q : Prop) (hpq : p = q) (h : Decidable p) (h' : Decidable q) (x y : Nat) : @choose Nat p h x y = @choose Nat q h' x y := by congr"
+        ),
+        // Dependent branch functions (dite shape): p stays fixed while [Decidable p] varies.
+        format!(
+            "{PRELUDE}axiom dchoose : {{α : Type}} → (c : Prop) → [Decidable c] → (c → α) → ((c → False) → α) → α\ntheorem t (p : Prop) (h h' : Decidable p) (a : p → Nat) (b : (p → False) → Nat) : @dchoose Nat p h a b = @dchoose Nat p h' a b := by congr"
+        ),
+        // Higher-order DecidablePred telescope (∀ a, Decidable (p a)).
+        format!(
+            "{PRELUDE}abbrev DecPred (p : Nat → Prop) := ∀ a, Decidable (p a)\naxiom f : (p : Nat → Prop) → [DecPred p] → Nat\ntheorem t (p : Nat → Prop) (h h' : DecPred p) : @f p h = @f p h' := by congr"
+        ),
+    ] {
+        check(&source);
+    }
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let base = Engine::with_source_seed(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let options = KVMap::new();
+    let root = base.logical_root(&options);
+    // Negative controls matching live Lean v4.36.0 CongrTheorems.lean:
+    // congr must NOT close direct subsingleton equalities, explicit Decidable args,
+    // Decidable instances independent of earlier parameters, or non-Decidable Subsingletons.
+    for invalid in [
+        format!("{PRELUDE}theorem bad (p : Prop) (h h' : Decidable p) : h = h' := by congr"),
+        format!(
+            "{PRELUDE}axiom g : (p : Prop) → Decidable p → Nat\ntheorem bad (p : Prop) (h h' : Decidable p) : g p h = g p h' := by congr"
+        ),
+        format!(
+            "{PRELUDE}axiom g : [Decidable True] → Nat\ntheorem bad (h h' : Decidable True) : @g h = @g h' := by congr"
+        ),
+        format!(
+            "{PRELUDE}class C (n : Nat) where\n  x : Nat\naxiom instSub (n : Nat) : Subsingleton (C n)\nattribute [instance] instSub\naxiom f : (n : Nat) → [C n] → Nat\ntheorem bad (n : Nat) (a b : C n) : @f n a = @f n b := by congr"
+        ),
+    ] {
+        assert!(
+            base.check_source_files(
+                &[invalid.as_bytes()],
+                &options,
+                SourceCheckLimits::new(limits),
+            )
+            .is_err(),
+            "unexpectedly accepted congr subsingleton negative control:\n{invalid}"
+        );
+        assert_eq!(base.logical_root(&options), root);
+    }
+}

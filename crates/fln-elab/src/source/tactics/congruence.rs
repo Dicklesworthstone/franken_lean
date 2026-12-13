@@ -337,6 +337,265 @@ impl Context {
         Ok(Some((value, children)))
     }
 
+    fn is_decidable_telescope(&mut self, type_: &Expr) -> Result<bool, NatDefinitionElabError> {
+        let saved = self.txn.lctx.clone();
+        let result = (|| {
+            let mut current = type_.clone();
+            loop {
+                self.tick()?;
+                current = self.whnf(&current)?;
+                let ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } = current.node()
+                else {
+                    break;
+                };
+                let id = FVarId(self.fresh_name()?);
+                self.txn.lctx.add_param(
+                    id.clone(),
+                    id.0.clone(),
+                    binder_type.clone(),
+                    *binder_info,
+                );
+                current = self.substitute(body, &Expr::fvar(id))?;
+            }
+            let mut head = &current;
+            while let ExprNode::App { f, .. } = head.node() {
+                self.tick()?;
+                head = f;
+            }
+            Ok(matches!(
+                head.node(),
+                ExprNode::Const { name, .. } if name == &Name::from_components(["Decidable"])
+            ))
+        })();
+        self.txn.lctx = saved;
+        result
+    }
+
+    fn collect_fvar_indices(
+        &mut self,
+        expr: &Expr,
+        index_by_id: &std::collections::HashMap<FVarId, usize>,
+    ) -> Result<std::collections::HashSet<usize>, NatDefinitionElabError> {
+        let mut found = std::collections::HashSet::new();
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            self.tick()?;
+            match node.node() {
+                ExprNode::FVar { id } => {
+                    if let Some(&index) = index_by_id.get(id) {
+                        found.insert(index);
+                    }
+                }
+                ExprNode::App { f, a } => {
+                    stack.push(f);
+                    stack.push(a);
+                }
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    stack.push(binder_type);
+                    stack.push(body);
+                }
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => {
+                    stack.push(type_);
+                    stack.push(value);
+                    stack.push(body);
+                }
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                    stack.push(expr);
+                }
+                ExprNode::BVar { .. }
+                | ExprNode::Sort { .. }
+                | ExprNode::Const { .. }
+                | ExprNode::MVar { .. }
+                | ExprNode::Lit { .. } => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Mirror `Lean/Meta/CongrTheorems.lean` (`getCongrSimpKinds`, `shouldUseSubsingletonInst`,
+    /// and `fixKindsForDependencies`): mark non-explicit `Decidable` instance parameters that
+    /// depend on an earlier non-result-dependency `.eq` parameter as subsingleton instances.
+    pub(super) fn congruence_subsingleton_decidable_mask(
+        &mut self,
+        head_type: &Expr,
+        arity: usize,
+    ) -> Result<Vec<bool>, NatDefinitionElabError> {
+        if arity == 0
+            || self
+                .txn
+                .env
+                .find(&Name::from_components(["Decidable"]))
+                .is_none()
+            || self
+                .txn
+                .env
+                .find(&Name::from_components(["Subsingleton"]))
+                .is_none()
+            || self
+                .txn
+                .env
+                .find(&Name::from_components(["Subsingleton", "elim"]))
+                .is_none()
+        {
+            return Ok(vec![false; arity]);
+        }
+        #[derive(Clone, Copy)]
+        enum ParamKind {
+            Fixed,
+            Eq,
+            Cast,
+            SubsingletonInst,
+        }
+        let saved = self.txn.lctx.clone();
+        let result = (|| {
+            let mut current = head_type.clone();
+            let mut index_by_id = std::collections::HashMap::with_capacity(arity);
+            let mut is_prop = Vec::with_capacity(arity);
+            let mut is_dec_inst = Vec::with_capacity(arity);
+            let mut is_inst_implicit = Vec::with_capacity(arity);
+            let mut back_deps = Vec::with_capacity(arity);
+            for i in 0..arity {
+                self.tick()?;
+                current = self.whnf(&current)?;
+                let ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } = current.node()
+                else {
+                    return Ok(vec![false; arity]);
+                };
+                is_prop.push(self.congruence_sort(binder_type)?.is_zero());
+                is_dec_inst.push(
+                    !matches!(binder_info, BinderInfo::Default)
+                        && self.is_decidable_telescope(binder_type)?,
+                );
+                is_inst_implicit.push(matches!(binder_info, BinderInfo::InstImplicit));
+                back_deps.push(self.collect_fvar_indices(binder_type, &index_by_id)?);
+                let id = FVarId(self.fresh_name()?);
+                index_by_id.insert(id.clone(), i);
+                self.txn.lctx.add_param(
+                    id.clone(),
+                    id.0.clone(),
+                    binder_type.clone(),
+                    *binder_info,
+                );
+                current = self.substitute(body, &Expr::fvar(id))?;
+            }
+            let result_deps = self.collect_fvar_indices(&current, &index_by_id)?;
+            let mut kinds = Vec::with_capacity(arity);
+            for i in 0..arity {
+                let kind = if result_deps.contains(&i) {
+                    ParamKind::Fixed
+                } else if is_prop[i] {
+                    ParamKind::Cast
+                } else if is_dec_inst[i] {
+                    if back_deps[i]
+                        .iter()
+                        .any(|&j| matches!(kinds[j], ParamKind::Eq))
+                    {
+                        ParamKind::SubsingletonInst
+                    } else {
+                        ParamKind::Fixed
+                    }
+                } else if is_inst_implicit[i] {
+                    ParamKind::Fixed
+                } else {
+                    ParamKind::Eq
+                };
+                kinds.push(kind);
+            }
+            for i in 0..arity {
+                for j in (i + 1)..arity {
+                    if back_deps[j].contains(&i)
+                        && matches!(kinds[j], ParamKind::Eq | ParamKind::Fixed)
+                    {
+                        kinds[i] = ParamKind::Fixed;
+                        break;
+                    }
+                }
+            }
+            Ok(kinds
+                .into_iter()
+                .map(|kind| matches!(kind, ParamKind::SubsingletonInst))
+                .collect())
+        })();
+        self.txn.lctx = saved;
+        result
+    }
+
+    pub(super) fn congruence_subsingleton_instance(
+        &mut self,
+        domain: &Expr,
+        level: &Level,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let subsingleton_name = Name::from_components(["Subsingleton"]);
+        let elim_name = Name::from_components(["Subsingleton", "elim"]);
+        if self.txn.env.find(&subsingleton_name).is_none()
+            || self.txn.env.find(&elim_name).is_none()
+        {
+            return Ok(None);
+        }
+        let target = Expr::app(
+            Expr::const_(subsingleton_name, vec![level.clone()]),
+            domain.clone(),
+        );
+        let mut trial = self.clone();
+        let result = (|| {
+            let hole = trial.instance_hole(target)?;
+            let ExprNode::MVar { id } = hole.node() else {
+                return Ok(None);
+            };
+            let registry = trial
+                .registry_cache
+                .read_with_scopes(&trial.txn.env, &trial.source_scope.instance_scopes)
+                .map_err(|problem| failure(SourceInferenceError::InstanceRegistry(problem)))?;
+            match trial.search_instance(id.clone(), &registry)? {
+                super::super::instances::SearchResult::Solved => {
+                    let value = trial.instantiate(&hole)?;
+                    if value.has_expr_mvar() || value.has_level_mvar() {
+                        return Ok(None);
+                    }
+                    Ok(Some(value))
+                }
+                super::super::instances::SearchResult::Failed
+                | super::super::instances::SearchResult::Stuck => Ok(None),
+            }
+        })();
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        match result {
+            Ok(inst) => Ok(inst),
+            Err(err) if !backtrack::recoverable(&err) => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn congruence_subsingleton_elim(
+        level: Level,
+        domain: Expr,
+        instance: Expr,
+        left: Expr,
+        right: Expr,
+    ) -> Expr {
+        [domain, instance, left, right].into_iter().fold(
+            Expr::const_(Name::from_components(["Subsingleton", "elim"]), vec![level]),
+            Expr::app,
+        )
+    }
+
     fn congruence_application(
         &mut self,
         left: &Expr,
@@ -355,10 +614,14 @@ impl Context {
         let mut type_ = self
             .known_type(&left)?
             .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let subsingleton_mask =
+            self.congruence_subsingleton_decidable_mask(&type_, left_args.len())?;
         let mut level = self.congruence_sort(&type_)?;
         let mut value = equality::reflexivity(level.clone(), type_.clone(), left.clone());
         let mut children = Vec::new();
-        for (a, b) in left_args.into_iter().zip(right_args) {
+        for ((a, b), is_subsingleton_inst) in
+            left_args.into_iter().zip(right_args).zip(subsingleton_mask)
+        {
             self.tick()?;
             let function_type = self.whnf(&type_)?;
             let ExprNode::ForallE {
@@ -400,14 +663,29 @@ impl Context {
                 minor,
             )?;
             if !same {
+                let domain_level = self.congruence_sort(domain)?;
                 let equation = Equation {
-                    level: self.congruence_sort(domain)?,
+                    level: domain_level.clone(),
                     domain: domain.clone(),
-                    left: a,
+                    left: a.clone(),
                     right: b.clone(),
                 };
-                let (witness, child) = self.proof_goal(equation.target())?;
-                children.push(child);
+                let witness = if is_subsingleton_inst
+                    && let Some(instance) =
+                        self.congruence_subsingleton_instance(domain, &domain_level)?
+                {
+                    Self::congruence_subsingleton_elim(
+                        domain_level,
+                        domain.clone(),
+                        instance,
+                        a,
+                        b.clone(),
+                    )
+                } else {
+                    let (witness, child) = self.proof_goal(equation.target())?;
+                    children.push(child);
+                    witness
+                };
                 value = self.congruence_transport(
                     &equation,
                     witness,

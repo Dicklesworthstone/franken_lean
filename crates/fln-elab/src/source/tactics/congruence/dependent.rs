@@ -11,6 +11,7 @@ struct Parameter {
     domain: Expr,
     level: Level,
     proof: bool,
+    subsingleton_inst: Option<Expr>,
 }
 
 impl Context {
@@ -104,7 +105,7 @@ impl Context {
                 right.value = Expr::app(right.value, variable.clone());
                 right.type_ = self.substitute(body, &variable)?;
                 binders.push(binder);
-                if !parameter.proof {
+                if !parameter.proof && parameter.subsingleton_inst.is_none() {
                     let equation =
                         self.congruence_heq(parameter, left.clone(), domain.clone(), variable)?;
                     binders.push(self.congruence_binder(equation)?);
@@ -150,9 +151,11 @@ impl Context {
             let head_type = self
                 .known_type(&head)?
                 .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+            let subsingleton_mask =
+                self.congruence_subsingleton_decidable_mask(&head_type, left_args.len())?;
             let mut prefixes = vec![(head.clone(), head_type.clone())];
             let mut parameters = Vec::new();
-            for argument in &left_args {
+            for (argument, is_subsingleton_inst) in left_args.iter().zip(subsingleton_mask) {
                 self.tick()?;
                 let (prefix, type_) = prefixes.last().expect("head prefix");
                 let type_ = self.whnf(type_)?;
@@ -165,9 +168,16 @@ impl Context {
                     return Ok(None);
                 };
                 let level = self.congruence_sort(domain)?;
+                let proof = level.is_zero();
+                let subsingleton_inst = if !proof && is_subsingleton_inst {
+                    self.congruence_subsingleton_instance(domain, &level)?
+                } else {
+                    None
+                };
                 parameters.push(Parameter {
                     domain: domain.clone(),
-                    proof: level.is_zero(),
+                    proof,
+                    subsingleton_inst,
                     level,
                 });
                 prefixes.push((
@@ -200,33 +210,48 @@ impl Context {
                 let binder = self.congruence_binder(parameter.domain.clone())?;
                 let variable = Expr::fvar(binder.id.clone());
                 if !parameter.proof {
-                    let heq_type = self.congruence_heq(
-                        parameter,
-                        left_args[index].clone(),
-                        parameter.domain.clone(),
-                        variable.clone(),
-                    )?;
-                    let hypothesis = self.congruence_binder(heq_type)?;
                     let equation = Equation {
                         level: parameter.level.clone(),
                         domain: parameter.domain.clone(),
                         left: left_args[index].clone(),
                         right: variable.clone(),
                     };
-                    let evidence = [
-                        parameter.domain.clone(),
-                        left_args[index].clone(),
-                        variable,
-                        Expr::fvar(hypothesis.id.clone()),
-                    ]
-                    .into_iter()
-                    .fold(
-                        Expr::const_(
-                            Name::from_components(["eq_of_heq"]),
-                            vec![parameter.level.clone()],
-                        ),
-                        Expr::app,
-                    );
+                    let (hypothesis, evidence) =
+                        if let Some(instance) = &parameter.subsingleton_inst {
+                            (
+                                None,
+                                Self::congruence_subsingleton_elim(
+                                    parameter.level.clone(),
+                                    parameter.domain.clone(),
+                                    instance.clone(),
+                                    left_args[index].clone(),
+                                    variable,
+                                ),
+                            )
+                        } else {
+                            let heq_type = self.congruence_heq(
+                                parameter,
+                                left_args[index].clone(),
+                                parameter.domain.clone(),
+                                variable.clone(),
+                            )?;
+                            let hypothesis = self.congruence_binder(heq_type)?;
+                            let evidence = [
+                                parameter.domain.clone(),
+                                left_args[index].clone(),
+                                variable,
+                                Expr::fvar(hypothesis.id.clone()),
+                            ]
+                            .into_iter()
+                            .fold(
+                                Expr::const_(
+                                    Name::from_components(["eq_of_heq"]),
+                                    vec![parameter.level.clone()],
+                                ),
+                                Expr::app,
+                            );
+                            (Some(hypothesis), evidence)
+                        };
                     // Construct the motive using a fresh endpoint, with this
                     // endpoint present in the local context during type queries.
                     let endpoint = self.congruence_binder(parameter.domain.clone())?;
@@ -272,7 +297,9 @@ impl Context {
                         ),
                         Expr::app,
                     );
-                    value = self.congruence_abstract(&hypothesis, value, true)?;
+                    if let Some(hypothesis) = hypothesis {
+                        value = self.congruence_abstract(&hypothesis, value, true)?;
+                    }
                 }
                 value = self.congruence_abstract(&binder, value, true)?;
             }
@@ -292,7 +319,7 @@ impl Context {
                 };
                 value = Expr::app(value, b.clone());
                 right_type = self.substitute(body, b)?;
-                if parameter.proof {
+                if parameter.proof || parameter.subsingleton_inst.is_some() {
                     continue;
                 }
                 let same_domain =
