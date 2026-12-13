@@ -348,6 +348,22 @@ fn resource_refusals_do_not_publish_a_partial_array_callable() {
         ));
         assert!(shallow.specialized_definition(&private_name()).is_none());
         assert!(shallow.array_iteration.adapter.is_none());
+        shallow.limits.max_context_depth = 6;
+        assert!(matches!(
+            shallow.implementation_target(&logical_name()),
+            Err(IngressError::ResourceLimit {
+                resource: IngressResource::ProgramTables,
+                limit: 6,
+                observed: 7,
+            })
+        ));
+        assert!(shallow.specialized_definition(&private_name()).is_none());
+        assert!(shallow.array_iteration.adapter.is_none());
+        shallow.limits.max_context_depth = 7;
+        assert_eq!(
+            shallow.implementation_target(&logical_name()).unwrap(),
+            Some(private_name())
+        );
         let mut fresh = Preparation::new(environment, IngressLimits::default());
         assert_eq!(
             fresh.implementation_target(&logical_name()).unwrap(),

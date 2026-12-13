@@ -65,6 +65,11 @@ impl Preparation<'_> {
             }
         };
 
+        let binders = self.array_traversal_binders(&definition.base.type_)?;
+        if binders.len() != 9 {
+            return Err(unsupported("Array fold interface telescope"));
+        }
+
         // The safe logical body already clamps Nat bounds and indexes exactly
         // the visited elements. Its complete helper closure was authenticated
         // above; native Array.size/get lowering makes that same loop efficient
@@ -77,31 +82,6 @@ impl Preparation<'_> {
             self.remember_array_fold_definition(definition)?;
             self.array_fold.adapter = Some(adapter.clone());
             return Ok(adapter);
-        }
-
-        // Keep the admitted interface and its binder kinds. The executable
-        // template is private and never replaces the logical declaration.
-        let mut telescope = definition.base.type_.clone();
-        let mut binders = Vec::new();
-        loop {
-            self.tick()?;
-            match telescope.node() {
-                ExprNode::ForallE {
-                    binder_name,
-                    binder_type,
-                    body,
-                    binder_info,
-                } => {
-                    reserve(&mut binders, self.limits.max_context_depth)?;
-                    binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
-                    telescope = body.clone();
-                }
-                ExprNode::MData { expr, .. } => telescope = expr.clone(),
-                _ => break,
-            }
-        }
-        if binders.len() != 9 {
-            return Err(unsupported("Array fold interface telescope"));
         }
 
         // List.foldlM names the accumulator universe u, result universe v,

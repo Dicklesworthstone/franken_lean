@@ -64,6 +64,32 @@ fn application(head: Expr, arguments: impl IntoIterator<Item = Expr>) -> Expr {
 }
 
 impl Preparation<'_> {
+    /// Charge the admitted traversal interface before publishing either the
+    /// native loop or its List bridge. Only the bridge rebuilds the binders.
+    pub(super) fn array_traversal_binders(
+        &mut self,
+        mut telescope: &Expr,
+    ) -> Result<Vec<(Name, Expr, BinderInfo)>, IngressError> {
+        let mut binders = Vec::new();
+        loop {
+            self.tick()?;
+            match telescope.node() {
+                ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => {
+                    reserve(&mut binders, self.limits.max_context_depth)?;
+                    binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
+                    telescope = body;
+                }
+                ExprNode::MData { expr, .. } => telescope = expr,
+                _ => return Ok(binders),
+            }
+        }
+    }
+
     /// Source-only Array records still use the checked List adapters. Once
     /// the native family is authenticated, all production callers preserve
     /// its representation; the explicit logical recognizer remains available
@@ -278,6 +304,11 @@ impl Preparation<'_> {
             }
         };
 
+        let binders = self.array_traversal_binders(&definition.base.type_)?;
+        if binders.len() != 7 {
+            return Err(unsupported("Array iteration interface telescope"));
+        }
+
         // Native size/get operations make the authenticated safe loop operate
         // directly on Array storage. In particular, an early `done` must not
         // first allocate a List containing every unvisited element.
@@ -293,28 +324,6 @@ impl Preparation<'_> {
 
         // Keep the admitted interface, including universe order, dependent
         // domains and binder kinds. The generated declaration remains private.
-        let mut telescope = definition.base.type_.clone();
-        let mut binders = Vec::new();
-        loop {
-            self.tick()?;
-            match telescope.node() {
-                ExprNode::ForallE {
-                    binder_name,
-                    binder_type,
-                    body,
-                    binder_info,
-                } => {
-                    reserve(&mut binders, self.limits.max_context_depth)?;
-                    binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
-                    telescope = body.clone();
-                }
-                ExprNode::MData { expr, .. } => telescope = expr.clone(),
-                _ => break,
-            }
-        }
-        if binders.len() != 7 {
-            return Err(unsupported("Array iteration interface telescope"));
-        }
         let parameters = &definition.base.level_params;
         let list_levels = self.array_iteration_levels("List.forIn'", parameters)?;
         let member_levels = self.array_iteration_levels("Array.Mem.mk", parameters)?;
