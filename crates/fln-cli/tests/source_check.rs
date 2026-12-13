@@ -3311,3 +3311,73 @@ fn lean_door_positions_parse_compilation_and_corrupt_import_refusals_on_stdout()
         );
     }
 }
+
+#[test]
+fn lean_door_positions_scope_refusals_on_stdout() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+    let header = "prelude\ninductive N where\n  | z : N\n  | s : N → N\n";
+
+    for (label, body) in [
+        ("open", "open missing\n"),
+        ("open-second", "namespace A\nend A\nopen A missing\n"),
+        ("export", "export missing (x)\n"),
+        ("attribute-reducible", "attribute [reducible] missing\n"),
+        ("end-mismatch-single", "namespace Q\nend R\n"),
+        ("end-mismatch-word", "namespace Foo\nend Bar\n"),
+        ("end-mismatch-prefix", "namespace Q\nend Qa\n"),
+        ("end-mismatch-nested", "namespace A.B\nend C.D\n"),
+        ("end-missing-name", "namespace Q\nend\n"),
+        ("end-unnamed-section", "section\nend R\n"),
+        ("end-too-many", "namespace Q\nend A.Q\n"),
+        ("end-no-scope", "end R\n"),
+    ] {
+        let path = root.join(format!("Scope_{label}.lean"));
+        std::fs::write(&path, format!("{header}{body}")).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&path)
+            .env("LEAN_PATH", &empty_lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&path)
+            .env("LEAN_PATH", &empty_lib)
+            .env("FLN_IMPORT_REUSE_DIR", root.join("records"))
+            .output()
+            .unwrap();
+        assert_eq!(pin.status.code(), Some(1), "{label} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(1), "{label} ours: {ours:?}");
+        assert!(
+            pin.stderr.is_empty(),
+            "{label} pin stderr: {}",
+            String::from_utf8_lossy(&pin.stderr)
+        );
+        assert!(
+            ours.stderr.is_empty(),
+            "{label} ours stderr: {}",
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&pin.stdout),
+            "{label}: stdout diverged from pin"
+        );
+    }
+}

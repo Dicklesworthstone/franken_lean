@@ -1117,7 +1117,7 @@ impl Scopes {
                     .map_err(|e| e.to_string())?
                     .map_or_else(|| vec![None], |parts| parts.into_iter().map(Some).collect());
                 if labels.len() > self.stack.len() || labels.is_empty() {
-                    return Err("end has no matching open scope".into());
+                    return Err(end_mismatch_message(&self.stack, label.as_ref(), &labels));
                 }
                 if !labels
                     .iter()
@@ -1125,7 +1125,7 @@ impl Scopes {
                     .zip(self.stack.iter().rev())
                     .all(|(label, frame)| label == &frame.label)
                 {
-                    return Err("end label does not match the innermost scope(s)".into());
+                    return Err(end_mismatch_message(&self.stack, label.as_ref(), &labels));
                 }
                 for _ in labels {
                     let mut frame = self.stack.pop().expect("validated end depth");
@@ -1177,6 +1177,118 @@ impl Scopes {
             ScopeCommand::Trivia | ScopeCommand::Exit => {}
         }
         Ok(())
+    }
+}
+
+/// Character-level LCS diff matching Lean's `Hint` inline diff renderer:
+/// deleted characters receive U+0335 (combining short stroke overlay) and
+/// inserted characters receive U+0332 (combining low line).
+fn format_inline_diff(old: &str, new: &str) -> String {
+    let a: Vec<char> = old.chars().collect();
+    let b: Vec<char> = new.chars().collect();
+    let (m, n) = (a.len(), b.len());
+    // Fall back to delete-then-insert on very long identifiers to stay O(1) memory.
+    if m.saturating_mul(n) > 4096 {
+        let mut out = String::new();
+        for ch in a {
+            out.push(ch);
+            out.push('\u{0335}');
+        }
+        for ch in b {
+            out.push(ch);
+            out.push('\u{0332}');
+        }
+        return out;
+    }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut out = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if a[i] == b[j] {
+            out.push(a[i]);
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(a[i]);
+            out.push('\u{0335}');
+            i += 1;
+        } else {
+            out.push(b[j]);
+            out.push('\u{0332}');
+            j += 1;
+        }
+    }
+    while i < m {
+        out.push(a[i]);
+        out.push('\u{0335}');
+        i += 1;
+    }
+    while j < n {
+        out.push(b[j]);
+        out.push('\u{0332}');
+        j += 1;
+    }
+    out
+}
+
+/// Format an `end` scope refusal in the pin's exact diagnostic and hint wording
+/// (`Lean/Elab/BuiltinCommand.lean` `elabEnd`).
+fn end_mismatch_message(
+    stack: &[Frame],
+    label: Option<&Name>,
+    labels: &[Option<String>],
+) -> String {
+    let Some(innermost) = stack.last() else {
+        return "Invalid `end`: There is no current scope to end\n\nNote: Scopes are introduced using `namespace` and `section`".to_owned();
+    };
+    let Some(found_name) = label else {
+        if let Some(cur) = innermost.label.as_deref() {
+            let diff = format_inline_diff("", &format!(" {cur}"));
+            return format!(
+                "Missing name after `end`: Expected the current scope name `{cur}`\n\nHint: To end the current scope `{cur}`, specify its name:\n  end{diff}"
+            );
+        }
+        return "Invalid `end`: There is no current scope to end\n\nNote: Scopes are introduced using `namespace` and `section`".to_owned();
+    };
+    let found = found_name.to_display_string();
+    let Some(cur) = innermost.label.as_deref() else {
+        let diff = format_inline_diff(&format!(" {found}"), "");
+        return format!(
+            "Unexpected name `{found}` after `end`: The current section is unnamed\n\nHint: Delete the name `{found}` to end the current unnamed scope; outer named scopes can then be closed using additional `end` command(s):\n  end{diff}"
+        );
+    };
+    if labels.len() > stack.len() {
+        let diff = format_inline_diff(&found, cur);
+        return format!(
+            "Invalid name after `end`: `{found}` contains too many components\n\nHint: Use current scope name `{cur}`:\n  end {diff}"
+        );
+    }
+    let slice = &stack[stack.len() - labels.len()..];
+    let expected = if slice.iter().all(|frame| frame.label.is_some()) {
+        slice
+            .iter()
+            .filter_map(|frame| frame.label.as_deref())
+            .collect::<Vec<_>>()
+            .join(".")
+    } else {
+        cur.to_owned()
+    };
+    if labels.len() == 1 {
+        let diff = format_inline_diff(&found, cur);
+        format!(
+            "Invalid name after `end`: Expected `{expected}`, but found `{found}`\n\nHint: Use current scope name `{cur}`:\n  end {diff}"
+        )
+    } else {
+        format!("Invalid name after `end`: Expected `{expected}`, but found `{found}`")
     }
 }
 

@@ -290,6 +290,122 @@ fn declaration_name_offset(source: &[u8], command_start: usize) -> Option<usize>
     }
 }
 
+/// Locate the named identifier inside a failing `open`, `export`, or
+/// `attribute [...]` command starting at `command_start`, so Lean diagnostics
+/// report the offending token's column instead of column 0.
+fn scope_target_offset(source: &[u8], command_start: usize, target: &str) -> Option<usize> {
+    let text = std::str::from_utf8(source.get(command_start..)?).ok()?;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let skip_trivia = |i: &mut usize| loop {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if bytes.get(*i..*i + 2) == Some(b"--") {
+            *i += 2;
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+            continue;
+        }
+        if bytes.get(*i..*i + 2) == Some(b"/-") {
+            *i += 2;
+            let mut depth = 1usize;
+            while *i < bytes.len() && depth > 0 {
+                if bytes.get(*i..*i + 2) == Some(b"/-") {
+                    depth += 1;
+                    *i += 2;
+                } else if bytes.get(*i..*i + 2) == Some(b"-/") {
+                    depth -= 1;
+                    *i += 2;
+                } else {
+                    *i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    };
+    let read_ident = |i: &mut usize| -> Option<(usize, &str)> {
+        skip_trivia(i);
+        let start = *i;
+        let first = text[*i..].chars().next()?;
+        if !(first.is_alphabetic() || first == '_' || first == '«') {
+            return None;
+        }
+        while let Some(ch) = text[*i..].chars().next() {
+            if ch == '«' {
+                *i += ch.len_utf8();
+                while let Some(inner) = text[*i..].chars().next() {
+                    *i += inner.len_utf8();
+                    if inner == '»' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '.' | '!' | '?') {
+                *i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        Some((start, &text[start..*i]))
+    };
+
+    let (_, head) = read_ident(&mut i)?;
+    match head {
+        "attribute" => {
+            skip_trivia(&mut i);
+            if bytes.get(i) != Some(&b'[') {
+                return None;
+            }
+            i += 1;
+            let mut depth = 1usize;
+            let mut in_string = false;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if in_string {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_string = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' => in_string = true,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            while let Some((start, ident)) = read_ident(&mut i) {
+                if ident == target {
+                    return Some(command_start + start);
+                }
+            }
+            None
+        }
+        "open" | "export" => {
+            while let Some((start, ident)) = read_ident(&mut i) {
+                if head == "open" && matches!(ident, "scoped" | "hiding" | "renaming") {
+                    continue;
+                }
+                if ident == target {
+                    return Some(command_start + start);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn unwrap_batch_command(
     mut error: &fln::EngineExecutionError,
     mut command_start: usize,
@@ -304,6 +420,38 @@ fn unwrap_batch_command(
         error = inner;
     }
     (error, command_start)
+}
+
+fn render_scope_diagnostic(
+    display: &str,
+    source: &[u8],
+    command_start: usize,
+    message: &str,
+    exit: u8,
+) -> Option<MultiplexerOutput> {
+    let (tag, target) = if let Some(rest) = message.strip_prefix("Unknown constant `")
+        && let Some(target) = rest.strip_suffix('`')
+    {
+        ("error(lean.unknownIdentifier)", Some(target))
+    } else if let Some(rest) = message.strip_prefix("unknown namespace `")
+        && let Some(target) = rest.strip_suffix('`')
+    {
+        ("error", Some(target))
+    } else {
+        ("error", None)
+    };
+    let at = target
+        .and_then(|target| scope_target_offset(source, command_start, target))
+        .unwrap_or(command_start);
+    render_lean_diagnostic(
+        display,
+        source,
+        at,
+        command_start,
+        tag,
+        message.to_owned(),
+        exit,
+    )
 }
 
 fn module_failure(
@@ -336,6 +484,21 @@ fn module_failure(
             fln::source_check::modules::SourceModuleCheckError::Source {
                 module,
                 error:
+                    fln::SourceCheckError::Scope {
+                        offset: command_start,
+                        message,
+                        ..
+                    },
+            } if module == entry && exit == 1 => {
+                if let Some(output) =
+                    render_scope_diagnostic(display, source, *command_start, message, exit)
+                {
+                    return output;
+                }
+            }
+            fln::source_check::modules::SourceModuleCheckError::Source {
+                module,
+                error:
                     fln::SourceCheckError::Command {
                         offset: command_start,
                         error: cause,
@@ -343,6 +506,13 @@ fn module_failure(
                     },
             } if module == entry => {
                 let (unwrapped, cmd_start) = unwrap_batch_command(cause, *command_start);
+                if exit == 1
+                    && let fln::EngineExecutionError::ScopeTransition { message } = unwrapped
+                    && let Some(output) =
+                        render_scope_diagnostic(display, source, cmd_start, message, exit)
+                {
+                    return output;
+                }
                 if class == "elaboration"
                     && let Some((at, mut tag, message)) =
                         cause.lean_source_diagnostic(fln_parse::BytePos(*command_start))

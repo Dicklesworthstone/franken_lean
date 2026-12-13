@@ -80,7 +80,7 @@ pub(super) fn apply(
             .map_err(|error| refuse(error.to_string()))?
             .ok_or_else(|| {
                 refuse(format!(
-                    "unknown reducibility declaration `{}`",
+                    "Unknown constant `{}`",
                     requested.to_display_string(),
                 ))
             })?;
