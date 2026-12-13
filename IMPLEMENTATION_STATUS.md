@@ -29,7 +29,7 @@ The evidence matrix and Beads tracker remain authoritative where they carry stro
 
 Use this section for the v4.36.0 assessment. Older numbers below belong to their original epochs. The [design gates](COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md#223-the-convergence-gates) define completion. Refresh this assessment when the pin changes or a retained run replaces one of these observations.
 
-**Next decisions.** Independently reproduce the Judge run below, compare the full set against the Reference and verify the cold census repair on hosted CI. Resolve the five remaining public type mismatches and account for missing Prelude declarations. Docs, search, self-diff and MCP agreed on the small Proofs.Base module in the shared build. Check that agreement on a landed revision.
+**Next decisions.** Independently reproduce the Judge run below, compare the full set against the Reference and verify the cold census repair on hosted CI. Resolve the nested matcher in `String.decEq`, account for missing Prelude declarations and check executable consumers of the generated helpers. Docs, search, self-diff and MCP agreed on the small Proofs.Base module in the shared build. Check that agreement on a landed revision.
 
 Use the [example sweep](#what-a-user-can-reproduce-on-the-examples) for user-visible behavior, the [twenty outcomes](#the-twenty-product-promises-one-acceptance-test-at-a-time) for product coverage, [measurements](#three-measurements-that-can-change-the-engineering-order) for the live fork and corpus design, [execution order](#execution-order-and-tracking) for the ten work pairs and [verification](#verification-boundary) for the remaining failures.
 
@@ -87,17 +87,68 @@ receipts in either direction failed at row 1, byte 415, with authority
 false. The Reference replay also completed on the repaired input. Its
 procedure excludes 25 unsafe or partial entries.
 
-**What still differs.** The pin exposed 2,239 public names, the native
-build 1,943. They share 1,941 names, leaving 298 missing and two extra.
-For each shared name, a local Tribunal probe aligned universe parameters
-by position and asked the pinned kernel whether the types were
-definitionally equal, once in each environment. Both comparisons went
-from seven disagreements to five. `Trans` and `Trans.noConfusion` now
-agree. The remaining differences are `Monad.seq._default`,
-`Applicative.seqLeft._default`, `Applicative.seqRight._default`,
-`String.decEq.match_1` and `List.foldl.match_1`. The shared name
-`List.hasDecEq.go` also differs in declaration kind. This diagnostic
-does not establish T2. Bead `franken_lean-z8j.1.12` records the inputs.
+**Public declaration comparison.** A local Tribunal probe aligned
+universe parameters by position and asked the pinned kernel whether
+each shared name's types were definitionally equal. It ran once in
+each environment. Both gave the following results against the same
+2,239 public names in v4.36.0.
+
+| Native build on the same Prelude | Shared | Missing | Extra | Distinct types |
+|---|---:|---:|---:|---:|
+| After the record sort repair in `4b4350aa6` | 1,941 | 298 | 2 | 5 |
+| [Default arguments](crates/fln/tests/source_section_record_regressions.rs) in `b5b49d7bb` | 1,941 | 298 | 2 | 2 |
+| [Constructor principles](crates/fln/tests/derived_no_confusion.rs) in `cc8d45daf` | 2,071 | 168 | 2 | 2 |
+| [Matcher universes](crates/fln/tests/source_matchers.rs) in `a629a7728` | 2,071 | 168 | 2 | 1 |
+
+The [record builder](crates/fln-elab/src/source/record/flat.rs) now
+collects arguments of reconstructed parents before reducing projections.
+That restored the types of `Monad.seq._default`, `Applicative.seqLeft._default`
+and `Applicative.seqRight._default`. The [matcher](crates/fln-elab/src/source/matcher.rs)
+visits the motive before the domains of captured locals. An explicit
+application of `List.foldl.match_1.{0,1,2}` now checks with both readers.
+Both refuse the same proof with its Boolean conclusion reversed.
+
+The latest native build exported 2,073 public names. The release-policy
+checker verified 2,104 fresh decisions across the full module. All three
+parts rebuilt byte identically. The Reference replay procedure still
+excludes 25 unsafe or partial entries. These are author observations on
+successive shared builds. Bead `franken_lean-z8j.1.12` records the inputs.
+
+**Proofs and executable consumers.** The pinned reader found all 131 new
+constructor definitions in the full artifact, 130 of them public. After
+aligning universes, 127 bodies matched by expression comparison. The four
+others were definitionally equal in both environments. This proof now
+checks against the native library.
+
+```lean
+prelude
+import Init.Prelude
+theorem rebuilt_succ (a b : Nat) (h : Eq (Nat.succ a) (Nat.succ b)) : Eq a b :=
+  Nat.succ.noConfusion h (fun e => e)
+```
+
+The pinned reader found **zero of the 131 constructor entries** in
+`Lean.noConfusionExt` on native output. In a separate executable test,
+the pin compiled this definition with its own library and reported a
+missing LCNF signature for `Nat.succ.noConfusion` with the native one.
+
+```lean
+prelude
+import Init.Prelude
+def onlyProof {A : Type} (x : A) (h : Eq (Nat.succ Nat.zero) (Nat.succ Nat.zero)) : A :=
+  Nat.succ.noConfusion h (fun _ => x)
+```
+
+An ordinary `Nat` identity function independently failed because the
+native library lacked compiled `Nat` data. The metadata and executable
+checks remain separate obligations under `fln-constructor-no-confusion-g2ej`.
+
+**What still differs.** The remaining public type disagreement is
+`String.decEq.match_1`. The native declaration matches the outer strings,
+while the pin's first matcher handles the inner equality. The full view
+also differs on a private `Lean.extractImported` matcher. The shared public
+name `List.hasDecEq.go` differs in declaration kind. Missing names include
+36 `_f`, 35 `_proof_1` and 26 `_unsafe_rec` declarations. T2 remains open.
 
 ### What changed after the first probes
 
