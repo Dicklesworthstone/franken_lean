@@ -502,6 +502,23 @@ impl MetavarStore {
         depth: u32,
         origin: Option<Name>,
     ) -> &MetavarDecl {
+        self.declare_with_scope_args(id, user_name, type_, lctx, kind, depth, origin, None)
+    }
+
+    /// Declare a metavariable with an optional `scope_args` count, recording the
+    /// full declaration atomically in any active speculative undo trail.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn declare_with_scope_args(
+        &mut self,
+        id: MVarId,
+        user_name: Name,
+        type_: Expr,
+        lctx: LocalContext,
+        kind: MetavarKind,
+        depth: u32,
+        origin: Option<Name>,
+        scope_args: Option<usize>,
+    ) -> &MetavarDecl {
         let added_to_scope = if !self.decls.contains_key(&id)
             && let Some(fresh) = &mut self.assignment_scope
         {
@@ -538,7 +555,7 @@ impl MetavarStore {
                 depth,
                 origin,
                 delayed: None,
-                scope_args: None,
+                scope_args,
             },
         );
         if self.undo.active > 0 {

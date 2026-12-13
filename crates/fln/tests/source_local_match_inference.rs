@@ -610,3 +610,71 @@ fn invalid_fields_receivers_and_unused_bodies_remain_checked_and_atomic() {
     let usable = checked(&base, "def retained : Nat := (RefBox.mk 17 25).start");
     assert_eq!(values(&usable, "#eval retained"), ["17"]);
 }
+
+const RECURSIVE_WHERE_DATA: &str = r#"
+structure Prod (A : Type u) (B : Type v) where
+  fst : A
+  snd : B
+inductive Seq (α : Type) where
+  | nil
+  | cons (head : α) (tail : Seq α)
+def Seq.count {α : Type} : Seq α → Nat
+  | .nil => 0
+  | .cons _ xs => xs.count + 1
+"#;
+
+#[test]
+fn untyped_recursive_where_infers_parameter_types_and_accumulator_dot_projection_from_continuation()
+{
+    let base = checked(&seed(), RECURSIVE_WHERE_DATA);
+    let before = base.logical_root(&KVMap::new());
+    let result = checked(
+        &base,
+        r#"
+def collect (xs : Seq Nat) : Nat := go xs Seq.nil
+where
+  go
+  | .nil, acc => acc.count
+  | .cons x .nil, acc => (Seq.cons x acc).count
+  | .cons x xs, acc => go xs (Seq.cons x acc)
+
+def lifted : Seq Nat → Seq Nat → Nat := collect.go
+theorem collect_nil : collect Seq.nil = 0 := rfl
+theorem collect_one : collect (Seq.cons 10 Seq.nil) = 1 := rfl
+theorem collect_three : collect (Seq.cons 10 (Seq.cons 20 (Seq.cons 30 Seq.nil))) = 3 := rfl
+"#,
+    );
+    assert!(
+        result
+            .environment()
+            .contains(&fln::Name::from_components(["collect", "go"]))
+    );
+    for invalid in [
+        r#"
+def unusedWhere : Nat := 0
+where
+  go | .nil => 0 | .cons _ xs => go xs
+"#,
+        r#"
+def nondecreasingWhere (xs : Seq Nat) : Nat := go xs
+where
+  go | .nil => 0 | .cons x xs => go (Seq.cons x xs)
+"#,
+        r#"
+def badBodyWhere (xs : Seq Nat) : Nat := go xs
+where
+  go | .nil => true | .cons _ xs => go xs
+"#,
+    ] {
+        assert!(
+            base.check_source_files(
+                &[invalid.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .is_err(),
+            "accepted invalid untyped recursive where:\n{invalid}"
+        );
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+    }
+}

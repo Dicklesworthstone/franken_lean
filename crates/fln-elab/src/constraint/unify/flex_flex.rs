@@ -360,7 +360,7 @@ impl Engine<'_> {
     /// Reserve every known AND unknown identity in active terms/obligations.
     /// Checking only declared IDs would silently declare an unrelated dangling
     /// input hole when its name happened to match our deterministic namespace.
-    fn fresh_pruning_metavariable(&mut self) -> Result<MVarId, UnificationError> {
+    pub(super) fn reserved_metavariables(&mut self) -> Result<HashSet<MVarId>, UnificationError> {
         let mut reserved = HashSet::new();
         let mut roots = Vec::new();
         for (id, declaration) in self.work.mvars.decls() {
@@ -450,6 +450,11 @@ impl Engine<'_> {
             }
             pending.extend(children(expr).into_iter().flatten());
         }
+        Ok(reserved)
+    }
+
+    fn fresh_pruning_metavariable(&mut self) -> Result<MVarId, UnificationError> {
+        let reserved = self.reserved_metavariables()?;
         let mut ordinal = 0_u64;
         loop {
             self.meter.node()?;

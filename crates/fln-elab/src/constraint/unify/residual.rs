@@ -10,13 +10,15 @@
 
 pub(super) mod closure;
 
-use super::{Engine, UnificationDeferred, UnificationError, ValidationTarget};
+use super::{
+    Engine, Equation, UnificationDeferred, UnificationError, ValidationTarget, same_terms,
+};
 use crate::lctx::LocalContext;
-use crate::mvar::{AssignmentJustification, MetavarStore};
+use crate::mvar::{AssignmentJustification, MetavarDecl, MetavarKind, MetavarStore};
 use fln_core::expr::{BinderInfo, Expr, FVarId, MVarId};
 use fln_core::name::Name;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Binding {
@@ -56,7 +58,296 @@ fn binding_order(left: &Binding, right: &Binding) -> Ordering {
     }
 }
 
+struct PlannedRestriction {
+    old_id: MVarId,
+    declaration: MetavarDecl,
+    restricted_lctx: LocalContext,
+    new_depth: u32,
+}
+
+fn lctx_is_subprefix(
+    sub: &LocalContext,
+    sup: &LocalContext,
+    meter: &mut super::Meter<'_>,
+) -> Result<bool, UnificationError> {
+    if sub.len() > sup.len() {
+        return Ok(false);
+    }
+    for (left, right) in sub.decls().iter().zip(sup.decls()) {
+        meter.node()?;
+        if left != right {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn common_lctx_prefix(
+    left: &LocalContext,
+    right: &LocalContext,
+    meter: &mut super::Meter<'_>,
+) -> Result<LocalContext, UnificationError> {
+    let mut common = LocalContext::new();
+    for (a, b) in left.decls().iter().zip(right.decls()) {
+        meter.node()?;
+        if a != b {
+            break;
+        }
+        if let Some(value) = &a.value {
+            common.add_let(
+                a.id.clone(),
+                a.user_name.clone(),
+                a.type_.clone(),
+                value.clone(),
+            );
+        } else {
+            common.add_param(
+                a.id.clone(),
+                a.user_name.clone(),
+                a.type_.clone(),
+                a.binder_info,
+            );
+        }
+    }
+    Ok(common)
+}
+
 impl Engine<'_> {
+    /// Narrow out-of-scope natural residual metavariables blocking an otherwise
+    /// valid pattern assignment (mirroring Lean 4's `CheckAssignment.checkMVar`,
+    /// `Lean/Meta/ExprDefEq.lean:1070-1103`). Only runs at the fixed point after
+    /// ordinary orientations, pending synthesis, pruning, first-order and head
+    /// recovery have all had first choice.
+    pub(super) fn restrict_pattern_residuals(
+        &mut self,
+        (left, right, locals): &Equation,
+    ) -> Result<bool, UnificationError> {
+        let left = self.instantiate(left)?;
+        let right = self.instantiate(right)?;
+        for (lhs, rhs) in [(&left, &right), (&right, &left)] {
+            if self.try_restrict_pattern_side(lhs, rhs, locals)? {
+                return Ok(true);
+            }
+        }
+        let reduced_left = self.whnf_for_comparison(&left, locals)?;
+        let reduced_right = self.whnf_for_comparison(&right, locals)?;
+        if same_terms(&left, &reduced_left, &mut self.meter)?
+            && same_terms(&right, &reduced_right, &mut self.meter)?
+        {
+            return Ok(false);
+        }
+        for (lhs, rhs) in [
+            (&reduced_left, &reduced_right),
+            (&reduced_right, &reduced_left),
+        ] {
+            if self.try_restrict_pattern_side(lhs, rhs, locals)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_restrict_pattern_side(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        let candidate = match self.build_pattern_candidate(lhs, rhs, locals) {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) | Err(UnificationError::Deferred(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !candidate.value.has_expr_mvar() {
+            return Ok(false);
+        }
+        match self.assignment_residual_scope(
+            &candidate.id,
+            &candidate.value,
+            &candidate.declaration.lctx,
+            candidate.declaration.depth,
+        ) {
+            Err(UnificationError::Deferred(UnificationDeferred::EscapingLocal(_))) => {}
+            Ok(()) | Err(UnificationError::Deferred(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let pattern_binders: HashSet<FVarId> = candidate.binders.into_iter().collect();
+        let mut visiting = HashSet::new();
+        let mut effective_scopes = HashMap::new();
+        let mut plan = Vec::new();
+        if !self.collect_residual_restrictions(
+            &candidate.value,
+            &candidate.id,
+            &candidate.declaration.lctx,
+            candidate.declaration.depth,
+            &pattern_binders,
+            &mut visiting,
+            &mut effective_scopes,
+            &mut plan,
+        )? || plan.is_empty()
+        {
+            return Ok(false);
+        }
+        if self.generation().saturating_add(plan.len()) > self.budget.max_assignments {
+            return Err(UnificationError::AssignmentLimit {
+                limit: self.budget.max_assignments,
+            });
+        }
+        let mut reserved = self.reserved_metavariables()?;
+        let mut ordinal = 0_u64;
+        for step in plan {
+            let new_id = loop {
+                self.meter.node()?;
+                let suffix = ordinal.to_string();
+                let candidate_id = MVarId(Name::from_components([
+                    "_fln_unify_restricted",
+                    suffix.as_str(),
+                ]));
+                ordinal = ordinal
+                    .checked_add(1)
+                    .ok_or(UnificationError::ExpressionScope)?;
+                if reserved.insert(candidate_id.clone()) {
+                    break candidate_id;
+                }
+            };
+            let restricted_type = self.instantiate(&step.declaration.type_)?;
+            self.work.mvars.declare_with_scope_args(
+                new_id.clone(),
+                step.declaration.user_name,
+                restricted_type,
+                step.restricted_lctx,
+                MetavarKind::Natural,
+                step.new_depth,
+                step.declaration.origin,
+                step.declaration.scope_args,
+            );
+            let awakened = self
+                .work
+                .assign_mvar(
+                    step.old_id.clone(),
+                    Expr::mvar(new_id),
+                    AssignmentJustification::DirectDefEq,
+                )
+                .map_err(UnificationError::Metavariable)?;
+            self.awakened.extend(awakened);
+            self.assigned.push(step.old_id);
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_residual_restrictions(
+        &mut self,
+        expr: &Expr,
+        target: &MVarId,
+        scope_limit: &LocalContext,
+        depth_limit: u32,
+        pattern_binders: &HashSet<FVarId>,
+        visiting: &mut HashSet<MVarId>,
+        effective_scopes: &mut HashMap<MVarId, LocalContext>,
+        plan: &mut Vec<PlannedRestriction>,
+    ) -> Result<bool, UnificationError> {
+        let expanded = self.instantiate(expr)?;
+        if !expanded.has_expr_mvar() {
+            return Ok(true);
+        }
+        let mut residuals: Vec<_> = self
+            .work
+            .mvars
+            .collect_mvars(&expanded)
+            .into_iter()
+            .collect();
+        residuals.sort_by(|a, b| name_order(&a.0, &b.0));
+        for residual in residuals {
+            self.meter.node()?;
+            if &residual == target || visiting.contains(&residual) {
+                return Ok(false);
+            }
+            if let Some(existing_scope) = effective_scopes.get(&residual).cloned() {
+                if !lctx_is_subprefix(&existing_scope, scope_limit, &mut self.meter)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let Some(declaration) = self.work.mvars.get_decl(&residual).cloned() else {
+                return Ok(false);
+            };
+            if declaration.depth > depth_limit || declaration.depth > self.budget.max_metavar_depth
+            {
+                return Ok(false);
+            }
+            if lctx_is_subprefix(&declaration.lctx, scope_limit, &mut self.meter)? {
+                let next_depth = declaration.depth.min(depth_limit);
+                visiting.insert(residual.clone());
+                let ok = self.collect_residual_restrictions(
+                    &declaration.type_,
+                    target,
+                    &declaration.lctx,
+                    next_depth,
+                    pattern_binders,
+                    visiting,
+                    effective_scopes,
+                    plan,
+                )?;
+                visiting.remove(&residual);
+                if !ok {
+                    return Ok(false);
+                }
+                effective_scopes.insert(residual, declaration.lctx);
+                continue;
+            }
+            if declaration.kind != MetavarKind::Natural
+                || declaration.delayed.is_some()
+                || !self.work.mvars.assignment_permitted(&residual)
+            {
+                return Ok(false);
+            }
+            let restricted_lctx =
+                common_lctx_prefix(scope_limit, &declaration.lctx, &mut self.meter)?;
+            if restricted_lctx.len() >= declaration.lctx.len() {
+                return Ok(false);
+            }
+            if declaration.lctx.decls()[restricted_lctx.len()..]
+                .iter()
+                .any(|dropped| pattern_binders.contains(&dropped.id))
+            {
+                return Ok(false);
+            }
+            let decl_type = self.instantiate(&declaration.type_)?;
+            if decl_type.has_loose_bvars() {
+                return Ok(false);
+            }
+            let free = self.scan(&decl_type)?.fvars;
+            if free.iter().any(|local| !restricted_lctx.contains(local)) {
+                return Ok(false);
+            }
+            let new_depth = declaration.depth.min(depth_limit);
+            visiting.insert(residual.clone());
+            let ok = self.collect_residual_restrictions(
+                &decl_type,
+                target,
+                &restricted_lctx,
+                new_depth,
+                pattern_binders,
+                visiting,
+                effective_scopes,
+                plan,
+            )?;
+            visiting.remove(&residual);
+            if !ok {
+                return Ok(false);
+            }
+            effective_scopes.insert(residual.clone(), restricted_lctx.clone());
+            plan.push(PlannedRestriction {
+                old_id: residual,
+                declaration,
+                restricted_lctx,
+                new_depth,
+            });
+        }
+        Ok(true)
+    }
+
     /// Check latent scope before choosing an assignment orientation. A residual
     /// can capture a private local even when its type contains no free variable.
     /// Use the same binding dependency walk as conditional K1 validation, but do
@@ -635,5 +926,110 @@ mod tests {
         let assignment = txn.mvars.get_assigned_expr(&f).unwrap();
         assert!(!assignment.has_fvar());
         assert!(assignment.has_expr_mvar());
+    }
+
+    #[test]
+    fn natural_residual_with_extra_local_is_restricted_for_outer_pattern() {
+        let mut txn = transaction();
+        let type0 = Expr::sort(Level::one());
+        let x = local(&mut txn, "x", nat());
+        let wrap = local(
+            &mut txn,
+            "wrap",
+            Expr::forall_e(name("_"), type0.clone(), type0.clone(), BinderInfo::Default),
+        );
+        let f = declare(
+            &mut txn,
+            "outer_fn",
+            Expr::forall_e(name("_"), nat(), type0.clone(), BinderInfo::Default),
+            MetavarKind::Natural,
+        );
+        txn.mvars.set_scope_args(&f, 1).unwrap();
+        // Simulate a `let rec` binding in scope when a nested natural hole is created.
+        local(&mut txn, "go", nat());
+        let inner = declare(&mut txn, "inner", type0, MetavarKind::Natural);
+        let lhs = Expr::app(Expr::mvar(f.clone()), Expr::fvar(x));
+        let rhs = Expr::app(Expr::fvar(wrap), Expr::mvar(inner.clone()));
+        let report = txn.unify(&lhs, &rhs, budget()).unwrap();
+        assert!(txn.mvars.is_assigned(&f));
+        assert!(txn.mvars.is_assigned(&inner));
+        let restricted = txn.mvars.instantiate(&Expr::mvar(inner));
+        let fln_core::expr::ExprNode::MVar { id: restricted_id } = restricted.node() else {
+            panic!("expected restricted residual metavariable, got {restricted:?}");
+        };
+        let restricted_decl = txn.mvars.get_decl(restricted_id).unwrap();
+        assert_eq!(restricted_decl.lctx.len(), 2);
+        assert_eq!(report.residual_metavariables, vec![restricted_id.clone()]);
+    }
+
+    #[test]
+    fn natural_residual_whose_type_depends_on_extra_local_still_defers() {
+        let mut txn = transaction();
+        let type0 = Expr::sort(Level::one());
+        let x = local(&mut txn, "x", nat());
+        let wrap = local(
+            &mut txn,
+            "wrap",
+            Expr::forall_e(name("_"), type0.clone(), type0.clone(), BinderInfo::Default),
+        );
+        let f = declare(
+            &mut txn,
+            "outer_fn",
+            Expr::forall_e(name("_"), nat(), type0.clone(), BinderInfo::Default),
+            MetavarKind::Natural,
+        );
+        txn.mvars.set_scope_args(&f, 1).unwrap();
+        let extra = local(&mut txn, "extra", nat());
+        let dependent_type = Expr::app(
+            Expr::lam(name("_"), nat(), type0, BinderInfo::Default),
+            Expr::fvar(extra),
+        );
+        let inner = declare(&mut txn, "inner", dependent_type, MetavarKind::Natural);
+        let before_mvars = txn.mvars.clone();
+        let lhs = Expr::app(Expr::mvar(f), Expr::fvar(x));
+        let rhs = Expr::app(Expr::fvar(wrap), Expr::mvar(inner));
+        assert!(matches!(
+            txn.unify(&lhs, &rhs, budget()),
+            Err(UnificationError::Deferred(
+                UnificationDeferred::EscapingLocal(_)
+            ))
+        ));
+        assert_eq!(txn.mvars, before_mvars);
+    }
+
+    #[test]
+    fn opaque_residual_inside_constructor_is_not_restricted() {
+        let mut txn = transaction();
+        let type0 = Expr::sort(Level::one());
+        let x = local(&mut txn, "x", nat());
+        let wrap = local(
+            &mut txn,
+            "wrap",
+            Expr::forall_e(name("_"), type0.clone(), type0.clone(), BinderInfo::Default),
+        );
+        let f = declare(
+            &mut txn,
+            "outer_fn",
+            Expr::forall_e(name("_"), nat(), type0.clone(), BinderInfo::Default),
+            MetavarKind::Natural,
+        );
+        txn.mvars.set_scope_args(&f, 1).unwrap();
+        local(&mut txn, "go", nat());
+        let inner = declare(
+            &mut txn,
+            "opaque_inner",
+            type0,
+            MetavarKind::SyntheticOpaque,
+        );
+        let before_mvars = txn.mvars.clone();
+        let lhs = Expr::app(Expr::mvar(f), Expr::fvar(x));
+        let rhs = Expr::app(Expr::fvar(wrap), Expr::mvar(inner));
+        assert!(matches!(
+            txn.unify(&lhs, &rhs, budget()),
+            Err(UnificationError::Deferred(
+                UnificationDeferred::EscapingLocal(_)
+            ))
+        ));
+        assert_eq!(txn.mvars, before_mvars);
     }
 }

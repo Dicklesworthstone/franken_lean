@@ -29,7 +29,7 @@ mod residual;
 
 use crate::constraint::{Constraint, ConstraintId};
 use crate::lctx::LocalContext;
-use crate::mvar::{AssignmentJustification, MetavarError, MetavarKind, MetavarStore};
+use crate::mvar::{AssignmentJustification, MetavarDecl, MetavarError, MetavarKind, MetavarStore};
 use crate::txn::ElabTxn;
 use crate::universe::{UniverseInstantiationError, UniverseStore};
 use fln_core::expr::{Expr, ExprNode, FVarId, Literal, MVarId};
@@ -633,6 +633,15 @@ struct Engine<'a> {
     work_lctx_validated: bool,
 }
 
+pub(super) struct PatternCandidate {
+    pub(super) id: MVarId,
+    pub(super) declaration: MetavarDecl,
+    pub(super) binders: Vec<FVarId>,
+    pub(super) value: Expr,
+    pub(super) function_type: Expr,
+    pub(super) arity: usize,
+}
+
 impl Engine<'_> {
     fn reserve_id(&mut self, id: FVarId) -> bool {
         let inserted = self.reserved.insert(id.clone());
@@ -763,15 +772,14 @@ impl Engine<'_> {
         }
     }
 
-    /// A candidate is scope-checked now and type-checked after the whole batch.
-    /// Every refusal precedes assignment mutation, allowing reverse orientation.
-    fn pattern(
+    /// Build a scope-checked pattern assignment candidate without checking
+    /// residual-metavariable scopes or mutating metavariable assignments.
+    pub(super) fn build_pattern_candidate(
         &mut self,
         lhs: &Expr,
         rhs: &Expr,
         locals: &LocalContext,
-        pending: &mut VecDeque<Equation>,
-    ) -> Result<bool, UnificationError> {
+    ) -> Result<Option<PatternCandidate>, UnificationError> {
         let mut head = lhs;
         let mut arguments = Vec::new();
         while let ExprNode::App { f, a } = head.node() {
@@ -780,7 +788,7 @@ impl Engine<'_> {
             head = f;
         }
         let ExprNode::MVar { id } = head.node() else {
-            return Ok(false);
+            return Ok(None);
         };
         let declaration = self.work.mvars.get_decl(id).cloned().ok_or_else(|| {
             UnificationError::Deferred(UnificationDeferred::UnknownMetavariable(id.clone()))
@@ -901,6 +909,7 @@ impl Engine<'_> {
                 value = Expr::lam(name, domain, value, style);
             }
         }
+        let binder_ids: Vec<FVarId> = binders.iter().map(|(local, _, _)| local.clone()).collect();
         for (local, domain, style) in binders.into_iter().rev() {
             self.scan(&value)?;
             value = value
@@ -912,30 +921,61 @@ impl Engine<'_> {
             return Err(UnificationError::LooseBoundVariable);
         }
         let free = self.scan(&value)?.fvars;
-        if free.iter().any(|id| !declaration.lctx.contains(id)) {
+        if free.iter().any(|local| !declaration.lctx.contains(local)) {
             return Err(UnificationError::Deferred(
                 UnificationDeferred::EscapingLocal(id.clone()),
             ));
         }
-        self.assignment_residual_scope(id, &value, &declaration.lctx, declaration.depth)?;
-        let typing = self.assignment_type_equation(&function_type, rhs, locals)?;
+        Ok(Some(PatternCandidate {
+            id: id.clone(),
+            declaration,
+            binders: binder_ids,
+            value,
+            function_type,
+            arity: arguments.len(),
+        }))
+    }
+
+    /// A candidate is scope-checked now and type-checked after the whole batch.
+    /// Every refusal precedes assignment mutation, allowing reverse orientation.
+    fn pattern(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        locals: &LocalContext,
+        pending: &mut VecDeque<Equation>,
+    ) -> Result<bool, UnificationError> {
+        let Some(candidate) = self.build_pattern_candidate(lhs, rhs, locals)? else {
+            return Ok(false);
+        };
+        self.assignment_residual_scope(
+            &candidate.id,
+            &candidate.value,
+            &candidate.declaration.lctx,
+            candidate.declaration.depth,
+        )?;
+        let typing = self.assignment_type_equation(&candidate.function_type, rhs, locals)?;
         self.assignment_slot()?;
         let awakened = self
             .work
-            .assign_mvar(id.clone(), value, AssignmentJustification::DirectDefEq)
+            .assign_mvar(
+                candidate.id.clone(),
+                candidate.value,
+                AssignmentJustification::DirectDefEq,
+            )
             .map_err(|error| match error {
                 // A cyclic candidate for an applied hole is not evidence that
                 // its equation is impossible: ?f x = ?f y may later reduce
                 // after ?f is assigned a constant function. Keep the store's
                 // occurs check, but postpone this failed approximation. A bare
                 // cyclic assignment still retains its original hard error.
-                MetavarError::OccursCheckFailed { .. } if !arguments.is_empty() => {
+                MetavarError::OccursCheckFailed { .. } if candidate.arity > 0 => {
                     UnificationError::Deferred(UnificationDeferred::NotAPattern)
                 }
                 other => UnificationError::Metavariable(other),
             })?;
         self.awakened.extend(awakened);
-        self.assigned.push(id.clone());
+        self.assigned.push(candidate.id);
         if let Some(equation) = typing {
             pending.push_front(equation);
         }
@@ -2095,6 +2135,20 @@ impl Engine<'_> {
                     // and shared-residual intersections have had first choice.
                     for equation in &postponed {
                         if self.recover_application_head(equation, &mut pending)? {
+                            progress = true;
+                            break;
+                        }
+                    }
+                }
+                if !progress {
+                    // Mirror the pin's `CheckAssignment.checkMVar` context restriction
+                    // (`Lean/Meta/ExprDefEq.lean:1070-1103`): when an otherwise-valid
+                    // pattern assignment is blocked only by natural residual holes whose
+                    // local contexts carry extra non-pattern locals (e.g. a `let rec`
+                    // binding in scope when `[]` created its element-type hole), narrow
+                    // those residuals to the common prefix and replay the equation.
+                    for equation in &postponed {
+                        if self.restrict_pattern_residuals(equation)? {
                             progress = true;
                             break;
                         }

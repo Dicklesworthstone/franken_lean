@@ -3131,6 +3131,8 @@ impl Context {
             LocalFunctionValue(Box<local_functions::Build<'a>>, usize),
             LocalInferenceContinuation(Box<local_functions::inference::Replay<'a>>),
             LocalInferenceFinish(Box<local_functions::inference::Replay<'a>>, Typed, usize),
+            LocalRecInferenceReplay(Box<local_functions::RecursiveReplay<'a>>),
+            LocalRecInferenceFinish(MVarId, Expr, Typed),
             LocalCourseOriginal(
                 Box<local_functions::Build<'a>>,
                 Box<recursion::OriginalBody>,
@@ -6389,18 +6391,57 @@ impl Context {
                                 self.sort_level(&annotation)?;
                                 build.result_type = Some(annotation.value.clone());
                                 if build.binding.recursive {
-                                    let mut checkpoint = local_functions::Checkpoint::new(
-                                        self,
-                                        *build,
-                                        tasks.len(),
-                                        values.len(),
-                                    )?;
-                                    let (build, column) = checkpoint.begin(attempts.len());
-                                    attempts.push(Attempt::LocalFunction(
-                                        Box::new(checkpoint),
-                                        pending.clone(),
-                                    ));
-                                    tasks.push(Task::LocalFunctionStart(Box::new(build), column));
+                                    self.open_local_recursive_lambdas(&mut build)?;
+                                    let mut params_incomplete = false;
+                                    for parameter in build.parameters() {
+                                        self.tick()?;
+                                        if self.instantiate(&parameter.type_)?.has_expr_mvar() {
+                                            params_incomplete = true;
+                                            break;
+                                        }
+                                    }
+                                    let active_rec_replays = tasks
+                                        .iter()
+                                        .filter(|task| {
+                                            matches!(
+                                                task,
+                                                Task::LocalRecInferenceReplay(_)
+                                                    | Task::LocalRecInferenceFinish(..)
+                                            )
+                                        })
+                                        .count();
+                                    if params_incomplete && active_rec_replays < 256 {
+                                        let (replay, placeholder) =
+                                            self.suspend_recursive_local_function(*build)?;
+                                        let name = replay.build.binding.name.clone();
+                                        let body = replay.build.binding.body;
+                                        let expected = replay.build.expected.clone();
+                                        values.push(placeholder);
+                                        tasks.push(Task::LocalRecInferenceReplay(Box::new(replay)));
+                                        tasks.push(Task::LetValue(
+                                            name,
+                                            None,
+                                            body,
+                                            expected,
+                                            LetKind::LetRec,
+                                        ));
+                                    } else {
+                                        let mut checkpoint = local_functions::Checkpoint::new(
+                                            self,
+                                            *build,
+                                            tasks.len(),
+                                            values.len(),
+                                        )?;
+                                        let (build, column) = checkpoint.begin(attempts.len());
+                                        attempts.push(Attempt::LocalFunction(
+                                            Box::new(checkpoint),
+                                            pending.clone(),
+                                        ));
+                                        tasks.push(Task::LocalFunctionStart(
+                                            Box::new(build),
+                                            column,
+                                        ));
+                                    }
                                 } else {
                                     tasks.push(Task::LocalFunctionCheck(build));
                                 }
@@ -6545,20 +6586,54 @@ impl Context {
                                 // then `registerLetRecsToLift`). Inside `f` it cannot unfold, as a
                                 // `have` cannot. Its closure is an applied lambda, as in the
                                 // pin's `mkAppN (mkLambdaFVars fvars body) mvars`.
-                                let binding_kind = if build.binding.recursive {
-                                    LetKind::LetRec
-                                } else if build.binding.opaque {
-                                    LetKind::Have
-                                } else {
-                                    LetKind::Let
-                                };
-                                tasks.push(Task::LetValue(
-                                    build.binding.name,
-                                    None,
-                                    build.binding.body,
-                                    build.expected,
-                                    binding_kind,
+                                if !build.replaying_continuation {
+                                    let binding_kind = if build.binding.recursive {
+                                        LetKind::LetRec
+                                    } else if build.binding.opaque {
+                                        LetKind::Have
+                                    } else {
+                                        LetKind::Let
+                                    };
+                                    tasks.push(Task::LetValue(
+                                        build.binding.name,
+                                        None,
+                                        build.binding.body,
+                                        build.expected,
+                                        binding_kind,
+                                    ));
+                                }
+                            }
+                            Task::LocalRecInferenceReplay(replay) => {
+                                let continuation =
+                                    values.pop().expect("local rec continuation visit");
+                                let build = self.begin_recursive_local_replay(replay.build)?;
+                                tasks.push(Task::LocalRecInferenceFinish(
+                                    replay.placeholder,
+                                    replay.type_,
+                                    continuation,
                                 ));
+                                let mut checkpoint = local_functions::Checkpoint::new(
+                                    self,
+                                    build,
+                                    tasks.len(),
+                                    values.len(),
+                                )?;
+                                let (build, column) = checkpoint.begin(attempts.len());
+                                attempts.push(Attempt::LocalFunction(
+                                    Box::new(checkpoint),
+                                    pending.clone(),
+                                ));
+                                tasks.push(Task::LocalFunctionStart(Box::new(build), column));
+                            }
+                            Task::LocalRecInferenceFinish(placeholder, type_, continuation) => {
+                                let value = values.pop().expect("replayed recursive local value");
+                                let continuation = self.finish_recursive_local_replay(
+                                    placeholder,
+                                    &type_,
+                                    value,
+                                    continuation,
+                                )?;
+                                values.push(continuation);
                             }
                             Task::LocalInferenceContinuation(replay) => {
                                 let continuation = values.pop().expect("local continuation visit");

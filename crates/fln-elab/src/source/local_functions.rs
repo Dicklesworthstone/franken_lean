@@ -63,6 +63,18 @@ pub(super) struct Build<'a> {
     pub course_parameter: Option<usize>,
     /// A recursive local whose result type is omitted (`let rec go (i : Nat) := …`).
     pub omitted: Option<recursion::OmittedResult>,
+    /// Whether `open_local_recursive_lambdas` has already inspected `value_syntax`.
+    pub lambdas_opened: bool,
+    /// True when elaborating the recursive body after its continuation already ran.
+    pub replaying_continuation: bool,
+}
+
+/// A recursive local with incomplete parameter types suspended until its
+/// continuation constrains its signature from call sites.
+pub(super) struct RecursiveReplay<'a> {
+    pub build: Build<'a>,
+    pub placeholder: MVarId,
+    pub type_: Expr,
 }
 
 impl Build<'_> {
@@ -518,6 +530,8 @@ impl Context {
             generalized_parameters: HashSet::new(),
             course_parameter: None,
             omitted,
+            lambdas_opened: false,
+            replaying_continuation: false,
         })
     }
 
@@ -525,10 +539,14 @@ impl Context {
     /// just like named header parameters. Check their domains with the local
     /// self in scope, so an outer declaration with the same name cannot supply
     /// an annotation that the source's actual recursive name would invalidate.
-    fn open_local_recursive_lambdas<'a>(
+    pub(super) fn open_local_recursive_lambdas<'a>(
         &mut self,
         build: &mut Build<'a>,
     ) -> Result<(), NatDefinitionElabError> {
+        if build.lambdas_opened {
+            return Ok(());
+        }
+        build.lambdas_opened = true;
         let syntax = prepared(self, build.value_syntax)?;
         if self.lambda_syntax(syntax)?.is_none() {
             return Ok(());
@@ -581,9 +599,141 @@ impl Context {
         build.outer_recursion = None;
         build.written_result_type = build.result_type.clone();
         build.value_syntax = body;
-        build.result_type = Some(expected);
+        build.result_type = Some(expected.clone());
         build.lambdas = lambdas;
+        // When `let rec` omitted its result annotation and opened lambda/equation
+        // parameters (`where go | [], as => ...`), refresh `omitted` over the full
+        // telescope so recursive motives abstract those parameters instead of
+        // referencing a hole whose lctx contains them.
+        if build.parameters.len() > build.header_parameters
+            && let Some(old_omitted) = build.omitted.take()
+        {
+            self.settle_omitted_result(&old_omitted)?;
+            let new_omitted = self.omitted_result_type(&build.parameters)?;
+            self.constrain(&expected, &new_omitted.body)?;
+            self.omitted_results.push(new_omitted.clone());
+            build.result_type = Some(new_omitted.body.clone());
+            build.omitted = Some(new_omitted);
+        }
         Ok(())
+    }
+
+    /// Suspend a recursive local whose parameter types still contain metavariables
+    /// so its continuation can constrain them from call sites before body
+    /// elaboration and structural/course-of-values candidate selection run.
+    pub(super) fn suspend_recursive_local_function<'a>(
+        &mut self,
+        mut build: Build<'a>,
+    ) -> Result<(RecursiveReplay<'a>, Typed), NatDefinitionElabError> {
+        for index in 0..build.parameters.len() {
+            self.tick()?;
+            let domain = self.instantiate(&build.parameters[index].type_)?;
+            let sort = self
+                .known_type(&domain)?
+                .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+            let mut domain = Typed {
+                value: domain,
+                type_: sort,
+            };
+            self.capture_bound_metavars(&build.parameters, &build.saved, &mut domain)?;
+            build.parameters[index].type_ = domain.value;
+        }
+        let result_raw = build
+            .result_type
+            .clone()
+            .expect("recursive local result type");
+        let result = self.instantiate(&result_raw)?;
+        let sort = self
+            .known_type(&result)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let mut signature = Typed {
+            value: result,
+            type_: sort,
+        };
+        self.capture_bound_metavars(&build.parameters, &build.saved, &mut signature)?;
+        if build.omitted.is_none() {
+            build.result_type = Some(signature.value.clone());
+        }
+        let type_ = self.forall_captured(&build.parameters, signature.value)?;
+        self.txn.lctx = build.saved.clone();
+        let name = self.fresh_name()?;
+        let placeholder = MVarId(name.clone());
+        self.txn.mvars.declare(
+            placeholder.clone(),
+            name,
+            type_.clone(),
+            self.txn.lctx.clone(),
+            MetavarKind::SyntheticOpaque,
+            0,
+            None,
+        );
+        let value = Typed {
+            value: Expr::mvar(placeholder.clone()),
+            type_: type_.clone(),
+        };
+        Ok((
+            RecursiveReplay {
+                build,
+                placeholder,
+                type_,
+            },
+            value,
+        ))
+    }
+
+    /// Restore the local context and instantiated parameter/result types of a
+    /// suspended recursive local so structural/course candidates see concrete
+    /// inductive families learned from the continuation.
+    pub(super) fn begin_recursive_local_replay<'a>(
+        &mut self,
+        mut build: Build<'a>,
+    ) -> Result<Build<'a>, NatDefinitionElabError> {
+        self.flush(false)?;
+        self.txn.lctx = build.saved.clone();
+        for parameter in &mut build.parameters {
+            self.tick()?;
+            parameter.type_ = self.instantiate(&parameter.type_)?;
+            tactics::eliminate::add_local(&mut self.txn.lctx, parameter);
+        }
+        if let Some(omitted) = build.omitted.take() {
+            let instantiated = self.instantiate(&omitted.body)?;
+            if !instantiated.has_expr_mvar() {
+                self.settle_omitted_result(&omitted)?;
+                build.result_type = Some(instantiated);
+            } else {
+                build.result_type = Some(omitted.body.clone());
+                build.omitted = Some(omitted);
+            }
+        } else if let Some(result_type) = &mut build.result_type {
+            *result_type = self.instantiate(result_type)?;
+        }
+        build.replaying_continuation = true;
+        Ok(build)
+    }
+
+    pub(super) fn finish_recursive_local_replay(
+        &mut self,
+        placeholder: MVarId,
+        expected_type: &Expr,
+        value: Typed,
+        mut continuation: Typed,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        self.constrain_type(&value.type_, expected_type)?;
+        self.txn
+            .assign_mvar(
+                placeholder,
+                value.value,
+                AssignmentJustification::SyntheticHole,
+            )
+            .map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Metavariable(error),
+                )))
+            })?;
+        self.flush(false)?;
+        continuation.value = self.instantiate(&continuation.value)?;
+        continuation.type_ = self.instantiate(&continuation.type_)?;
+        Ok(continuation)
     }
 
     pub(super) fn start_local_function_value(
@@ -969,6 +1119,8 @@ mod tests {
             generalized_parameters: HashSet::new(),
             course_parameter: None,
             omitted: None,
+            lambdas_opened: false,
+            replaying_continuation: false,
         };
         let checkpoint = Checkpoint::new(&mut context, build, 3, 7).unwrap();
         let initial_next = context.next;

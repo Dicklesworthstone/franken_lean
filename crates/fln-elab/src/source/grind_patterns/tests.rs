@@ -490,7 +490,7 @@ fn dependent_proof_parameter_pattern_imports_and_round_trips() {
     .expect("dependent proof parameter pattern (Exists.choose_spec shape) must import");
     assert_eq!(imported.num_params, 3);
     assert_eq!(imported.data_params, 3);
-    assert_eq!(imported.patterns, [choose_pat.clone()]);
+    assert_eq!(imported.patterns, std::slice::from_ref(&choose_pat));
     assert_eq!(
         imported.captured,
         Some(CapturedPatterns {
