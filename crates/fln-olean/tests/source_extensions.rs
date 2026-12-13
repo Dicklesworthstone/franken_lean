@@ -1422,6 +1422,151 @@ fn symmetry_decode_preserves_repeats_and_refuses_forged_scope_or_payload_shapes(
 }
 
 #[test]
+fn real_prelude_custom_eliminators_decode_and_reemit_without_recomputation() {
+    use fln_olean::source_extensions::{CUSTOM_ELIMINATOR_EXTENSION, CustomEliminatorEntry};
+    use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
+    use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget};
+    let decoded = read(blocks()).unwrap();
+    assert!(
+        !decoded
+            .uninterpreted
+            .contains(&n(CUSTOM_ELIMINATOR_EXTENSION))
+    );
+    assert_eq!(
+        decoded.custom_eliminators,
+        vec![
+            CustomEliminatorEntry {
+                induction: false,
+                type_names: vec![n("Decidable")],
+                elim_name: n("Decidable.falseTrueCases"),
+                scope: None,
+            },
+            CustomEliminatorEntry {
+                induction: true,
+                type_names: vec![n("Decidable")],
+                elim_name: n("Decidable.falseTrueCases"),
+                scope: None,
+            },
+        ]
+    );
+    for version in fln_olean::format::OLEAN_ACCEPTED_VERSIONS {
+        let encoded = encode_module_with_source_metadata(
+            ModuleWriteInput {
+                is_module: false,
+                imports: &[],
+                constants: &[],
+                extra_const_names: &[],
+            },
+            &SourceMetadata {
+                custom_eliminators: decoded.custom_eliminators.clone(),
+                ..SourceMetadata::default()
+            },
+            OleanWriteHeader {
+                version: *version,
+                flags: 1,
+                lean_version: fln_olean::format::PIN_TAG.strip_prefix('v').unwrap(),
+                githash: fln_olean::format::PIN_COMMIT,
+                base_addr: 2 * fln_olean::format::REGION_ALIGN as u64,
+            },
+            WriteBudget::default(),
+        )
+        .unwrap();
+        let actual = OleanView::parse(&encoded.bytes)
+            .unwrap()
+            .extension_payloads(WalkBudget::default(), 4 << 20)
+            .unwrap();
+        assert_eq!(
+            read(&actual).unwrap().custom_eliminators,
+            decoded.custom_eliminators
+        );
+    }
+}
+
+#[test]
+fn custom_eliminators_decode_refuses_forged_scope_or_payload_shapes() {
+    use fln_olean::source_extensions::{CUSTOM_ELIMINATOR_EXTENSION, Decoder};
+    let original = entry(CUSTOM_ELIMINATOR_EXTENSION);
+    let valid = one(CUSTOM_ELIMINATOR_EXTENSION, &original);
+    let core = original.ctor_child(0);
+    let type_names = core.ctor_child(0);
+    let elim_name = core.ctor_child(1);
+    let empty_array = Obj::mk_array(vec![]);
+    let anon_array = Obj::mk_array(vec![inject_name(&Name::anonymous())]);
+    for malformed in [
+        Obj::mk_nat(0),
+        Obj::mk_ctor(2, vec![core.clone_ref()], &[]),
+        Obj::mk_ctor(1, vec![core.clone_ref()], &[]),
+        Obj::mk_ctor(
+            1,
+            vec![inject_name(&Name::anonymous()), core.clone_ref()],
+            &[],
+        ),
+        // Invalid bool scalar value (2).
+        Obj::mk_ctor(
+            0,
+            vec![Obj::mk_ctor(
+                0,
+                vec![type_names.clone_ref(), elim_name.clone_ref()],
+                &[2],
+            )],
+            &[],
+        ),
+        // Missing scalar byte.
+        Obj::mk_ctor(
+            0,
+            vec![Obj::mk_ctor(
+                0,
+                vec![type_names.clone_ref(), elim_name.clone_ref()],
+                &[],
+            )],
+            &[],
+        ),
+        // Empty typeNames array.
+        Obj::mk_ctor(
+            0,
+            vec![Obj::mk_ctor(
+                0,
+                vec![empty_array, elim_name.clone_ref()],
+                &[0],
+            )],
+            &[],
+        ),
+        // Anonymous type name.
+        Obj::mk_ctor(
+            0,
+            vec![Obj::mk_ctor(
+                0,
+                vec![anon_array, elim_name.clone_ref()],
+                &[0],
+            )],
+            &[],
+        ),
+        // Anonymous eliminator name.
+        Obj::mk_ctor(
+            0,
+            vec![Obj::mk_ctor(
+                0,
+                vec![type_names.clone_ref(), inject_name(&Name::anonymous())],
+                &[0],
+            )],
+            &[],
+        ),
+    ] {
+        assert!(
+            !read(&one(CUSTOM_ELIMINATOR_EXTENSION, &malformed))
+                .unwrap_err()
+                .is_resource()
+        );
+    }
+    let mut decoder = Decoder::new(DecodeLimits {
+        max_indices: 1,
+        ..DecodeLimits::default()
+    });
+    assert_eq!(decoder.decode(&valid).unwrap().custom_eliminators.len(), 1);
+    assert!(decoder.decode(&valid).unwrap_err().is_resource());
+}
+
+#[test]
 fn actual_prelude_constructor_eliminator_tags_roundtrip_independently() {
     use fln_olean::source_extensions::{ELAB_AS_ELIM_EXTENSION, sparse_cases_on_extension_name};
     use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};

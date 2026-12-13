@@ -9,6 +9,8 @@ use fln_olean::source_extensions::{self, ClassEntry, DecodeLimits};
 mod aliases;
 #[path = "coe_decl.rs"]
 mod coe_decl;
+#[path = "custom_eliminators.rs"]
+mod custom_eliminators;
 #[path = "defaults.rs"]
 mod defaults;
 #[path = "executable.rs"]

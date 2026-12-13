@@ -14,6 +14,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[path = "imported/computed_fields.rs"]
 mod computed_fields;
+#[path = "imported/custom_eliminators.rs"]
+mod custom_eliminators;
 #[path = "imported/grind.rs"]
 mod grind;
 #[path = "imported/implemented_by.rs"]
@@ -189,6 +191,8 @@ pub struct SourceMetadataReport {
     pub match_patterns: usize,
     /// Ordered symmetry registrations, including dormant scoped rows.
     pub symms: usize,
+    /// Ordered custom `cases`/`induction` eliminator registrations, including dormant scoped rows.
+    pub custom_eliminators: usize,
     /// Physical rows in the pin's grind extension, in module journal order.
     pub grind_entries: usize,
     /// Global explicit multipattern registrations activated natively.
@@ -591,6 +595,11 @@ pub enum SourceOleanImportError {
         module: Name,
         error: fln_elab::symm::SymmRegistryError,
     },
+    /// Preserve custom-eliminator validation failures separately from declaration admission.
+    CustomEliminator {
+        module: Name,
+        error: fln_elab::custom_eliminators::CustomEliminatorError,
+    },
     /// Preserve pattern-validation failures, including native coverage and
     /// resource boundaries, separately from declaration admission.
     Grind {
@@ -655,6 +664,11 @@ impl std::fmt::Display for SourceOleanImportError {
                 "module {} symmetry metadata: {error}",
                 module.to_display_string(),
             ),
+            Self::CustomEliminator { module, error } => write!(
+                f,
+                "module {} custom-eliminator metadata: {error}",
+                module.to_display_string(),
+            ),
             Self::Grind { module, error } => write!(
                 f,
                 "module {} grind-pattern metadata: {error}",
@@ -687,6 +701,10 @@ impl SourceOleanImportError {
             }
             | Self::Symm {
                 error: fln_elab::symm::SymmRegistryError::Limit,
+                ..
+            }
+            | Self::CustomEliminator {
+                error: fln_elab::custom_eliminators::CustomEliminatorError::Limit,
                 ..
             }
             | Self::Registry {
@@ -1247,6 +1265,7 @@ fn prepare_source_metadata_view<'artifact>(
             metadata::meta_extension_name(),
             Name::from_components(metadata::EQUATION_OPTIONS_EXTENSION.split('.')),
             Name::from_components(metadata::MATCHER_INFO_EXTENSION.split('.')),
+            Name::from_components(metadata::CUSTOM_ELIMINATOR_EXTENSION.split('.')),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1326,6 +1345,7 @@ fn prepare_source_metadata_view<'artifact>(
             computed_fields: 0,
             match_patterns: 0,
             symms: 0,
+            custom_eliminators: 0,
             grind_entries: 0,
             grind_patterns: 0,
             deferred_grind: 0,
@@ -1444,6 +1464,7 @@ fn prepare_source_metadata_view<'artifact>(
                     35 => report.meta = entries.len(),
                     36 => report.equation_options = entries.len(),
                     37 => report.matcher_infos = entries.len(),
+                    38 => report.custom_eliminators = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1664,6 +1685,12 @@ impl Engine {
         let mut symm_scopes =
             symm::Scopes::new(&checked, &decoded.symms, limits.metadata.max_objects)?;
         let mut symms = decoded.symms.into_iter();
+        let mut custom_eliminator_scopes = custom_eliminators::Scopes::new(
+            &checked,
+            &decoded.custom_eliminators,
+            limits.metadata.max_objects,
+        )?;
+        let mut custom_eliminators = decoded.custom_eliminators.into_iter();
         let mut grind_scopes = grind::Scopes::new(
             &checked,
             &decoded.grind_patterns,
@@ -2454,6 +2481,33 @@ impl Engine {
                     })
                     .map_err(|error| symm::error(&report.module, error))?;
             }
+            for _ in 0..report.custom_eliminators {
+                cancelled!("source-olean/custom-eliminator");
+                let row = custom_eliminators
+                    .next()
+                    .ok_or(SourceOleanImportError::Internal(
+                        "custom-eliminator count changed during decode",
+                    ))?;
+                custom_eliminator_scopes.validate_row(
+                    &checked,
+                    &self.environment,
+                    activation.environment(),
+                    index,
+                    &row,
+                )?;
+                activation = activation
+                    .register_custom_eliminator(
+                        fln_elab::custom_eliminators::CustomEliminatorEntry {
+                            eliminator: fln_elab::custom_eliminators::CustomEliminator {
+                                induction: row.induction,
+                                type_names: row.type_names,
+                                elim_name: row.elim_name,
+                            },
+                            namespace: row.scope,
+                        },
+                    )
+                    .map_err(|error| custom_eliminators::error(&report.module, error))?;
+            }
             // Validate captured patterns only after this module's class,
             // structure and reducibility metadata is available. Retain the
             // stored normalized patterns and symbol order; importing is not a
@@ -2821,6 +2875,7 @@ impl Engine {
             || computed_families_left != 0
             || match_patterns.next().is_some()
             || symms.next().is_some()
+            || custom_eliminators.next().is_some()
             || defeq.next().is_some()
             || backward_defeq.next().is_some()
             || pp_anonymous_constructor.next().is_some()
@@ -3241,6 +3296,10 @@ trait Registrar: Sized {
         self,
         entry: fln_elab::symm::SymmEntry,
     ) -> std::result::Result<Self, fln_elab::symm::SymmRegistryError>;
+    fn register_custom_eliminator(
+        self,
+        entry: fln_elab::custom_eliminators::CustomEliminatorEntry,
+    ) -> std::result::Result<Self, fln_elab::custom_eliminators::CustomEliminatorError>;
     fn register_grind_patterns(
         self,
         rows: &[fln_elab::grind_patterns::GrindPattern],
@@ -3428,6 +3487,12 @@ impl Registrar for instances::imported::ImportActivation {
         entry: fln_elab::symm::SymmEntry,
     ) -> std::result::Result<Self, fln_elab::symm::SymmRegistryError> {
         self.register_symm(entry)
+    }
+    fn register_custom_eliminator(
+        self,
+        entry: fln_elab::custom_eliminators::CustomEliminatorEntry,
+    ) -> std::result::Result<Self, fln_elab::custom_eliminators::CustomEliminatorError> {
+        self.register_custom_eliminator(entry)
     }
     fn register_grind_patterns(
         self,
@@ -5632,6 +5697,13 @@ pub(super) mod tests {
             entry: fln_elab::symm::SymmEntry,
         ) -> std::result::Result<Self, fln_elab::symm::SymmRegistryError> {
             fln_elab::symm::register(&self.0, entry).map(Sequential)
+        }
+        fn register_custom_eliminator(
+            self,
+            entry: fln_elab::custom_eliminators::CustomEliminatorEntry,
+        ) -> std::result::Result<Self, fln_elab::custom_eliminators::CustomEliminatorError>
+        {
+            fln_elab::custom_eliminators::register(&self.0, entry).map(Sequential)
         }
         fn register_grind_patterns(
             self,

@@ -954,6 +954,59 @@ impl ArtifactData {
                     scope: entry.namespace,
                 });
         }
+        let custom_eliminators = |env: &Environment, meter: &mut Meter| {
+            use fln_elab::custom_eliminators::{self, CustomEliminatorError};
+            if let Some(journal) = env.extension(&custom_eliminators::journal_name()) {
+                for entry in journal.entries() {
+                    meter.work(1)?;
+                    meter.bytes(entry.payload.len())?;
+                }
+            }
+            custom_eliminators::read(env).map_err(|error| match error {
+                CustomEliminatorError::Limit => SourceModuleCheckError::Limit {
+                    resource: "native custom-eliminator registrations",
+                    limit: custom_eliminators::MAX_ROWS,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: custom_eliminators::journal_name(),
+                    reason: "invalid custom-eliminator journal",
+                },
+            })
+        };
+        let inherited = custom_eliminators(base, meter)?;
+        let current = custom_eliminators(checked, meter)?;
+        if !current.starts_with(&inherited) {
+            return Err(SourceModuleCheckError::Extension {
+                module: name.clone(),
+                extension: fln_elab::custom_eliminators::journal_name(),
+                reason: "custom eliminators do not extend the checked predecessor journal",
+            });
+        }
+        for entry in current.into_iter().skip(inherited.len()) {
+            meter.work(1)?;
+            if !checked.contains(&entry.eliminator.elim_name)
+                || entry
+                    .eliminator
+                    .type_names
+                    .iter()
+                    .any(|type_name| !checked.contains(type_name))
+            {
+                return Err(SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::custom_eliminators::journal_name(),
+                    reason: "a custom-eliminator registration names a hidden declaration",
+                });
+            }
+            metadata
+                .custom_eliminators
+                .push(fln_olean::source_extensions::CustomEliminatorEntry {
+                    induction: entry.eliminator.induction,
+                    type_names: entry.eliminator.type_names,
+                    elim_name: entry.eliminator.elim_name,
+                    scope: entry.namespace,
+                });
+        }
         let grind_patterns = |env: &Environment, meter: &mut Meter| {
             use fln_elab::grind_patterns::{self, GrindPatternError};
             if let Some(journal) = env.extension(&grind_patterns::journal_name()) {

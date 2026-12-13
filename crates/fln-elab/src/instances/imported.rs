@@ -776,6 +776,17 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Retain a global/scoped custom `cases`/`induction` eliminator row after the
+    /// importer has validated its declaration and target types in the recording
+    /// module's checked import closure.
+    pub fn register_custom_eliminator(
+        mut self,
+        entry: crate::custom_eliminators::CustomEliminatorEntry,
+    ) -> Result<Self, crate::custom_eliminators::CustomEliminatorError> {
+        self.env = crate::custom_eliminators::register(&self.env, entry)?;
+        Ok(self)
+    }
+
     /// Append validated explicit E-matching groups without admitting any proof.
     /// The importer checks every referenced declaration in its recording
     /// module's dependency closure before invoking this metadata-only bridge.

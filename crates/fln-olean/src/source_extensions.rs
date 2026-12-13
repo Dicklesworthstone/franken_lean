@@ -27,9 +27,11 @@ pub use format::{
     REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION, STRUCTURE_EXTENSION, SYMM_EXTENSION,
     UNBOX_EXTENSION,
 };
+mod custom_eliminators;
 mod deprecations;
 mod equations;
 mod matchers;
+pub use custom_eliminators::{CUSTOM_ELIMINATOR_EXTENSION, CustomEliminatorEntry};
 pub use deprecations::DeprecationEntry;
 pub use equations::EQUATION_OPTIONS_EXTENSION;
 pub use matchers::{MATCHER_INFO_EXTENSION, MatcherAltParamInfo, MatcherInfoEntry};
@@ -321,6 +323,8 @@ pub struct SourceExtensions {
     pub match_patterns: Vec<Name>,
     /// Global/scoped symmetry registrations, including repeated rows, in source order.
     pub symms: Vec<SymmEntry>,
+    /// Global/scoped custom `cases`/`induction` eliminator registrations, in source order.
+    pub custom_eliminators: Vec<CustomEliminatorEntry>,
     /// One slot per physical grind journal row, in module order. Unsupported
     /// variants, inferred patterns, scopes and constraints remain `None` so
     /// callers can retain exact module windows without activating those effects.
@@ -943,6 +947,7 @@ fn decode_batch(
         original_const_kind_extension_name(),
         name(EQUATION_OPTIONS_EXTENSION),
         name(MATCHER_INFO_EXTENSION),
+        name(CUSTOM_ELIMINATOR_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -1235,6 +1240,7 @@ fn decode_batch(
                     }
                     out.matcher_infos.push(row);
                 }
+                41 => out.custom_eliminators.push(reader.custom_eliminator(&obj)?),
                 _ => unreachable!("forty-one selected extension families"),
             }
         }
