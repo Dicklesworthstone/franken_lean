@@ -900,6 +900,7 @@ impl Context {
             fln_kernel::DefEqUnfolding {
                 opaque_definitions,
                 unfold_theorems: false,
+                allow_unsafe: false,
             },
         );
         if let Outcome::Inconclusive(problem) = &outcome

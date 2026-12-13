@@ -282,3 +282,84 @@ fn transparent_wrappers_cannot_exhaust_the_pattern_type_guards_depth() {
         );
     }
 }
+
+#[test]
+fn type_ascribed_patterns_check_types_and_constrain_metavariable_discriminants() {
+    check(
+        r#"
+structure Pair (A B : Type) where
+  fst : A
+  snd : B
+axiom cast {A B : Type} : A -> B
+noncomputable def fromCast (x : Nat) : Nat :=
+  let (⟨a, _⟩ : Pair Nat Bool) := cast x
+  a
+noncomputable def matchCast (x : Nat) : Nat :=
+  match cast x with
+  | (.some n : Option Nat) => n
+  | .none => 0
+def namedAndTyped (p : Pair Nat Nat) : Nat :=
+  match p with
+  | (whole@(Pair.mk a b) : Pair Nat Nat) => whole.fst + a + b
+def namedOutsideTyped (p : Pair Nat Nat) : Nat :=
+  match p with
+  | whole@((Pair.mk a b) : Pair Nat Nat) => whole.fst + a + b
+def nestedTyped (p : Pair Nat Bool) : Nat :=
+  match p with
+  | Pair.mk (a : Nat) (b : Bool) => match b with | true => a | false => 0
+def emptyAscription (x : Nat) : Nat :=
+  match x with
+  | (y :) => y
+def funTyped : Pair Nat Nat -> Nat :=
+  fun (⟨a, b⟩ : Pair Nat Nat) => a + b
+inductive Tag : Bool -> Type where
+  | t : Tag true
+  | f : Tag false
+def gadtTyped {b : Bool} : Tag b -> Nat
+  | (Tag.t : Tag true) => 1
+  | (Tag.f : Tag false) => 2
+inductive Dep where
+  | mk (A : Type) (x : A) : Dep
+def depTyped (d : Dep) : Type :=
+  match d with
+  | Dep.mk A (x : A) => A
+theorem checkNamed : namedAndTyped (Pair.mk 2 3) = 7 := by rfl
+theorem checkNamedOut : namedOutsideTyped (Pair.mk 2 3) = 7 := by rfl
+theorem checkNested : nestedTyped (Pair.mk 9 true) = 9 := by rfl
+theorem checkEmpty : emptyAscription 5 = 5 := by rfl
+theorem checkFun : funTyped (Pair.mk 4 6) = 10 := by rfl
+theorem checkGadt : gadtTyped Tag.t = 1 := by rfl
+"#,
+    );
+    reject("def badVar (x : Nat) : Bool := match x with | (y : Bool) => y");
+    reject("def badSecond (x : Nat) : Nat := match x with | (0 : Nat) => 0 | (_ : Bool) => 1");
+    reject(
+        "structure Pair (A B : Type) where\n  fst : A\n  snd : B\n\
+         def badNested (p : Pair Nat Bool) : Nat := match p with | Pair.mk (a : Nat) (b : Nat) => a + b",
+    );
+    check(
+        r#"
+structure Pair (A B : Type) where
+  fst : A
+  snd : B
+unsafe axiom ucast {A B : Type} : A -> B
+noncomputable unsafe def fromUnsafeCast (x : Nat) : Option Nat :=
+  let (⟨a, _⟩ : Pair Nat Bool) := ucast x
+  Option.some a
+noncomputable unsafe def fromUnsafeLet (x : Nat) : Option Nat :=
+  let tmp : Pair Nat Bool := ucast x
+  Option.some tmp.fst
+"#,
+    );
+    reject(
+        r#"
+structure Pair (A B : Type) where
+  fst : A
+  snd : B
+unsafe axiom ucast {A B : Type} : A -> B
+def safeCannotUseUnsafeLet (x : Nat) : Option Nat :=
+  let (⟨a, _⟩ : Pair Nat Bool) := ucast x
+  Option.some a
+"#,
+    );
+}

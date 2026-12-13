@@ -2280,7 +2280,11 @@ impl Engine<'_> {
             },
             value,
             hints: ReducibilityHints::Regular(1),
-            safety: DefinitionSafety::Safe,
+            safety: if self.work.allow_unsafe {
+                DefinitionSafety::Unsafe
+            } else {
+                DefinitionSafety::Safe
+            },
             all: vec![name],
         });
         self.meter.tick()?;

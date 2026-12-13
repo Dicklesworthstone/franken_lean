@@ -1205,6 +1205,7 @@ fn equality_query_policy_can_keep_theorem_majors_opaque() {
         let policy = fln_kernel::DefEqUnfolding {
             opaque_definitions: &opaque,
             unfold_theorems,
+            allow_unsafe: false,
         };
         let verdict = fln_kernel::check_def_eq_with_unfolding(
             &env,

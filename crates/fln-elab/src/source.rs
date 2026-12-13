@@ -3060,6 +3060,13 @@ impl Context {
             /// The finished chain, instantiated after its deferred step proofs.
             CalcDeferredFinish(Typed),
             MatrixScope(Vec<Name>),
+            MatrixTypeCheck {
+                subject: &'a Syntax,
+                body: &'a Syntax,
+                expected: Option<Expr>,
+                finish: bool,
+                hint_only: bool,
+            },
             RestoreLocalFunctionRow(Option<Name>),
             CaptureRecursiveContext,
             MatchMotive(matching::MatchParts<'a>, Option<Expr>),
@@ -3598,6 +3605,34 @@ impl Context {
                                     }
                                 }
                             }
+                            Task::MatrixTypeCheck {
+                                subject,
+                                body,
+                                expected,
+                                finish,
+                                hint_only,
+                            } => {
+                                let annotation =
+                                    values.pop().expect("pattern type annotation visit");
+                                self.sort_level(&annotation)?;
+                                let value = self.atom(subject, None)?;
+                                let subject_type = self.instantiate(&value.type_)?;
+                                let target_type = self.instantiate(&annotation.value)?;
+                                if hint_only {
+                                    let subject_whnf = self.whnf(&subject_type)?;
+                                    if matches!(subject_whnf.node(), ExprNode::MVar { .. }) {
+                                        if let Some(subject_sort) =
+                                            self.known_type(&subject_whnf)?
+                                        {
+                                            self.constrain_type(&subject_sort, &annotation.type_)?;
+                                        }
+                                        self.constrain_type(&subject_whnf, &target_type)?;
+                                    }
+                                } else {
+                                    self.constrain_type(&subject_type, &target_type)?;
+                                }
+                                tasks.push(Task::Visit(body, expected, finish));
+                            }
                             Task::RestoreLocalFunctionRow(row) => {
                                 self.local_function_lifting.active_matrix_row = row;
                             }
@@ -4052,6 +4087,37 @@ impl Context {
                                         let previous = self.enter_local_function_row(val);
                                         tasks.push(Task::RestoreLocalFunctionRow(previous));
                                         tasks.push(Task::Visit(body, expected, finish));
+                                        continue;
+                                    }
+                                    let hint_only =
+                                        kind == &parser_kind(&["Term", "matrixTypeHint"]);
+                                    if hint_only
+                                        || kind == &parser_kind(&["Term", "matrixTypeCheck"])
+                                    {
+                                        let [subject, annotation, body] = args.as_slice() else {
+                                            return Err(failure(SourceInferenceError::Scope));
+                                        };
+                                        if hint_only {
+                                            let value = self.atom(subject, None)?;
+                                            let subject_type = self.whnf(&value.type_)?;
+                                            if !matches!(subject_type.node(), ExprNode::MVar { .. })
+                                            {
+                                                tasks.push(Task::Visit(body, expected, finish));
+                                                continue;
+                                            }
+                                        }
+                                        tasks.push(Task::MatrixTypeCheck {
+                                            subject,
+                                            body,
+                                            expected,
+                                            finish,
+                                            hint_only,
+                                        });
+                                        tasks.push(Task::Visit(
+                                            annotation,
+                                            Some(self.type_expected()?),
+                                            true,
+                                        ));
                                         continue;
                                     }
                                     if kind == &parser_kind(&["Term", "forall"])
@@ -9053,6 +9119,7 @@ fn definition_elaboration(
     }
     noncomputable_registration(syntax)?;
     context.declaration_is_noncomputable = is_noncomputable;
+    context.txn.allow_unsafe = is_unsafe;
     if is_protected && generated_name.is_some() {
         return Err(NatDefinitionElabError::UnexpectedSyntax {
             expected: "a named protected declaration",
@@ -10107,7 +10174,11 @@ fn query_in(
     context: &mut Context,
     evaluate: bool,
 ) -> Result<(Declaration, Vec<usize>), NatDefinitionElabError> {
-    let (term, level_params, section) = query_term(syntax, &name, context, evaluate)?;
+    let saved_unsafe = context.txn.allow_unsafe;
+    context.txn.allow_unsafe = evaluate;
+    let query = query_term(syntax, &name, context, evaluate);
+    context.txn.allow_unsafe = saved_unsafe;
+    let (term, level_params, section) = query?;
     Ok((
         query_declaration(
             name,

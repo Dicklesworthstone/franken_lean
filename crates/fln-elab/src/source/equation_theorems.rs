@@ -795,6 +795,7 @@ impl Context {
             fln_kernel::DefEqUnfolding {
                 opaque_definitions: &opaque,
                 unfold_theorems: false,
+                allow_unsafe: false,
             },
         );
         let consumed = match &outcome {

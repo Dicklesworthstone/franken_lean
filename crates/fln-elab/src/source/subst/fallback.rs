@@ -122,6 +122,7 @@ impl Context {
             fln_kernel::DefEqUnfolding {
                 opaque_definitions: reducibility.opaque_definitions(),
                 unfold_theorems: false,
+                allow_unsafe: self.txn.allow_unsafe,
             },
         );
         let consumed = match &outcome {

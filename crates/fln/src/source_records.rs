@@ -74,6 +74,7 @@ pub(super) fn declaration_is_proposition(
                 fln_kernel::DefEqUnfolding {
                     opaque_definitions: &opaque_definitions,
                     unfold_theorems: true,
+                    allow_unsafe: false,
                 },
             ),
             RejectClass::NotDefEq,

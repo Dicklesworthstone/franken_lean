@@ -752,7 +752,7 @@ impl Context {
                 }
                 Pattern::Constructor(_) => constructors = true,
                 Pattern::Bind(_) => {}
-                Pattern::Named { .. } => return Err(invalid()),
+                Pattern::Named { .. } | Pattern::Typed { .. } => return Err(invalid()),
             }
         }
         let Some(selected) = selected else {
@@ -838,7 +838,9 @@ impl Context {
                     hit.push(accepted);
                     miss.push(row.clone());
                 }
-                Pattern::Constructor(_) | Pattern::Named { .. } => return Err(invalid()),
+                Pattern::Constructor(_) | Pattern::Named { .. } | Pattern::Typed { .. } => {
+                    return Err(invalid());
+                }
             }
         }
         // Nat and String are infinite domains. Keep an empty miss matrix as

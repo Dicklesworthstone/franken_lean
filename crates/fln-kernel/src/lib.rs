@@ -661,6 +661,7 @@ pub fn check_def_eq(
 pub struct DefEqUnfolding<'a> {
     pub opaque_definitions: &'a std::collections::BTreeSet<Name>,
     pub unfold_theorems: bool,
+    pub allow_unsafe: bool,
 }
 
 /// An equality query with caller-selected delta restrictions. Elaboration uses

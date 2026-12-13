@@ -36,6 +36,7 @@ struct Constructor<'a> {
 enum Pattern<'a> {
     Bind(Option<Name>),
     Named { name: Name, pattern: usize },
+    Typed { type_: &'a Syntax, pattern: usize },
     Constructor(Constructor<'a>),
     Literal(literals::LiteralPattern<'a>),
 }
@@ -43,6 +44,7 @@ enum Pattern<'a> {
 struct Row<'a> {
     patterns: Vec<usize>,
     bindings: Vec<(Name, Name)>,
+    type_checks: Vec<(Name, &'a Syntax)>,
     named_pattern_columns: HashSet<Name>,
     body: &'a Syntax,
     witness: Name,
@@ -932,6 +934,7 @@ impl Context {
             Visit(&'a Syntax),
             Constructor(Head, Cow<'a, Syntax>, usize, Vec<Option<Name>>, bool, bool),
             Named(Name),
+            Typed(&'a Syntax),
         }
         let mut pending = vec![Task::Visit(syntax)];
         let mut values = Vec::new();
@@ -942,6 +945,11 @@ impl Context {
                     let pattern = values.pop().ok_or_else(invalid)?;
                     values.push(arena.len());
                     arena.push(Pattern::Named { name, pattern });
+                }
+                Task::Typed(type_) => {
+                    let pattern = values.pop().ok_or_else(invalid)?;
+                    values.push(arena.len());
+                    arena.push(Pattern::Typed { type_, pattern });
                 }
                 Task::Constructor(head, syntax, start, labels, ellipsis, record) => {
                     let fields = values.split_off(start);
@@ -958,6 +966,13 @@ impl Context {
                 Task::Visit(syntax) => {
                     if let Some(inner) = parenthesized_inner(syntax)? {
                         pending.push(Task::Visit(inner));
+                        continue;
+                    }
+                    if let Some((pattern, type_)) = named::typed_pattern_parts(syntax)? {
+                        if let Some(type_) = type_ {
+                            pending.push(Task::Typed(type_));
+                        }
+                        pending.push(Task::Visit(pattern));
                         continue;
                     }
                     if let Some((name, pattern)) = named::parts(syntax)? {
@@ -1132,7 +1147,9 @@ impl Context {
         for (index, &root) in matrix.rows[0].patterns.iter().enumerate() {
             self.tick()?;
             let mut pattern = root;
-            while let Pattern::Named { pattern: inner, .. } = &arena[pattern] {
+            while let Pattern::Named { pattern: inner, .. }
+            | Pattern::Typed { pattern: inner, .. } = &arena[pattern]
+            {
                 self.tick()?;
                 pattern = *inner;
             }
@@ -1290,6 +1307,7 @@ impl Context {
                 patterns,
                 body: &alt[3],
                 bindings: Vec::new(),
+                type_checks: Vec::new(),
                 named_pattern_columns: HashSet::new(),
                 witness,
             });
@@ -1398,6 +1416,7 @@ impl Context {
             Build(Matrix<'a>),
             Finish(Name, Vec<Alternative>, usize, bool),
             Literal(Syntax, usize),
+            TypeHint(Name, &'a Syntax),
         }
         let mut pending = vec![Task::Build(Matrix {
             subjects,
@@ -1408,6 +1427,17 @@ impl Context {
         while let Some(task) = pending.pop() {
             self.tick()?;
             match task {
+                Task::TypeHint(subject, hint_type) => {
+                    let body = built.pop().ok_or_else(invalid)?;
+                    built.push(Syntax::node(
+                        parser_kind(&["Term", "matrixTypeHint"]),
+                        vec![
+                            identifier(subject),
+                            self.copy_pattern_syntax(hint_type)?,
+                            body,
+                        ],
+                    ));
+                }
                 Task::Literal(test, start) => {
                     let bodies = built.split_off(start);
                     if bodies.len() != 2 {
@@ -1524,6 +1554,13 @@ impl Context {
                             parser_kind(&["Term", "matrixBranch"]),
                             vec![identifier(row.witness), body],
                         );
+                        for (subject, type_) in row.type_checks.into_iter().rev() {
+                            self.tick()?;
+                            body = Syntax::node(
+                                parser_kind(&["Term", "matrixTypeCheck"]),
+                                vec![identifier(subject), self.copy_pattern_syntax(type_)?, body],
+                            );
+                        }
                         // Subjects are private numeric names, so introducing
                         // source aliases is simultaneous even for swapped names.
                         for (name, subject) in row.bindings.into_iter().rev() {
@@ -1545,7 +1582,12 @@ impl Context {
                         self.select_row_major_column(&mut matrix, &arena)?;
                     }
                     let subject = matrix.subjects.remove(0);
-                    self.bind_named_matrix_column(&mut matrix, &subject, &arena)?;
+                    let type_hint = self.bind_named_matrix_column(&mut matrix, &subject, &arena)?;
+                    if let Some(hint_type) = type_hint
+                        && !matrix.recursive_root
+                    {
+                        pending.push(Task::TypeHint(subject.clone(), hint_type));
+                    }
                     if let Some((test, hit, miss)) =
                         self.literal_matrix_split(&mut matrix, &subject, &mut arena)?
                     {
@@ -1699,7 +1741,9 @@ impl Context {
                                     copy.patterns.splice(..0, columns);
                                 }
                                 Pattern::Constructor(_) => continue,
-                                Pattern::Literal(_) | Pattern::Named { .. } => {
+                                Pattern::Literal(_)
+                                | Pattern::Named { .. }
+                                | Pattern::Typed { .. } => {
                                     return Err(invalid());
                                 }
                                 Pattern::Bind(name) => {
@@ -2113,6 +2157,8 @@ impl Context {
                             || kind == &parser_kind(&["Term", "letPatDecl"])
                         {
                             pattern || index == 0
+                        } else if kind == &parser_kind(&["Term", "typeAscription"]) {
+                            pattern && index == 1
                         } else {
                             pattern
                         };
@@ -2136,7 +2182,7 @@ impl Context {
                     let node = self.expand_exists_node(node, pattern)?;
                     let node = self.expand_record_field_node(node, pattern)?;
                     let node = self.expand_offset_pattern(node, pattern)?;
-                    let node = self.expand_fun_patterns(node, pattern)?;
+                    let node = self.expand_fun_patterns(node, original, pattern)?;
                     let node = expand_field_equations(node, pattern);
                     let node = expand_assumption(node, pattern);
                     let node = expand_if_let(node, pattern);

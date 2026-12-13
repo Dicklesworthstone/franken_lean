@@ -25,29 +25,93 @@ pub(in crate::source) fn parts(
     Ok(Some((name, &args[3])))
 }
 
+pub(super) fn typed_pattern_parts(
+    syntax: &Syntax,
+) -> Result<Option<(&Syntax, Option<&Syntax>)>, NatDefinitionElabError> {
+    if syntax.kind() != Some(&parser_kind(&["Term", "typeAscription"])) {
+        return Ok(None);
+    }
+    let args = expect_node(
+        syntax,
+        &parser_kind(&["Term", "typeAscription"]),
+        5,
+        "typed pattern",
+    )?;
+    expect_atom(&args[2], ":", "typed pattern colon")?;
+    let type_ = match expect_null_args(&args[3], "typed pattern annotation")? {
+        [annotation] => Some(annotation),
+        [] => None,
+        _ => return Err(invalid()),
+    };
+    Ok(Some((&args[1], type_)))
+}
+
+fn syntax_mentions_any_binding(
+    syntax: &Syntax,
+    bindings: &[(Name, Name)],
+    tick: &mut impl FnMut() -> Result<(), NatDefinitionElabError>,
+) -> Result<bool, NatDefinitionElabError> {
+    if bindings.is_empty() {
+        return Ok(false);
+    }
+    let mut pending = vec![syntax];
+    while let Some(node) = pending.pop() {
+        tick()?;
+        match node {
+            Syntax::Ident { val, .. } => {
+                if bindings.iter().any(|(name, _)| name == val) {
+                    return Ok(true);
+                }
+            }
+            Syntax::Node { args, .. } => pending.extend(args),
+            Syntax::Atom { .. } | Syntax::Missing => {}
+        }
+    }
+    Ok(false)
+}
+
 impl Context {
-    /// Peel only the current column, including nested aliases. Record the
-    /// original private receiver identity before constructor specialization or
-    /// literal splitting. Generated branch bindings then use matrixAlias's
-    /// checked local-let path, just like an ordinary catchall name. The alias
-    /// never replaces the payload by a wildcard or by the discriminant's value.
-    pub(super) fn bind_named_matrix_column(
+    /// Peel only the current column, including nested aliases and type
+    /// ascriptions. Record the original private receiver identity before
+    /// constructor specialization or literal splitting. Generated branch
+    /// bindings then use matrixAlias's checked local-let path, and ascribed
+    /// types are verified via matrixTypeCheck (plus a pre-split matrixTypeHint
+    /// when the column is still an unsolved metavariable).
+    pub(super) fn bind_named_matrix_column<'a>(
         &mut self,
-        matrix: &mut Matrix<'_>,
+        matrix: &mut Matrix<'a>,
         subject: &Name,
-        arena: &[Pattern<'_>],
-    ) -> Result<(), NatDefinitionElabError> {
+        arena: &[Pattern<'a>],
+    ) -> Result<Option<&'a Syntax>, NatDefinitionElabError> {
+        let mut type_hint = None;
         for row in &mut matrix.rows {
             self.tick()?;
             let column = row.patterns.first_mut().ok_or_else(invalid)?;
-            while let Pattern::Named { name, pattern } = &arena[*column] {
-                self.tick()?;
-                row.bindings.push((name.clone(), subject.clone()));
-                row.named_pattern_columns.insert(subject.clone());
-                *column = *pattern;
+            loop {
+                match &arena[*column] {
+                    Pattern::Named { name, pattern } => {
+                        self.tick()?;
+                        row.bindings.push((name.clone(), subject.clone()));
+                        row.named_pattern_columns.insert(subject.clone());
+                        *column = *pattern;
+                    }
+                    Pattern::Typed { type_, pattern } => {
+                        self.tick()?;
+                        if type_hint.is_none()
+                            && !syntax_mentions_any_binding(type_, &row.bindings, &mut || {
+                                self.tick()
+                            })?
+                        {
+                            type_hint = Some(*type_);
+                        }
+                        row.type_checks.push((subject.clone(), *type_));
+                        *column = *pattern;
+                    }
+                    _ => break,
+                }
             }
         }
-        Ok(())
+        Ok(type_hint)
     }
 }
 
@@ -121,6 +185,7 @@ mod tests {
                     rows: vec![Row {
                         patterns: vec![root],
                         bindings: vec![],
+                        type_checks: vec![],
                         named_pattern_columns: HashSet::new(),
                         body: &body,
                         witness: Name::anonymous(),
@@ -176,6 +241,7 @@ mod tests {
             rows: vec![Row {
                 patterns: vec![root],
                 bindings: vec![],
+                type_checks: vec![],
                 named_pattern_columns: HashSet::new(),
                 body: &body,
                 witness: Name::anonymous(),

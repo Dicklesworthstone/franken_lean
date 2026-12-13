@@ -3037,7 +3037,11 @@ impl<'a> TypeChecker<'a> {
         budget: Budget,
         unfolding: Option<crate::DefEqUnfolding<'a>>,
     ) -> Self {
-        let mut checker = Self::new(env, lparams, budget);
+        let mut checker = if unfolding.is_some_and(|u| u.allow_unsafe) {
+            Self::new_with_safety(env, lparams, budget, DefinitionSafety::Unsafe)
+        } else {
+            Self::new(env, lparams, budget)
+        };
         checker.unfolding = unfolding;
         checker
     }

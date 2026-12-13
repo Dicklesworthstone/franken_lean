@@ -72,6 +72,7 @@ impl Engine<'_> {
             fln_kernel::DefEqUnfolding {
                 opaque_definitions,
                 unfold_theorems: false,
+                allow_unsafe: self.work.allow_unsafe,
             },
         ) {
             Outcome::Complete(Verdict::Accepted { .. }) => self.meter.tick(),

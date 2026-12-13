@@ -560,6 +560,7 @@ impl Context {
                     .as_ref()
                     .map_or(&no_opaque_definitions, |table| table.opaque_definitions()),
                 unfold_theorems: false,
+                allow_unsafe: false,
             },
         );
         let consumed = match &outcome {

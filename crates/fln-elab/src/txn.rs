@@ -270,6 +270,12 @@ pub struct ElabTxn {
     /// is solved first-order, `?m := StateT σ Id`. `apply`, `rfl`'s `apply_rfl` step and
     /// eliminator under-application set it, as the pin's `approxDefEq`/`fullApproxDefEq` do.
     pub quasi_pattern_approx: bool,
+    /// Whether K1 assignment validation in this transaction runs under
+    /// `DefinitionSafety::Unsafe` (set only while elaborating `unsafe`
+    /// declarations and `#eval` queries). Final declaration admission still
+    /// checks exact safety independently through both `fln-kernel` and
+    /// `fln-checker`.
+    pub allow_unsafe: bool,
     pub(crate) nat_sub_model_cache: crate::constraint::unify::NatSubModelCache,
     pub(crate) registry_cache: crate::instances::RegistryCache,
 }
@@ -294,6 +300,7 @@ impl PartialEq for ElabTxn {
             budget,
             exposed_candidate,
             quasi_pattern_approx,
+            allow_unsafe,
             nat_sub_model_cache: _,
             registry_cache: _,
         } = self;
@@ -310,6 +317,7 @@ impl PartialEq for ElabTxn {
             && budget == &other.budget
             && exposed_candidate == &other.exposed_candidate
             && quasi_pattern_approx == &other.quasi_pattern_approx
+            && allow_unsafe == &other.allow_unsafe
     }
 }
 
@@ -329,6 +337,7 @@ impl ElabTxn {
             budget: ElabBudget::default(),
             exposed_candidate: None,
             quasi_pattern_approx: false,
+            allow_unsafe: false,
             nat_sub_model_cache: crate::constraint::unify::NatSubModelCache::default(),
             registry_cache: crate::instances::RegistryCache::default(),
         }

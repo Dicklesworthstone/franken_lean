@@ -134,6 +134,7 @@ fn equality_query_delta_policy_preserves_wrappers_congruence_and_admission() {
     let policy = fln_kernel::DefEqUnfolding {
         opaque_definitions: &opaque,
         unfold_theorems: false,
+        allow_unsafe: false,
     };
     for left in [constant("Hidden"), constant("Wrapper")] {
         for (left, right) in [(left.clone(), constant("A")), (constant("A"), left)] {
@@ -194,6 +195,7 @@ fn equality_query_delta_policy_retains_the_supplied_resource_limit() {
         fln_kernel::DefEqUnfolding {
             opaque_definitions: &opaque,
             unfold_theorems: false,
+            allow_unsafe: false,
         },
     );
     let usage = exhausted_usage(&verdict);
@@ -233,6 +235,7 @@ fn typing_query_checks_original_carriers_arguments_and_expected_types() {
     let policy = fln_kernel::DefEqUnfolding {
         opaque_definitions: &opaque,
         unfold_theorems: false,
+        allow_unsafe: false,
     };
     for (value, expected) in [
         (constant("a"), constant("Hidden")),

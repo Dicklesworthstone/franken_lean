@@ -114,9 +114,36 @@ impl Context {
     pub(super) fn expand_fun_patterns(
         &mut self,
         mut syntax: Syntax,
+        original: &Syntax,
         pattern: bool,
     ) -> Result<Syntax, NatDefinitionElabError> {
-        if pattern || !self.fun_patterns(&syntax)? {
+        let original_binders = match original {
+            Syntax::Node { kind, args, .. }
+                if kind == &parser_kind(&["Term", "fun"]) && args.len() == 2 =>
+            {
+                match &args[1] {
+                    Syntax::Node {
+                        kind, args: basic, ..
+                    } if kind == &parser_kind(&["Term", "basicFun"]) && basic.len() == 4 => {
+                        match &basic[0] {
+                            Syntax::Node { args, .. } => Some(args.as_slice()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if pattern {
+            return Ok(syntax);
+        }
+        let check_source = if original_binders.is_some() {
+            original
+        } else {
+            &syntax
+        };
+        if !self.fun_patterns(check_source)? {
             return Ok(syntax);
         }
         let Syntax::Node { args, .. } = &mut syntax else {
@@ -139,9 +166,12 @@ impl Context {
             return Err(invalid());
         };
         let mut cases = Vec::new();
-        for binder in binders {
+        for (index, binder) in binders.iter_mut().enumerate() {
             self.tick()?;
-            if self.fun_pattern_binder(binder)? {
+            let probe = original_binders
+                .and_then(|orig| orig.get(index))
+                .unwrap_or(&*binder);
+            if self.fun_pattern_binder(probe)? {
                 let major = self.matrix_name()?;
                 let case = std::mem::replace(binder, identifier(major.clone()));
                 cases.push((major, case));
@@ -225,8 +255,9 @@ mod tests {
         for heartbeats in [1, 2, 3, 8] {
             let mut cx = context();
             cx.txn.budget.max_heartbeats = heartbeats;
+            let sample = input();
             assert!(matches!(
-                cx.expand_fun_patterns(input(), false),
+                cx.expand_fun_patterns(sample.clone(), &sample, false),
                 Err(NatDefinitionElabError::Inference(
                     SourceInferenceError::ResourceLimit
                 ))
@@ -234,10 +265,19 @@ mod tests {
         }
         let mut unlimited = context();
         unlimited.txn.budget.max_heartbeats = 0;
-        assert!(unlimited.expand_fun_patterns(input(), false).is_ok());
+        let sample = input();
+        assert!(
+            unlimited
+                .expand_fun_patterns(sample.clone(), &sample, false)
+                .is_ok()
+        );
         assert_eq!(
-            context().expand_fun_patterns(input(), false).unwrap(),
-            context().expand_fun_patterns(input(), false).unwrap()
+            context()
+                .expand_fun_patterns(sample.clone(), &sample, false)
+                .unwrap(),
+            context()
+                .expand_fun_patterns(sample.clone(), &sample, false)
+                .unwrap()
         );
     }
 
@@ -256,13 +296,16 @@ mod tests {
         )]);
         assert_eq!(
             context()
-                .expand_fun_patterns(annotated.clone(), false)
+                .expand_fun_patterns(annotated.clone(), &annotated, false)
                 .unwrap(),
             annotated
         );
+        let sample = input();
         assert_eq!(
-            context().expand_fun_patterns(input(), true).unwrap(),
-            input()
+            context()
+                .expand_fun_patterns(sample.clone(), &sample, true)
+                .unwrap(),
+            sample
         );
     }
 }

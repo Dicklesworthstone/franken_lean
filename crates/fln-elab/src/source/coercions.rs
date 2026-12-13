@@ -311,6 +311,7 @@ impl Context {
                     reducibility.opaque_definitions()
                 },
                 unfold_theorems: false,
+                allow_unsafe: self.txn.allow_unsafe,
             },
         );
         // A step-limited query reports actual work even without a verdict.
