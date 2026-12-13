@@ -317,12 +317,12 @@ impl Context {
         if levels.is_empty() || levels.len() % 2 == 0 {
             return Err(error(LevelSyntaxError::Malformed));
         }
-        let info = self
-            .txn
-            .env
-            .find(name)
-            .cloned()
-            .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(name.clone())))?;
+        let info = self.txn.env.find(name).cloned().ok_or_else(|| {
+            self.with_syntax_offset(
+                failure(SourceInferenceError::UnknownConstant(name.clone())),
+                head,
+            )
+        })?;
         self.note_resolved_recursor(name, &info)?;
         let base = info.constant_val();
         let count = levels.len().div_ceil(2);

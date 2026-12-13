@@ -57,15 +57,15 @@ fn run(args: Vec<OsString>) -> fln_cli::MultiplexerOutput {
 #[test]
 fn lean_source_diagnostics_use_stdout_and_keep_nonanswers_distinct() {
     // No installed toolchain or synthetic source seed is needed for this
-    // unknown-name refusal. The error carries no token span, so its location
-    // is the known partition boundary before indentation, including after
-    // Unicode and CRLF text. It does not invent a missing token span.
+    // unknown-name refusal. The elaborator carries the offending identifier's
+    // span, so its location is column 9 (the `Missing` token), including after
+    // Unicode and CRLF text.
     for source in [
         "prelude\naxiom α : Type\n  #check Missing\n",
         "prelude\r\naxiom α : Type\r\n  #check Missing\r\n",
     ] {
         let path = file(source);
-        let expected = ":3:0: error(lean.unknownIdentifier): Unknown identifier `Missing`\n";
+        let expected = ":3:9: error(lean.unknownIdentifier): Unknown identifier `Missing`\n";
         let output = Command::new(env!("CARGO_BIN_EXE_lean"))
             .arg(&path)
             .output()
@@ -100,11 +100,11 @@ fn lean_keeps_completed_query_output_before_a_later_source_failure() {
     for (source, expected) in [
         (
             "prelude\n#check Type\n#check Missing\n#check Prop\n",
-            "Type : Type 1\n<stdin>:3:0: error(lean.unknownIdentifier): Unknown identifier `Missing`\n",
+            "Type : Type 1\n<stdin>:3:7: error(lean.unknownIdentifier): Unknown identifier `Missing`\n",
         ),
         (
             "prelude\r\n#check Type\r\nnamespace Ω\r\n#check Missing\r\nend Ω\r\n",
-            "Type : Type 1\n<stdin>:4:0: error(lean.unknownIdentifier): Unknown identifier `Missing`\n",
+            "Type : Type 1\n<stdin>:4:7: error(lean.unknownIdentifier): Unknown identifier `Missing`\n",
         ),
     ] {
         let mut input = std::io::Cursor::new(source.as_bytes());
@@ -3447,6 +3447,87 @@ fn lean_door_positions_lexical_errors_like_the_pin() {
                 ours_stdout.lines().next(),
                 pin_stdout.lines().next(),
                 "{label}: first diagnostic diverged\nours: {ours_stdout}\npin:  {pin_stdout}"
+            );
+        } else {
+            assert_eq!(ours_stdout, pin_stdout, "{label}: stdout diverged from pin");
+        }
+    }
+}
+
+#[test]
+fn lean_door_positions_unknown_identifier_refusals_at_offending_syntax() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+
+    for (label, source, first_line_only) in [
+        ("prelude-check-nat", "prelude\n\n#check Nat\n", false),
+        (
+            "prelude-def-dotted",
+            "prelude\n\ndef f := Nat.zero\n",
+            false,
+        ),
+        (
+            "prelude-def-marker",
+            "prelude\ndef marker := Marker.token\n",
+            false,
+        ),
+        (
+            "prelude-auto-implicit-off",
+            "prelude\nset_option autoImplicit false in\ndef marker : Marker := Marker.token\n",
+            true,
+        ),
+        (
+            "prelude-member-constant",
+            "prelude\ninductive T where | a\ndef f := T.nope\n",
+            false,
+        ),
+        (
+            "prelude-multiline-crlf",
+            "prelude\r\ninductive T where | a\r\ndef f : T :=\r\n  missing\r\n",
+            false,
+        ),
+    ] {
+        let path = root.join(format!("UnknownIdent_{label}.lean"));
+        std::fs::write(&path, source).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&path)
+            .env("LEAN_PATH", &empty_lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&path)
+            .env("LEAN_PATH", &empty_lib)
+            .env("FLN_IMPORT_REUSE_DIR", root.join("records"))
+            .output()
+            .unwrap();
+        assert_eq!(pin.status.code(), Some(1), "{label} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(1), "{label} ours: {ours:?}");
+        assert!(pin.stderr.is_empty(), "{label} pin stderr: {pin:?}");
+        assert!(ours.stderr.is_empty(), "{label} ours stderr: {ours:?}");
+        let pin_stdout = String::from_utf8_lossy(&pin.stdout);
+        let ours_stdout = String::from_utf8_lossy(&ours.stdout);
+        if first_line_only {
+            assert_eq!(
+                ours_stdout.lines().next(),
+                pin_stdout.lines().next(),
+                "{label}: first line diverged\nours: {ours_stdout}\npin:  {pin_stdout}"
             );
         } else {
             assert_eq!(ours_stdout, pin_stdout, "{label}: stdout diverged from pin");

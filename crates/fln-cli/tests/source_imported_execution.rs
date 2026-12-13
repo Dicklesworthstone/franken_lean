@@ -1823,7 +1823,7 @@ fn ordinary_file_and_stdin_admit_actual_init_without_invoking_main() {
     assert!(invalid.stderr.is_empty(), "{invalid:?}");
     assert_eq!(
         invalid.stdout,
-        "Int : Type\n42\n<stdin>:3:0: error(lean.unknownIdentifier): Unknown identifier `missing`\n",
+        "Int : Type\n42\n<stdin>:3:7: error(lean.unknownIdentifier): Unknown identifier `missing`\n",
         "{invalid:?}"
     );
 }
@@ -1858,17 +1858,12 @@ fn a_prelude_file_is_an_empty_world_through_the_lean_door() {
     let refused = lean_door(&workspace, &borrowed, &empty);
     assert_eq!(refused.code, 1, "{refused:?}");
     assert!(refused.stderr.is_empty(), "{refused:?}");
-    // The pin: `Borrowed.lean:3:7: error(lean.unknownIdentifier): Unknown identifier `Nat``.
-    // The door positions an elaboration refusal at its command's start, column 0, so
-    // everything but the column is asserted.
-    let message = refused
-        .stdout
-        .strip_prefix(&format!("{}:3:", borrowed.display()))
-        .and_then(|rest| rest.split_once(':'))
-        .map(|(_column, message)| message);
     assert_eq!(
-        message,
-        Some(" error(lean.unknownIdentifier): Unknown identifier `Nat`\n"),
+        refused.stdout,
+        format!(
+            "{}:3:7: error(lean.unknownIdentifier): Unknown identifier `Nat`\n",
+            borrowed.display()
+        ),
         "{refused:?}"
     );
 }

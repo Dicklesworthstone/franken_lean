@@ -144,7 +144,7 @@ fn the_lean_door_evaluates_and_checks_under_namespaces_and_opens() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!(
-            "{}:4:0: error(lean.unknownIdentifier): Unknown identifier `x`\n",
+            "{}:4:6: error(lean.unknownIdentifier): Unknown identifier `x`\n",
             closed.display()
         ),
     );

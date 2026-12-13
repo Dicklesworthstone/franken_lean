@@ -93,7 +93,7 @@ def ignore (unused : Nat) : Nat := 0
     let prefix = failed
         .stdout
         .strip_suffix(&format!(
-            "{}:{error_line}:0: error(lean.unknownIdentifier): Unknown identifier `Missing`\n",
+            "{}:{error_line}:7: error(lean.unknownIdentifier): Unknown identifier `Missing`\n",
             entry.display(),
         ))
         .expect("retain the source refusal after its completed messages");

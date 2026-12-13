@@ -116,6 +116,12 @@ pub enum SourceInferenceError {
     Deriving(deriving::DerivingError),
     EvaluationPrinting(evaluation::PrintingError),
     UnknownConstant(Name),
+    /// Like [`Self::UnknownConstant`], positioned at the syntax node that named it
+    /// (relative byte offset within the command).
+    UnknownConstantAt {
+        name: Name,
+        offset: BytePos,
+    },
     /// Explicit quotation metadata cannot be replaced by lookup of its spelling.
     /// Unsupported metadata is a capability boundary, never an alternate resolution.
     PreresolvedReference {
@@ -168,6 +174,12 @@ pub enum SourceInferenceError {
     /// elaborator (`crate::with_pin_unknown_name_wording`); inside it every unknown name is
     /// [`Self::UnknownConstant`].
     UnknownMemberConstant(Name),
+    /// Like [`Self::UnknownMemberConstant`], positioned at the syntax node that named it
+    /// (relative byte offset within the command).
+    UnknownMemberConstantAt {
+        name: Name,
+        offset: BytePos,
+    },
     InvalidNamedArgument(Name),
     DuplicateNamedArgument(Name),
     /// Field notation found no parameter whose type has the receiver's head
@@ -400,7 +412,7 @@ impl std::fmt::Display for SourceInferenceError {
             Self::EvaluationPrinting(error) => write!(f, "{error}"),
             Self::Option(error) => write!(f, "{error}"),
             // The pin's two wordings for `lean.unknownIdentifier`, verbatim.
-            Self::UnknownConstant(name) => {
+            Self::UnknownConstant(name) | Self::UnknownConstantAt { name, .. } => {
                 write!(f, "Unknown identifier `{}`", name.to_display_string())
             }
             Self::PreresolvedReference { name, feature } => write!(
@@ -408,7 +420,7 @@ impl std::fmt::Display for SourceInferenceError {
                 "pre-resolved identifier `{}` requires {feature}",
                 name.to_display_string()
             ),
-            Self::UnknownMemberConstant(name) => {
+            Self::UnknownMemberConstant(name) | Self::UnknownMemberConstantAt { name, .. } => {
                 write!(f, "Unknown constant `{}`", name.to_display_string())
             }
             Self::AutoBoundDependsOnExplicit { auto, explicit } => write!(
@@ -1383,6 +1395,40 @@ impl Context {
             .map_err(|_| failure(SourceInferenceError::Scope))
     }
 
+    /// Map `syntax`'s normalized command-local start byte back to its original
+    /// command-relative byte offset (accounting for any CRLF inside the command
+    /// when `source_site` is available).
+    pub(super) fn syntax_original_offset(&self, syntax: &Syntax) -> Option<BytePos> {
+        let (start, _) = deprecated::syntax_span(syntax)?;
+        let local = BytePos(start);
+        Some(match &self.source_scope.source_site {
+            Some(site) => site
+                .syntax_offset(local)
+                .map(|norm| BytePos(site.view.to_original(norm).0.saturating_sub(site.offset.0)))
+                .unwrap_or(local),
+            None => local,
+        })
+    }
+
+    pub(super) fn with_syntax_offset(
+        &self,
+        error: NatDefinitionElabError,
+        syntax: &Syntax,
+    ) -> NatDefinitionElabError {
+        let Some(offset) = self.syntax_original_offset(syntax) else {
+            return error;
+        };
+        match error {
+            NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstant(name)) => {
+                failure(SourceInferenceError::UnknownConstantAt { name, offset })
+            }
+            NatDefinitionElabError::Inference(SourceInferenceError::UnknownMemberConstant(
+                name,
+            )) => failure(SourceInferenceError::UnknownMemberConstantAt { name, offset }),
+            other => other,
+        }
+    }
+
     fn constant(&mut self, name: &Name) -> Result<Typed, NatDefinitionElabError> {
         if let Some(reference) = self
             .mutual_structural_member
@@ -1660,22 +1706,28 @@ impl Context {
             {
                 return Ok(term);
             }
-            if preresolved && let Some(term) = self.captured_section_reference(syntax, expected)? {
+            if preresolved
+                && let Some(term) = self
+                    .captured_section_reference(syntax, expected)
+                    .map_err(|error| self.with_syntax_offset(error, syntax))?
+            {
                 return Ok(term);
             }
             let (resolved, explicit_target) = if column.is_some() && !preresolved {
                 (self.resolve_source_name(name)?, false)
             } else {
-                self.resolve_identifier_name(syntax)?
+                self.resolve_identifier_name(syntax)
+                    .map_err(|error| self.with_syntax_offset(error, syntax))?
             };
             let resolved = resolved.unwrap_or_else(|| name.erase_macro_scopes());
             // The fallback to the name as written must not reach a seed constant the pin
             // does not have: resolution already refused it (`source_unreachable`), and the
             // direct lookup below would otherwise find it anyway.
             if crate::seed::protected::source_unreachable(&resolved) {
-                return Err(failure(SourceInferenceError::UnknownConstant(
-                    resolved.clone(),
-                )));
+                return Err(self.with_syntax_offset(
+                    failure(SourceInferenceError::UnknownConstant(resolved.clone())),
+                    syntax,
+                ));
             }
             if !scope::is_root_qualified(name)
                 && !hygienic
@@ -1732,7 +1784,10 @@ impl Context {
             }
             let mut resolved = name.clone();
             if !self.txn.env.contains(name) {
-                if let Some(term) = self.qualified_record_field(name, expected, Some(syntax))? {
+                if let Some(term) = self
+                    .qualified_record_field(name, expected, Some(syntax))
+                    .map_err(|error| self.with_syntax_offset(error, syntax))?
+                {
                     return Ok(term);
                 }
                 if name == &Name::from_components(["true"]) {
@@ -1743,7 +1798,9 @@ impl Context {
                 }
             }
             self.note_deprecated(&resolved, deprecated::syntax_span(syntax))?;
-            return self.constant(&resolved);
+            return self
+                .constant(&resolved)
+                .map_err(|error| self.with_syntax_offset(error, syntax));
         }
         let value = elaborate_atom(syntax, &[], true, Some(&self.txn.env))?;
         let type_ = match value.node() {
@@ -8292,14 +8349,29 @@ impl Context {
         let mut autos: Vec<LocalDecl> = Vec::new();
         loop {
             match elaborate(self) {
-                Err(NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstant(
-                    found,
-                ))) if !own_names.contains(&found)
-                    && !autos.iter().any(|auto| auto.user_name == found)
-                    && auto_bound_name(&found, &self.txn.options) =>
-                {
-                    if self.auto_bound_name_is_private(&found)? {
-                        return Err(failure(SourceInferenceError::UnknownConstant(found)));
+                Err(NatDefinitionElabError::Inference(
+                    error @ (SourceInferenceError::UnknownConstant(_)
+                    | SourceInferenceError::UnknownConstantAt { .. }),
+                )) => {
+                    let (found, offset) = match error {
+                        SourceInferenceError::UnknownConstant(name) => (name, None),
+                        SourceInferenceError::UnknownConstantAt { name, offset } => {
+                            (name, Some(offset))
+                        }
+                        _ => unreachable!(),
+                    };
+                    if own_names.contains(&found)
+                        || autos.iter().any(|auto| auto.user_name == found)
+                        || !auto_bound_name(&found, &self.txn.options)
+                        || self.auto_bound_name_is_private(&found)?
+                    {
+                        return Err(failure(match offset {
+                            Some(offset) => SourceInferenceError::UnknownConstantAt {
+                                name: found,
+                                offset,
+                            },
+                            None => SourceInferenceError::UnknownConstant(found),
+                        }));
                     }
                     let spent = self.txn.budget.heartbeats_consumed;
                     *self = state;

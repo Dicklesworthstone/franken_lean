@@ -908,6 +908,7 @@ mod tests {
                         result,
                         Err(NatDefinitionElabError::Inference(
                             SourceInferenceError::UnknownConstant(_)
+                                | SourceInferenceError::UnknownConstantAt { .. }
                         ))
                     ),
                     "{body}: {:?}",

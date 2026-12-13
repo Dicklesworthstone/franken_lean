@@ -170,6 +170,10 @@ impl NatDefinitionFrontendError {
             Self::Elaborate(NatDefinitionElabError::Inference(
                 source::SourceInferenceError::InvalidMainType { offset },
             )) => *offset,
+            Self::Elaborate(NatDefinitionElabError::Inference(
+                source::SourceInferenceError::UnknownConstantAt { offset, .. }
+                | source::SourceInferenceError::UnknownMemberConstantAt { offset, .. },
+            )) => Some(*offset),
             Self::Elaborate(_) => None,
         }
     }
@@ -459,32 +463,42 @@ fn with_pin_unknown_name_wording(
     error: NatDefinitionElabError,
     environment: &Environment,
 ) -> NatDefinitionElabError {
-    match error {
-        // A reserved equation name (`f.eq_4` beyond `f`'s equations) resolves as a name at the
-        // pin, so it is an unknown identifier even though `f` is a constant.
-        NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(name))
-            if source::equation_theorems::target(environment, &name).is_some() =>
-        {
-            NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(name))
-        }
+    let (name, offset) = match error {
         NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(name)) => {
-            let mut prefix = name.parent();
-            let mut under_constant = false;
-            while !prefix.is_anonymous() {
-                if environment.contains(&prefix) {
-                    under_constant = true;
-                    break;
-                }
-                prefix = prefix.parent();
-            }
-            NatDefinitionElabError::Inference(if under_constant {
-                source::SourceInferenceError::UnknownMemberConstant(name)
-            } else {
-                source::SourceInferenceError::UnknownConstant(name)
-            })
+            (name, None)
         }
-        error => error,
+        NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstantAt {
+            name,
+            offset,
+        }) => (name, Some(offset)),
+        error => return error,
+    };
+    let unknown = |name: Name| match offset {
+        Some(offset) => source::SourceInferenceError::UnknownConstantAt { name, offset },
+        None => source::SourceInferenceError::UnknownConstant(name),
+    };
+    // A reserved equation name (`f.eq_4` beyond `f`'s equations) resolves as a name at the
+    // pin, so it is an unknown identifier even though `f` is a constant.
+    if source::equation_theorems::target(environment, &name).is_some() {
+        return NatDefinitionElabError::Inference(unknown(name));
     }
+    let mut prefix = name.parent();
+    let mut under_constant = false;
+    while !prefix.is_anonymous() {
+        if environment.contains(&prefix) {
+            under_constant = true;
+            break;
+        }
+        prefix = prefix.parent();
+    }
+    NatDefinitionElabError::Inference(if under_constant {
+        match offset {
+            Some(offset) => source::SourceInferenceError::UnknownMemberConstantAt { name, offset },
+            None => source::SourceInferenceError::UnknownMemberConstant(name),
+        }
+    } else {
+        unknown(name)
+    })
 }
 
 /// Elaborate one canonical bounded `Lean.Parser.Command.eval` tree.

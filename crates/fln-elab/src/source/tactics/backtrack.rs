@@ -184,6 +184,9 @@ pub(in crate::source) fn recoverable(problem: &NatDefinitionElabError) -> bool {
         }
         NatDefinitionElabError::Inference(
             SourceInferenceError::UnknownConstant(_)
+            | SourceInferenceError::UnknownConstantAt { .. }
+            | SourceInferenceError::UnknownMemberConstant(_)
+            | SourceInferenceError::UnknownMemberConstantAt { .. }
             | SourceInferenceError::ExpectedFunction
             | SourceInferenceError::FunctionCoercionAbsent
             | SourceInferenceError::ExpectedType

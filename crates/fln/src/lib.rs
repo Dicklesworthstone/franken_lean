@@ -11124,7 +11124,9 @@ impl EngineExecutionError {
             NatDefinitionFrontendError::Elaborate(error) => match error {
                 fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::UnknownConstant(_)
-                    | fln_elab::source::SourceInferenceError::UnknownMemberConstant(_),
+                    | fln_elab::source::SourceInferenceError::UnknownConstantAt { .. }
+                    | fln_elab::source::SourceInferenceError::UnknownMemberConstant(_)
+                    | fln_elab::source::SourceInferenceError::UnknownMemberConstantAt { .. },
                 ) => ("error(lean.unknownIdentifier)", error.to_string()),
                 fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::Tactic(
@@ -11487,7 +11489,9 @@ mod tests {
             EngineExecutionError::Frontend(super::DefinitionFrontendError::Elaborate(
                 fln_elab::NatDefinitionElabError::Inference(
                     inference @ (SourceInferenceError::UnknownConstant(_)
-                    | SourceInferenceError::UnknownMemberConstant(_)),
+                    | SourceInferenceError::UnknownConstantAt { .. }
+                    | SourceInferenceError::UnknownMemberConstant(_)
+                    | SourceInferenceError::UnknownMemberConstantAt { .. }),
                 ),
             )) => Some(inference.to_string()),
             _ => None,
