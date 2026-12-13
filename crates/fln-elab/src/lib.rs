@@ -27,6 +27,7 @@ pub mod aux_recursors;
 pub mod coe_decl;
 pub mod computed_fields;
 pub mod constraint;
+pub mod csimp;
 pub mod dataflow;
 pub mod decision;
 pub mod delaborator_tags;

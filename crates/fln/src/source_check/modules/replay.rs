@@ -57,6 +57,7 @@ pub(super) fn supports_artifact_extension(descriptor: &ExtensionDescriptor) -> b
         || fln_elab::source::scope::simp::defeq::supports(descriptor)
         || fln_elab::source::scope::simp::equations::supports(descriptor)
         || fln_elab::reducibility::export::supports(descriptor)
+        || fln_elab::csimp::supports(descriptor)
         || fln_elab::macro_inline::supports(descriptor)
         || fln_elab::deprecations::supports(descriptor)
         || fln_elab::implemented_by::supports(descriptor)

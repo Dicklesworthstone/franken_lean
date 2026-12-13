@@ -501,6 +501,7 @@ impl SourceModuleRecord {
             fln_elab::source::scope::simp::named::journal_name(),
             fln_elab::source::scope::simp::defeq::journal_name(),
             fln_elab::source::scope::simp::equations::journal_name(),
+            fln_elab::csimp::journal_name(),
             fln_elab::macro_inline::journal_name(),
             fln_elab::deprecations::journal_name(),
             fln_elab::implemented_by::journal_name(),
@@ -1541,6 +1542,24 @@ mod tests {
             cold.checked.checked.result_logical_root
         );
         (cold, warm)
+    }
+
+    #[test]
+    fn csimp_proof_and_selected_constant_survive_a_persisted_diamond() {
+        let source = "prelude\n\
+            inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
+            noncomputable def logical (A : Type) (x y : A) : A := x\n\
+            def executable (A : Type) (x y : A) : A := x\n\
+            @[csimp] theorem redirect : Eq logical executable := Eq.refl logical";
+        let (cold, warm) = replay_executable_journal(source);
+        for build in [cold, warm] {
+            let env = build.checked.checked.engine.environment();
+            assert!(env.contains(&n("redirect")));
+            assert_eq!(
+                fln_elab::csimp::read(env).unwrap().get(&n("logical")),
+                Some(&n("executable"))
+            );
+        }
     }
 
     #[test]

@@ -8272,7 +8272,7 @@ fn executable_dependencies(
         let mut signature = match private_signature {
             Some(signature) => signature,
             None => {
-                let Some(definition) = preparation.executable_definition(&name)? else {
+                let Some(definition) = preparation.catalog_definition(&name)? else {
                     continue;
                 };
                 let Some(signature) = preparation.signature(&definition, true)? else {
@@ -8281,7 +8281,7 @@ fn executable_dependencies(
                 signature
             }
         };
-        signature.body = preparation.expression(&signature.body)?;
+        signature.body = preparation.definition_body(&name, &signature.body)?;
         let observed = functions.len().saturating_add(1);
         if observed > maximum_functions {
             return Err(IngressError::ResourceLimit {

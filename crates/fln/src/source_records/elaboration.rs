@@ -38,6 +38,37 @@ pub(crate) fn register_source_reducibility(
         fln_elab::reducibility::Reducibility::Semireducible
     };
     engine.environment = set_reducibility(engine, &definition.base.name, status)?;
+    if engine
+        .environment()
+        .extension(&fln_elab::csimp::journal_name())
+        .is_some()
+    {
+        let mut references = BTreeSet::new();
+        collect_constant_references(&definition.value, &mut references, &mut 0, usize::MAX)
+            .map_err(|error| match error {
+                ConstantReferenceCollectionError::PresentationLimit { observed, limit } => {
+                    EngineExecutionError::SourceDependencyPresentationLimit { observed, limit }
+                }
+                ConstantReferenceCollectionError::AllocationFailure { requested } => {
+                    EngineExecutionError::AllocationFailure {
+                        resource: "csimp dependency worklist",
+                        requested,
+                    }
+                }
+            })?;
+        engine.environment =
+            fln_elab::csimp::bind_body(engine.environment(), &definition.base.name, &references)
+                .map_err(|error| {
+                    EngineExecutionError::Ingress(match error {
+                        fln_elab::csimp::Error::Limit => IngressError::MetadataResourceExhausted {
+                            kind: "csimp dependency journal",
+                        },
+                        _ => IngressError::UnsupportedNode {
+                            kind: "invalid csimp dependency journal",
+                        },
+                    })
+                })?;
+    }
     Ok(true)
 }
 

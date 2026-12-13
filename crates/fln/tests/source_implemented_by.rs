@@ -172,6 +172,133 @@ fn evaluate(engine: &Engine, expression: &str, expected: &str) {
 }
 
 #[test]
+fn csimp_requires_a_checked_equation_and_redirects_only_executable_calls() {
+    on_stack(|| {
+        let base = checked(
+            &seed(),
+            "noncomputable def logical (x : Nat) := x\n\
+             def executable (x : Nat) := x\n\
+             def wrong (x : Nat) := 0",
+        );
+        let refuse = |source: &str| {
+            assert!(
+                base.check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(admission()),
+                )
+                .is_err(),
+                "{source}"
+            );
+            assert!(
+                fln_elab::csimp::read(base.environment())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(!base.environment().contains(&n("redirect")));
+        };
+        refuse("def useRedirect (x : Nat) := logical x");
+        refuse("@[csimp] theorem redirect : logical 3 = 3 := rfl");
+        refuse("@[csimp] theorem redirect : logical = wrong := rfl");
+        refuse("@[csimp 4] theorem redirect : logical = executable := rfl");
+        for registration in [
+            "@[csimp] theorem redirect : logical = executable := rfl",
+            "theorem redirect : logical = executable := rfl\nattribute [csimp] redirect",
+        ] {
+            let engine = checked(&base, registration);
+            let env = engine.environment();
+            assert_eq!(
+                fln_elab::csimp::read(env).unwrap().get(&n("logical")),
+                Some(&n("executable"))
+            );
+            assert!(
+                ImplementedByTable::read(env)
+                    .unwrap()
+                    .get(&n("logical"))
+                    .is_none()
+            );
+            assert_eq!(
+                env.find(&n("logical")),
+                base.environment().find(&n("logical"))
+            );
+            let consumer = checked(
+                &engine,
+                "def useRedirect (x : Nat) := logical x\n\
+                 theorem original : logical 7 = 7 := rfl",
+            );
+            evaluate(&consumer, "useRedirect 42", "42");
+            evaluate(&consumer, "logical 17", "17");
+        }
+    });
+}
+
+#[test]
+fn csimp_precedes_macro_inlining_on_both_ends_of_the_replacement() {
+    on_stack(|| {
+        let base = checked(
+            &seed(),
+            "@[macro_inline] def inlineId (n : Nat) := n\n\
+             def fastBody (_n : Nat) := 17\n\
+             @[implemented_by fastBody] def alternate (n : Nat) := n",
+        );
+        evaluate(&base, "inlineId 42", "42");
+        evaluate(&base, "alternate 42", "17");
+        let forward = checked(
+            &base,
+            "@[csimp] theorem redirect : inlineId = alternate := rfl",
+        );
+        evaluate(&forward, "inlineId 42", "17");
+        let reverse = checked(
+            &base,
+            "@[csimp] theorem redirect : alternate = inlineId := rfl",
+        );
+        evaluate(&reverse, "alternate 42", "42");
+    });
+}
+
+#[test]
+fn csimp_uses_the_rules_at_definition_time_before_implementation_selection() {
+    on_stack(|| {
+        // Distinct executable bodies make all three decisions observable.
+        // The logical constants stay definitionally equal throughout.
+        let base = checked(
+            &seed(),
+            "def original (n : Nat) := n\n\
+             def fastBody (_n : Nat) := 17\n\
+             @[implemented_by fastBody] def alternate (n : Nat) := n\n\
+             def nextBody (_n : Nat) := 23\n\
+             @[implemented_by nextBody] def another (n : Nat) := n\n\
+             def beforeRule (n : Nat) := original n\n\
+             @[csimp] theorem redirect : original = alternate := rfl\n\
+             def afterRule (n : Nat) := original n",
+        );
+        evaluate(&base, "original 42", "17");
+        evaluate(&base, "beforeRule 42", "42");
+        for rule in [
+            "@[csimp] theorem chained : alternate = another := rfl",
+            "@[csimp] theorem overwrite : original = another := rfl",
+        ] {
+            let extended = checked(&base, rule);
+            evaluate(&extended, "original 42", "23");
+            evaluate(&extended, "afterRule 42", "17");
+            evaluate(&extended, "beforeRule 42", "42");
+        }
+        for rule in [
+            "@[csimp] theorem selfRule : original = original := rfl",
+            "@[csimp] theorem reverseRule : alternate = original := rfl",
+        ] {
+            let cycle = checked(&base, rule);
+            let rules = fln_elab::csimp::read(cycle.environment()).unwrap();
+            assert_eq!(
+                rules.resolve(None, &n("original")),
+                Err(fln_elab::csimp::Error::Limit)
+            );
+            evaluate(&cycle, "beforeRule 42", "42");
+        }
+    });
+}
+
+#[test]
 fn imported_replacements_execute_through_direct_alias_higher_order_and_staged_calls() {
     on_stack(|| {
         let base = seed();

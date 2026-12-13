@@ -15,6 +15,7 @@ pub(super) struct Dependencies {
     environment: fln_env::environment::Environment,
     names: BTreeSet<Name>,
     implemented_by: ImplementedByTable,
+    csimp: crate::csimp::Rules,
     externs: ExternTable,
     macro_inline: BTreeSet<Name>,
     computable_private_bridges: std::collections::HashSet<Name>,
@@ -77,6 +78,18 @@ impl Dependencies {
                     failure(SourceInferenceError::ExternJournal(error))
                 }
             })?;
+        if let Some(extension) = env.extension(&crate::csimp::journal_name()) {
+            charge(extension.len())?;
+            for entry in extension.entries() {
+                charge(entry.payload.len())?;
+            }
+        }
+        let csimp = crate::csimp::read(&env).map_err(|error| match error {
+            crate::csimp::Error::Limit => failure(SourceInferenceError::ResourceLimit),
+            _ => NatDefinitionElabError::UnexpectedSyntax {
+                expected: "a valid csimp journal",
+            },
+        })?;
         if let Some(extension) = env.extension(&crate::macro_inline::journal_name()) {
             charge(extension.len())?;
             for entry in extension.entries() {
@@ -93,6 +106,7 @@ impl Dependencies {
             environment: env,
             names,
             implemented_by,
+            csimp,
             externs,
             macro_inline,
             computable_private_bridges: context
@@ -114,16 +128,12 @@ impl Dependencies {
         arguments: &[Expr],
         named: &[Name],
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        let effective = if self.macro_inline.contains(declaration) {
-            declaration.clone()
-        } else if self.implemented_by.implementation(declaration).is_none()
-            && let Some(target) = self.bool_internal_csimp_target(declaration)
-            && self.macro_inline.contains(&target)
-        {
-            target
-        } else {
+        let effective = self
+            .csimp_target(declaration)?
+            .unwrap_or_else(|| declaration.clone());
+        if !self.macro_inline.contains(&effective) {
             return Ok(None);
-        };
+        }
         let Some(ConstantInfo::Defn(definition)) = self.environment.find(&effective) else {
             return Err(failure(SourceInferenceError::MacroInlineJournal(
                 crate::macro_inline::MacroInlineError::NotADefinition(effective),
@@ -182,6 +192,14 @@ impl Dependencies {
         self.check(&selected)?;
         self.well_founded = staged;
         Ok(())
+    }
+
+    fn csimp_target(&self, declaration: &Name) -> Result<Option<Name>, NatDefinitionElabError> {
+        let target = self
+            .csimp
+            .resolve(None, declaration)
+            .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+        Ok(target.or_else(|| self.bool_internal_csimp_target(declaration)))
     }
 
     /// Lean v4.36+ marks `Bool.and`, `Bool.or`, and `Bool.not` `noncomputable`
@@ -301,17 +319,17 @@ impl Dependencies {
             || self
                 .environment
                 .contains(&Name::str(declaration.clone(), "_unsafe_rec"))
+            || self.csimp.get(declaration).is_some()
             || self.bool_internal_csimp_target(declaration).is_some()
     }
 
     pub(super) fn check(&self, declaration: &Name) -> Result<(), NatDefinitionElabError> {
-        let explicit = self.implemented_by.implementation(declaration);
-        let csimp = if explicit.is_none() {
-            self.bool_internal_csimp_target(declaration)
-        } else {
-            None
-        };
-        let selected = explicit.or(csimp.as_ref()).unwrap_or(declaration);
+        let csimp = self.csimp_target(declaration)?;
+        let simplified = csimp.as_ref().unwrap_or(declaration);
+        let selected = self
+            .implemented_by
+            .implementation(simplified)
+            .unwrap_or(simplified);
         // ToLCNF.checkComputable also inspects the recursive executable sibling:
         // a tolerated compiler failure can tag only that implementation, not
         // the logical declaration. This is an exact Name child, never a display

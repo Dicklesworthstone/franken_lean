@@ -64,6 +64,8 @@ pub(super) struct Preparation<'a> {
     // One immutable admitted environment per preparation; cache only successful reads.
     pub(super) externs: Option<fln_elab::externs::ExternTable>,
     implementations: Option<fln_elab::implemented_by::ImplementedByTable>,
+    csimp: Option<fln_elab::csimp::Rules>,
+    csimp_owner: Option<Name>,
     name_model_checked: bool,
     computed_fields: computed_fields::Store,
     /// Supplied by the execution caller; never infer a kernel stack budget
@@ -187,6 +189,8 @@ impl<'a> Preparation<'a> {
             compiler_signature_type_aliases: false,
             externs: None,
             implementations: None,
+            csimp: None,
+            csimp_owner: None,
             name_model_checked: false,
             computed_fields: computed_fields::Store::default(),
             computed_field_kernel: None,
@@ -516,6 +520,29 @@ impl<'a> Preparation<'a> {
     /// under a later de Bruijn lift.
     pub(super) fn expression(&mut self, input: &Expr) -> Result<Expr, IngressError> {
         self.expression_at_type(input, None)
+    }
+
+    /// The caller's body has already selected the callee. A newly installed
+    /// rule must not change its identity while linking the function catalog.
+    pub(super) fn catalog_definition(
+        &mut self,
+        name: &Name,
+    ) -> Result<Option<DefinitionVal>, IngressError> {
+        let previous = self.csimp_owner.replace(name.clone());
+        let result = self.executable_definition(name);
+        self.csimp_owner = previous;
+        result
+    }
+
+    pub(super) fn definition_body(
+        &mut self,
+        name: &Name,
+        body: &Expr,
+    ) -> Result<Expr, IngressError> {
+        let previous = self.csimp_owner.replace(name.clone());
+        let result = self.expression(body);
+        self.csimp_owner = previous;
+        result
     }
 
     pub(super) fn expression_at_type(

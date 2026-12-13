@@ -480,7 +480,7 @@ impl Preparation<'_> {
             .is_some_and(|names| names.contains(declaration)))
     }
 
-    fn compiler_metadata_work(&mut self, journal: &Name) -> Result<(), IngressError> {
+    pub(super) fn compiler_metadata_work(&mut self, journal: &Name) -> Result<(), IngressError> {
         if let Some(state) = self.environment.extension(journal) {
             for entry in state.entries() {
                 let observed = self

@@ -123,7 +123,7 @@ impl Preparation<'_> {
             .runtime_initializers
             .is_some_and(|names| names.contains(name))
             || self.implementations()?.get(name).is_some()
-            || self.bool_internal_csimp_target(name)?.is_some()
+            || self.csimp_target(name)?.is_some()
             || self.has_recursive_companion(name)?
             || self.well_founded_fix_target(name)?.is_some())
     }
@@ -254,16 +254,39 @@ impl Preparation<'_> {
         Ok(Some(target))
     }
 
-    /// Keep explicit implementations first. The admitted fixpoint equation is
+    pub(super) fn csimp_target(&mut self, requested: &Name) -> Result<Option<Name>, IngressError> {
+        if self.csimp.is_none() {
+            self.compiler_metadata_work(&fln_elab::csimp::journal_name())?;
+            let rules = fln_elab::csimp::read(self.environment).map_err(|error| match error {
+                fln_elab::csimp::Error::Limit => IngressError::MetadataResourceExhausted {
+                    kind: "native csimp journal capacity",
+                },
+                _ => unsupported("invalid csimp constant replacement"),
+            })?;
+            self.csimp = Some(rules);
+        }
+        if let Some(rules) = &self.csimp
+            && let Some(target) = rules
+                .resolve(self.csimp_owner.as_ref(), requested)
+                .map_err(|_| IngressError::MetadataResourceExhausted {
+                    kind: "csimp replacement depth",
+                })?
+        {
+            return Ok(Some(target));
+        }
+        self.bool_internal_csimp_target(requested)
+    }
+
+    /// Compiler simplification precedes implementation lookup. The admitted fixpoint equation is
     /// consulted only for its exact source, and a present recursive companion
     /// retains ordinary linkage validation and selection at the call site.
     pub(super) fn executable_replacement(
         &mut self,
         requested: &Name,
     ) -> Result<Option<Name>, IngressError> {
-        match self.implementation_target(requested)? {
+        match self.csimp_target(requested)? {
             Some(target) => Ok(Some(target)),
-            None => match self.bool_internal_csimp_target(requested)? {
+            None => match self.implementation_target(requested)? {
                 Some(target) => Ok(Some(target)),
                 None => self.well_founded_fix_target(requested),
             },

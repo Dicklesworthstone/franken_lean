@@ -591,6 +591,22 @@ impl Preparation<'_> {
         &mut self,
         definition: &DefinitionVal,
     ) -> Result<DefinitionVal, IngressError> {
+        // Proof erasure itself consults executable replacements. Bind the
+        // defining context before it runs, including on the first cache fill.
+        // Anonymous lambdas inherit the surrounding body's context.
+        if !self.environment.contains(&definition.base.name) {
+            return self.normalize_signature_in_context(definition);
+        }
+        let previous = self.csimp_owner.replace(definition.base.name.clone());
+        let result = self.normalize_signature_in_context(definition);
+        self.csimp_owner = previous;
+        result
+    }
+
+    fn normalize_signature_in_context(
+        &mut self,
+        definition: &DefinitionVal,
+    ) -> Result<DefinitionVal, IngressError> {
         self.tick()?;
         // Both admitted ground definitions and canonical specializations have
         // a stable source identity throughout this preparation. Global

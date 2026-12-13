@@ -9,6 +9,7 @@ const MAX_ATTRIBUTE_ITEMS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attribute {
+    CSimp,
     ImplementedBy(Name),
     Extern(Vec<ExternEntry>),
     TaggedReturn,
@@ -30,7 +31,8 @@ impl Attribute {
     pub fn is_tag(&self) -> bool {
         matches!(
             self,
-            Self::TaggedReturn
+            Self::CSimp
+                | Self::TaggedReturn
                 | Self::Unbox
                 | Self::NeverExtract
                 | Self::AnonymousConstructor
@@ -174,6 +176,9 @@ pub(in crate::source) fn attribute(
             } else if val == &Name::from_components(["pp_using_anonymous_constructor"]) {
                 expect_empty_null(argument, "pp_using_anonymous_constructor without arguments")?;
                 Attribute::AnonymousConstructor
+            } else if val == &Name::from_components(["csimp"]) {
+                expect_empty_null(argument, "csimp without arguments")?;
+                Attribute::CSimp
             } else if val == &Name::from_components(["weak_specialize"]) {
                 expect_empty_null(argument, "weak_specialize without arguments")?;
                 Attribute::WeakSpecialize
@@ -605,6 +610,18 @@ fn apply_inner(
     let mut result = environment.clone();
     for row in rows {
         result = match row {
+            Attribute::CSimp => {
+                if scope.private_module.is_some() && SourceScope::is_private_name(declaration) {
+                    return Err(refused("a public csimp theorem in a module"));
+                }
+                crate::csimp::register(&result, declaration).map_err(|error| match error {
+                    crate::csimp::Error::Limit => failure(SourceInferenceError::ResourceLimit),
+                    crate::csimp::Error::InvalidEquation => refused(
+                        "a csimp constant replacement theorem with matching universe parameters",
+                    ),
+                    crate::csimp::Error::Malformed => refused("a valid csimp journal"),
+                })?
+            }
             Attribute::ImplementedBy(requested) => {
                 let (lookup, target_scope) = implementations
                     .as_ref()
