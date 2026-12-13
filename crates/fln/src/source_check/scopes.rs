@@ -20,7 +20,7 @@ struct Frame {
     public_named_simp: fln_elab::source::scope::simp::named::ActiveScopes,
     imported_macros: Option<RegisteredMacros>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Scopes {
     pub current: SourceScope,
     // Public and private journals have different rows and insertion positions.

@@ -704,6 +704,7 @@ impl imported::SourceOleanImport {
                             // metadata without their anonymous declarations
                             // would poison a downstream module's journals.
                             false,
+                            observing && module.name == entry,
                         )
                         .map_err(source_command_error)
                 }

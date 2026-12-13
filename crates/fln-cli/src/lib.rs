@@ -14683,6 +14683,35 @@ fn emit_lean_warning(
             )),
         };
     }
+    if let fln::SourceSeverity::CommandError(tag) = warning.severity {
+        return match sink {
+            WarningSink::Print { file, source } => {
+                let clamped = warning.at.0.min(source.len());
+                let Some(position) = source_position_at(source, clamped) else {
+                    return Err(source_failure(
+                        "internal-fault",
+                        "a source diagnostic's offset is not a character position of its file",
+                        false,
+                        SourcePresentation::Lean,
+                        4,
+                    ));
+                };
+                stdout.push_str(&format!(
+                    "{file}:{}:{}: {tag}: {}\n",
+                    position.line, position.column, warning.message
+                ));
+                Ok(())
+            }
+            WarningSink::Discard => Ok(()),
+            WarningSink::Unreachable => Err(source_failure(
+                "internal-fault",
+                "a source command error arose where no diagnostic can",
+                false,
+                SourcePresentation::Lean,
+                4,
+            )),
+        };
+    }
     if let Some(guard) = guarded.get_mut(&warning.command_index)
         && guard.warning(&warning.message)
     {
@@ -14789,7 +14818,7 @@ fn render_lean_source_observation(
         {
             let prefix =
                 render_lean_source_observation(completed.before_command(command_index), sink);
-            if prefix.exit_code != 0 {
+            if prefix.exit_code != 0 && !(prefix.exit_code == 1 && prefix.stderr.is_empty()) {
                 return prefix;
             }
             failure.stdout = prefix.stdout;
@@ -15209,6 +15238,17 @@ fn render_lean_source_observation(
             SourcePresentation::Lean,
             4,
         );
+    }
+    if completed
+        .warnings
+        .iter()
+        .any(|warning| matches!(warning.severity, fln::SourceSeverity::CommandError(_)))
+    {
+        return MultiplexerOutput {
+            stdout,
+            stderr: String::new(),
+            exit_code: 1,
+        };
     }
     MultiplexerOutput::success(stdout)
 }

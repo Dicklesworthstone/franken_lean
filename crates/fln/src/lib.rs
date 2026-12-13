@@ -3139,6 +3139,7 @@ impl Engine {
             None,
             observe,
             true,
+            false,
         )
     }
 
@@ -3183,6 +3184,7 @@ impl Engine {
         mut macros: Option<&mut imported_macros::source::FileSession<'_>>,
         mut observe: Option<&mut dyn FnMut(SourceCommandObservation<'_>)>,
         retain_evaluation_candidates: bool,
+        continue_on_command_error: bool,
     ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
         use imported_macros::source::ProgramCommandSyntax;
         if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
@@ -3239,6 +3241,8 @@ impl Engine {
         let mut guards: Vec<SourceGuard> = Vec::new();
         // Errors of guarded commands whose `#guard_msgs` checks errors, in command order.
         let mut guarded_errors: Vec<SourceWarning> = Vec::new();
+        // Unguarded exit-1 command errors collected when continuing through a Lean-door entry module.
+        let mut command_errors: Vec<SourceWarning> = Vec::new();
         let mut recovered_instance_commands = BTreeSet::new();
         let mut trace_messages = Vec::new();
         let mut trace_bytes = 0usize;
@@ -3337,7 +3341,24 @@ impl Engine {
         // environment. `open A in c` is the pin's `section open A c end`.
         enum Step<'s> {
             Command(usize, fln_parse::BytePos, &'s [u8], bool),
-            Scope(usize, fln_parse::command_scope::ScopeCommand),
+            Scope(
+                usize,
+                fln_parse::BytePos,
+                fln_parse::command_scope::ScopeCommand,
+            ),
+        }
+        impl Step<'_> {
+            fn command_index(&self) -> usize {
+                match self {
+                    Self::Command(index, ..) | Self::Scope(index, ..) => *index,
+                }
+            }
+
+            fn offset(&self) -> fln_parse::BytePos {
+                match self {
+                    Self::Command(_, offset, ..) | Self::Scope(_, offset, _) => *offset,
+                }
+            }
         }
         let mut file_base = engine.environment.clone();
         let mut file_starts = file_starts.iter().copied().peekable();
@@ -3419,6 +3440,12 @@ impl Engine {
                 file_base.clone(),
             )
         });
+        let mut command_snapshot: Option<(
+            usize,
+            Engine,
+            source_check::scopes::Scopes,
+            Environment,
+        )> = None;
         let stream_result: Result<Outcome<()>, EngineExecutionError> = (|| {
             while let Some(step) = queue.pop_front() {
                 if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
@@ -3448,151 +3475,132 @@ impl Engine {
                         limits.kernel,
                     )?);
                 }
-                let (command_index, original_offset, command_source, top_level) = match step {
-                    Step::Command(index, offset, source, top_level) => {
-                        (index, offset, source, top_level)
-                    }
-                    Step::Scope(index, transition) => {
-                        if let Some(session) = macros.as_deref() {
-                            session
-                                .check_native_control(
-                                    scopes.imported_macros().expect("imported macro file scope"),
-                                    &transition,
-                                )
-                                .map_err(|error| {
-                                    macro_error(index, fln_parse::BytePos(0), error)
-                                })?;
-                        }
-                        grammar.observe(&transition);
-                        scopes
-                            .check_limits(&transition)
-                            .map_err(|(resource, limit)| {
-                                scope_error(
-                                    index,
-                                    fln_parse::BytePos(0),
-                                    format!("{resource} limit {limit} exceeded"),
-                                )
-                            })?;
-                        scopes
-                            .transition_worlds(
-                                transition,
-                                engine.environment(),
-                                public.as_ref().map(|world| world.engine().environment()),
-                            )
-                            .map_err(|error| error.into_command(index, fln_parse::BytePos(0)))?;
-                        continue;
-                    }
-                };
-                if top_level && observe.is_some() {
-                    prefix = Some((
-                        command_index,
+                let step_command_index = step.command_index();
+                let step_offset = step.offset();
+                if continue_on_command_error && matches!(&step, Step::Command(_, _, _, true)) {
+                    command_snapshot = Some((
+                        step_command_index,
                         engine.clone(),
-                        scopes.current.clone(),
+                        scopes.clone(),
                         file_base.clone(),
                     ));
                 }
-                elaborated_command = Some((command_index, original_offset));
-                // Consume each file boundary once, including when a temporary
-                // scope expansion revisits its original command index.
-                if file_starts.peek() == Some(&command_index) {
-                    file_starts.next();
-                    if sites[source_file].1.is_some() {
-                        engine.environment =
-                            fln_elab::source::scope::simp::export::export_source_module(
-                                &file_base,
-                                &engine.environment,
-                            )
-                            .map_err(|error| {
-                                scope_error(command_index, original_offset, error.to_string())
-                            })?;
-                    }
-                    source_file += 1;
-                    file_base = engine.environment.clone();
-                    scopes = source_check::scopes::Scopes::new(&engine, options);
-                    scopes.current.private_module = private_module.cloned();
-                    scopes.current.source_module = source_module.cloned();
-                    grammar = grammar_for_file(
-                        &engine,
-                        source_files[source_file].0,
-                        macros.as_deref().map(|session| session.parsers()),
-                    )?;
-                    if let Some(session) = macros.as_deref() {
-                        scopes.set_imported_macros(session.registry());
-                        grammar.bind_imported_macros(&session.registry());
-                    }
-                    grammar.extend_scopes(&mut scopes);
-                }
-                if let Some(session) = macros.as_deref_mut() {
-                    session.set_templates(grammar.templates()?);
-                }
-                let local_stderr_capture = scopes.current.options.get_bool(
-                    &Name::from_components(["stderrAsMessages"]),
-                    options.get_bool(&Name::from_components(["stderrAsMessages"]), true),
-                );
-                let isolate_stderr = match command_stderr_capture.as_mut() {
-                    Some((index, active)) if *index == command_index => {
-                        *active |= local_stderr_capture;
-                        *active
-                    }
-                    _ => {
-                        command_stderr_capture = Some((command_index, local_stderr_capture));
-                        local_stderr_capture
-                    }
-                };
-                let (site, module) = &sites[source_file];
-                scopes.current.source_site = Some(site.at_offset(original_offset));
-                if let Some(module) = module {
-                    scopes.current.source_module = Some((*module).clone());
-                }
-                let control = grammar
-                    .enter(|| fln_parse::command_scope::parse(command_source))
-                    .map_err(|error| error.with_original_offset(original_offset))
-                    .map_err(DefinitionFrontendError::Parse)
-                    .map_err(|error| EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(EngineExecutionError::Frontend(error)),
-                        at: Some(original_offset),
-                    })?;
-                if top_level
-                    && !matches!(
-                        control,
-                        Some(fln_parse::command_scope::ScopeCommand::Trivia)
-                    )
-                    && let Some(session) = macros.as_deref_mut()
-                {
-                    match grammar.enter(|| session.observe_top_level_command(command_source)) {
-                        Outcome::Complete(()) => {}
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    }
-                }
-                if let Some(control) = control {
-                    use fln_parse::command_scope::ScopeCommand;
-                    let control = if let Some(session) = macros.as_deref_mut() {
-                        let registry = scopes.imported_macros().expect("imported macro file scope");
-                        session
-                            .check_native_control(registry, &control)
-                            .map_err(|error| macro_error(command_index, original_offset, error))?;
-                        if matches!(control, ScopeCommand::GuardMsgs { .. }) {
-                            return Err(EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(EngineExecutionError::NotImplemented {
-                                    feature: "imported macro execution under `#guard_msgs`",
-                                }),
-                                at: Some(original_offset),
-                            });
+                let step_result: Result<Outcome<()>, EngineExecutionError> = (|| {
+                    let (command_index, original_offset, command_source, top_level) = match step {
+                        Step::Command(index, offset, source, top_level) => {
+                            (index, offset, source, top_level)
                         }
-                        match session.expand_control(
-                            &engine,
-                            registry,
-                            command_source,
-                            control,
-                            &scopes.current,
-                        ) {
-                            Outcome::Complete(Ok(control)) => control,
-                            Outcome::Complete(Err(error)) => {
-                                return Err(macro_error(command_index, original_offset, error));
+                        Step::Scope(index, offset, transition) => {
+                            if let Some(session) = macros.as_deref() {
+                                session
+                                    .check_native_control(
+                                        scopes
+                                            .imported_macros()
+                                            .expect("imported macro file scope"),
+                                        &transition,
+                                    )
+                                    .map_err(|error| macro_error(index, offset, error))?;
                             }
+                            let transition_for_grammar = transition.clone();
+                            scopes
+                                .check_limits(&transition)
+                                .map_err(|(resource, limit)| {
+                                    scope_error(
+                                        index,
+                                        offset,
+                                        format!("{resource} limit {limit} exceeded"),
+                                    )
+                                })?;
+                            scopes
+                                .transition_worlds(
+                                    transition,
+                                    engine.environment(),
+                                    public.as_ref().map(|world| world.engine().environment()),
+                                )
+                                .map_err(|error| error.into_command(index, offset))?;
+                            grammar.observe(&transition_for_grammar);
+                            return Ok(Outcome::Complete(()));
+                        }
+                    };
+                    if top_level && observe.is_some() {
+                        prefix = Some((
+                            command_index,
+                            engine.clone(),
+                            scopes.current.clone(),
+                            file_base.clone(),
+                        ));
+                    }
+                    elaborated_command = Some((command_index, original_offset));
+                    // Consume each file boundary once, including when a temporary
+                    // scope expansion revisits its original command index.
+                    if file_starts.peek() == Some(&command_index) {
+                        file_starts.next();
+                        if sites[source_file].1.is_some() {
+                            engine.environment =
+                                fln_elab::source::scope::simp::export::export_source_module(
+                                    &file_base,
+                                    &engine.environment,
+                                )
+                                .map_err(|error| {
+                                    scope_error(command_index, original_offset, error.to_string())
+                                })?;
+                        }
+                        source_file += 1;
+                        file_base = engine.environment.clone();
+                        scopes = source_check::scopes::Scopes::new(&engine, options);
+                        scopes.current.private_module = private_module.cloned();
+                        scopes.current.source_module = source_module.cloned();
+                        grammar = grammar_for_file(
+                            &engine,
+                            source_files[source_file].0,
+                            macros.as_deref().map(|session| session.parsers()),
+                        )?;
+                        if let Some(session) = macros.as_deref() {
+                            scopes.set_imported_macros(session.registry());
+                            grammar.bind_imported_macros(&session.registry());
+                        }
+                        grammar.extend_scopes(&mut scopes);
+                    }
+                    if let Some(session) = macros.as_deref_mut() {
+                        session.set_templates(grammar.templates()?);
+                    }
+                    let local_stderr_capture = scopes.current.options.get_bool(
+                        &Name::from_components(["stderrAsMessages"]),
+                        options.get_bool(&Name::from_components(["stderrAsMessages"]), true),
+                    );
+                    let isolate_stderr = match command_stderr_capture.as_mut() {
+                        Some((index, active)) if *index == command_index => {
+                            *active |= local_stderr_capture;
+                            *active
+                        }
+                        _ => {
+                            command_stderr_capture = Some((command_index, local_stderr_capture));
+                            local_stderr_capture
+                        }
+                    };
+                    let (site, module) = &sites[source_file];
+                    scopes.current.source_site = Some(site.at_offset(original_offset));
+                    if let Some(module) = module {
+                        scopes.current.source_module = Some((*module).clone());
+                    }
+                    let control = grammar
+                        .enter(|| fln_parse::command_scope::parse(command_source))
+                        .map_err(|error| error.with_original_offset(original_offset))
+                        .map_err(DefinitionFrontendError::Parse)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::Frontend(error)),
+                            at: Some(original_offset),
+                        })?;
+                    if top_level
+                        && !matches!(
+                            control,
+                            Some(fln_parse::command_scope::ScopeCommand::Trivia)
+                        )
+                        && let Some(session) = macros.as_deref_mut()
+                    {
+                        match grammar.enter(|| session.observe_top_level_command(command_source)) {
+                            Outcome::Complete(()) => {}
                             Outcome::Inconclusive(reason) => {
                                 return Ok(Outcome::Inconclusive(reason));
                             }
@@ -3600,123 +3608,192 @@ impl Engine {
                                 return Ok(Outcome::InternalFault(fault));
                             }
                         }
-                    } else {
-                        control
-                    };
-                    match control {
-                        ScopeCommand::Trivia => {}
-                        // The command ends at its `#exit` token, so the warning sits there.
-                        ScopeCommand::Exit => {
-                            exit_warning = Some(SourceWarning {
-                                command_index,
-                                at: fln_parse::BytePos(
-                                    original_offset.0
-                                        + command_source.len().saturating_sub("#exit".len()),
-                                ),
-                                message: "using 'exit' to interrupt Lean".to_owned(),
-                                severity: SourceSeverity::Warning,
-                                follows_output: false,
-                            });
-                        }
-                        ScopeCommand::OpenIn {
-                            names,
-                            scoped,
-                            body,
-                        } => {
-                            let open = if scoped {
-                                ScopeCommand::OpenScoped(names)
-                            } else {
-                                ScopeCommand::Open(names)
-                            };
-                            for step in [
-                                Step::Scope(command_index, ScopeCommand::Section(None)),
-                                Step::Scope(command_index, open),
-                                Step::Command(
-                                    command_index,
-                                    fln_parse::BytePos(original_offset.0 + body),
-                                    &command_source[body..],
-                                    false,
-                                ),
-                                Step::Scope(command_index, ScopeCommand::End(None)),
-                            ]
-                            .into_iter()
-                            .rev()
-                            {
-                                queue.push_front(step);
-                            }
-                        }
-                        // The pin's `in` macro for any other head: `section <head> <command> end`,
-                        // the head run as the command it is.
-                        ScopeCommand::In { head, body } => {
-                            for step in [
-                                Step::Scope(command_index, ScopeCommand::Section(None)),
-                                Step::Command(
-                                    command_index,
-                                    original_offset,
-                                    &command_source[..head],
-                                    false,
-                                ),
-                                Step::Command(
-                                    command_index,
-                                    fln_parse::BytePos(original_offset.0 + body),
-                                    &command_source[body..],
-                                    false,
-                                ),
-                                Step::Scope(command_index, ScopeCommand::End(None)),
-                            ]
-                            .into_iter()
-                            .rev()
-                            {
-                                queue.push_front(step);
-                            }
-                        }
-                        // The pin's `in` macro: `section set_option o v <command> end`.
-                        ScopeCommand::SetOptionIn { name, value, body } => {
-                            for step in [
-                                Step::Scope(command_index, ScopeCommand::Section(None)),
-                                Step::Scope(command_index, ScopeCommand::SetOption { name, value }),
-                                Step::Command(
-                                    command_index,
-                                    fln_parse::BytePos(original_offset.0 + body),
-                                    &command_source[body..],
-                                    false,
-                                ),
-                                Step::Scope(command_index, ScopeCommand::End(None)),
-                            ]
-                            .into_iter()
-                            .rev()
-                            {
-                                queue.push_front(step);
-                            }
-                        }
-                        // The guarded command runs as written, as the pin's `runAndCollectMessages`
-                        // runs it; its messages are judged by the presentation, against `expected`.
-                        // Retain the parsed policy for the judge. A nested guard and unavailable
-                        // message sources remain explicit capability refusals.
-                        ScopeCommand::GuardMsgs {
-                            expected,
-                            specified,
-                            body,
-                        } => {
-                            let not_implemented = |feature| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(EngineExecutionError::NotImplemented { feature }),
-                                at: Some(original_offset),
-                            };
-                            // `#guard_msgs` is syntax `Init/Notation.lean` declares
-                            // (`Lean.guardMsgsCmd`). A world built from `.olean`s that does not reach
-                            // it reads the command as an unknown token, as the pin does ("expected
-                            // token"); the seed stands for the implicit `Init`, which declares it.
-                            if !engine.imported_modules.is_empty()
-                                && !engine
-                                    .environment()
-                                    .contains(&Name::from_components(["Lean", "guardMsgsCmd"]))
-                            {
-                                let keyword = command_source
-                                    .windows(b"#guard_msgs".len())
-                                    .position(|window| window == b"#guard_msgs")
-                                    .unwrap_or(0);
+                    }
+                    if let Some(control) = control {
+                        use fln_parse::command_scope::ScopeCommand;
+                        let control = if let Some(session) = macros.as_deref_mut() {
+                            let registry =
+                                scopes.imported_macros().expect("imported macro file scope");
+                            session
+                                .check_native_control(registry, &control)
+                                .map_err(|error| {
+                                    macro_error(command_index, original_offset, error)
+                                })?;
+                            if matches!(control, ScopeCommand::GuardMsgs { .. }) {
                                 return Err(EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(EngineExecutionError::NotImplemented {
+                                        feature: "imported macro execution under `#guard_msgs`",
+                                    }),
+                                    at: Some(original_offset),
+                                });
+                            }
+                            match session.expand_control(
+                                &engine,
+                                registry,
+                                command_source,
+                                control,
+                                &scopes.current,
+                            ) {
+                                Outcome::Complete(Ok(control)) => control,
+                                Outcome::Complete(Err(error)) => {
+                                    return Err(macro_error(command_index, original_offset, error));
+                                }
+                                Outcome::Inconclusive(reason) => {
+                                    return Ok(Outcome::Inconclusive(reason));
+                                }
+                                Outcome::InternalFault(fault) => {
+                                    return Ok(Outcome::InternalFault(fault));
+                                }
+                            }
+                        } else {
+                            control
+                        };
+                        match control {
+                            ScopeCommand::Trivia => {}
+                            // The command ends at its `#exit` token, so the warning sits there.
+                            ScopeCommand::Exit => {
+                                exit_warning = Some(SourceWarning {
+                                    command_index,
+                                    at: fln_parse::BytePos(
+                                        original_offset.0
+                                            + command_source.len().saturating_sub("#exit".len()),
+                                    ),
+                                    message: "using 'exit' to interrupt Lean".to_owned(),
+                                    severity: SourceSeverity::Warning,
+                                    follows_output: false,
+                                });
+                            }
+                            ScopeCommand::OpenIn {
+                                names,
+                                scoped,
+                                body,
+                            } => {
+                                let open = if scoped {
+                                    ScopeCommand::OpenScoped(names)
+                                } else {
+                                    ScopeCommand::Open(names)
+                                };
+                                for step in [
+                                    Step::Scope(
+                                        command_index,
+                                        original_offset,
+                                        ScopeCommand::Section(None),
+                                    ),
+                                    Step::Scope(command_index, original_offset, open),
+                                    Step::Command(
+                                        command_index,
+                                        fln_parse::BytePos(original_offset.0 + body),
+                                        &command_source[body..],
+                                        false,
+                                    ),
+                                    Step::Scope(
+                                        command_index,
+                                        original_offset,
+                                        ScopeCommand::End(None),
+                                    ),
+                                ]
+                                .into_iter()
+                                .rev()
+                                {
+                                    queue.push_front(step);
+                                }
+                            }
+                            // The pin's `in` macro for any other head: `section <head> <command> end`,
+                            // the head run as the command it is.
+                            ScopeCommand::In { head, body } => {
+                                for step in [
+                                    Step::Scope(
+                                        command_index,
+                                        original_offset,
+                                        ScopeCommand::Section(None),
+                                    ),
+                                    Step::Command(
+                                        command_index,
+                                        original_offset,
+                                        &command_source[..head],
+                                        false,
+                                    ),
+                                    Step::Command(
+                                        command_index,
+                                        fln_parse::BytePos(original_offset.0 + body),
+                                        &command_source[body..],
+                                        false,
+                                    ),
+                                    Step::Scope(
+                                        command_index,
+                                        original_offset,
+                                        ScopeCommand::End(None),
+                                    ),
+                                ]
+                                .into_iter()
+                                .rev()
+                                {
+                                    queue.push_front(step);
+                                }
+                            }
+                            // The pin's `in` macro: `section set_option o v <command> end`.
+                            ScopeCommand::SetOptionIn { name, value, body } => {
+                                for step in [
+                                    Step::Scope(
+                                        command_index,
+                                        original_offset,
+                                        ScopeCommand::Section(None),
+                                    ),
+                                    Step::Scope(
+                                        command_index,
+                                        original_offset,
+                                        ScopeCommand::SetOption { name, value },
+                                    ),
+                                    Step::Command(
+                                        command_index,
+                                        fln_parse::BytePos(original_offset.0 + body),
+                                        &command_source[body..],
+                                        false,
+                                    ),
+                                    Step::Scope(
+                                        command_index,
+                                        original_offset,
+                                        ScopeCommand::End(None),
+                                    ),
+                                ]
+                                .into_iter()
+                                .rev()
+                                {
+                                    queue.push_front(step);
+                                }
+                            }
+                            // The guarded command runs as written, as the pin's `runAndCollectMessages`
+                            // runs it; its messages are judged by the presentation, against `expected`.
+                            // Retain the parsed policy for the judge. A nested guard and unavailable
+                            // message sources remain explicit capability refusals.
+                            ScopeCommand::GuardMsgs {
+                                expected,
+                                specified,
+                                body,
+                            } => {
+                                let not_implemented =
+                                    |feature| EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(EngineExecutionError::NotImplemented {
+                                            feature,
+                                        }),
+                                        at: Some(original_offset),
+                                    };
+                                // `#guard_msgs` is syntax `Init/Notation.lean` declares
+                                // (`Lean.guardMsgsCmd`). A world built from `.olean`s that does not reach
+                                // it reads the command as an unknown token, as the pin does ("expected
+                                // token"); the seed stands for the implicit `Init`, which declares it.
+                                if !engine.imported_modules.is_empty()
+                                    && !engine
+                                        .environment()
+                                        .contains(&Name::from_components(["Lean", "guardMsgsCmd"]))
+                                {
+                                    let keyword = command_source
+                                        .windows(b"#guard_msgs".len())
+                                        .position(|window| window == b"#guard_msgs")
+                                        .unwrap_or(0);
+                                    return Err(EngineExecutionError::BatchCommand {
                                 index: command_index,
                                 error: Box::new(EngineExecutionError::Frontend(
                                     DefinitionFrontendError::Parse(
@@ -3729,283 +3806,162 @@ impl Engine {
                                 )),
                                 at: Some(original_offset),
                             });
-                            }
-                            let spec = if specified {
-                                grammar
-                                    .enter(|| {
-                                        fln_parse::command_scope::guard_spec::parse(
-                                            command_source,
-                                            body,
-                                        )
-                                    })
-                                    .map_err(|error| EngineExecutionError::BatchCommand {
-                                        index: command_index,
-                                        error: Box::new(EngineExecutionError::Frontend(
-                                            DefinitionFrontendError::Parse(error),
-                                        )),
-                                        at: Some(original_offset),
-                                    })?
-                            } else {
-                                fln_parse::command_scope::guard_spec::GuardSpec::default()
-                            };
-                            if spec.positions {
-                                return Err(not_implemented(
-                                    "`#guard_msgs` with message positions",
-                                ));
-                            }
-                            // We cannot recover and reproduce failed command diagnostics yet.
-                            // Never implement `drop error` by ignoring a failed computation.
-                            if spec.action(fln_parse::command_scope::guard_spec::Severity::Error)
-                                == fln_parse::command_scope::guard_spec::Action::Drop
-                            {
-                                return Err(not_implemented(
-                                    "`#guard_msgs` dropping error messages",
-                                ));
-                            }
-                            if guards
-                                .last()
-                                .is_some_and(|guard| guard.command_index == command_index)
-                            {
-                                return Err(not_implemented("`#guard_msgs` inside `#guard_msgs`"));
-                            }
-                            // The pin passes such a guard by capturing the command's errors or
-                            // warnings, whose text this engine does not reproduce. Running the command
-                            // here would turn the pin's pass into a rejection. The warnings it does
-                            // reproduce ([`reproduced_warning`]) are judged. Expected `trace:`
-                            // lines run: goal traces are reproduced and routed at trace severity, and
-                            // the `lean` front door makes any mismatch against an expected trace a
-                            // non-answer rather than a rejection (fln-guard-msgs-trace-severity-iss2).
-                            // The source command below decides which errors it can reproduce.
-                            if expected.lines().any(|line| {
-                                let line = line.trim_start();
-                                line.starts_with("warning:")
-                                    && !reproduced_warning(line, engine.environment())
-                            }) {
-                                return Err(not_implemented(
-                                    "`#guard_msgs` expecting an error or warning message",
-                                ));
-                            }
-                            guards.push(SourceGuard {
-                                command_index,
-                                expected,
-                                spec,
-                            });
-                            queue.push_front(Step::Command(
-                                command_index,
-                                fln_parse::BytePos(original_offset.0 + body),
-                                &command_source[body..],
-                                false,
-                            ));
-                        }
-                        ScopeCommand::Namespace(_)
-                        | ScopeCommand::InitQuot
-                        | ScopeCommand::AddDeclDoc(_)
-                        | ScopeCommand::Section(_)
-                        | ScopeCommand::SectionWithModifiers { .. }
-                        | ScopeCommand::End(_)
-                        | ScopeCommand::Open(_)
-                        | ScopeCommand::OpenExplicit { .. }
-                        | ScopeCommand::OpenHiding { .. }
-                        | ScopeCommand::OpenRenaming { .. }
-                        | ScopeCommand::OpenScoped(_)
-                        | ScopeCommand::SetOption { .. }
-                        | ScopeCommand::Universe(_)
-                        | ScopeCommand::Variable(_)
-                        | ScopeCommand::Include(_)
-                        | ScopeCommand::Omit(_)
-                        | ScopeCommand::OmitBinders(_)
-                        | ScopeCommand::Simp(_)
-                        | ScopeCommand::Symm(_)
-                        | ScopeCommand::CustomEliminator(_)
-                        | ScopeCommand::GrindPattern(_)
-                        | ScopeCommand::ConstructorElims(_)
-                        | ScopeCommand::Executable(_)
-                        | ScopeCommand::Instance(_)
-                        | ScopeCommand::Export { .. }
-                        | ScopeCommand::Reducibility(_) => {
-                            grammar.observe(&control);
-                            // Read before the attribute applies: the status it finds is the
-                            // declaration's own.
-                            let unmarked: Vec<(fln_parse::BytePos, Name)> = match &control {
-                                ScopeCommand::Instance(attribute) => {
-                                    source_check::instance_attributes::unmarked_definitions(
-                                        engine.environment(),
-                                        &scopes.current,
-                                        attribute,
-                                    )
-                                    .into_iter()
-                                    .map(|name| (attribute.at, name))
-                                    .collect()
                                 }
-                                _ => Vec::new(),
-                            };
-                            let command_base = engine.logical_root(options);
-                            match source_check::apply_module_control_command(
-                                &mut engine,
-                                &mut scopes,
-                                &file_base,
-                                control,
-                                limits.admission(),
-                                (0, command_index, original_offset.0),
-                                public.as_deref_mut(),
-                                options,
-                            )
-                            .map_err(|error| {
-                                EngineExecutionError::BatchCommand {
-                                    index: command_index,
-                                    error: Box::new(error.into_execution_error()),
-                                    at: Some(original_offset),
-                                }
-                            })? {
-                                Outcome::Complete(admissions) => {
-                                    if !admissions.is_empty() {
-                                        for admitted in &admissions {
-                                            scopes.admitted(&admitted.declaration);
-                                        }
-                                        source_records::push_command_admission(
-                                            &mut source_admissions,
-                                            SourceCommandAdmission {
-                                                command_index,
-                                                admission: DeclarationBatchAdmission {
-                                                    engine: engine.clone(),
-                                                    base_logical_root: command_base,
-                                                    result_logical_root: engine
-                                                        .logical_root(options),
-                                                    admissions,
-                                                    local_instance: None,
-                                                    local_symm: Vec::new(),
-                                                    local_custom_eliminators: Vec::new(),
-                                                    local_named_simp: Vec::new(),
-                                                },
-                                            },
-                                        );
-                                    }
-                                }
-                                Outcome::Inconclusive(reason) => {
-                                    return Ok(Outcome::Inconclusive(reason));
-                                }
-                                Outcome::InternalFault(fault) => {
-                                    return Ok(Outcome::InternalFault(fault));
-                                }
-                            }
-                            instance_attribute_warnings.extend(unmarked.into_iter().map(
-                                |(at, name)| SourceWarning {
-                                    command_index,
-                                    at: fln_parse::BytePos(original_offset.0 + at.0),
-                                    message: linters::unmarked_instance_message(&name),
-                                    severity: SourceSeverity::Warning,
-                                    follows_output: false,
-                                },
-                            ));
-                        }
-                    }
-                    continue;
-                }
-                // Syntax registration admits generated parser data without executing it.
-                if grammar
-                    .declare_checked(
-                        &engine,
-                        command_source,
-                        source_check::grammar::resolver(engine.environment(), &scopes.current),
-                        |name| engine.environment().contains(name),
-                    )
-                    .map_err(|error| EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(error),
-                        at: Some(original_offset),
-                    })?
-                {
-                    if let Some(session) = macros.as_deref() {
-                        session
-                            .check_native_syntax_declaration(
-                                scopes.imported_macros().expect("imported macro file scope"),
-                            )
-                            .map_err(|error| macro_error(command_index, original_offset, error))?;
-                        grammar.export_native().map_err(|error| {
-                            EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(error),
-                                at: Some(original_offset),
-                            }
-                        })?;
-                    }
-                    macro_pattern_warnings.extend(
-                        grammar
-                            .macro_warnings(&scopes.current.options)
-                            .iter()
-                            .map(|binder| SourceWarning {
-                                command_index,
-                                at: fln_parse::BytePos(original_offset.0 + binder.at),
-                                message: unused_variables::message(&binder.name),
-                                severity: SourceSeverity::Warning,
-                                follows_output: true,
-                            }),
-                    );
-                    // Grammar declarations take this early route instead of ordinary declaration
-                    // admission. They still run the documentation linter under their own options.
-                    if linters::missing_docs_enabled(&scopes.current.options)
-                        && let Some(parsed) = grammar.declared_command()
-                    {
-                        let lints = linters::MissingDocs::new(engine.environment())
-                            .lint(parsed.syntax(), &scopes.current.options, &scopes.current)
-                            .map_err(|feature| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(EngineExecutionError::NotImplemented { feature }),
-                                at: Some(original_offset),
-                            })?;
-                        syntax_documentation_warnings.extend(lints.into_iter().map(|lint| {
-                            SourceWarning {
-                                command_index,
-                                at: fln_parse::BytePos(
-                                    original_offset.0
-                                        + parsed
-                                            .source_view()
-                                            .to_original(fln_parse::BytePos(lint.at))
-                                            .0,
-                                ),
-                                message: lint.message,
-                                severity: SourceSeverity::Warning,
-                                follows_output: true,
-                            }
-                        }));
-                    }
-                    let parser_scope = grammar.parser_scope(&scopes.current).map_err(|error| {
-                        EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        }
-                    })?;
-                    match grammar
-                        .admit_parser(&engine, options, limits.admission(), &parser_scope)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })? {
-                        Outcome::Complete(Some(admission)) => {
-                            if grammar.exports_parser() {
-                                let Some(public) = public.as_deref_mut() else {
-                                    return Err(EngineExecutionError::UnexpectedPublication {
-                                        detail: "a module parser requires its checked public predecessor",
-                                    });
+                                let spec = if specified {
+                                    grammar
+                                        .enter(|| {
+                                            fln_parse::command_scope::guard_spec::parse(
+                                                command_source,
+                                                body,
+                                            )
+                                        })
+                                        .map_err(|error| EngineExecutionError::BatchCommand {
+                                            index: command_index,
+                                            error: Box::new(EngineExecutionError::Frontend(
+                                                DefinitionFrontendError::Parse(error),
+                                            )),
+                                            at: Some(original_offset),
+                                        })?
+                                } else {
+                                    fln_parse::command_scope::guard_spec::GuardSpec::default()
                                 };
-                                let mut public_scope = scopes.public_scope();
-                                public_scope.expose_definitions = parser_scope.expose_definitions;
-                                match public
-                                    .admit_parser_interface(
-                                        &engine,
-                                        &admission,
-                                        &public_scope,
-                                        options,
-                                        limits.admission(),
-                                    )
-                                    .map_err(|error| EngineExecutionError::BatchCommand {
+                                if spec.positions {
+                                    return Err(not_implemented(
+                                        "`#guard_msgs` with message positions",
+                                    ));
+                                }
+                                // We cannot recover and reproduce failed command diagnostics yet.
+                                // Never implement `drop error` by ignoring a failed computation.
+                                if spec
+                                    .action(fln_parse::command_scope::guard_spec::Severity::Error)
+                                    == fln_parse::command_scope::guard_spec::Action::Drop
+                                {
+                                    return Err(not_implemented(
+                                        "`#guard_msgs` dropping error messages",
+                                    ));
+                                }
+                                if guards
+                                    .last()
+                                    .is_some_and(|guard| guard.command_index == command_index)
+                                {
+                                    return Err(not_implemented(
+                                        "`#guard_msgs` inside `#guard_msgs`",
+                                    ));
+                                }
+                                // The pin passes such a guard by capturing the command's errors or
+                                // warnings, whose text this engine does not reproduce. Running the command
+                                // here would turn the pin's pass into a rejection. The warnings it does
+                                // reproduce ([`reproduced_warning`]) are judged. Expected `trace:`
+                                // lines run: goal traces are reproduced and routed at trace severity, and
+                                // the `lean` front door makes any mismatch against an expected trace a
+                                // non-answer rather than a rejection (fln-guard-msgs-trace-severity-iss2).
+                                // The source command below decides which errors it can reproduce.
+                                if expected.lines().any(|line| {
+                                    let line = line.trim_start();
+                                    line.starts_with("warning:")
+                                        && !reproduced_warning(line, engine.environment())
+                                }) {
+                                    return Err(not_implemented(
+                                        "`#guard_msgs` expecting an error or warning message",
+                                    ));
+                                }
+                                guards.push(SourceGuard {
+                                    command_index,
+                                    expected,
+                                    spec,
+                                });
+                                queue.push_front(Step::Command(
+                                    command_index,
+                                    fln_parse::BytePos(original_offset.0 + body),
+                                    &command_source[body..],
+                                    false,
+                                ));
+                            }
+                            ScopeCommand::Namespace(_)
+                            | ScopeCommand::InitQuot
+                            | ScopeCommand::AddDeclDoc(_)
+                            | ScopeCommand::Section(_)
+                            | ScopeCommand::SectionWithModifiers { .. }
+                            | ScopeCommand::End(_)
+                            | ScopeCommand::Open(_)
+                            | ScopeCommand::OpenExplicit { .. }
+                            | ScopeCommand::OpenHiding { .. }
+                            | ScopeCommand::OpenRenaming { .. }
+                            | ScopeCommand::OpenScoped(_)
+                            | ScopeCommand::SetOption { .. }
+                            | ScopeCommand::Universe(_)
+                            | ScopeCommand::Variable(_)
+                            | ScopeCommand::Include(_)
+                            | ScopeCommand::Omit(_)
+                            | ScopeCommand::OmitBinders(_)
+                            | ScopeCommand::Simp(_)
+                            | ScopeCommand::Symm(_)
+                            | ScopeCommand::CustomEliminator(_)
+                            | ScopeCommand::GrindPattern(_)
+                            | ScopeCommand::ConstructorElims(_)
+                            | ScopeCommand::Executable(_)
+                            | ScopeCommand::Instance(_)
+                            | ScopeCommand::Export { .. }
+                            | ScopeCommand::Reducibility(_) => {
+                                let control_for_grammar = control.clone();
+                                // Read before the attribute applies: the status it finds is the
+                                // declaration's own.
+                                let unmarked: Vec<(fln_parse::BytePos, Name)> = match &control {
+                                    ScopeCommand::Instance(attribute) => {
+                                        source_check::instance_attributes::unmarked_definitions(
+                                            engine.environment(),
+                                            &scopes.current,
+                                            attribute,
+                                        )
+                                        .into_iter()
+                                        .map(|name| (attribute.at, name))
+                                        .collect()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                let command_base = engine.logical_root(options);
+                                match source_check::apply_module_control_command(
+                                    &mut engine,
+                                    &mut scopes,
+                                    &file_base,
+                                    control,
+                                    limits.admission(),
+                                    (0, command_index, original_offset.0),
+                                    public.as_deref_mut(),
+                                    options,
+                                )
+                                .map_err(|error| {
+                                    EngineExecutionError::BatchCommand {
                                         index: command_index,
-                                        error: Box::new(error),
+                                        error: Box::new(error.into_execution_error()),
                                         at: Some(original_offset),
-                                    })? {
-                                    Outcome::Complete(()) => {}
+                                    }
+                                })? {
+                                    Outcome::Complete(admissions) => {
+                                        grammar.observe(&control_for_grammar);
+                                        if !admissions.is_empty() {
+                                            for admitted in &admissions {
+                                                scopes.admitted(&admitted.declaration);
+                                            }
+                                            source_records::push_command_admission(
+                                                &mut source_admissions,
+                                                SourceCommandAdmission {
+                                                    command_index,
+                                                    admission: DeclarationBatchAdmission {
+                                                        engine: engine.clone(),
+                                                        base_logical_root: command_base,
+                                                        result_logical_root: engine
+                                                            .logical_root(options),
+                                                        admissions,
+                                                        local_instance: None,
+                                                        local_symm: Vec::new(),
+                                                        local_custom_eliminators: Vec::new(),
+                                                        local_named_simp: Vec::new(),
+                                                    },
+                                                },
+                                            );
+                                        }
+                                    }
                                     Outcome::Inconclusive(reason) => {
                                         return Ok(Outcome::Inconclusive(reason));
                                     }
@@ -4013,197 +3969,141 @@ impl Engine {
                                         return Ok(Outcome::InternalFault(fault));
                                     }
                                 }
+                                instance_attribute_warnings.extend(unmarked.into_iter().map(
+                                    |(at, name)| SourceWarning {
+                                        command_index,
+                                        at: fln_parse::BytePos(original_offset.0 + at.0),
+                                        message: linters::unmarked_instance_message(&name),
+                                        severity: SourceSeverity::Warning,
+                                        follows_output: false,
+                                    },
+                                ));
                             }
-                            for row in &admission.admissions {
-                                scopes.admitted(&row.declaration);
-                            }
-                            engine = admission.engine.clone();
-                            source_records::push_command_admission(
-                                &mut source_admissions,
-                                SourceCommandAdmission {
-                                    command_index,
-                                    admission,
-                                },
-                            );
                         }
-                        Outcome::Complete(None) => {}
-                        Outcome::Inconclusive(reason) => {
-                            return Ok(Outcome::Inconclusive(reason));
-                        }
-                        Outcome::InternalFault(fault) => {
-                            return Ok(Outcome::InternalFault(fault));
-                        }
+                        return Ok(Outcome::Complete(()));
                     }
-                    grammar.extend_scopes(&mut scopes);
-                    continue;
-                }
-                let mut expanded = if let Some(session) = macros.as_deref_mut() {
-                    let result = grammar.enter(|| {
-                        session.expand_program_command(
+                    // Syntax registration admits generated parser data without executing it.
+                    if grammar
+                        .declare_checked(
                             &engine,
-                            scopes.imported_macros().expect("imported macro file scope"),
                             command_source,
-                            &scopes.current,
+                            source_check::grammar::resolver(engine.environment(), &scopes.current),
+                            |name| engine.environment().contains(name),
                         )
-                    });
-                    match result {
-                        Outcome::Complete(Ok(parsed)) => Some(parsed),
-                        Outcome::Complete(Err(error)) => {
-                            return Err(macro_error(command_index, original_offset, error));
-                        }
-                        Outcome::Inconclusive(reason) => {
-                            return Ok(Outcome::Inconclusive(reason));
-                        }
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    }
-                } else {
-                    grammar
-                        .enter(|| {
-                            if let Some(parsed) =
-                                source_records::parse_deriving_command(command_source)?
-                            {
-                                return Ok(Some(ProgramCommandSyntax::Deriving(
-                                    parsed.syntax().clone(),
-                                )));
-                            }
-                            let Ok(parsed) = fln_parse::parse_source_command(command_source) else {
-                                return Ok(None);
-                            };
-                            if !fln_parse::extensions::is_active_command_macro(parsed.syntax()) {
-                                return Ok(None);
-                            }
-                            let parsed = parsed
-                                .expanded()
-                                .map_err(DefinitionFrontendError::Parse)
-                                .map_err(EngineExecutionError::Frontend)?;
-                            ProgramCommandSyntax::from_expanded_command(parsed)
-                                .map(Some)
-                                .map_err(
-                                    imported_macros::source::SourceMacroError::into_execution_error,
-                                )
-                        })
                         .map_err(|error| EngineExecutionError::BatchCommand {
                             index: command_index,
                             error: Box::new(error),
                             at: Some(original_offset),
                         })?
-                };
-                let mut scope = if public.is_some() {
-                    let scope = match &expanded {
-                        Some(ProgramCommandSyntax::Deriving(syntax)) => {
-                            fln_elab::source::deriving::prepare_existing(
-                                syntax,
-                                engine.environment(),
-                                limits.kernel,
-                                &scopes.current,
-                            )
-                            .map(|request| request.scope)
-                            .map_err(DefinitionFrontendError::Elaborate)
+                    {
+                        if let Some(session) = macros.as_deref() {
+                            session
+                                .check_native_syntax_declaration(
+                                    scopes.imported_macros().expect("imported macro file scope"),
+                                )
+                                .map_err(|error| {
+                                    macro_error(command_index, original_offset, error)
+                                })?;
+                            grammar.export_native().map_err(|error| {
+                                EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                }
+                            })?;
                         }
-                        Some(ProgramCommandSyntax::Mutual(members)) => scopes
-                            .current
-                            .for_mutual_declarations(members)
-                            .map_err(DefinitionFrontendError::Elaborate),
-                        Some(ProgramCommandSyntax::Single(parsed))
-                            if matches!(
-                                parsed.kind(),
-                                SourceCommandKind::Definition | SourceCommandKind::Example
-                            ) =>
+                        macro_pattern_warnings.extend(
+                            grammar
+                                .macro_warnings(&scopes.current.options)
+                                .iter()
+                                .map(|binder| SourceWarning {
+                                    command_index,
+                                    at: fln_parse::BytePos(original_offset.0 + binder.at),
+                                    message: unused_variables::message(&binder.name),
+                                    severity: SourceSeverity::Warning,
+                                    follows_output: true,
+                                }),
+                        );
+                        // Grammar declarations take this early route instead of ordinary declaration
+                        // admission. They still run the documentation linter under their own options.
+                        if linters::missing_docs_enabled(&scopes.current.options)
+                            && let Some(parsed) = grammar.declared_command()
                         {
-                            scopes
-                                .current
-                                .for_declaration(parsed.syntax())
-                                .map_err(DefinitionFrontendError::Elaborate)
+                            let lints = linters::MissingDocs::new(engine.environment())
+                                .lint(parsed.syntax(), &scopes.current.options, &scopes.current)
+                                .map_err(|feature| EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(EngineExecutionError::NotImplemented {
+                                        feature,
+                                    }),
+                                    at: Some(original_offset),
+                                })?;
+                            syntax_documentation_warnings.extend(lints.into_iter().map(|lint| {
+                                SourceWarning {
+                                    command_index,
+                                    at: fln_parse::BytePos(
+                                        original_offset.0
+                                            + parsed
+                                                .source_view()
+                                                .to_original(fln_parse::BytePos(lint.at))
+                                                .0,
+                                    ),
+                                    message: lint.message,
+                                    severity: SourceSeverity::Warning,
+                                    follows_output: true,
+                                }
+                            }));
                         }
-                        _ => grammar.enter(|| scopes.command_scope(command_source)),
-                    };
-                    let mut scope = scope.map_err(|error| EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(EngineExecutionError::Frontend(error)),
-                        at: Some(original_offset),
-                    })?;
-                    if expanded.is_some() && scope.exports_declaration() {
-                        scope.instance_scopes = scopes.public_scope().instance_scopes;
-                    }
-                    scope
-                } else {
-                    scopes.current.clone()
-                };
-                if let Some(session) = macros.as_deref_mut() {
-                    match session.bind_tactics(
-                        scopes.imported_macros().expect("imported macro file scope"),
-                        command_source,
-                        &mut scope,
-                    ) {
-                        Outcome::Complete(Ok(())) => {}
-                        Outcome::Complete(Err(error)) => {
-                            return Err(macro_error(command_index, original_offset, error));
-                        }
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    }
-                }
-                // The equation theorems this command names, generated and admitted before it, as
-                // the pin's reserved-name action adds them when it resolves the name.
-                if public.is_none()
-                    && (expanded.is_some()
-                        || source_records::may_name_equation_theorems(command_source))
-                {
-                    // Mixed dispatch already returned the authoritative syntax.
-                    // Re-expanding the source here would replay native templates
-                    // solely to discard them during equation-name discovery.
-                    let parsed = expanded.is_none().then(|| {
-                        grammar.enter(|| {
-                            fln_parse::parse_source_command(command_source).and_then(|parsed| {
-                                grammar.expand_command(
-                                    parsed,
-                                    source_check::grammar::resolver(engine.environment(), &scope),
-                                )
-                            })
-                        })
-                    });
-                    let members = match &parsed {
-                        Some(Err(_)) => grammar
-                            .enter(|| fln_parse::command_scope::mutual::parse(command_source))
-                            .ok()
-                            .flatten(),
-                        _ => None,
-                    };
-                    let syntaxes: Vec<&fln_syntax::tree::Syntax> = match &expanded {
-                        Some(parsed) => parsed.syntaxes(),
-                        None => match (&parsed, &members) {
-                            (Some(Ok(parsed)), _) => vec![parsed.syntax()],
-                            (_, Some(members)) => members.iter().collect(),
-                            _ => Vec::new(),
-                        },
-                    };
-                    if !syntaxes.is_empty() {
-                        let realized = grammar
-                            .enter(|| {
-                                engine.realize_equation_theorems(
-                                    &syntaxes,
-                                    &scope,
-                                    options,
-                                    limits.admission(),
-                                    Some(&file_base),
-                                )
-                            })
+                        let parser_scope =
+                            grammar.parser_scope(&scopes.current).map_err(|error| {
+                                EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                }
+                            })?;
+                        match grammar
+                            .admit_parser(&engine, options, limits.admission(), &parser_scope)
                             .map_err(|error| EngineExecutionError::BatchCommand {
                                 index: command_index,
                                 error: Box::new(error),
                                 at: Some(original_offset),
-                            })?;
-                        match realized {
+                            })? {
                             Outcome::Complete(Some(admission)) => {
-                                scopes
-                                    .admitted_batch(
-                                        &admission,
-                                        admission.engine.environment(),
-                                        None,
-                                    )
-                                    .map_err(|error| {
-                                        error.into_command(command_index, original_offset)
-                                    })?;
+                                if grammar.exports_parser() {
+                                    let Some(public) = public.as_deref_mut() else {
+                                        return Err(EngineExecutionError::UnexpectedPublication {
+                                            detail: "a module parser requires its checked public predecessor",
+                                        });
+                                    };
+                                    let mut public_scope = scopes.public_scope();
+                                    public_scope.expose_definitions =
+                                        parser_scope.expose_definitions;
+                                    match public
+                                        .admit_parser_interface(
+                                            &engine,
+                                            &admission,
+                                            &public_scope,
+                                            options,
+                                            limits.admission(),
+                                        )
+                                        .map_err(|error| EngineExecutionError::BatchCommand {
+                                            index: command_index,
+                                            error: Box::new(error),
+                                            at: Some(original_offset),
+                                        })? {
+                                        Outcome::Complete(()) => {}
+                                        Outcome::Inconclusive(reason) => {
+                                            return Ok(Outcome::Inconclusive(reason));
+                                        }
+                                        Outcome::InternalFault(fault) => {
+                                            return Ok(Outcome::InternalFault(fault));
+                                        }
+                                    }
+                                }
+                                for row in &admission.admissions {
+                                    scopes.admitted(&row.declaration);
+                                }
                                 engine = admission.engine.clone();
                                 source_records::push_command_admission(
                                     &mut source_admissions,
@@ -4221,203 +4121,361 @@ impl Engine {
                                 return Ok(Outcome::InternalFault(fault));
                             }
                         }
+                        grammar.extend_scopes(&mut scopes);
+                        return Ok(Outcome::Complete(()));
                     }
-                }
-                let warn_sorry = scope
-                    .options
-                    .get_bool(&Name::from_components(["warn", "sorry"]), true);
-                warning_sites.insert(command_index, (original_offset, command_source, warn_sorry));
-                // A command this parse does not read is not linted; its own path reports it. A
-                // `mutual` block is linted member by member, each at its own offset in the block.
-                let (members, block) = match grammar
-                    .enter(|| fln_parse::parse_source_command(command_source))
-                {
-                    // The pin lints every command; a query's term (`#check`, `#eval`, `#reduce`)
-                    // binds variables as a declaration does.
-                    Ok(parsed)
-                        if ["declaration", "check", "eval", "evalBang"]
-                            .iter()
-                            .any(|kind| {
-                                parsed.syntax().kind()
-                                    == Some(&unused_variables::parser_kind(&["Command", kind]))
-                            })
-                            || unused_variables::is_reduce(parsed.syntax())
-                            || linters::has_missing_docs_handler(parsed.syntax()) =>
-                    {
-                        (vec![(fln_parse::BytePos(0), parsed.syntax().clone())], None)
-                    }
-                    _ => (
-                        grammar
-                            .enter(|| {
-                                fln_parse::command_scope::mutual::parse_with_offsets(command_source)
-                            })
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default(),
-                        fln_parse::command_scope::mutual::keyword_offset(command_source)
-                            .map(|at| fln_parse::BytePos(original_offset.0 + at.0)),
-                    ),
-                };
-                for (member, (at, syntax)) in members.into_iter().enumerate() {
-                    lint_sites.insert(
-                        (command_index, member),
-                        (
-                            fln_parse::BytePos(original_offset.0 + at.0),
-                            syntax,
-                            scope.options.clone(),
-                            block,
-                            // Documentation visibility is the lexical default, before this
-                            // declaration's explicit `public`/`private` modifier is applied.
-                            scopes.current.clone(),
-                        ),
-                    );
-                }
-                if block.is_none()
-                    && engine
-                        .environment()
-                        .find(&Name::from_components(["sorryAx"]))
-                        .is_some()
-                    && unused_variables::linter_value(&scope.options, &["linter", "unusedSimpArgs"])
-                {
-                    let sink = fln_elab::source::scope::simp::lint::SimpArgLintSink::new();
-                    scope.simp_arg_lint = Some(sink.clone());
-                    simp_arg_lint_sinks.insert(
-                        command_index,
-                        SimpArgLintSite {
-                            offset: original_offset,
-                            command_source,
-                            options: scope.options.clone(),
-                            source_site: scope.source_site.clone(),
-                            sink,
-                        },
-                    );
-                }
-                // Recovery for exported declarations must preserve both module worlds.
-                let guarded_error = guard_checks_expected_error(guards.last(), command_index);
-                if guarded_error && scope.exports_declaration() {
-                    return Err(EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(EngineExecutionError::NotImplemented {
-                            feature: "`#guard_msgs` expecting an error or warning message",
-                        }),
-                        at: Some(original_offset),
-                    });
-                }
-                if scope.exports_declaration()
-                    && let Some(public) = public.as_deref_mut()
-                {
-                    // Native evaluation executes the complete checked command
-                    // world, including implementations behind public headers.
-                    // Logical elaboration still uses the selected public/private
-                    // scopes, and its resulting auxiliaries pass both checkers.
-                    let native_capture = (presentation == EvaluationPresentation::Lean
-                        && isolate_stderr)
-                        .then(|| {
-                            source_execution::NativeCaptureBuffer::new(
-                                evaluation_output_bytes,
-                                false,
+                    let mut expanded = if let Some(session) = macros.as_deref_mut() {
+                        let result = grammar.enter(|| {
+                            session.expand_program_command(
+                                &engine,
+                                scopes.imported_macros().expect("imported macro file scope"),
+                                command_source,
+                                &scopes.current,
                             )
                         });
-                    let is_theorem = grammar.enter(|| match expanded.as_ref() {
-                        Some(ProgramCommandSyntax::Single(parsed)) => {
-                            fln_elab::source::is_theorem(parsed.syntax())
+                        match result {
+                            Outcome::Complete(Ok(parsed)) => Some(parsed),
+                            Outcome::Complete(Err(error)) => {
+                                return Err(macro_error(command_index, original_offset, error));
+                            }
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
                         }
-                        Some(_) => false,
-                        None => fln_parse::parse_source_command(command_source)
-                            .is_ok_and(|parsed| fln_elab::source::is_theorem(parsed.syntax())),
-                    });
-                    let is_async_theorem = is_theorem
-                        && scope.options.get_bool(
-                            &Name::from_components(["Elab", "async"]),
-                            options.get_bool(&Name::from_components(["Elab", "async"]), true),
-                        );
-                    let public_scope =
-                        native_scope(&scope, &engine, options, limits, native_capture.clone());
-                    let mut private_scope = native_scope(
-                        &scopes.current,
-                        &engine,
-                        options,
-                        limits,
-                        native_capture.clone(),
-                    );
-                    private_scope.simp_arg_lint = scope.simp_arg_lint.clone();
-                    let (mut next, mut admission) = match grammar
-                        .enter(|| match expanded.take() {
-                            Some(parsed) => public.admit_command_syntax(
-                                &engine,
-                                command_source,
-                                parsed.into_scoped()?,
-                                options,
-                                limits.admission(),
-                                &public_scope,
-                                &private_scope,
-                            ),
-                            None => public.admit_command(
-                                &engine,
-                                command_source,
-                                options,
-                                limits.admission(),
-                                &public_scope,
-                                &private_scope,
-                            ),
-                        })
-                        .map_err(|error| {
-                            batch_command_error(
-                                command_index,
-                                original_offset,
-                                error,
-                                engine.environment(),
-                                &scope,
-                                Some(&grammar.notations()),
-                            )
-                        })? {
-                        Outcome::Complete(result) => result,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                    flush_native_capture(
-                        native_capture.as_ref(),
-                        &mut evaluation_output_bytes,
-                        &mut trace_messages,
-                        &mut trace_bytes,
-                        command_index,
-                        original_offset,
-                        !is_async_theorem,
-                    )?;
-                    let noncomputable = check_compilation(
-                        next.environment(),
-                        &admission,
-                        command_index,
-                        original_offset,
-                        &scope,
-                    )?;
-                    if !noncomputable.is_empty() {
-                        // Preserve the checked public/private split. Publish
-                        // only the new compiler-effect metadata into both
-                        // worlds; never replay the public axiom over a private
-                        // implementation or duplicate a private registration.
-                        let mut tagged_public = public.engine().clone();
-                        for &declaration in &noncomputable {
-                            tagged_public.environment = source_records::tag_noncomputable(
-                                &tagged_public,
-                                &admission.admissions[declaration].declaration,
-                                &Name::anonymous(),
-                                &scope,
-                            )
+                    } else {
+                        grammar
+                            .enter(|| {
+                                if let Some(parsed) =
+                                    source_records::parse_deriving_command(command_source)?
+                                {
+                                    return Ok(Some(ProgramCommandSyntax::Deriving(
+                                        parsed.syntax().clone(),
+                                    )));
+                                }
+                                let Ok(parsed) = fln_parse::parse_source_command(command_source)
+                                else {
+                                    return Ok(None);
+                                };
+                                if !fln_parse::extensions::is_active_command_macro(parsed.syntax())
+                                {
+                                    return Ok(None);
+                                }
+                                let parsed = parsed
+                                    .expanded()
+                                    .map_err(DefinitionFrontendError::Parse)
+                                    .map_err(EngineExecutionError::Frontend)?;
+                                ProgramCommandSyntax::from_expanded_command(parsed)
+                                .map(Some)
+                                .map_err(
+                                    imported_macros::source::SourceMacroError::into_execution_error,
+                                )
+                            })
                             .map_err(|error| EngineExecutionError::BatchCommand {
                                 index: command_index,
                                 error: Box::new(error),
                                 at: Some(original_offset),
+                            })?
+                    };
+                    let mut scope = if public.is_some() {
+                        let scope = match &expanded {
+                            Some(ProgramCommandSyntax::Deriving(syntax)) => {
+                                fln_elab::source::deriving::prepare_existing(
+                                    syntax,
+                                    engine.environment(),
+                                    limits.kernel,
+                                    &scopes.current,
+                                )
+                                .map(|request| request.scope)
+                                .map_err(DefinitionFrontendError::Elaborate)
+                            }
+                            Some(ProgramCommandSyntax::Mutual(members)) => scopes
+                                .current
+                                .for_mutual_declarations(members)
+                                .map_err(DefinitionFrontendError::Elaborate),
+                            Some(ProgramCommandSyntax::Single(parsed))
+                                if matches!(
+                                    parsed.kind(),
+                                    SourceCommandKind::Definition | SourceCommandKind::Example
+                                ) =>
+                            {
+                                scopes
+                                    .current
+                                    .for_declaration(parsed.syntax())
+                                    .map_err(DefinitionFrontendError::Elaborate)
+                            }
+                            _ => grammar.enter(|| scopes.command_scope(command_source)),
+                        };
+                        let mut scope =
+                            scope.map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::Frontend(error)),
+                                at: Some(original_offset),
                             })?;
+                        if expanded.is_some() && scope.exports_declaration() {
+                            scope.instance_scopes = scopes.public_scope().instance_scopes;
                         }
-                        next = match public.publish(
-                            &next,
-                            tagged_public,
-                            Vec::new(),
-                            &scope,
+                        scope
+                    } else {
+                        scopes.current.clone()
+                    };
+                    if let Some(session) = macros.as_deref_mut() {
+                        match session.bind_tactics(
+                            scopes.imported_macros().expect("imported macro file scope"),
+                            command_source,
+                            &mut scope,
+                        ) {
+                            Outcome::Complete(Ok(())) => {}
+                            Outcome::Complete(Err(error)) => {
+                                return Err(macro_error(command_index, original_offset, error));
+                            }
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    }
+                    // The equation theorems this command names, generated and admitted before it, as
+                    // the pin's reserved-name action adds them when it resolves the name.
+                    if public.is_none()
+                        && (expanded.is_some()
+                            || source_records::may_name_equation_theorems(command_source))
+                    {
+                        // Mixed dispatch already returned the authoritative syntax.
+                        // Re-expanding the source here would replay native templates
+                        // solely to discard them during equation-name discovery.
+                        let parsed = expanded.is_none().then(|| {
+                            grammar.enter(|| {
+                                fln_parse::parse_source_command(command_source).and_then(|parsed| {
+                                    grammar.expand_command(
+                                        parsed,
+                                        source_check::grammar::resolver(
+                                            engine.environment(),
+                                            &scope,
+                                        ),
+                                    )
+                                })
+                            })
+                        });
+                        let members = match &parsed {
+                            Some(Err(_)) => grammar
+                                .enter(|| fln_parse::command_scope::mutual::parse(command_source))
+                                .ok()
+                                .flatten(),
+                            _ => None,
+                        };
+                        let syntaxes: Vec<&fln_syntax::tree::Syntax> = match &expanded {
+                            Some(parsed) => parsed.syntaxes(),
+                            None => match (&parsed, &members) {
+                                (Some(Ok(parsed)), _) => vec![parsed.syntax()],
+                                (_, Some(members)) => members.iter().collect(),
+                                _ => Vec::new(),
+                            },
+                        };
+                        if !syntaxes.is_empty() {
+                            let realized = grammar
+                                .enter(|| {
+                                    engine.realize_equation_theorems(
+                                        &syntaxes,
+                                        &scope,
+                                        options,
+                                        limits.admission(),
+                                        Some(&file_base),
+                                    )
+                                })
+                                .map_err(|error| EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                })?;
+                            match realized {
+                                Outcome::Complete(Some(admission)) => {
+                                    scopes
+                                        .admitted_batch(
+                                            &admission,
+                                            admission.engine.environment(),
+                                            None,
+                                        )
+                                        .map_err(|error| {
+                                            error.into_command(command_index, original_offset)
+                                        })?;
+                                    engine = admission.engine.clone();
+                                    source_records::push_command_admission(
+                                        &mut source_admissions,
+                                        SourceCommandAdmission {
+                                            command_index,
+                                            admission,
+                                        },
+                                    );
+                                }
+                                Outcome::Complete(None) => {}
+                                Outcome::Inconclusive(reason) => {
+                                    return Ok(Outcome::Inconclusive(reason));
+                                }
+                                Outcome::InternalFault(fault) => {
+                                    return Ok(Outcome::InternalFault(fault));
+                                }
+                            }
+                        }
+                    }
+                    let warn_sorry = scope
+                        .options
+                        .get_bool(&Name::from_components(["warn", "sorry"]), true);
+                    warning_sites
+                        .insert(command_index, (original_offset, command_source, warn_sorry));
+                    // A command this parse does not read is not linted; its own path reports it. A
+                    // `mutual` block is linted member by member, each at its own offset in the block.
+                    let (members, block) = match grammar
+                        .enter(|| fln_parse::parse_source_command(command_source))
+                    {
+                        // The pin lints every command; a query's term (`#check`, `#eval`, `#reduce`)
+                        // binds variables as a declaration does.
+                        Ok(parsed)
+                            if ["declaration", "check", "eval", "evalBang"].iter().any(
+                                |kind| {
+                                    parsed.syntax().kind()
+                                        == Some(&unused_variables::parser_kind(&["Command", kind]))
+                                },
+                            ) || unused_variables::is_reduce(parsed.syntax())
+                                || linters::has_missing_docs_handler(parsed.syntax()) =>
+                        {
+                            (vec![(fln_parse::BytePos(0), parsed.syntax().clone())], None)
+                        }
+                        _ => (
+                            grammar
+                                .enter(|| {
+                                    fln_parse::command_scope::mutual::parse_with_offsets(
+                                        command_source,
+                                    )
+                                })
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default(),
+                            fln_parse::command_scope::mutual::keyword_offset(command_source)
+                                .map(|at| fln_parse::BytePos(original_offset.0 + at.0)),
+                        ),
+                    };
+                    for (member, (at, syntax)) in members.into_iter().enumerate() {
+                        lint_sites.insert(
+                            (command_index, member),
+                            (
+                                fln_parse::BytePos(original_offset.0 + at.0),
+                                syntax,
+                                scope.options.clone(),
+                                block,
+                                // Documentation visibility is the lexical default, before this
+                                // declaration's explicit `public`/`private` modifier is applied.
+                                scopes.current.clone(),
+                            ),
+                        );
+                    }
+                    if block.is_none()
+                        && engine
+                            .environment()
+                            .find(&Name::from_components(["sorryAx"]))
+                            .is_some()
+                        && unused_variables::linter_value(
+                            &scope.options,
+                            &["linter", "unusedSimpArgs"],
+                        )
+                    {
+                        let sink = fln_elab::source::scope::simp::lint::SimpArgLintSink::new();
+                        scope.simp_arg_lint = Some(sink.clone());
+                        simp_arg_lint_sinks.insert(
+                            command_index,
+                            SimpArgLintSite {
+                                offset: original_offset,
+                                command_source,
+                                options: scope.options.clone(),
+                                source_site: scope.source_site.clone(),
+                                sink,
+                            },
+                        );
+                    }
+                    // Recovery for exported declarations must preserve both module worlds.
+                    let guarded_error = guard_checks_expected_error(guards.last(), command_index);
+                    if guarded_error && scope.exports_declaration() {
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::NotImplemented {
+                                feature: "`#guard_msgs` expecting an error or warning message",
+                            }),
+                            at: Some(original_offset),
+                        });
+                    }
+                    if scope.exports_declaration()
+                        && let Some(public) = public.as_deref_mut()
+                    {
+                        // Native evaluation executes the complete checked command
+                        // world, including implementations behind public headers.
+                        // Logical elaboration still uses the selected public/private
+                        // scopes, and its resulting auxiliaries pass both checkers.
+                        let native_capture = (presentation == EvaluationPresentation::Lean
+                            && isolate_stderr)
+                            .then(|| {
+                                source_execution::NativeCaptureBuffer::new(
+                                    evaluation_output_bytes,
+                                    false,
+                                )
+                            });
+                        let is_theorem = grammar.enter(|| match expanded.as_ref() {
+                            Some(ProgramCommandSyntax::Single(parsed)) => {
+                                fln_elab::source::is_theorem(parsed.syntax())
+                            }
+                            Some(_) => false,
+                            None => fln_parse::parse_source_command(command_source)
+                                .is_ok_and(|parsed| fln_elab::source::is_theorem(parsed.syntax())),
+                        });
+                        let is_async_theorem = is_theorem
+                            && scope.options.get_bool(
+                                &Name::from_components(["Elab", "async"]),
+                                options.get_bool(&Name::from_components(["Elab", "async"]), true),
+                            );
+                        let public_scope =
+                            native_scope(&scope, &engine, options, limits, native_capture.clone());
+                        let mut private_scope = native_scope(
+                            &scopes.current,
+                            &engine,
                             options,
-                        )? {
-                            Outcome::Complete(engine) => engine,
+                            limits,
+                            native_capture.clone(),
+                        );
+                        private_scope.simp_arg_lint = scope.simp_arg_lint.clone();
+                        let (mut next, mut admission) = match grammar
+                            .enter(|| match expanded.take() {
+                                Some(parsed) => public.admit_command_syntax(
+                                    &engine,
+                                    command_source,
+                                    parsed.into_scoped()?,
+                                    options,
+                                    limits.admission(),
+                                    &public_scope,
+                                    &private_scope,
+                                ),
+                                None => public.admit_command(
+                                    &engine,
+                                    command_source,
+                                    options,
+                                    limits.admission(),
+                                    &public_scope,
+                                    &private_scope,
+                                ),
+                            })
+                            .map_err(|error| {
+                                batch_command_error(
+                                    command_index,
+                                    original_offset,
+                                    error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                )
+                            })? {
+                            Outcome::Complete(result) => result,
                             Outcome::Inconclusive(reason) => {
                                 return Ok(Outcome::Inconclusive(reason));
                             }
@@ -4425,6 +4483,143 @@ impl Engine {
                                 return Ok(Outcome::InternalFault(fault));
                             }
                         };
+                        flush_native_capture(
+                            native_capture.as_ref(),
+                            &mut evaluation_output_bytes,
+                            &mut trace_messages,
+                            &mut trace_bytes,
+                            command_index,
+                            original_offset,
+                            !is_async_theorem,
+                        )?;
+                        let noncomputable = check_compilation(
+                            next.environment(),
+                            &admission,
+                            command_index,
+                            original_offset,
+                            &scope,
+                        )?;
+                        if !noncomputable.is_empty() {
+                            // Preserve the checked public/private split. Publish
+                            // only the new compiler-effect metadata into both
+                            // worlds; never replay the public axiom over a private
+                            // implementation or duplicate a private registration.
+                            let mut tagged_public = public.engine().clone();
+                            for &declaration in &noncomputable {
+                                tagged_public.environment = source_records::tag_noncomputable(
+                                    &tagged_public,
+                                    &admission.admissions[declaration].declaration,
+                                    &Name::anonymous(),
+                                    &scope,
+                                )
+                                .map_err(|error| EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                })?;
+                            }
+                            next = match public.publish(
+                                &next,
+                                tagged_public,
+                                Vec::new(),
+                                &scope,
+                                options,
+                            )? {
+                                Outcome::Complete(engine) => engine,
+                                Outcome::Inconclusive(reason) => {
+                                    return Ok(Outcome::Inconclusive(reason));
+                                }
+                                Outcome::InternalFault(fault) => {
+                                    return Ok(Outcome::InternalFault(fault));
+                                }
+                            };
+                            retain_noncomputable(
+                                &mut admission,
+                                &noncomputable,
+                                command_index,
+                                original_offset,
+                                &scope,
+                            )?;
+                        }
+                        engine = next;
+                        scopes
+                            .admitted_batch(
+                                &admission,
+                                engine.environment(),
+                                Some(public.engine().environment()),
+                            )
+                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                        source_records::push_command_admission(
+                            &mut source_admissions,
+                            SourceCommandAdmission {
+                                command_index,
+                                admission,
+                            },
+                        );
+                        return Ok(Outcome::Complete(()));
+                    }
+                    let admission_batch = match &expanded {
+                        Some(
+                            ProgramCommandSyntax::Mutual(_) | ProgramCommandSyntax::Deriving(_),
+                        ) => true,
+                        Some(ProgramCommandSyntax::Single(_)) => false,
+                        None => grammar
+                            .enter(|| fln_parse::command_scope::mutual::parse(command_source))
+                            .map_err(|error| error.with_original_offset(original_offset))
+                            .map_err(DefinitionFrontendError::Parse)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::Frontend(error)),
+                                at: Some(original_offset),
+                            })?
+                            .is_some(),
+                    };
+                    if admission_batch {
+                        // Keep complete mutual and standalone deriving groups on the existing two-checker
+                        // admission path. Never publish members sequentially or treat
+                        // declarations as VM executions merely to advance the stream.
+                        let mut admission = match grammar
+                            .enter(|| match expanded.take() {
+                                Some(parsed) => engine.admit_scoped_command_syntax_with_base(
+                                    command_source,
+                                    parsed.into_scoped()?,
+                                    options,
+                                    limits.admission(),
+                                    &scope,
+                                    Some(&file_base),
+                                ),
+                                None => engine.admit_source_command_in_scope(
+                                    command_source,
+                                    options,
+                                    limits.admission(),
+                                    &scope,
+                                ),
+                            })
+                            .map_err(|error| {
+                                batch_command_error(
+                                    command_index,
+                                    original_offset,
+                                    error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                )
+                            })? {
+                            Outcome::Complete(admission) => admission,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        let noncomputable = check_compilation(
+                            admission.engine.environment(),
+                            &admission,
+                            command_index,
+                            original_offset,
+                            &scope,
+                        )?;
                         retain_noncomputable(
                             &mut admission,
                             &noncomputable,
@@ -4432,141 +4627,64 @@ impl Engine {
                             original_offset,
                             &scope,
                         )?;
-                    }
-                    engine = next;
-                    scopes
-                        .admitted_batch(
-                            &admission,
-                            engine.environment(),
-                            Some(public.engine().environment()),
-                        )
-                        .map_err(|error| error.into_command(command_index, original_offset))?;
-                    source_records::push_command_admission(
-                        &mut source_admissions,
-                        SourceCommandAdmission {
-                            command_index,
-                            admission,
-                        },
-                    );
-                    continue;
-                }
-                let admission_batch = match &expanded {
-                    Some(ProgramCommandSyntax::Mutual(_) | ProgramCommandSyntax::Deriving(_)) => {
-                        true
-                    }
-                    Some(ProgramCommandSyntax::Single(_)) => false,
-                    None => grammar
-                        .enter(|| fln_parse::command_scope::mutual::parse(command_source))
-                        .map_err(|error| error.with_original_offset(original_offset))
-                        .map_err(DefinitionFrontendError::Parse)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(EngineExecutionError::Frontend(error)),
-                            at: Some(original_offset),
-                        })?
-                        .is_some(),
-                };
-                if admission_batch {
-                    // Keep complete mutual and standalone deriving groups on the existing two-checker
-                    // admission path. Never publish members sequentially or treat
-                    // declarations as VM executions merely to advance the stream.
-                    let mut admission = match grammar
-                        .enter(|| match expanded.take() {
-                            Some(parsed) => engine.admit_scoped_command_syntax_with_base(
-                                command_source,
-                                parsed.into_scoped()?,
-                                options,
-                                limits.admission(),
-                                &scope,
-                                Some(&file_base),
-                            ),
-                            None => engine.admit_source_command_in_scope(
-                                command_source,
-                                options,
-                                limits.admission(),
-                                &scope,
-                            ),
-                        })
-                        .map_err(|error| {
-                            batch_command_error(
+                        scopes
+                            .admitted_batch(&admission, admission.engine.environment(), None)
+                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                        engine = admission.engine.clone();
+                        source_records::push_command_admission(
+                            &mut source_admissions,
+                            SourceCommandAdmission {
                                 command_index,
-                                original_offset,
-                                error,
-                                engine.environment(),
-                                &scope,
-                                Some(&grammar.notations()),
-                            )
-                        })? {
-                        Outcome::Complete(admission) => admission,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                    let noncomputable = check_compilation(
-                        admission.engine.environment(),
-                        &admission,
-                        command_index,
-                        original_offset,
-                        &scope,
-                    )?;
-                    retain_noncomputable(
-                        &mut admission,
-                        &noncomputable,
-                        command_index,
-                        original_offset,
-                        &scope,
-                    )?;
-                    scopes
-                        .admitted_batch(&admission, admission.engine.environment(), None)
-                        .map_err(|error| error.into_command(command_index, original_offset))?;
-                    engine = admission.engine.clone();
-                    source_records::push_command_admission(
-                        &mut source_admissions,
-                        SourceCommandAdmission {
-                            command_index,
-                            admission,
-                        },
-                    );
-                    continue;
-                }
-                let parsed = match expanded.take() {
-                    Some(ProgramCommandSyntax::Single(parsed)) => *parsed,
-                    Some(ProgramCommandSyntax::Mutual(_) | ProgramCommandSyntax::Deriving(_)) => {
-                        return Err(EngineExecutionError::UnexpectedPublication {
-                            detail: "an expanded declaration group escaped batch admission",
-                        });
+                                admission,
+                            },
+                        );
+                        return Ok(Outcome::Complete(()));
                     }
-                    None => grammar
-                        .enter(|| {
-                            fln_parse::parse_source_command(command_source).and_then(|parsed| {
-                                grammar.expand_command(
-                                    parsed,
-                                    source_check::grammar::resolver(engine.environment(), &scope),
-                                )
+                    let parsed = match expanded.take() {
+                        Some(ProgramCommandSyntax::Single(parsed)) => *parsed,
+                        Some(
+                            ProgramCommandSyntax::Mutual(_) | ProgramCommandSyntax::Deriving(_),
+                        ) => {
+                            return Err(EngineExecutionError::UnexpectedPublication {
+                                detail: "an expanded declaration group escaped batch admission",
+                            });
+                        }
+                        None => grammar
+                            .enter(|| {
+                                fln_parse::parse_source_command(command_source).and_then(|parsed| {
+                                    grammar.expand_command(
+                                        parsed,
+                                        source_check::grammar::resolver(
+                                            engine.environment(),
+                                            &scope,
+                                        ),
+                                    )
+                                })
                             })
-                        })
-                        .map_err(|error| error.with_original_offset(original_offset))
-                        .map_err(DefinitionFrontendError::Parse)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(EngineExecutionError::Frontend(error)),
-                            at: Some(original_offset),
-                        })?,
-                };
-                // An inline `@[simp]` is registered (or, on an example, refused) only by the
-                // admission path `check_source_files` uses; the paths below would drop it.
-                let has_inline_simp =
-                    matches!(
+                            .map_err(|error| error.with_original_offset(original_offset))
+                            .map_err(DefinitionFrontendError::Parse)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::Frontend(error)),
+                                at: Some(original_offset),
+                            })?,
+                    };
+                    // An inline `@[simp]` is registered (or, on an example, refused) only by the
+                    // admission path `check_source_files` uses; the paths below would drop it.
+                    let has_inline_simp = matches!(
                         parsed.kind(),
                         SourceCommandKind::Definition | SourceCommandKind::Example
-                    ) && (fln_elab::source::scope::simp::registration(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?
-                        .is_some()
+                    ) && (fln_elab::source::scope::simp::registration(
+                        parsed.syntax(),
+                    )
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)
+                    .map_err(|error| EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        error: Box::new(error),
+                        at: Some(original_offset),
+                    })?
+                    .is_some()
                         || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
                             .map_err(EngineExecutionError::Frontend)
@@ -4585,586 +4703,618 @@ impl Engine {
                                 at: Some(original_offset),
                             })?
                             .is_some());
-                let has_inline_default =
-                    matches!(
-                        parsed.kind(),
-                        SourceCommandKind::Definition | SourceCommandKind::Example
-                    ) && !fln_elab::source::default_instance_registration(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?
-                        .is_empty();
-                let has_deriving = parsed.kind() == SourceCommandKind::Definition
-                    && fln_elab::source::deriving::prepare(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?
-                        .is_some_and(|request| !request.handlers.is_empty());
-                // The pin keeps a definition whose code generation fails: `addAndCompile` logs
-                // "failed to compile definition, …" (or that a root `main` has a type the compiler
-                // does not run) after kernel admission and the file goes on.
-                // Under a guard expecting an error, such a definition is admitted uncompiled, as a
-                // `noncomputable section` admits it, and that message is logged for the guard.
-                let mut guarded_compile_error = None;
-                if guarded_error
-                    && parsed.kind() == SourceCommandKind::Definition
-                    && !(has_inline_simp || has_inline_default)
-                    && let Err(error) = grammar.enter(|| {
-                        fln_elab::elaborate_definition_in_scope_with_budget(
-                            parsed.syntax(),
-                            engine.environment(),
-                            limits.kernel,
-                            &scope,
-                        )
-                    })
-                {
-                    use fln_elab::source::{SourceInferenceError, scope::ScopeError};
-                    match &error {
-                        fln_elab::NatDefinitionElabError::Inference(
-                            SourceInferenceError::NameScope(
-                                ScopeError::AuxiliaryDeclared(_) | ScopeError::ReservedName(_),
-                            ),
-                        ) => {
-                            // The pin's `checkNotAlreadyDeclared` stops before the body. A
-                            // conflict detected by `ensureEqnReservedNamesAvailable` can follow
-                            // earlier body diagnostics or admission of an async statement.
-                            guarded_errors.push(SourceWarning {
-                                command_index,
-                                at: original_offset,
-                                message: error.to_string(),
-                                severity: SourceSeverity::Error,
-                                follows_output: false,
-                            });
-                            continue;
-                        }
-                        fln_elab::NatDefinitionElabError::Inference(
-                            SourceInferenceError::NoncomputableDependency(_)
-                            | SourceInferenceError::InvalidMainType { .. },
-                        ) if !scope.noncomputable_section => {
-                            guarded_compile_error = Some(error.to_string());
-                            scope.noncomputable_section = true;
-                        }
-                        _ => {}
-                    }
-                }
-                let guarded_recovery_definition = guarded_error
-                    && scope.private_module.is_none()
-                    && !scope.noncomputable_section
-                    && fln_elab::source::is_guarded_recovery_definition(parsed.syntax());
-                if guarded_error
-                    && guarded_compile_error.is_none()
-                    && !guarded_recovery_definition
-                    && !(matches!(
-                        parsed.kind(),
-                        SourceCommandKind::Check | SourceCommandKind::Example
-                    ) && !(has_inline_simp || has_inline_default))
-                {
-                    return Err(EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(EngineExecutionError::NotImplemented {
-                            feature: "`#guard_msgs` expecting an error or warning message",
-                        }),
-                        at: Some(original_offset),
-                    });
-                }
-                if fln_elab::source::is_theorem(parsed.syntax())
-                    && (macros.is_some()
-                        || source_records::may_name_equation_theorems(command_source))
-                    && let Some(public) = public.as_deref_mut()
-                {
-                    // Generate eligible public equations before the private proof,
-                    // but commit both worlds only after that whole proof succeeds.
-                    let observed =
-                        fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
-                            .then_some(&parsed);
-                    let result = match grammar
-                        .enter(|| {
-                            if macros.is_some() {
-                                public.admit_private_command_syntax(
-                                    &engine,
-                                    command_source,
-                                    imported_macros::source::scoped_command(parsed.clone())?,
-                                    options,
-                                    limits.admission(),
-                                    &scope,
-                                    &file_base,
-                                )
-                            } else {
-                                public.admit_private_command(
-                                    &engine,
-                                    command_source,
-                                    options,
-                                    limits.admission(),
-                                    &scope,
-                                    &file_base,
-                                    observed,
-                                )
-                            }
-                        })
-                        .map_err(|error| {
-                            batch_command_error(
-                                command_index,
-                                original_offset,
-                                error,
+                    let has_inline_default =
+                        matches!(
+                            parsed.kind(),
+                            SourceCommandKind::Definition | SourceCommandKind::Example
+                        ) && !fln_elab::source::default_instance_registration(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty();
+                    let has_deriving = parsed.kind() == SourceCommandKind::Definition
+                        && fln_elab::source::deriving::prepare(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_some_and(|request| !request.handlers.is_empty());
+                    // The pin keeps a definition whose code generation fails: `addAndCompile` logs
+                    // "failed to compile definition, …" (or that a root `main` has a type the compiler
+                    // does not run) after kernel admission and the file goes on.
+                    // Under a guard expecting an error, such a definition is admitted uncompiled, as a
+                    // `noncomputable section` admits it, and that message is logged for the guard.
+                    let mut guarded_compile_error = None;
+                    if guarded_error
+                        && parsed.kind() == SourceCommandKind::Definition
+                        && !(has_inline_simp || has_inline_default)
+                        && let Err(error) = grammar.enter(|| {
+                            fln_elab::elaborate_definition_in_scope_with_budget(
+                                parsed.syntax(),
                                 engine.environment(),
+                                limits.kernel,
                                 &scope,
-                                Some(&grammar.notations()),
                             )
-                        })? {
-                        Outcome::Complete(result) => result,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                    source_records::traces::append(
-                        &mut trace_messages,
-                        &mut trace_bytes,
-                        result.traces,
-                        &parsed,
-                        result.engine.environment(),
-                        command_index,
-                        original_offset,
-                        Some(&grammar.notations()),
-                    )?;
-                    scopes
-                        .admitted_batch(
-                            &result.admission,
-                            result.engine.environment(),
-                            Some(public.engine().environment()),
-                        )
-                        .map_err(|error| error.into_command(command_index, original_offset))?;
-                    engine = result.engine;
-                    source_records::push_command_admission(
-                        &mut source_admissions,
-                        SourceCommandAdmission {
-                            command_index,
-                            admission: result.admission,
-                        },
-                    );
-                    continue;
-                }
-                if matches!(
-                    parsed.kind(),
-                    SourceCommandKind::Check | SourceCommandKind::Example
-                ) && !(has_inline_simp || has_inline_default)
-                {
-                    let is_example = parsed.kind() == SourceCommandKind::Example;
-                    if !allow_checks && !is_example {
+                        })
+                    {
+                        use fln_elab::source::{SourceInferenceError, scope::ScopeError};
+                        match &error {
+                            fln_elab::NatDefinitionElabError::Inference(
+                                SourceInferenceError::NameScope(
+                                    ScopeError::AuxiliaryDeclared(_) | ScopeError::ReservedName(_),
+                                ),
+                            ) => {
+                                // The pin's `checkNotAlreadyDeclared` stops before the body. A
+                                // conflict detected by `ensureEqnReservedNamesAvailable` can follow
+                                // earlier body diagnostics or admission of an async statement.
+                                guarded_errors.push(SourceWarning {
+                                    command_index,
+                                    at: original_offset,
+                                    message: error.to_string(),
+                                    severity: SourceSeverity::Error,
+                                    follows_output: false,
+                                });
+                                return Ok(Outcome::Complete(()));
+                            }
+                            fln_elab::NatDefinitionElabError::Inference(
+                                SourceInferenceError::NoncomputableDependency(_)
+                                | SourceInferenceError::InvalidMainType { .. },
+                            ) if !scope.noncomputable_section => {
+                                guarded_compile_error = Some(error.to_string());
+                                scope.noncomputable_section = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let guarded_recovery_definition = guarded_error
+                        && scope.private_module.is_none()
+                        && !scope.noncomputable_section
+                        && fln_elab::source::is_guarded_recovery_definition(parsed.syntax());
+                    if guarded_error
+                        && guarded_compile_error.is_none()
+                        && !guarded_recovery_definition
+                        && !(matches!(
+                            parsed.kind(),
+                            SourceCommandKind::Check | SourceCommandKind::Example
+                        ) && !(has_inline_simp || has_inline_default))
+                    {
                         return Err(EngineExecutionError::BatchCommand {
                             index: command_index,
-                            error: Box::new(EngineExecutionError::StandaloneCheckRequired),
+                            error: Box::new(EngineExecutionError::NotImplemented {
+                                feature: "`#guard_msgs` expecting an error or warning message",
+                            }),
                             at: Some(original_offset),
                         });
                     }
-                    let native_capture = (presentation == EvaluationPresentation::Lean
-                        && isolate_stderr)
-                        .then(|| {
-                            source_execution::NativeCaptureBuffer::new(
-                                evaluation_output_bytes,
-                                !is_example,
-                            )
-                        });
-                    let observed = if is_example
-                        && fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
+                    if fln_elab::source::is_theorem(parsed.syntax())
+                        && (macros.is_some()
+                            || source_records::may_name_equation_theorems(command_source))
+                        && let Some(public) = public.as_deref_mut()
                     {
-                        let scope =
-                            native_scope(&scope, &engine, options, limits, native_capture.clone());
-                        engine.check_observed_source_example(
-                            parsed,
-                            options,
-                            limits.admission(),
-                            command_index,
-                            &scope,
+                        // Generate eligible public equations before the private proof,
+                        // but commit both worlds only after that whole proof succeeds.
+                        let observed = fln_elab::source::trace::may_emit_trace(
+                            parsed.syntax(),
+                            &scope.options,
                         )
-                    } else {
-                        // Both commands admit native decision axioms into their scratch successor.
-                        let scope =
-                            native_scope(&scope, &engine, options, limits, native_capture.clone());
-                        engine
-                            .check_parsed_source_command_in_scope(
+                        .then_some(&parsed);
+                        let result = match grammar
+                            .enter(|| {
+                                if macros.is_some() {
+                                    public.admit_private_command_syntax(
+                                        &engine,
+                                        command_source,
+                                        imported_macros::source::scoped_command(parsed.clone())?,
+                                        options,
+                                        limits.admission(),
+                                        &scope,
+                                        &file_base,
+                                    )
+                                } else {
+                                    public.admit_private_command(
+                                        &engine,
+                                        command_source,
+                                        options,
+                                        limits.admission(),
+                                        &scope,
+                                        &file_base,
+                                        observed,
+                                    )
+                                }
+                            })
+                            .map_err(|error| {
+                                batch_command_error(
+                                    command_index,
+                                    original_offset,
+                                    error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                )
+                            })? {
+                            Outcome::Complete(result) => result,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        source_records::traces::append(
+                            &mut trace_messages,
+                            &mut trace_bytes,
+                            result.traces,
+                            &parsed,
+                            result.engine.environment(),
+                            command_index,
+                            original_offset,
+                            Some(&grammar.notations()),
+                        )?;
+                        scopes
+                            .admitted_batch(
+                                &result.admission,
+                                result.engine.environment(),
+                                Some(public.engine().environment()),
+                            )
+                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                        engine = result.engine;
+                        source_records::push_command_admission(
+                            &mut source_admissions,
+                            SourceCommandAdmission {
+                                command_index,
+                                admission: result.admission,
+                            },
+                        );
+                        return Ok(Outcome::Complete(()));
+                    }
+                    if matches!(
+                        parsed.kind(),
+                        SourceCommandKind::Check | SourceCommandKind::Example
+                    ) && !(has_inline_simp || has_inline_default)
+                    {
+                        let is_example = parsed.kind() == SourceCommandKind::Example;
+                        if !allow_checks && !is_example {
+                            return Err(EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::StandaloneCheckRequired),
+                                at: Some(original_offset),
+                            });
+                        }
+                        let native_capture = (presentation == EvaluationPresentation::Lean
+                            && isolate_stderr)
+                            .then(|| {
+                                source_execution::NativeCaptureBuffer::new(
+                                    evaluation_output_bytes,
+                                    !is_example,
+                                )
+                            });
+                        let observed = if is_example
+                            && fln_elab::source::trace::may_emit_trace(
+                                parsed.syntax(),
+                                &scope.options,
+                            ) {
+                            let scope = native_scope(
+                                &scope,
+                                &engine,
+                                options,
+                                limits,
+                                native_capture.clone(),
+                            );
+                            engine.check_observed_source_example(
                                 parsed,
                                 options,
                                 limits.admission(),
                                 command_index,
                                 &scope,
                             )
-                            .map(|outcome| outcome.map_complete(|check| (check, Vec::new())))
-                    };
-                    let (mut checked, traces) = match observed {
-                        Ok(Outcome::Complete(checked)) => checked,
-                        Ok(Outcome::Inconclusive(reason)) => {
-                            return Ok(Outcome::Inconclusive(reason));
-                        }
-                        Ok(Outcome::InternalFault(fault)) => {
-                            return Ok(Outcome::InternalFault(fault));
-                        }
-                        Err(error) => {
-                            // Under a `#guard_msgs` that checks errors, an `example` or `#check`
-                            // that fails to elaborate logs its error, which the guard judges as
-                            // the pin's message, and declares nothing. A resource stop, an
-                            // inconclusive check or a kernel answer still ends the batch.
-                            if let Some(message) = guarded_elaboration_error(
-                                guards.last(),
-                                command_index,
-                                &error,
-                                engine.environment(),
+                        } else {
+                            // Both commands admit native decision axioms into their scratch successor.
+                            let scope = native_scope(
                                 &scope,
-                                Some(&grammar.notations()),
-                            ) {
-                                flush_native_capture(
-                                    native_capture.as_ref(),
-                                    &mut evaluation_output_bytes,
-                                    &mut trace_messages,
-                                    &mut trace_bytes,
+                                &engine,
+                                options,
+                                limits,
+                                native_capture.clone(),
+                            );
+                            engine
+                                .check_parsed_source_command_in_scope(
+                                    parsed,
+                                    options,
+                                    limits.admission(),
+                                    command_index,
+                                    &scope,
+                                )
+                                .map(|outcome| outcome.map_complete(|check| (check, Vec::new())))
+                        };
+                        let (mut checked, traces) = match observed {
+                            Ok(Outcome::Complete(checked)) => checked,
+                            Ok(Outcome::Inconclusive(reason)) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Ok(Outcome::InternalFault(fault)) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                            Err(error) => {
+                                // Under a `#guard_msgs` that checks errors, an `example` or `#check`
+                                // that fails to elaborate logs its error, which the guard judges as
+                                // the pin's message, and declares nothing. A resource stop, an
+                                // inconclusive check or a kernel answer still ends the batch.
+                                if let Some(message) = guarded_elaboration_error(
+                                    guards.last(),
+                                    command_index,
+                                    &error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                ) {
+                                    flush_native_capture(
+                                        native_capture.as_ref(),
+                                        &mut evaluation_output_bytes,
+                                        &mut trace_messages,
+                                        &mut trace_bytes,
+                                        command_index,
+                                        original_offset,
+                                        true,
+                                    )?;
+                                    guarded_errors.push(SourceWarning {
+                                        command_index,
+                                        at: original_offset,
+                                        message,
+                                        severity: SourceSeverity::Error,
+                                        follows_output: false,
+                                    });
+                                    return Ok(Outcome::Complete(()));
+                                }
+                                return Err(batch_command_error(
                                     command_index,
                                     original_offset,
-                                    true,
-                                )?;
-                                guarded_errors.push(SourceWarning {
-                                    command_index,
-                                    at: original_offset,
-                                    message,
-                                    severity: SourceSeverity::Error,
-                                    follows_output: false,
-                                });
-                                continue;
+                                    error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                ));
                             }
-                            return Err(batch_command_error(
-                                command_index,
-                                original_offset,
-                                error,
-                                engine.environment(),
-                                &scope,
-                                Some(&grammar.notations()),
-                            ));
-                        }
-                    };
-                    flush_native_capture(
-                        native_capture.as_ref(),
-                        &mut evaluation_output_bytes,
-                        &mut trace_messages,
-                        &mut trace_bytes,
-                        command_index,
-                        original_offset,
-                        true,
-                    )?;
-                    source_records::traces::append(
-                        &mut trace_messages,
-                        &mut trace_bytes,
-                        traces,
-                        &checked.parsed,
-                        engine.environment(),
-                        command_index,
-                        original_offset,
-                        Some(&grammar.notations()),
-                    )?;
-                    // A `#check` line prints through the notations active at its command.
-                    if !is_example {
-                        checked.notations = grammar.notations();
-                    }
-                    let check_index = checks.len();
-                    checks.push(checked);
-                    outputs.push(if is_example {
-                        SourceCommandOutput::Example {
+                        };
+                        flush_native_capture(
+                            native_capture.as_ref(),
+                            &mut evaluation_output_bytes,
+                            &mut trace_messages,
+                            &mut trace_bytes,
                             command_index,
-                            check_index,
-                        }
-                    } else {
-                        SourceCommandOutput::Check {
-                            command_index,
-                            check_index,
-                        }
-                    });
-                    continue;
-                }
-
-                let is_instance = parsed.kind() == fln_parse::SourceCommandKind::Definition
-                    && fln_elab::source::instance_registration(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?
-                        .is_some();
-                // A noncomputable declaration is checked, never compiled (the pin's `noncomputableExt`).
-                let is_noncomputable = parsed.kind() == fln_parse::SourceCommandKind::Definition
-                    && fln_elab::source::noncomputable_registration(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?
-                        .is_some();
-                // A `@[macro_inline]` tag is recorded only by the admission path below.
-                let has_macro_inline = parsed.kind() == fln_parse::SourceCommandKind::Definition
-                    && fln_elab::source::scope::simp::macro_inline(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?;
-                let has_executable = parsed.kind() == fln_parse::SourceCommandKind::Definition
-                    && !fln_elab::source::scope::executable::registrations(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?
-                        .is_empty();
-                let has_eliminator = parsed.kind() == fln_parse::SourceCommandKind::Definition
-                    && !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?
-                        .is_empty();
-                if fln_elab::source::is_record(parsed.syntax())
-                    || fln_elab::source::is_inductive(parsed.syntax())
-                    || fln_elab::source::partial::is_partial(parsed.syntax())
-                    || is_instance
-                    || has_inline_simp
-                    || has_inline_default
-                    || has_deriving
-                    || has_macro_inline
-                    || has_executable
-                    || has_eliminator
-                    || is_noncomputable
-                    || (scope.noncomputable_section
-                        && parsed.kind() == fln_parse::SourceCommandKind::Definition)
-                {
-                    let (mut admission, traces) = match grammar
-                        .enter(|| {
-                            if fln_elab::source::trace::contains_trace(parsed.syntax())
-                                || (fln_elab::source::trace::may_emit_trace(
-                                    parsed.syntax(),
-                                    &scope.options,
-                                ) && !fln_elab::source::is_record(parsed.syntax())
-                                    && !fln_elab::source::is_inductive(parsed.syntax())
-                                    && !fln_elab::source::partial::is_partial(parsed.syntax()))
-                            {
-                                engine
-                                    .admit_observed_source_definition(
-                                        &parsed,
-                                        options,
-                                        limits.admission(),
-                                        &scope,
-                                    )
-                                    .map(|outcome| {
-                                        outcome.map_complete(|observed| {
-                                            (observed.admission, observed.traces)
-                                        })
-                                    })
-                            } else if macros.is_some() {
-                                engine
-                                    .admit_scoped_command_syntax_with_base(
-                                        command_source,
-                                        imported_macros::source::scoped_command(parsed.clone())?,
-                                        options,
-                                        limits.admission(),
-                                        &scope,
-                                        Some(&file_base),
-                                    )
-                                    .map(|outcome| {
-                                        outcome.map_complete(|admission| (admission, Vec::new()))
-                                    })
-                            } else {
-                                engine
-                                    .admit_source_command_in_scope(
-                                        command_source,
-                                        options,
-                                        limits.admission(),
-                                        &scope,
-                                    )
-                                    .map(|outcome| {
-                                        outcome.map_complete(|admission| (admission, Vec::new()))
-                                    })
-                            }
-                        })
-                        .map_err(|error| {
-                            batch_command_error(
-                                command_index,
-                                original_offset,
-                                error,
-                                engine.environment(),
-                                &scope,
-                                Some(&grammar.notations()),
-                            )
-                        })? {
-                        Outcome::Complete(admission) => admission,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                    source_records::traces::append(
-                        &mut trace_messages,
-                        &mut trace_bytes,
-                        traces,
-                        &parsed,
-                        engine.environment(),
-                        command_index,
-                        original_offset,
-                        Some(&grammar.notations()),
-                    )?;
-                    let noncomputable = check_compilation(
-                        admission.engine.environment(),
-                        &admission,
-                        command_index,
-                        original_offset,
-                        &scope,
-                    )?;
-                    retain_noncomputable(
-                        &mut admission,
-                        &noncomputable,
-                        command_index,
-                        original_offset,
-                        &scope,
-                    )?;
-                    scopes
-                        .admitted_batch(&admission, admission.engine.environment(), None)
-                        .map_err(|error| error.into_command(command_index, original_offset))?;
-                    engine = admission.engine.clone();
-                    source_records::push_command_admission(
-                        &mut source_admissions,
-                        SourceCommandAdmission {
-                            command_index,
-                            admission,
-                        },
-                    );
-                    if let Some(message) = guarded_compile_error.take() {
-                        guarded_errors.push(SourceWarning {
-                            command_index,
-                            at: original_offset,
-                            message,
-                            severity: SourceSeverity::Error,
-                            follows_output: false,
-                        });
-                    }
-                    continue;
-                }
-
-                let is_evaluation = parsed.kind() == fln_parse::SourceCommandKind::Evaluation;
-                // `#guard` is syntax `Init/Guard.lean` declares (`Lean.Parser.Command.guardCmd`). A
-                // world built from `.olean`s that does not reach it reads the command as an unknown
-                // token, as the pin does ("expected token"); the seed stands for the implicit `Init`,
-                // which declares it. The same rule as `#guard_msgs`'s, above.
-                let guard_command =
-                    Name::from_components(["Lean", "Parser", "Command", "guardCmd"]);
-                if is_evaluation
-                    && parsed.syntax().kind() == Some(&guard_command)
-                    && !engine.imported_modules.is_empty()
-                    && !engine.environment().contains(&guard_command)
-                {
-                    let keyword = command_source
-                        .windows(b"#guard".len())
-                        .position(|window| window == b"#guard")
-                        .unwrap_or(0);
-                    return Err(EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(EngineExecutionError::Frontend(
-                            DefinitionFrontendError::Parse(
-                                fln_parse::NatDefinitionParseError::OutsideSeedGrammar {
-                                    at: fln_parse::BytePos(original_offset.0 + keyword),
-                                    expected:
-                                        fln_parse::NatDefinitionExpectation::DefinitionKeyword,
-                                },
-                            ),
-                        )),
-                        at: Some(original_offset),
-                    });
-                }
-                let mut traces = Vec::new();
-                let mut native_capture = None;
-                let mut guarded_body_error = None;
-                let is_async_theorem = fln_elab::source::is_theorem(parsed.syntax())
-                    && scope.options.get_bool(
-                        &Name::from_components(["Elab", "async"]),
-                        options.get_bool(&Name::from_components(["Elab", "async"]), true),
-                    );
-                let declaration = if is_evaluation {
-                    let name = fresh_generated_command_name(engine.environment(), command_index)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?;
-                    source_evaluation::elaborate(
-                        &engine,
-                        parsed.syntax(),
-                        name,
-                        &scope,
-                        options,
-                        limits,
-                        presentation,
-                    )
-                    .map(|outcome| {
-                        outcome.map_complete(|evaluation| {
-                            (
-                                fln_elab::source::ElaboratedDeclaration {
-                                    declaration: evaluation.declaration,
-                                    auxiliary_declarations: Vec::new(),
-                                    auxiliary_visibility: Default::default(),
-                                    equation_info: None,
-                                    matchers: Vec::new(),
-                                    compiled_value: None,
-                                    compiled_sunfold: None,
-                                    local_functions: Vec::new(),
-                                    local_function_reducibilities: Vec::new(),
-                                    irreducible: false,
-                                    noncomputable: false,
-                                },
-                                evaluation.presentation,
-                                evaluation.deriving,
-                            )
-                        })
-                    })
-                } else if fln_elab::source::trace::contains_trace(parsed.syntax())
-                    || (fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
-                        && !fln_elab::source::is_record(parsed.syntax())
-                        && !fln_elab::source::is_inductive(parsed.syntax())
-                        && !fln_elab::source::partial::is_partial(parsed.syntax()))
-                {
-                    let capture = (presentation == EvaluationPresentation::Lean && isolate_stderr)
-                        .then(|| {
-                            source_execution::NativeCaptureBuffer::new(
-                                evaluation_output_bytes,
-                                false,
-                            )
-                        });
-                    native_capture = capture.clone();
-                    let scope = native_scope(&scope, &engine, options, limits, capture);
-                    source_records::elaboration_outcome(
-                        fln_elab::source::trace::elaborate_definition(
-                            parsed.syntax(),
+                            original_offset,
+                            true,
+                        )?;
+                        source_records::traces::append(
+                            &mut trace_messages,
+                            &mut trace_bytes,
+                            traces,
+                            &checked.parsed,
                             engine.environment(),
-                            limits.kernel,
+                            command_index,
+                            original_offset,
+                            Some(&grammar.notations()),
+                        )?;
+                        // A `#check` line prints through the notations active at its command.
+                        if !is_example {
+                            checked.notations = grammar.notations();
+                        }
+                        let check_index = checks.len();
+                        checks.push(checked);
+                        outputs.push(if is_example {
+                            SourceCommandOutput::Example {
+                                command_index,
+                                check_index,
+                            }
+                        } else {
+                            SourceCommandOutput::Check {
+                                command_index,
+                                check_index,
+                            }
+                        });
+                        return Ok(Outcome::Complete(()));
+                    }
+
+                    let is_instance = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                        && fln_elab::source::instance_registration(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_some();
+                    // A noncomputable declaration is checked, never compiled (the pin's `noncomputableExt`).
+                    let is_noncomputable = parsed.kind()
+                        == fln_parse::SourceCommandKind::Definition
+                        && fln_elab::source::noncomputable_registration(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_some();
+                    // A `@[macro_inline]` tag is recorded only by the admission path below.
+                    let has_macro_inline = parsed.kind()
+                        == fln_parse::SourceCommandKind::Definition
+                        && fln_elab::source::scope::simp::macro_inline(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?;
+                    let has_executable = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                        && !fln_elab::source::scope::executable::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty();
+                    let has_eliminator = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                        && !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty();
+                    if fln_elab::source::is_record(parsed.syntax())
+                        || fln_elab::source::is_inductive(parsed.syntax())
+                        || fln_elab::source::partial::is_partial(parsed.syntax())
+                        || is_instance
+                        || has_inline_simp
+                        || has_inline_default
+                        || has_deriving
+                        || has_macro_inline
+                        || has_executable
+                        || has_eliminator
+                        || is_noncomputable
+                        || (scope.noncomputable_section
+                            && parsed.kind() == fln_parse::SourceCommandKind::Definition)
+                    {
+                        let (mut admission, traces) = match grammar
+                            .enter(|| {
+                                if fln_elab::source::trace::contains_trace(parsed.syntax())
+                                    || (fln_elab::source::trace::may_emit_trace(
+                                        parsed.syntax(),
+                                        &scope.options,
+                                    ) && !fln_elab::source::is_record(parsed.syntax())
+                                        && !fln_elab::source::is_inductive(parsed.syntax())
+                                        && !fln_elab::source::partial::is_partial(parsed.syntax()))
+                                {
+                                    engine
+                                        .admit_observed_source_definition(
+                                            &parsed,
+                                            options,
+                                            limits.admission(),
+                                            &scope,
+                                        )
+                                        .map(|outcome| {
+                                            outcome.map_complete(|observed| {
+                                                (observed.admission, observed.traces)
+                                            })
+                                        })
+                                } else if macros.is_some() {
+                                    engine
+                                        .admit_scoped_command_syntax_with_base(
+                                            command_source,
+                                            imported_macros::source::scoped_command(
+                                                parsed.clone(),
+                                            )?,
+                                            options,
+                                            limits.admission(),
+                                            &scope,
+                                            Some(&file_base),
+                                        )
+                                        .map(|outcome| {
+                                            outcome
+                                                .map_complete(|admission| (admission, Vec::new()))
+                                        })
+                                } else {
+                                    engine
+                                        .admit_source_command_in_scope(
+                                            command_source,
+                                            options,
+                                            limits.admission(),
+                                            &scope,
+                                        )
+                                        .map(|outcome| {
+                                            outcome
+                                                .map_complete(|admission| (admission, Vec::new()))
+                                        })
+                                }
+                            })
+                            .map_err(|error| {
+                                batch_command_error(
+                                    command_index,
+                                    original_offset,
+                                    error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                )
+                            })? {
+                            Outcome::Complete(admission) => admission,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        source_records::traces::append(
+                            &mut trace_messages,
+                            &mut trace_bytes,
+                            traces,
+                            &parsed,
+                            engine.environment(),
+                            command_index,
+                            original_offset,
+                            Some(&grammar.notations()),
+                        )?;
+                        let noncomputable = check_compilation(
+                            admission.engine.environment(),
+                            &admission,
+                            command_index,
+                            original_offset,
                             &scope,
-                        ),
-                    )
-                    .map(|outcome| {
-                        outcome.map_complete(|observed| {
-                            traces = observed.traces;
-                            (observed.candidate, None, None)
+                        )?;
+                        retain_noncomputable(
+                            &mut admission,
+                            &noncomputable,
+                            command_index,
+                            original_offset,
+                            &scope,
+                        )?;
+                        scopes
+                            .admitted_batch(&admission, admission.engine.environment(), None)
+                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                        engine = admission.engine.clone();
+                        source_records::push_command_admission(
+                            &mut source_admissions,
+                            SourceCommandAdmission {
+                                command_index,
+                                admission,
+                            },
+                        );
+                        if let Some(message) = guarded_compile_error.take() {
+                            guarded_errors.push(SourceWarning {
+                                command_index,
+                                at: original_offset,
+                                message,
+                                severity: SourceSeverity::Error,
+                                follows_output: false,
+                            });
+                        }
+                        return Ok(Outcome::Complete(()));
+                    }
+
+                    let is_evaluation = parsed.kind() == fln_parse::SourceCommandKind::Evaluation;
+                    // `#guard` is syntax `Init/Guard.lean` declares (`Lean.Parser.Command.guardCmd`). A
+                    // world built from `.olean`s that does not reach it reads the command as an unknown
+                    // token, as the pin does ("expected token"); the seed stands for the implicit `Init`,
+                    // which declares it. The same rule as `#guard_msgs`'s, above.
+                    let guard_command =
+                        Name::from_components(["Lean", "Parser", "Command", "guardCmd"]);
+                    if is_evaluation
+                        && parsed.syntax().kind() == Some(&guard_command)
+                        && !engine.imported_modules.is_empty()
+                        && !engine.environment().contains(&guard_command)
+                    {
+                        let keyword = command_source
+                            .windows(b"#guard".len())
+                            .position(|window| window == b"#guard")
+                            .unwrap_or(0);
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::Frontend(
+                                DefinitionFrontendError::Parse(
+                                    fln_parse::NatDefinitionParseError::OutsideSeedGrammar {
+                                        at: fln_parse::BytePos(original_offset.0 + keyword),
+                                        expected:
+                                            fln_parse::NatDefinitionExpectation::DefinitionKeyword,
+                                    },
+                                ),
+                            )),
+                            at: Some(original_offset),
+                        });
+                    }
+                    let mut traces = Vec::new();
+                    let mut native_capture = None;
+                    let mut guarded_body_error = None;
+                    let is_async_theorem = fln_elab::source::is_theorem(parsed.syntax())
+                        && scope.options.get_bool(
+                            &Name::from_components(["Elab", "async"]),
+                            options.get_bool(&Name::from_components(["Elab", "async"]), true),
+                        );
+                    let declaration = if is_evaluation {
+                        let name =
+                            fresh_generated_command_name(engine.environment(), command_index)
+                                .map_err(|error| EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                })?;
+                        source_evaluation::elaborate(
+                            &engine,
+                            parsed.syntax(),
+                            name,
+                            &scope,
+                            options,
+                            limits,
+                            presentation,
+                        )
+                        .map(|outcome| {
+                            outcome.map_complete(|evaluation| {
+                                (
+                                    fln_elab::source::ElaboratedDeclaration {
+                                        declaration: evaluation.declaration,
+                                        auxiliary_declarations: Vec::new(),
+                                        auxiliary_visibility: Default::default(),
+                                        equation_info: None,
+                                        matchers: Vec::new(),
+                                        compiled_value: None,
+                                        compiled_sunfold: None,
+                                        local_functions: Vec::new(),
+                                        local_function_reducibilities: Vec::new(),
+                                        irreducible: false,
+                                        noncomputable: false,
+                                    },
+                                    evaluation.presentation,
+                                    evaluation.deriving,
+                                )
+                            })
                         })
-                    })
-                } else {
-                    source_records::elaboration_outcome(match parsed.kind() {
+                    } else if fln_elab::source::trace::contains_trace(parsed.syntax())
+                        || (fln_elab::source::trace::may_emit_trace(
+                            parsed.syntax(),
+                            &scope.options,
+                        ) && !fln_elab::source::is_record(parsed.syntax())
+                            && !fln_elab::source::is_inductive(parsed.syntax())
+                            && !fln_elab::source::partial::is_partial(parsed.syntax()))
+                    {
+                        let capture = (presentation == EvaluationPresentation::Lean
+                            && isolate_stderr)
+                            .then(|| {
+                                source_execution::NativeCaptureBuffer::new(
+                                    evaluation_output_bytes,
+                                    false,
+                                )
+                            });
+                        native_capture = capture.clone();
+                        let scope = native_scope(&scope, &engine, options, limits, capture);
+                        source_records::elaboration_outcome(
+                            fln_elab::source::trace::elaborate_definition(
+                                parsed.syntax(),
+                                engine.environment(),
+                                limits.kernel,
+                                &scope,
+                            ),
+                        )
+                        .map(|outcome| {
+                            outcome.map_complete(|observed| {
+                                traces = observed.traces;
+                                (observed.candidate, None, None)
+                            })
+                        })
+                    } else {
+                        source_records::elaboration_outcome(match parsed.kind() {
                         // This route admits the axioms `native_decide` adds before the declaration
                         // (below), so the command's engine is its evaluator.
                         fln_parse::SourceCommandKind::Definition => {
@@ -5207,10 +5357,11 @@ impl Engine {
                         }
                     })
                     .map(|outcome| outcome.map_complete(|declaration| (declaration, None, None)))
-                }
-                .map_err(|error| {
-                    let error =
-                        if guarded_recovery_definition && source_check::classify(&error).2 == 1 {
+                    }
+                    .map_err(|error| {
+                        let error = if guarded_recovery_definition
+                            && source_check::classify(&error).2 == 1
+                        {
                             // A different elaboration error cannot stand in for the
                             // diagnostic that the guarded body recovered.
                             EngineExecutionError::NotImplemented {
@@ -5219,270 +5370,127 @@ impl Engine {
                         } else {
                             error
                         };
-                    batch_command_error(
+                        batch_command_error(
+                            command_index,
+                            original_offset,
+                            error,
+                            engine.environment(),
+                            &scope,
+                            Some(&grammar.notations()),
+                        )
+                    })?;
+                    let (elaborated, evaluation_presentation, evaluation_deriving) =
+                        match declaration {
+                            Outcome::Complete(declaration) => declaration,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                    if let Some(error) = guarded_body_error {
+                        if matches!(
+                            &error,
+                            fln_elab::NatDefinitionElabError::Inference(
+                                fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(
+                                    _
+                                )
+                            )
+                        ) {
+                            recovered_instance_commands.insert(command_index);
+                        }
+                        let error = EngineExecutionError::Frontend(
+                            DefinitionFrontendError::Elaborate(error),
+                        );
+                        let mut diagnostic_scope = scope.clone();
+                        if let Some(name) = source_records::declared_name(&elaborated.declaration) {
+                            // The body elaborates in the namespace of its qualified declaration.
+                            diagnostic_scope.namespace =
+                                scope.user_name(name).erase_macro_scopes().parent();
+                        }
+                        let message = guarded_elaboration_error(
+                            guards.last(),
+                            command_index,
+                            &error,
+                            engine.environment(),
+                            &diagnostic_scope,
+                            Some(&grammar.notations()),
+                        )
+                        .ok_or_else(|| {
+                            EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                at: Some(original_offset),
+                                error: Box::new(EngineExecutionError::NotImplemented {
+                                    feature: "rendering a guarded theorem's decision error",
+                                }),
+                            }
+                        })?;
+                        guarded_errors.push(SourceWarning {
+                            command_index,
+                            at: original_offset,
+                            message,
+                            severity: SourceSeverity::Error,
+                            follows_output: false,
+                        });
+                        // The pin suppresses the synthetic sorry warning after logging the error.
+                        if let Some((_, _, warn_sorry)) = warning_sites.get_mut(&command_index) {
+                            *warn_sorry = false;
+                        }
+                    }
+                    flush_native_capture(
+                        native_capture.as_ref(),
+                        &mut evaluation_output_bytes,
+                        &mut trace_messages,
+                        &mut trace_bytes,
                         command_index,
                         original_offset,
-                        error,
+                        !is_async_theorem,
+                    )?;
+                    source_records::traces::append(
+                        &mut trace_messages,
+                        &mut trace_bytes,
+                        traces,
+                        &parsed,
                         engine.environment(),
-                        &scope,
-                        Some(&grammar.notations()),
-                    )
-                })?;
-                let (elaborated, evaluation_presentation, evaluation_deriving) = match declaration {
-                    Outcome::Complete(declaration) => declaration,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                };
-                if let Some(error) = guarded_body_error {
-                    if matches!(
-                        &error,
-                        fln_elab::NatDefinitionElabError::Inference(
-                            fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(_)
-                        )
-                    ) {
-                        recovered_instance_commands.insert(command_index);
-                    }
-                    let error =
-                        EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error));
-                    let mut diagnostic_scope = scope.clone();
-                    if let Some(name) = source_records::declared_name(&elaborated.declaration) {
-                        // The body elaborates in the namespace of its qualified declaration.
-                        diagnostic_scope.namespace =
-                            scope.user_name(name).erase_macro_scopes().parent();
-                    }
-                    let message = guarded_elaboration_error(
-                        guards.last(),
                         command_index,
-                        &error,
-                        engine.environment(),
-                        &diagnostic_scope,
+                        original_offset,
                         Some(&grammar.notations()),
-                    )
-                    .ok_or_else(|| EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        at: Some(original_offset),
-                        error: Box::new(EngineExecutionError::NotImplemented {
-                            feature: "rendering a guarded theorem's decision error",
-                        }),
-                    })?;
-                    guarded_errors.push(SourceWarning {
-                        command_index,
-                        at: original_offset,
-                        message,
-                        severity: SourceSeverity::Error,
-                        follows_output: false,
-                    });
-                    // The pin suppresses the synthetic sorry warning after logging the error.
-                    if let Some((_, _, warn_sorry)) = warning_sites.get_mut(&command_index) {
-                        *warn_sorry = false;
+                    )?;
+                    let elaborated = if is_evaluation {
+                        elaborated.without_matchers()
+                    } else {
+                        elaborated
+                    };
+                    let fln_elab::source::ElaboratedDeclaration {
+                        declaration,
+                        auxiliary_declarations,
+                        auxiliary_visibility: _,
+                        equation_info,
+                        matchers,
+                        compiled_value: _,
+                        compiled_sunfold: _,
+                        local_functions,
+                        local_function_reducibilities,
+                        irreducible,
+                        noncomputable,
+                    } = elaborated;
+                    if noncomputable {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "a noncomputable section declaration escaped its admission-only route",
+                        });
                     }
-                }
-                flush_native_capture(
-                    native_capture.as_ref(),
-                    &mut evaluation_output_bytes,
-                    &mut trace_messages,
-                    &mut trace_bytes,
-                    command_index,
-                    original_offset,
-                    !is_async_theorem,
-                )?;
-                source_records::traces::append(
-                    &mut trace_messages,
-                    &mut trace_bytes,
-                    traces,
-                    &parsed,
-                    engine.environment(),
-                    command_index,
-                    original_offset,
-                    Some(&grammar.notations()),
-                )?;
-                let elaborated = if is_evaluation {
-                    elaborated.without_matchers()
-                } else {
-                    elaborated
-                };
-                let fln_elab::source::ElaboratedDeclaration {
-                    declaration,
-                    auxiliary_declarations,
-                    auxiliary_visibility: _,
-                    equation_info,
-                    matchers,
-                    compiled_value: _,
-                    compiled_sunfold: _,
-                    local_functions,
-                    local_function_reducibilities,
-                    irreducible,
-                    noncomputable,
-                } = elaborated;
-                if noncomputable {
-                    return Err(EngineExecutionError::UnexpectedPublication {
-                        detail: "a noncomputable section declaration escaped its admission-only route",
-                    });
-                }
-                // Matchers and header auxiliaries are dual-admitted predecessors before
-                // classifying or compiling the owner; retain receipts only after success.
-                let source_matchers = if !is_evaluation && !matchers.is_empty() {
-                    match engine
-                        .admit_matchers(&matchers, options, limits.admission())
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })? {
-                        Outcome::Complete(admission) => admission,
-                        Outcome::Inconclusive(reason) => {
-                            return Ok(Outcome::Inconclusive(reason));
-                        }
-                        Outcome::InternalFault(fault) => {
-                            return Ok(Outcome::InternalFault(fault));
-                        }
-                    }
-                } else {
-                    None
-                };
-                let after_matchers = source_matchers
-                    .as_ref()
-                    .map_or(&engine, |batch| &batch.engine);
-                let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty() {
-                    match after_matchers
-                        .admit_declarations(&auxiliary_declarations, options, limits.admission())
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error.into()),
-                            at: Some(original_offset),
-                        })? {
-                        Outcome::Complete(admission) => Some(admission),
-                        Outcome::Inconclusive(reason) => {
-                            return Ok(Outcome::Inconclusive(reason));
-                        }
-                        Outcome::InternalFault(fault) => {
-                            return Ok(Outcome::InternalFault(fault));
-                        }
-                    }
-                } else {
-                    None
-                };
-                let source_predecessor = source_auxiliaries
-                    .as_ref()
-                    .map_or(after_matchers, |batch| &batch.engine);
-                let evaluation_base = evaluation_deriving
-                    .as_ref()
-                    .map_or(&engine, |deriving| &deriving.engine);
-                // `#eval` refuses an expression that depends on `sorry` before compiling or running it.
-                // `#eval!` explicitly opts out of that check, retaining the same execution pipeline.
-                // `#guard` evaluates through `evalExpr`, which has no such check
-                // (vendored `Lean/Meta/Eval.lean`).
-                if is_evaluation
-                    && parsed.syntax().kind()
-                        != Some(&Name::from_components([
-                            "Lean", "Parser", "Command", "evalBang",
-                        ]))
-                    && !matches!(
-                        evaluation_presentation,
-                        Some(EvaluationResultPresentation::Guard)
-                    )
-                    && source_execution::evaluation_depends_on_sorry(
-                        evaluation_base,
-                        std::iter::once(&declaration).chain(&local_functions),
-                    )?
-                {
-                    // Under a `#guard_msgs` expecting an error, an `#eval` was refused before here.
-                    return Err(EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(EngineExecutionError::EvaluationDependsOnSorry),
-                        at: Some(original_offset),
-                    });
-                }
-                // A `protected` declaration is tagged once admitted, as the admitted route tags it, so
-                // a later command's atomic name does not reach it through its namespace, an `open` or
-                // an `export` alias (the pin's `resolveQualifiedName` and `getAliases`).
-                let protected = if !is_evaluation
-                    && fln_elab::source::protected_registration(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?
-                        .is_some()
-                {
-                    match &declaration {
-                        Declaration::Defn(value) => Some(value.base.name.clone()),
-                        Declaration::Thm(value) => Some(value.base.name.clone()),
-                        Declaration::Opaque(value) => Some(value.base.name.clone()),
-                        Declaration::Axiom(value) => Some(value.base.name.clone()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if presentation != EvaluationPresentation::Lean
-                    && matches!(
-                        evaluation_presentation,
-                        Some(
-                            EvaluationResultPresentation::IoFormat { .. }
-                                | EvaluationResultPresentation::IoUnit
-                        )
-                    )
-                    && guards
-                        .last()
-                        .is_some_and(|guard| guard.command_index == command_index)
-                {
-                    // Only the `lean` presentation isolates an action's stdout into its messages.
-                    // Elsewhere refuse before executing the action, never after its stdout or
-                    // filesystem effects have already escaped the guard.
-                    return Err(EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(EngineExecutionError::NotImplemented {
-                            feature: "`#guard_msgs` over an IO action",
-                        }),
-                        at: Some(original_offset),
-                    });
-                }
-                // Parametric definitions are checked templates, not standalone VM
-                // entry points. Compile concrete uses on demand; never use a failed
-                // compilation as a reason to silently admit an executable command.
-                let is_template = match &declaration {
-                    Declaration::Defn(definition) if !is_evaluation => {
-                        runtime::is_template(definition)
-                            || runtime::is_record_template(
-                                source_predecessor.environment(),
-                                definition,
-                                limits.ingress,
-                            )
-                            .map_err(|error| {
-                                EngineExecutionError::BatchCommand {
-                                    index: command_index,
-                                    error: Box::new(EngineExecutionError::Ingress(error)),
-                                    at: Some(original_offset),
-                                }
-                            })?
-                    }
-                    _ => false,
-                };
-                // A named proof definition has no runtime result. Classify its
-                // closed header before compilation, then retain its original
-                // definition and the ordinary dual-admission evidence below.
-                let is_proof_definition = match &declaration {
-                    Declaration::Defn(definition) if !is_evaluation && !is_template => {
-                        match source_records::declaration_is_proposition(
-                            source_predecessor.environment(),
-                            &definition.base,
-                            definition.safety == DefinitionSafety::Unsafe,
-                            limits.kernel,
-                        )
-                        .map_err(|error| {
-                            batch_command_error(
-                                command_index,
-                                original_offset,
-                                error,
-                                engine.environment(),
-                                &scope,
-                                Some(&grammar.notations()),
-                            )
-                        })? {
-                            Outcome::Complete(proof) => proof,
+                    // Matchers and header auxiliaries are dual-admitted predecessors before
+                    // classifying or compiling the owner; retain receipts only after success.
+                    let source_matchers = if !is_evaluation && !matchers.is_empty() {
+                        match engine
+                            .admit_matchers(&matchers, options, limits.admission())
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })? {
+                            Outcome::Complete(admission) => admission,
                             Outcome::Inconclusive(reason) => {
                                 return Ok(Outcome::Inconclusive(reason));
                             }
@@ -5490,51 +5498,157 @@ impl Engine {
                                 return Ok(Outcome::InternalFault(fault));
                             }
                         }
-                    }
-                    _ => false,
-                };
-                // A definition that uses `sorry` is admitted with its warning and never run: the pin
-                // compiles it and fails only when it is evaluated.
-                let uses_sorry = !is_evaluation
-                    && source_execution::uses_sorry(&declaration).map_err(|error| {
-                        EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
+                    } else {
+                        None
+                    };
+                    let after_matchers = source_matchers
+                        .as_ref()
+                        .map_or(&engine, |batch| &batch.engine);
+                    let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty()
+                    {
+                        match after_matchers
+                            .admit_declarations(
+                                &auxiliary_declarations,
+                                options,
+                                limits.admission(),
+                            )
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error.into()),
+                                at: Some(original_offset),
+                            })? {
+                            Outcome::Complete(admission) => Some(admission),
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
                         }
-                    })?;
-                // A theorem, an opaque constant and an axiom have no body to execute here; they
-                // are admitted, as a template or a proof definition is. Under the `lean`
-                // presentation, ordinary `def` commands are also admitted without running them on
-                // the VM at declaration time (matching the pin's `addAndCompile`, so a 0-arity
-                // `def u : Nat := unreachable!` or `dbg_trace` fires only when `#eval` or `--run`
-                // evaluates it).
-                if matches!(
-                    declaration,
-                    Declaration::Thm(_) | Declaration::Opaque(_) | Declaration::Axiom(_)
-                ) || is_template
-                    || is_proof_definition
-                    || uses_sorry
-                    || (!is_evaluation && presentation == EvaluationPresentation::Lean)
-                {
-                    // Ordered auxiliary declarations cross both checkers before
-                    // the owner that cites them; no receipt is inferred or merged.
-                    let auxiliaries =
-                        if source_auxiliaries.is_some() || auxiliary_declarations.is_empty() {
-                            source_auxiliaries
-                        } else {
-                            match after_matchers
-                                .admit_declarations(
-                                    &auxiliary_declarations,
-                                    options,
-                                    limits.admission(),
+                    } else {
+                        None
+                    };
+                    let source_predecessor = source_auxiliaries
+                        .as_ref()
+                        .map_or(after_matchers, |batch| &batch.engine);
+                    let evaluation_base = evaluation_deriving
+                        .as_ref()
+                        .map_or(&engine, |deriving| &deriving.engine);
+                    // `#eval` refuses an expression that depends on `sorry` before compiling or running it.
+                    // `#eval!` explicitly opts out of that check, retaining the same execution pipeline.
+                    // `#guard` evaluates through `evalExpr`, which has no such check
+                    // (vendored `Lean/Meta/Eval.lean`).
+                    if is_evaluation
+                        && parsed.syntax().kind()
+                            != Some(&Name::from_components([
+                                "Lean", "Parser", "Command", "evalBang",
+                            ]))
+                        && !matches!(
+                            evaluation_presentation,
+                            Some(EvaluationResultPresentation::Guard)
+                        )
+                        && source_execution::evaluation_depends_on_sorry(
+                            evaluation_base,
+                            std::iter::once(&declaration).chain(&local_functions),
+                        )?
+                    {
+                        // Under a `#guard_msgs` expecting an error, an `#eval` was refused before here.
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::EvaluationDependsOnSorry),
+                            at: Some(original_offset),
+                        });
+                    }
+                    // A `protected` declaration is tagged once admitted, as the admitted route tags it, so
+                    // a later command's atomic name does not reach it through its namespace, an `open` or
+                    // an `export` alias (the pin's `resolveQualifiedName` and `getAliases`).
+                    let protected = if !is_evaluation
+                        && fln_elab::source::protected_registration(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_some()
+                    {
+                        match &declaration {
+                            Declaration::Defn(value) => Some(value.base.name.clone()),
+                            Declaration::Thm(value) => Some(value.base.name.clone()),
+                            Declaration::Opaque(value) => Some(value.base.name.clone()),
+                            Declaration::Axiom(value) => Some(value.base.name.clone()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if presentation != EvaluationPresentation::Lean
+                        && matches!(
+                            evaluation_presentation,
+                            Some(
+                                EvaluationResultPresentation::IoFormat { .. }
+                                    | EvaluationResultPresentation::IoUnit
+                            )
+                        )
+                        && guards
+                            .last()
+                            .is_some_and(|guard| guard.command_index == command_index)
+                    {
+                        // Only the `lean` presentation isolates an action's stdout into its messages.
+                        // Elsewhere refuse before executing the action, never after its stdout or
+                        // filesystem effects have already escaped the guard.
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::NotImplemented {
+                                feature: "`#guard_msgs` over an IO action",
+                            }),
+                            at: Some(original_offset),
+                        });
+                    }
+                    // Parametric definitions are checked templates, not standalone VM
+                    // entry points. Compile concrete uses on demand; never use a failed
+                    // compilation as a reason to silently admit an executable command.
+                    let is_template = match &declaration {
+                        Declaration::Defn(definition) if !is_evaluation => {
+                            runtime::is_template(definition)
+                                || runtime::is_record_template(
+                                    source_predecessor.environment(),
+                                    definition,
+                                    limits.ingress,
                                 )
-                                .map_err(|error| EngineExecutionError::BatchCommand {
-                                    index: command_index,
-                                    error: Box::new(error.into()),
-                                    at: Some(original_offset),
-                                })? {
-                                Outcome::Complete(admission) => Some(admission),
+                                .map_err(|error| {
+                                    EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(EngineExecutionError::Ingress(error)),
+                                        at: Some(original_offset),
+                                    }
+                                })?
+                        }
+                        _ => false,
+                    };
+                    // A named proof definition has no runtime result. Classify its
+                    // closed header before compilation, then retain its original
+                    // definition and the ordinary dual-admission evidence below.
+                    let is_proof_definition = match &declaration {
+                        Declaration::Defn(definition) if !is_evaluation && !is_template => {
+                            match source_records::declaration_is_proposition(
+                                source_predecessor.environment(),
+                                &definition.base,
+                                definition.safety == DefinitionSafety::Unsafe,
+                                limits.kernel,
+                            )
+                            .map_err(|error| {
+                                batch_command_error(
+                                    command_index,
+                                    original_offset,
+                                    error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                )
+                            })? {
+                                Outcome::Complete(proof) => proof,
                                 Outcome::Inconclusive(reason) => {
                                     return Ok(Outcome::Inconclusive(reason));
                                 }
@@ -5542,51 +5656,409 @@ impl Engine {
                                     return Ok(Outcome::InternalFault(fault));
                                 }
                             }
-                        };
-                    let base = auxiliaries
-                        .as_ref()
-                        .map_or(after_matchers, |batch| &batch.engine);
-                    let mut admission = match base
-                        .admit_declarations(&[declaration], options, limits.admission())
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error.into()),
-                            at: Some(original_offset),
-                        })? {
-                        Outcome::Complete(admission) => admission,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                        }
+                        _ => false,
                     };
-                    source_records::apply_batch_effects(
-                        &mut admission,
+                    // A definition that uses `sorry` is admitted with its warning and never run: the pin
+                    // compiles it and fails only when it is evaluated.
+                    let uses_sorry = !is_evaluation
+                        && source_execution::uses_sorry(&declaration).map_err(|error| {
+                            EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            }
+                        })?;
+                    // A theorem, an opaque constant and an axiom have no body to execute here; they
+                    // are admitted, as a template or a proof definition is. Under the `lean`
+                    // presentation, ordinary `def` commands are also admitted without running them on
+                    // the VM at declaration time (matching the pin's `addAndCompile`, so a 0-arity
+                    // `def u : Nat := unreachable!` or `dbg_trace` fires only when `#eval` or `--run`
+                    // evaluates it).
+                    if matches!(
+                        declaration,
+                        Declaration::Thm(_) | Declaration::Opaque(_) | Declaration::Axiom(_)
+                    ) || is_template
+                        || is_proof_definition
+                        || uses_sorry
+                        || (!is_evaluation && presentation == EvaluationPresentation::Lean)
+                    {
+                        // Ordered auxiliary declarations cross both checkers before
+                        // the owner that cites them; no receipt is inferred or merged.
+                        let auxiliaries =
+                            if source_auxiliaries.is_some() || auxiliary_declarations.is_empty() {
+                                source_auxiliaries
+                            } else {
+                                match after_matchers
+                                    .admit_declarations(
+                                        &auxiliary_declarations,
+                                        options,
+                                        limits.admission(),
+                                    )
+                                    .map_err(|error| EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error.into()),
+                                        at: Some(original_offset),
+                                    })? {
+                                    Outcome::Complete(admission) => Some(admission),
+                                    Outcome::Inconclusive(reason) => {
+                                        return Ok(Outcome::Inconclusive(reason));
+                                    }
+                                    Outcome::InternalFault(fault) => {
+                                        return Ok(Outcome::InternalFault(fault));
+                                    }
+                                }
+                            };
+                        let base = auxiliaries
+                            .as_ref()
+                            .map_or(after_matchers, |batch| &batch.engine);
+                        let mut admission = match base
+                            .admit_declarations(&[declaration], options, limits.admission())
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error.into()),
+                                at: Some(original_offset),
+                            })? {
+                            Outcome::Complete(admission) => admission,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        source_records::apply_batch_effects(
+                            &mut admission,
+                            is_instance,
+                            irreducible,
+                            equation_info.as_ref(),
+                            options,
+                        )
+                        .map_err(|error| {
+                            EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            }
+                        })?;
+                        if let Some(name) = &protected {
+                            admission.engine.environment =
+                                source_records::tag_protected(&admission.engine, name).map_err(
+                                    |error| EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error),
+                                        at: Some(original_offset),
+                                    },
+                                )?;
+                            admission.result_logical_root = admission.engine.logical_root(options);
+                        }
+                        if let Some(declared) = admission
+                            .admissions
+                            .first()
+                            .and_then(|admitted| {
+                                source_records::declared_name(&admitted.declaration)
+                            })
+                            .cloned()
+                            && let Some(environment) = source_records::tag_deprecated(
+                                &admission.engine,
+                                parsed.syntax(),
+                                &declared,
+                                &scope,
+                                limits.kernel,
+                            )
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                        {
+                            admission.engine.environment = environment;
+                            admission.result_logical_root = admission.engine.logical_root(options);
+                        }
+                        let mut admission = match engine.finish_local_function_batch(
+                            admission,
+                            &local_functions,
+                            &local_function_reducibilities,
+                            options,
+                            limits.admission(),
+                        )? {
+                            Outcome::Complete(admission) => admission,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        let equation_scope = scope
+                            .for_declaration(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?;
+                        admission = match engine.finish_source_simp_batch(
+                            admission,
+                            None,
+                            &[],
+                            &equation_scope,
+                            options,
+                            limits.admission(),
+                        )? {
+                            Outcome::Complete(admission) => admission,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        // One command, one transition, retaining every auxiliary receipt.
+                        if let Some(auxiliaries) = auxiliaries {
+                            admission.base_logical_root = auxiliaries.base_logical_root;
+                            admission.admissions.splice(0..0, auxiliaries.admissions);
+                        }
+                        if let Some(matched) = source_matchers {
+                            admission.base_logical_root = matched.base_logical_root;
+                            admission.admissions.splice(0..0, matched.admissions);
+                        }
+                        let noncomputable = check_compilation(
+                            admission.engine.environment(),
+                            &admission,
+                            command_index,
+                            original_offset,
+                            &scope,
+                        )?;
+                        retain_noncomputable(
+                            &mut admission,
+                            &noncomputable,
+                            command_index,
+                            original_offset,
+                            &scope,
+                        )?;
+                        scopes
+                            .admitted_batch(&admission, admission.engine.environment(), None)
+                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                        engine = admission.engine.clone();
+                        source_records::push_command_admission(
+                            &mut source_admissions,
+                            SourceCommandAdmission {
+                                command_index,
+                                admission,
+                            },
+                        );
+                        return Ok(Outcome::Complete(()));
+                    }
+                    if is_evaluation && !auxiliary_declarations.is_empty() {
+                        // Scratch evaluations do not retain source-declaration
+                        // predecessor receipts in the published command stream.
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::NotImplemented {
+                                feature: if auxiliary_declarations
+                                    .iter()
+                                    .any(|declaration| matches!(declaration, Declaration::Axiom(_)))
+                                {
+                                    "`native_decide` in a definition this engine compiles"
+                                } else {
+                                    "auxiliary theorems in a definition this engine compiles"
+                                },
+                            }),
+                            at: Some(original_offset),
+                        });
+                    }
+                    let entry = if is_evaluation {
+                        source_evaluation::Entry::Evaluation
+                    } else {
+                        source_evaluation::Entry::Value
+                    };
+                    // Golem reads its options at command entry (`maxHeartbeats`). An option `set_option`
+                    // set and the table honored in this scope overrides the batch's value.
+                    let scoped_options = (!scope.options.is_empty()).then(|| {
+                        let mut merged = options.clone();
+                        for (name, value) in scope.options.entries() {
+                            merged.insert(name.clone(), value.clone());
+                        }
+                        merged
+                    });
+                    let remaining = limits
+                        .max_evaluation_output_bytes
+                        .saturating_sub(evaluation_output_bytes);
+                    // The pin's `#eval` collects stdout and stderr, including native
+                    // panic and trace diagnostics, and accounts escaped JSON bytes.
+                    // Other non-raw evaluations isolate raw bytes and can leave stderr
+                    // on the process stream when `stderrAsMessages` is false.
+                    let lean_pin_capture = presentation == EvaluationPresentation::Lean
+                        && matches!(
+                            evaluation_presentation,
+                            Some(
+                                EvaluationResultPresentation::Format { .. }
+                                    | EvaluationResultPresentation::IoFormat { .. }
+                                    | EvaluationResultPresentation::IoUnit
+                            )
+                        );
+                    let isolate_non_raw =
+                        is_evaluation && presentation != EvaluationPresentation::Raw;
+                    if isolate_non_raw {
+                        let local_stderr_capture = scoped_options
+                            .as_ref()
+                            .unwrap_or(options)
+                            .get_bool(&Name::from_components(["stderrAsMessages"]), true);
+                        if isolate_stderr != local_stderr_capture
+                            && guards
+                                .iter()
+                                .any(|guard| guard.command_index == command_index)
+                        {
+                            return Err(EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(EngineExecutionError::NotImplemented {
+                                    feature: "nested scoped stderr capture outside a message guard",
+                                }),
+                                at: Some(original_offset),
+                            });
+                        }
+                    }
+                    let capture = if lean_pin_capture && isolate_stderr {
+                        let allowance = remaining.min(LEAN_EVALUATION_STDOUT_LIMIT);
+                        match StdoutCapture::begin_evaluation(allowance) {
+                            Ok(capture) => Some(capture),
+                            Err(error) => return Ok(source_evaluation::capture_failure(error)),
+                        }
+                    } else if lean_pin_capture || isolate_non_raw {
+                        match StdoutCapture::begin_isolated(remaining, isolate_stderr) {
+                            Ok(capture) => Some(capture),
+                            Err(error) => return Ok(source_evaluation::capture_failure(error)),
+                        }
+                    } else {
+                        None
+                    };
+                    let execution_base = if is_evaluation {
+                        evaluation_base
+                    } else {
+                        source_predecessor
+                    };
+                    let invoked = execution_base.execute_definition_entry_with_helpers(
+                        declaration,
+                        &local_functions,
+                        scoped_options.as_ref().unwrap_or(options),
+                        limits,
+                        entry,
+                    );
+                    let captured = capture.map(StdoutCapture::finish);
+                    if let Some(error) = captured.as_ref().and_then(|captured| captured.error) {
+                        return Ok(source_evaluation::capture_failure(error));
+                    }
+                    let mut execution = match invoked {
+                        Ok(Outcome::Complete(execution)) => execution,
+                        Ok(Outcome::Inconclusive(reason)) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Ok(Outcome::InternalFault(fault)) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                        Err(error) => {
+                            return Err(EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            });
+                        }
+                    };
+                    if let Some(deriving) = evaluation_deriving {
+                        execution.evaluation_auxiliaries = deriving.admissions;
+                    }
+                    if let Some(finished) = captured {
+                        evaluation_output_bytes = evaluation_output_bytes
+                            .checked_add(finished.bytes.len())
+                            .ok_or(EngineExecutionError::UnexpectedPublication {
+                                detail: "evaluation output accounting overflow",
+                            })?;
+                        let bytes = finished.bytes;
+                        let text = String::from_utf8(bytes.clone()).map_err(|_| {
+                            EngineExecutionError::UnexpectedPublication {
+                                detail: "evaluation capture violated its UTF-8 contract",
+                            }
+                        })?;
+                        execution.evaluation_output = Some(text);
+                        execution.io_stdout = Some(bytes);
+                    }
+                    source_records::apply_execution_effects(
+                        &mut execution,
                         is_instance,
                         irreducible,
                         equation_info.as_ref(),
-                        options,
+                        scoped_options.as_ref().unwrap_or(options),
                     )
-                    .map_err(|error| EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(error),
-                        at: Some(original_offset),
+                    .map_err(|error| {
+                        batch_command_error(
+                            command_index,
+                            original_offset,
+                            error,
+                            engine.environment(),
+                            &scope,
+                            Some(&grammar.notations()),
+                        )
                     })?;
+                    if !is_evaluation {
+                        let equation_scope = scope
+                            .for_declaration(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?;
+                        execution.engine = match execution
+                            .engine
+                            .freeze_source_equation_policy(
+                                &execution.declaration,
+                                &equation_scope,
+                                options,
+                                limits.kernel,
+                            )
+                            .map_err(|error| {
+                                batch_command_error(
+                                    command_index,
+                                    original_offset,
+                                    error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                )
+                            })? {
+                            Outcome::Complete(engine) => engine,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        execution.result_logical_root = execution
+                            .engine
+                            .logical_root(scoped_options.as_ref().unwrap_or(options));
+                    }
                     if let Some(name) = &protected {
-                        admission.engine.environment =
-                            source_records::tag_protected(&admission.engine, name).map_err(
+                        execution.engine.environment =
+                            source_records::tag_protected(&execution.engine, name).map_err(
                                 |error| EngineExecutionError::BatchCommand {
                                     index: command_index,
                                     error: Box::new(error),
                                     at: Some(original_offset),
                                 },
                             )?;
-                        admission.result_logical_root = admission.engine.logical_root(options);
+                        execution.result_logical_root = execution
+                            .engine
+                            .logical_root(scoped_options.as_ref().unwrap_or(options));
                     }
-                    if let Some(declared) = admission
-                        .admissions
-                        .first()
-                        .and_then(|admitted| source_records::declared_name(&admitted.declaration))
-                        .cloned()
+                    if !is_evaluation
+                        && let Some(declared) =
+                            source_records::declared_name(&execution.declaration).cloned()
                         && let Some(environment) = source_records::tag_deprecated(
-                            &admission.engine,
+                            &execution.engine,
                             parsed.syntax(),
                             &declared,
                             &scope,
@@ -5600,355 +6072,164 @@ impl Engine {
                             }
                         })?
                     {
-                        admission.engine.environment = environment;
-                        admission.result_logical_root = admission.engine.logical_root(options);
-                    }
-                    let mut admission = match engine.finish_local_function_batch(
-                        admission,
-                        &local_functions,
-                        &local_function_reducibilities,
-                        options,
-                        limits.admission(),
-                    )? {
-                        Outcome::Complete(admission) => admission,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                    let equation_scope = scope
-                        .for_declaration(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?;
-                    admission = match engine.finish_source_simp_batch(
-                        admission,
-                        None,
-                        &[],
-                        &equation_scope,
-                        options,
-                        limits.admission(),
-                    )? {
-                        Outcome::Complete(admission) => admission,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                    // One command, one transition, retaining every auxiliary receipt.
-                    if let Some(auxiliaries) = auxiliaries {
-                        admission.base_logical_root = auxiliaries.base_logical_root;
-                        admission.admissions.splice(0..0, auxiliaries.admissions);
+                        execution.engine.environment = environment;
+                        execution.result_logical_root = execution
+                            .engine
+                            .logical_root(scoped_options.as_ref().unwrap_or(options));
                     }
                     if let Some(matched) = source_matchers {
-                        admission.base_logical_root = matched.base_logical_root;
-                        admission.admissions.splice(0..0, matched.admissions);
-                    }
-                    let noncomputable = check_compilation(
-                        admission.engine.environment(),
-                        &admission,
-                        command_index,
-                        original_offset,
-                        &scope,
-                    )?;
-                    retain_noncomputable(
-                        &mut admission,
-                        &noncomputable,
-                        command_index,
-                        original_offset,
-                        &scope,
-                    )?;
-                    scopes
-                        .admitted_batch(&admission, admission.engine.environment(), None)
-                        .map_err(|error| error.into_command(command_index, original_offset))?;
-                    engine = admission.engine.clone();
-                    source_records::push_command_admission(
-                        &mut source_admissions,
-                        SourceCommandAdmission {
-                            command_index,
-                            admission,
-                        },
-                    );
-                    continue;
-                }
-                if is_evaluation && !auxiliary_declarations.is_empty() {
-                    // Scratch evaluations do not retain source-declaration
-                    // predecessor receipts in the published command stream.
-                    return Err(EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(EngineExecutionError::NotImplemented {
-                            feature: if auxiliary_declarations
-                                .iter()
-                                .any(|declaration| matches!(declaration, Declaration::Axiom(_)))
-                            {
-                                "`native_decide` in a definition this engine compiles"
-                            } else {
-                                "auxiliary theorems in a definition this engine compiles"
-                            },
-                        }),
-                        at: Some(original_offset),
-                    });
-                }
-                let entry = if is_evaluation {
-                    source_evaluation::Entry::Evaluation
-                } else {
-                    source_evaluation::Entry::Value
-                };
-                // Golem reads its options at command entry (`maxHeartbeats`). An option `set_option`
-                // set and the table honored in this scope overrides the batch's value.
-                let scoped_options = (!scope.options.is_empty()).then(|| {
-                    let mut merged = options.clone();
-                    for (name, value) in scope.options.entries() {
-                        merged.insert(name.clone(), value.clone());
-                    }
-                    merged
-                });
-                let remaining = limits
-                    .max_evaluation_output_bytes
-                    .saturating_sub(evaluation_output_bytes);
-                // The pin's `#eval` collects stdout and stderr, including native
-                // panic and trace diagnostics, and accounts escaped JSON bytes.
-                // Other non-raw evaluations isolate raw bytes and can leave stderr
-                // on the process stream when `stderrAsMessages` is false.
-                let lean_pin_capture = presentation == EvaluationPresentation::Lean
-                    && matches!(
-                        evaluation_presentation,
-                        Some(
-                            EvaluationResultPresentation::Format { .. }
-                                | EvaluationResultPresentation::IoFormat { .. }
-                                | EvaluationResultPresentation::IoUnit
-                        )
-                    );
-                let isolate_non_raw = is_evaluation && presentation != EvaluationPresentation::Raw;
-                if isolate_non_raw {
-                    let local_stderr_capture = scoped_options
-                        .as_ref()
-                        .unwrap_or(options)
-                        .get_bool(&Name::from_components(["stderrAsMessages"]), true);
-                    if isolate_stderr != local_stderr_capture
-                        && guards
-                            .iter()
-                            .any(|guard| guard.command_index == command_index)
-                    {
-                        return Err(EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(EngineExecutionError::NotImplemented {
-                                feature: "nested scoped stderr capture outside a message guard",
-                            }),
-                            at: Some(original_offset),
-                        });
-                    }
-                }
-                let capture = if lean_pin_capture && isolate_stderr {
-                    let allowance = remaining.min(LEAN_EVALUATION_STDOUT_LIMIT);
-                    match StdoutCapture::begin_evaluation(allowance) {
-                        Ok(capture) => Some(capture),
-                        Err(error) => return Ok(source_evaluation::capture_failure(error)),
-                    }
-                } else if lean_pin_capture || isolate_non_raw {
-                    match StdoutCapture::begin_isolated(remaining, isolate_stderr) {
-                        Ok(capture) => Some(capture),
-                        Err(error) => return Ok(source_evaluation::capture_failure(error)),
-                    }
-                } else {
-                    None
-                };
-                let execution_base = if is_evaluation {
-                    evaluation_base
-                } else {
-                    source_predecessor
-                };
-                let invoked = execution_base.execute_definition_entry_with_helpers(
-                    declaration,
-                    &local_functions,
-                    scoped_options.as_ref().unwrap_or(options),
-                    limits,
-                    entry,
-                );
-                let captured = capture.map(StdoutCapture::finish);
-                if let Some(error) = captured.as_ref().and_then(|captured| captured.error) {
-                    return Ok(source_evaluation::capture_failure(error));
-                }
-                let mut execution = match invoked {
-                    Ok(Outcome::Complete(execution)) => execution,
-                    Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
-                    Ok(Outcome::InternalFault(fault)) => {
-                        return Ok(Outcome::InternalFault(fault));
-                    }
-                    Err(error) => {
-                        return Err(EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        });
-                    }
-                };
-                if let Some(deriving) = evaluation_deriving {
-                    execution.evaluation_auxiliaries = deriving.admissions;
-                }
-                if let Some(finished) = captured {
-                    evaluation_output_bytes = evaluation_output_bytes
-                        .checked_add(finished.bytes.len())
-                        .ok_or(EngineExecutionError::UnexpectedPublication {
-                            detail: "evaluation output accounting overflow",
-                        })?;
-                    let bytes = finished.bytes;
-                    let text = String::from_utf8(bytes.clone()).map_err(|_| {
-                        EngineExecutionError::UnexpectedPublication {
-                            detail: "evaluation capture violated its UTF-8 contract",
-                        }
-                    })?;
-                    execution.evaluation_output = Some(text);
-                    execution.io_stdout = Some(bytes);
-                }
-                source_records::apply_execution_effects(
-                    &mut execution,
-                    is_instance,
-                    irreducible,
-                    equation_info.as_ref(),
-                    scoped_options.as_ref().unwrap_or(options),
-                )
-                .map_err(|error| {
-                    batch_command_error(
-                        command_index,
-                        original_offset,
-                        error,
-                        engine.environment(),
-                        &scope,
-                        Some(&grammar.notations()),
-                    )
-                })?;
-                if !is_evaluation {
-                    let equation_scope = scope
-                        .for_declaration(parsed.syntax())
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)
-                        .map_err(|error| EngineExecutionError::BatchCommand {
-                            index: command_index,
-                            error: Box::new(error),
-                            at: Some(original_offset),
-                        })?;
-                    execution.engine = match execution
-                        .engine
-                        .freeze_source_equation_policy(
-                            &execution.declaration,
-                            &equation_scope,
-                            options,
-                            limits.kernel,
-                        )
-                        .map_err(|error| {
-                            batch_command_error(
+                        scopes
+                            .admitted_batch(&matched, matched.engine.environment(), None)
+                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                        source_records::push_command_admission(
+                            &mut source_admissions,
+                            SourceCommandAdmission {
                                 command_index,
-                                original_offset,
-                                error,
-                                engine.environment(),
-                                &scope,
-                                Some(&grammar.notations()),
-                            )
-                        })? {
-                        Outcome::Complete(engine) => engine,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                    execution.result_logical_root = execution
-                        .engine
-                        .logical_root(scoped_options.as_ref().unwrap_or(options));
-                }
-                if let Some(name) = &protected {
-                    execution.engine.environment =
-                        source_records::tag_protected(&execution.engine, name).map_err(
-                            |error| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(error),
-                                at: Some(original_offset),
+                                admission: matched,
                             },
-                        )?;
-                    execution.result_logical_root = execution
-                        .engine
-                        .logical_root(scoped_options.as_ref().unwrap_or(options));
-                }
-                if !is_evaluation
-                    && let Some(declared) =
-                        source_records::declared_name(&execution.declaration).cloned()
-                    && let Some(environment) = source_records::tag_deprecated(
-                        &execution.engine,
-                        parsed.syntax(),
-                        &declared,
-                        &scope,
-                        limits.kernel,
-                    )
-                    .map_err(|error| EngineExecutionError::BatchCommand {
-                        index: command_index,
-                        error: Box::new(error),
-                        at: Some(original_offset),
-                    })?
-                {
-                    execution.engine.environment = environment;
-                    execution.result_logical_root = execution
-                        .engine
-                        .logical_root(scoped_options.as_ref().unwrap_or(options));
-                }
-                if let Some(matched) = source_matchers {
-                    scopes
-                        .admitted_batch(&matched, matched.engine.environment(), None)
-                        .map_err(|error| error.into_command(command_index, original_offset))?;
-                    source_records::push_command_admission(
-                        &mut source_admissions,
-                        SourceCommandAdmission {
-                            command_index,
-                            admission: matched,
-                        },
-                    );
-                }
-                if let Some(auxiliaries) = source_auxiliaries {
-                    scopes
-                        .admitted_batch(&auxiliaries, auxiliaries.engine.environment(), None)
-                        .map_err(|error| error.into_command(command_index, original_offset))?;
-                    source_records::push_command_admission(
-                        &mut source_admissions,
-                        SourceCommandAdmission {
-                            command_index,
-                            admission: auxiliaries,
-                        },
-                    );
-                }
-                if !is_evaluation {
-                    scopes.admitted(&execution.declaration);
-                }
-                execution.evaluation_presentation = evaluation_presentation;
-                if !is_evaluation {
-                    for helper in &execution.local_functions {
-                        scopes.admitted(&helper.declaration);
+                        );
                     }
-                }
-                let execution_index = executions.len();
-                // Printer candidates retain their checked successor in the
-                // execution evidence, but never become source declarations.
-                // Raw evaluation and silent Unit actions keep their established
-                // transitions unless a module artifact is being captured.
-                // That path keeps every query candidate and its metadata only
-                // in execution evidence, preserving the source environment.
-                if (!is_evaluation || retain_evaluation_candidates)
-                    && !matches!(
-                        evaluation_presentation,
-                        Some(
-                            EvaluationResultPresentation::Format { .. }
-                                | EvaluationResultPresentation::IoFormat { .. }
-                                | EvaluationResultPresentation::IoUnit
-                                | EvaluationResultPresentation::Guard
+                    if let Some(auxiliaries) = source_auxiliaries {
+                        scopes
+                            .admitted_batch(&auxiliaries, auxiliaries.engine.environment(), None)
+                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                        source_records::push_command_admission(
+                            &mut source_admissions,
+                            SourceCommandAdmission {
+                                command_index,
+                                admission: auxiliaries,
+                            },
+                        );
+                    }
+                    if !is_evaluation {
+                        scopes.admitted(&execution.declaration);
+                    }
+                    execution.evaluation_presentation = evaluation_presentation;
+                    if !is_evaluation {
+                        for helper in &execution.local_functions {
+                            scopes.admitted(&helper.declaration);
+                        }
+                    }
+                    let execution_index = executions.len();
+                    // Printer candidates retain their checked successor in the
+                    // execution evidence, but never become source declarations.
+                    // Raw evaluation and silent Unit actions keep their established
+                    // transitions unless a module artifact is being captured.
+                    // That path keeps every query candidate and its metadata only
+                    // in execution evidence, preserving the source environment.
+                    if (!is_evaluation || retain_evaluation_candidates)
+                        && !matches!(
+                            evaluation_presentation,
+                            Some(
+                                EvaluationResultPresentation::Format { .. }
+                                    | EvaluationResultPresentation::IoFormat { .. }
+                                    | EvaluationResultPresentation::IoUnit
+                                    | EvaluationResultPresentation::Guard
+                            )
                         )
-                    )
-                {
-                    engine = execution.engine.clone();
-                }
-                executions.push(execution);
-                execution_command_indices.push(command_index);
-                if is_evaluation {
-                    evaluation_indices.push(execution_index);
-                    outputs.push(SourceCommandOutput::Evaluation {
-                        command_index,
-                        execution_index,
-                    });
+                    {
+                        engine = execution.engine.clone();
+                    }
+                    executions.push(execution);
+                    execution_command_indices.push(command_index);
+                    if is_evaluation {
+                        evaluation_indices.push(execution_index);
+                        outputs.push(SourceCommandOutput::Evaluation {
+                            command_index,
+                            execution_index,
+                        });
+                    }
+                    Ok(Outcome::Complete(()))
+                })();
+                match step_result {
+                    Ok(Outcome::Complete(())) => {}
+                    Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+                    Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+                    Err(mut error) => {
+                        let guarded_command = guards
+                            .last()
+                            .is_some_and(|guard| guard.command_index == step_command_index);
+                        if continue_on_command_error && !guarded_command {
+                            attach_lean_elaboration_diagnostics_with_notations(
+                                &mut error,
+                                engine.environment(),
+                                &scopes.current,
+                                Some(&grammar.notations()),
+                            );
+                            if let Some((at, tag, message)) = error
+                                .lean_command_diagnostic(source_files[source_file].0, step_offset)
+                            {
+                                if let Some((saved_index, saved_engine, saved_scopes, saved_base)) =
+                                    command_snapshot.take()
+                                    && saved_index == step_command_index
+                                {
+                                    engine = saved_engine;
+                                    scopes = saved_scopes;
+                                    file_base = saved_base;
+                                }
+                                let _ = deprecation_sink.take();
+                                elaborated_command = None;
+                                command_stderr_capture = None;
+                                while queue
+                                    .front()
+                                    .is_some_and(|next| next.command_index() == step_command_index)
+                                {
+                                    if let Some(Step::Scope(
+                                        _,
+                                        _,
+                                        fln_parse::command_scope::ScopeCommand::End(None),
+                                    )) = queue.pop_front()
+                                    {
+                                        grammar.observe(
+                                            &fln_parse::command_scope::ScopeCommand::End(None),
+                                        );
+                                    }
+                                }
+                                let retained_executions = execution_command_indices
+                                    .partition_point(|index| *index < step_command_index);
+                                executions.truncate(retained_executions);
+                                execution_command_indices.truncate(retained_executions);
+                                evaluation_indices.retain(|index| *index < retained_executions);
+                                outputs
+                                    .retain(|output| output.command_index() < step_command_index);
+                                let retained_checks = outputs
+                                    .iter()
+                                    .filter(|output| {
+                                        matches!(
+                                            output,
+                                            SourceCommandOutput::Check { .. }
+                                                | SourceCommandOutput::Example { .. }
+                                        )
+                                    })
+                                    .count();
+                                checks.truncate(retained_checks);
+                                source_admissions
+                                    .retain(|row| row.command_index < step_command_index);
+                                trace_messages
+                                    .retain(|trace| trace.command_index < step_command_index);
+                                deprecations
+                                    .retain(|warning| warning.command_index < step_command_index);
+                                instance_attribute_warnings
+                                    .retain(|warning| warning.command_index < step_command_index);
+                                macro_pattern_warnings
+                                    .retain(|warning| warning.command_index < step_command_index);
+                                syntax_documentation_warnings
+                                    .retain(|warning| warning.command_index < step_command_index);
+                                warning_sites.remove(&step_command_index);
+                                lint_sites.retain(|(command, _), _| *command != step_command_index);
+                                simp_arg_lint_sinks.remove(&step_command_index);
+                                command_errors.push(SourceWarning {
+                                    command_index: step_command_index,
+                                    at,
+                                    message,
+                                    severity: SourceSeverity::CommandError(tag),
+                                    follows_output: false,
+                                });
+                                continue;
+                            }
+                        }
+                        return Err(error);
+                    }
                 }
             }
 
@@ -6019,6 +6300,7 @@ impl Engine {
                 source_admissions.retain(|row| row.command_index < end);
                 guards.retain(|guard| guard.command_index < end);
                 guarded_errors.retain(|warning| warning.command_index < end);
+                command_errors.retain(|warning| warning.command_index < end);
                 trace_messages.retain(|trace| trace.command_index < end);
                 deprecations.retain(|warning| warning.command_index < end);
                 instance_attribute_warnings.retain(|warning| warning.command_index < end);
@@ -6032,7 +6314,7 @@ impl Engine {
             }
         };
         drop(deprecation_sink);
-        if terminal.is_none() && source_module.is_some() {
+        if terminal.is_none() && command_errors.is_empty() && source_module.is_some() {
             if let Some(public) = public.as_deref_mut() {
                 match public.publish_grammar(&engine, &grammar)? {
                     Outcome::Complete(next) => engine = next,
@@ -6476,6 +6758,7 @@ impl Engine {
                     !recovered_instance_commands.contains(&warning.command_index)
                 }),
             );
+            warnings.extend(command_errors);
             warnings.sort_by_key(|warning| warning.command_index);
             // The last command, so the order by command stays.
             warnings.extend(exit_warning);
@@ -6927,6 +7210,7 @@ impl Engine {
                 None,
                 None,
                 true,
+                false,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -7501,6 +7785,7 @@ impl Engine {
                 None,
                 None,
                 true,
+                false,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(inconclusive) => {
@@ -7647,6 +7932,7 @@ impl Engine {
                 None,
                 None,
                 true,
+                false,
             )? {
                 // This door returns no per-command outputs, so nothing could judge a guard:
                 // refuse rather than run the guarded command unjudged.
@@ -9346,6 +9632,13 @@ impl SourceCommandBatchExecution {
         }
     }
 
+    /// Whether any unguarded Lean-door command error was recorded during continuation.
+    pub fn has_command_errors(&self) -> bool {
+        self.warnings
+            .iter()
+            .any(|warning| matches!(warning.severity, SourceSeverity::CommandError(_)))
+    }
+
     /// Return the checked constants admitted by this file above its import base,
     /// in deterministic display-name order. Read-only inspection view; grants no
     /// authority.
@@ -9566,6 +9859,10 @@ pub struct SourceWarning {
 pub enum SourceSeverity {
     Warning,
     Error,
+    /// An unguarded Lean-door command error logged while continuing through
+    /// later commands of the entry module; carries the pin's diagnostic tag
+    /// (`"error"`, `"error(lean.unknownIdentifier)"`, etc.).
+    CommandError(&'static str),
 }
 
 /// The pin's message for `error`, when `guard` is the `#guard_msgs` of `command_index`,
@@ -11238,6 +11535,264 @@ impl EngineExecutionError {
             NatDefinitionFrontendError::Parse(error) => ("error", error.to_string()),
         };
         Some((at, tag, message))
+    }
+
+    /// Convert an exit-1 Lean-door command rejection into `(at, tag, message)`
+    /// for multi-command error continuation. Nonanswers (exit 3/4/5) and errors
+    /// without a positioned Lean diagnostic return `None` so callers always stop
+    /// and preserve their exact typed disposition (FL-INV-07).
+    pub fn lean_command_diagnostic(
+        &self,
+        source: &[u8],
+        fallback_start: fln_parse::BytePos,
+    ) -> Option<(fln_parse::BytePos, &'static str, String)> {
+        let (class, _, exit) = source_check::classify(self);
+        if exit != 1 {
+            return None;
+        }
+        let mut unwrapped = self;
+        let mut cmd_start = fallback_start.0;
+        while let Self::BatchCommand { error, at, .. } = unwrapped {
+            if let Some(at) = at {
+                cmd_start = at.0;
+            }
+            unwrapped = error;
+        }
+        if let Self::ScopeTransition { message } = unwrapped {
+            let (tag, target) = if let Some(rest) = message.strip_prefix("Unknown constant `")
+                && let Some(target) = rest.strip_suffix('`')
+            {
+                ("error(lean.unknownIdentifier)", Some(target))
+            } else if let Some(rest) = message.strip_prefix("unknown namespace `")
+                && let Some(target) = rest.strip_suffix('`')
+            {
+                ("error", Some(target))
+            } else {
+                ("error", None)
+            };
+            let at = target
+                .and_then(|target| lean_scope_target_offset(source, cmd_start, target))
+                .unwrap_or(cmd_start);
+            return Some((fln_parse::BytePos(at), tag, message.clone()));
+        }
+        if class == "elaboration"
+            && let Some((at, mut tag, message)) = self.lean_source_diagnostic(fallback_start)
+        {
+            let mut at = at.0;
+            if tag == "error"
+                && message.starts_with(
+                    "failed to compile definition, consider marking it as 'noncomputable'",
+                )
+            {
+                tag = "error(lean.dependsOnNoncomputable)";
+                if at == cmd_start
+                    && let Some(name_at) = lean_declaration_name_offset(source, cmd_start)
+                {
+                    at = name_at;
+                }
+            }
+            return Some((fln_parse::BytePos(at), tag, message));
+        }
+        if class == "compilation"
+            && let Self::MissingCompilerConstant { name } = unwrapped
+        {
+            let at = lean_declaration_name_offset(source, cmd_start).unwrap_or(cmd_start);
+            return Some((
+                fln_parse::BytePos(at),
+                "error(lean.unknownIdentifier)",
+                format!("Unknown constant `{}`", name.to_display_string()),
+            ));
+        }
+        if let Self::Frontend(DefinitionFrontendError::Parse(parse_error)) = unwrapped {
+            let (at, tag, message) = match parse_error {
+                fln_parse::NatDefinitionParseError::GeneratedParser { at, error }
+                    if matches!(
+                        error,
+                        fln_parse::builtin_interpreter::ParserFailure::Syntax { .. }
+                            | fln_parse::builtin_interpreter::ParserFailure::Recovered { .. }
+                    ) =>
+                {
+                    (at.0.max(cmd_start), "error", error.to_string())
+                }
+                fln_parse::NatDefinitionParseError::ModuleHeader { at, reason } => {
+                    (at.0.max(cmd_start), "error", reason.to_string())
+                }
+                fln_parse::NatDefinitionParseError::Lexical { diagnostics } => {
+                    let first = diagnostics.first()?;
+                    (first.at.0.max(cmd_start), "error", first.message.to_owned())
+                }
+                _ => return None,
+            };
+            return Some((fln_parse::BytePos(at), tag, message));
+        }
+        None
+    }
+}
+
+fn lean_skip_trivia(bytes: &[u8], i: &mut usize) {
+    loop {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if bytes.get(*i..*i + 2) == Some(b"--") {
+            *i += 2;
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+            continue;
+        }
+        if bytes.get(*i..*i + 2) == Some(b"/-") {
+            *i += 2;
+            let mut depth = 1usize;
+            while *i < bytes.len() && depth > 0 {
+                if bytes.get(*i..*i + 2) == Some(b"/-") {
+                    depth += 1;
+                    *i += 2;
+                } else if bytes.get(*i..*i + 2) == Some(b"-/") {
+                    depth -= 1;
+                    *i += 2;
+                } else {
+                    *i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+fn lean_declaration_name_offset(source: &[u8], command_start: usize) -> Option<usize> {
+    let text = std::str::from_utf8(source.get(command_start..)?).ok()?;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    loop {
+        lean_skip_trivia(bytes, &mut i);
+        if bytes.get(i..i + 2) == Some(b"@[") {
+            i += 2;
+            let mut depth = 1usize;
+            let mut in_string = false;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if in_string {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_string = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' => in_string = true,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let word_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        match &text[word_start..i] {
+            "private" | "protected" | "public" | "meta" | "noncomputable" | "unsafe"
+            | "partial" | "scoped" | "local" | "nonrec" => continue,
+            "def" | "abbrev" | "theorem" | "opaque" | "axiom" | "instance" | "structure"
+            | "class" | "inductive" => {
+                lean_skip_trivia(bytes, &mut i);
+                let next = text[i..].chars().next()?;
+                return (next.is_alphabetic() || next == '_' || next == '«')
+                    .then_some(command_start + i);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn lean_scope_target_offset(source: &[u8], command_start: usize, target: &str) -> Option<usize> {
+    let text = std::str::from_utf8(source.get(command_start..)?).ok()?;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let read_ident = |i: &mut usize| -> Option<(usize, &str)> {
+        lean_skip_trivia(bytes, i);
+        let start = *i;
+        let first = text[*i..].chars().next()?;
+        if !(first.is_alphabetic() || first == '_' || first == '«') {
+            return None;
+        }
+        while let Some(ch) = text[*i..].chars().next() {
+            if ch == '«' {
+                *i += ch.len_utf8();
+                while let Some(inner) = text[*i..].chars().next() {
+                    *i += inner.len_utf8();
+                    if inner == '»' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '.' | '!' | '?') {
+                *i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        Some((start, &text[start..*i]))
+    };
+    let (_, head) = read_ident(&mut i)?;
+    match head {
+        "attribute" => {
+            lean_skip_trivia(bytes, &mut i);
+            if bytes.get(i) != Some(&b'[') {
+                return None;
+            }
+            i += 1;
+            let mut depth = 1usize;
+            let mut in_string = false;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if in_string {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_string = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' => in_string = true,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            while let Some((start, ident)) = read_ident(&mut i) {
+                if ident == target {
+                    return Some(command_start + start);
+                }
+            }
+            None
+        }
+        "open" | "export" => {
+            while let Some((start, ident)) = read_ident(&mut i) {
+                if head == "open" && matches!(ident, "scoped" | "hiding" | "renaming") {
+                    continue;
+                }
+                if ident == target {
+                    return Some(command_start + start);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 

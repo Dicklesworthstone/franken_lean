@@ -603,7 +603,7 @@ fn with_observed_prefix(
     let Some(mut observed) = observed else {
         return failed;
     };
-    if observed.exit_code != 0 {
+    if observed.exit_code != 0 && !(observed.exit_code == 1 && observed.stderr.is_empty()) {
         return observed;
     }
     if let Err(error) = append(&mut observed.stdout, &failed.stdout) {
@@ -1886,6 +1886,14 @@ fn validate_lean_module(
             }
         }
         return Err(failure(error, Presentation::Lean));
+    }
+    if commands.has_command_errors() {
+        let mut presented =
+            render_lean_source_commands(commands, entry.unwrap_or(crate::WarningSink::Discard));
+        if entry.is_none() {
+            presented.stdout.clear();
+        }
+        return Err(presented);
     }
     if !commands.guards.is_empty() {
         let mut presented =
