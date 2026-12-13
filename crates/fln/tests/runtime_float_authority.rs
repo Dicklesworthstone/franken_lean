@@ -1,4 +1,4 @@
-//! Scientific lowering must not route through unrelated same-name helpers.
+//! Floating-point lowering must respect the exact admitted helpers.
 #![forbid(unsafe_code)]
 
 use fln::{
@@ -135,6 +135,58 @@ fn scalar_environment(base: &Engine, replaced: &str) -> Engine {
     .into_complete()
     .unwrap()
     .engine
+}
+
+#[test]
+fn same_named_boolean_comparisons_execute_their_admitted_bodies() {
+    let options = KVMap::new();
+    let engine = scalar_environment(&base(), "");
+    for (scalar, operation) in [("Float", "lt"), ("Float32", "le")] {
+        let method = format!("{scalar}.{operation}");
+        let canonical = fln_elab::seed::float_intrinsic_seed_declaration(&name(&method)).unwrap();
+        let Declaration::Axiom(axiom) = &canonical else {
+            panic!("the primitive must be an opaque seed operation");
+        };
+        // The same telescope and name, but the body disagrees with 1 < 2 and 1 ≤ 2.
+        let mut body = constant("Bool.false");
+        for binder in ["b", "a"] {
+            body = Expr::lam(name(binder), constant(scalar), body, BinderInfo::Default);
+        }
+        let replacement = definition(&method, axiom.base.type_.clone(), body);
+        let literal = |n| {
+            call(
+                &format!("{scalar}.ofScientific"),
+                [number(n), constant("Bool.false"), number(0)],
+            )
+        };
+        for (candidate, expected) in [(canonical, 1), (replacement, 0)] {
+            let admitted = engine
+                .admit_declarations(
+                    &[candidate],
+                    &options,
+                    EngineAdmissionLimits::new(limits().kernel),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let entry = definition(
+                "ordered",
+                constant("Bool"),
+                call(&method, [literal(1), literal(2)]),
+            );
+            let result = admitted
+                .engine
+                .execute_definition(entry, &options, limits())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(
+                fln::closed_vm_value(&result.exit),
+                Ok(Some(fln::ClosedVmValue::Scalar(expected))),
+                "{method}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -64,34 +64,29 @@ fn integer_constructor(requested: &Name) -> bool {
     requested == &name("Int.ofNat") || requested == &name("Int.negSucc")
 }
 
-/// Imported v4.36 lt/le return Bool, while their seed names denote Prop.
-/// Keep those bindings and scaleB's ABI-shaped Int private to this model.
+/// The seed and imports share scalar signatures. Only the imported model
+/// needs the ABI-shaped Int for scaleB and its integer constructors.
 fn primitive_binding(requested: &Name) -> Result<IntrinsicBinding, IngressError> {
     if let Some(binding) = generated_source_intrinsic_binding(requested) {
         return Ok(binding);
     }
-    let (arguments, result, kind) =
-        if requested == &name("Float.lt") || requested == &name("Float.le") {
-            (vec![ValueType::Float; 2], ValueType::Bool, "defn")
-        } else if requested == &name("Float32.lt") || requested == &name("Float32.le") {
-            (vec![ValueType::Float32; 2], ValueType::Bool, "defn")
-        } else if requested == &name("Float.scaleB") {
-            (
-                vec![ValueType::Float, ValueType::Abi],
-                ValueType::Float,
-                "opaque",
-            )
-        } else if requested == &name("Float32.scaleB") {
-            (
-                vec![ValueType::Float32, ValueType::Abi],
-                ValueType::Float32,
-                "opaque",
-            )
-        } else if integer_constructor(requested) {
-            (vec![ValueType::Nat], ValueType::Abi, "ctor")
-        } else {
-            return Err(unsupported("Float generated primitive contract"));
-        };
+    let (arguments, result, kind) = if requested == &name("Float.scaleB") {
+        (
+            vec![ValueType::Float, ValueType::Abi],
+            ValueType::Float,
+            "opaque",
+        )
+    } else if requested == &name("Float32.scaleB") {
+        (
+            vec![ValueType::Float32, ValueType::Abi],
+            ValueType::Float32,
+            "opaque",
+        )
+    } else if integer_constructor(requested) {
+        (vec![ValueType::Nat], ValueType::Abi, "ctor")
+    } else {
+        return Err(unsupported("Float generated primitive contract"));
+    };
     let spelling = requested.to_display_string();
     let row = fln_vm::extern_table_generated::EXTERN_ROWS
         .iter()

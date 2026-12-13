@@ -23,8 +23,10 @@ pub(in crate::source) struct PostponedCoercion {
 
 impl Context {
     /// Postpone the value coercion (`CoeT`) of `term` to `expected` when its
-    /// value is still open and the mismatch is rigid. A sort target is a
-    /// `CoeSort` question and is never postponed. None: refuse it now.
+    /// value is still open and the mismatch is rigid. A proposition can be
+    /// the result of a value coercion: in `if 0 == 0 then …`, for example,
+    /// `CoeT Bool (0 == 0) Prop` waits for the numeral and BEq dictionaries.
+    /// Keep higher and undetermined sorts on the immediate CoeSort path.
     ///
     /// Not inside an overload trial: there the pin keeps a delayed coercion
     /// only as a sole success, discarding it among several when it stays
@@ -38,7 +40,7 @@ impl Context {
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         if self.overload_depth > 0
             || !self.instantiate(&term.value)?.has_expr_mvar()
-            || matches!(self.whnf(expected)?.node(), ExprNode::Sort { .. })
+            || matches!(self.whnf(expected)?.node(), ExprNode::Sort { level } if level != &Level::zero())
             || self.rigid_type_mismatch(&term.type_, expected)?.is_none()
         {
             return Ok(None);

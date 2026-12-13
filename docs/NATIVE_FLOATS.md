@@ -13,6 +13,9 @@ def small : Float32 := -(1.5 + 2 * (4.0 - 0.5))
 #eval affine 2.5 4.0
 #eval small
 #eval Float32.isInf (1.0 / 0.0)
+#eval (1.5 : Float) < 2.25
+#eval (2.25 : Float32) ≤ 1.5
+#eval if (1.5 : Float32) ≥ 1.5 then true else false
 #eval UInt64.toNat (Float.toUInt64 (1.5 + 2.25))
 #eval Float.toString (2.1 : Float) ++ "!"
 ```
@@ -24,6 +27,19 @@ Admission-only `fln check-source` accepts definitions and proofs and refuses
 both precisions, function arguments, branches, captured values, and callbacks.
 The runtime and CLI regression targets additionally cover conversions,
 exceptional values, and string output.
+
+## Comparisons and evaluation
+
+`Float.lt`, `Float.le`, `Float32.lt` and `Float32.le` return `Bool`. Infix
+`<` and `≤` describe propositions through the corresponding `LT` and `LE`
+instances. The reverse operators `>` and `≥` swap the operands. Both
+precisions compare signed zeros as equal for ordering. All four order
+comparisons with a NaN operand return false.
+
+`#eval` uses the proposition's `Decidable` instance to compute a Boolean.
+The three ordering examples above print `true`, `false` and `true` in order.
+Use `decide (a < b)` for an explicit Boolean inside a function. A proof
+such as `True.intro` and a type such as `Nat` are invalid inputs to `#eval`.
 
 ## Elaboration and exact literal conversion
 
@@ -66,8 +82,8 @@ the owned deterministic numerics plane (plan §6.8, D21), at each width's own
 precision. Results are therefore bit-identical across hosts by construction and
 are **not** claimed to match the pin's platform-libm bits ULP-for-ULP; a
 domain-edge input (for example `Float.log (-1.0)`) yields the canonical NaN
-value, never a refusal. `Float.frExp` (pair result) and `Float.scaleB` (an
-`Int` exponent) remain unsupported and refuse typed.
+value, never a refusal. The bounded source seed omits `Float.frExp`
+(pair result) and `Float.scaleB` (an `Int` exponent).
 Values can be passed to source functions, reused in locals, selected by branches,
 and captured by closures. Printing uses each value's actual runtime type; the
 numeric bit payload alone does not determine its display.
@@ -76,13 +92,17 @@ The native source seed is a bounded collection of checked declarations and
 registered class metadata. Its Float types and primitive declarations are
 explicit native seed contracts. This does not establish full imported `Init`
 declaration equality, complete `FloatSpec` support, or whole-toolchain T2 parity.
-Reference `.olean` class and instance extensions are not yet replayed into the
-native registry. The class-free raw-Nat fixture and current imported-declaration
-path keep their existing behavior; they do not acquire fabricated dictionaries.
-Unsigned types currently expose the conversion operations required by this
-bridge, not a complete unsigned arithmetic source library. General runtime
-scientific conversion with nonconstant mantissa or exponent remains unsupported,
-including `Float.ofNat` or `Float32.ofNat` applied to a computed natural value.
+Unsigned types expose the conversion operations required by this bridge.
+
+The separate [imported-model test](../crates/fln/tests/source_imported_floats.rs)
+loads the pinned v4.36.0 `Init.Data.OfScientific` module and its dependencies.
+It checks ordering against those imported declarations and runs
+`Float.ofScientific` and `Float32.ofScientific` with a runtime mantissa,
+sign and exponent. It also exercises computed `Nat` and `Int` conversions
+in both precisions and replays the resulting bytecode. These tests require
+the admitted definitions and their dependencies. To require the actual
+library on a machine with the pinned toolchain installed, run
+`FLN_REQUIRE_REFERENCE=1 cargo test --release -p fln --test source_imported_floats`.
 
 Regression targets are `fln::source_numeric_literals`,
 `fln::runtime_float_source`, `fln-cli::source_floats`, the parser's scientific

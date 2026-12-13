@@ -23,7 +23,7 @@ const FLOAT_OPERATIONS: &[&str] = &[
 
 /// Scalar math operations whose pinned IR prototypes are authenticated by
 /// imported_ir's floating_math review. Source parameter-use analysis and FIR
-/// emission must agree on both arity and the Bool result of classification.
+/// emission must agree on the arity and Bool results of comparisons and classification.
 pub(crate) fn scalar_math_signature(
     family: &str,
     operation: &str,
@@ -39,6 +39,7 @@ pub(crate) fn scalar_math_signature(
         | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "exp" | "exp2"
         | "log" | "log2" | "log10" | "cbrt" => Some((unary, result)),
         "pow" | "atan2" => Some((binary, result)),
+        "lt" | "le" => Some((binary, Bool)),
         "isNaN" | "isFinite" | "isInf" => Some((unary, Bool)),
         _ => None,
     }

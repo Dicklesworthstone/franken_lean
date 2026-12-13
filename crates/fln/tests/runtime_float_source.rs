@@ -138,6 +138,62 @@ fn classifications_to_bits_and_strings_return_ordinary_source_values() {
 }
 
 #[test]
+fn ordering_uses_boolean_primitives_and_checked_decisions_in_both_precisions() {
+    let source = r#"
+def before (a b : Float) : Bool := decide (a < b)
+def atMost (a b : Float32) : Bool := if a ≤ b then true else false
+#eval before 1.5 2.25
+#eval before 2.25 1.5
+#eval before (-0.0) 0.0
+#eval atMost (-0.0) 0.0
+#eval atMost 2.25 1.5
+#eval atMost (Float32.sqrt (-1.0)) 0.0
+#eval Float.le (Float.sqrt (-1.0)) 0.0
+#eval Float32.lt 1.0 2.0
+#eval Float.lt 2.0 1.0
+#eval Float32.le 2.0 2.0
+#eval decide ((2.0 : Float32) < 2.0)
+#eval if (2.0 : Float) <= 2.0 then true else false
+#eval ((2.0 : Float32) ≤ 2.0 : Bool)
+#eval ((2.0 : Float) < 1.0 : Bool)
+#eval (1.5 : Float) ≤ 2.0
+#eval (2.25 : Float32) < 1.5
+#eval ((1.0 : Float) > 0.5 : Bool)
+#eval if (1.0 : Float32) ≥ 1.0 then true else false
+#eval (Float.sqrt (-1.0)) > 0.0
+"#;
+    let engine = Engine::with_source_seed(EngineAdmissionLimits::new(limits().kernel))
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let report = engine
+        .execute_source_definitions(&[source.as_bytes()], &KVMap::new(), limits())
+        .unwrap_or_else(|error| panic!("{error:?}"))
+        .into_complete()
+        .unwrap();
+    let expected = [1, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0];
+    assert_eq!(report.source_evaluation_indices.len(), expected.len());
+    for (&index, bit) in report.source_evaluation_indices.iter().zip(expected) {
+        let execution = &report.executions[index];
+        let replay = fln::execute_flbc_artifact(
+            &execution.flbc_artifact,
+            &KVMap::new(),
+            fln::FlbcExecutionLimits::default(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        for exit in [&execution.exit, &replay] {
+            assert_eq!(
+                fln::closed_vm_value(exit),
+                Ok(Some(fln::ClosedVmValue::Scalar(bit))),
+                "command {index}"
+            );
+        }
+    }
+}
+
+#[test]
 fn float_mismatches_and_literal_resource_stops_keep_the_original_environment() {
     let engine = Engine::with_source_seed(EngineAdmissionLimits::new(limits().kernel))
         .unwrap()
@@ -148,6 +204,8 @@ fn float_mismatches_and_literal_resource_stops_keep_the_original_environment() {
     for source in [
         "#eval Float.add (1.0 : Float32) 2.0",
         "#eval Float32.toBits (1.0 : Float)",
+        "#eval Float.lt (1.0 : Float32) 2.0",
+        "#eval Float32.le 1.0 (2.0 : Float)",
     ] {
         assert!(!matches!(
             engine.execute_source_definitions(&[source.as_bytes()], &options, limits()),

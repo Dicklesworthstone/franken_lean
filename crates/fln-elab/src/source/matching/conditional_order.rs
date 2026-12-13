@@ -44,9 +44,9 @@ impl Context {
         let type_ = self.whnf(&condition.type_)?;
         let boolean = Expr::const_(Name::from_components(["Bool"]), vec![]);
         let prop = Expr::sort(Level::zero());
-        // The bounded seed has no coercion classes. Its Boolean conditional
-        // uses the pin's `boolToProp` equality; imported worlds use the ordinary
-        // coercion path so their registered instances apply.
+        // Only class-free environments need the explicit `boolToProp`
+        // equality. Both the numeric seed and imported worlds register
+        // CoeT and use their own checked instances.
         if type_ == boolean && !self.has_coercion_class("CoeT")? {
             condition = Typed {
                 value: [

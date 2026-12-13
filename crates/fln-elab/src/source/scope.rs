@@ -1294,8 +1294,7 @@ pub fn elaborate_evaluation(
     kernel: Budget,
     scope: &SourceScope,
 ) -> Result<Declaration, NatDefinitionElabError> {
-    super::query_scoped(syntax, generated_name, env, kernel, true, scope)
-        .map(|(declaration, _)| declaration)
+    super::evaluation::raw(syntax, generated_name, env, kernel, Some(scope))
 }
 
 /// A `#check` candidate with names resolved in `scope`, closed over the section variables its

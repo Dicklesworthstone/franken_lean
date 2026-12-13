@@ -1510,6 +1510,9 @@ impl EngineBuilder {
                         detail: "numeric source default registration failed",
                     })?;
         }
+        for class in ["CoeDep", "CoeT"] {
+            engine.register_seed_coercion(Name::from_components([class]))?;
+        }
         Ok(Outcome::Complete(engine))
     }
 
@@ -9315,6 +9318,13 @@ fn generated_runtime_intrinsic_binding(
     let row = fln_vm::extern_table_generated::EXTERN_ROWS
         .iter()
         .find(|row| row.name == row_name && row.levels == 0 && row.arity == arity)?;
+    if matches!(
+        row_name.as_str(),
+        "Float.lt" | "Float.le" | "Float32.lt" | "Float32.le"
+    ) && row.kind != "defn"
+    {
+        return None;
+    }
     if let Some(anchor_name) = type_family_anchor {
         let type_anchor = fln_vm::extern_table_generated::EXTERN_ROWS
             .iter()

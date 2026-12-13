@@ -118,11 +118,13 @@ pub fn float_seed_declarations() -> Vec<Declaration> {
             &[("y", scalar), ("x", scalar)],
             c(scalar, &[]),
         ));
-        declarations.push(signature(
-            &format!("{scalar}.beq"),
-            &[("a", scalar), ("b", scalar)],
-            c("Bool", &[]),
-        ));
+        for operation in ["beq", "lt", "le"] {
+            declarations.push(signature(
+                &format!("{scalar}.{operation}"),
+                &[("a", scalar), ("b", scalar)],
+                c("Bool", &[]),
+            ));
+        }
         for operation in ["isNaN", "isFinite", "isInf"] {
             declarations.push(signature(
                 &format!("{scalar}.{operation}"),
@@ -162,25 +164,6 @@ pub fn float_seed_declarations() -> Vec<Declaration> {
             &[("m", "Nat"), ("s", "Bool"), ("e", "Nat")],
             c(scalar, &[]),
         ));
-        for relation in ["lt", "le"] {
-            declarations.push(signature(
-                &format!("{scalar}.{relation}"),
-                &[("a", scalar), ("b", scalar)],
-                Expr::sort(Level::zero()),
-            ));
-            let proposition = app(
-                c(&format!("{scalar}.{relation}"), &[]),
-                [
-                    Expr::bvar(1).expect("fixed comparison binders"),
-                    Expr::bvar(0).expect("fixed comparison binders"),
-                ],
-            );
-            declarations.push(signature(
-                &format!("{scalar}.dec{}", if relation == "lt" { "Lt" } else { "Le" }),
-                &[("a", scalar), ("b", scalar)],
-                Expr::app(c("Decidable", &[]), proposition),
-            ));
-        }
     }
     for unsigned in ["UInt32", "UInt64"] {
         declarations.push(signature(
@@ -231,12 +214,151 @@ pub fn float_intrinsic_seed_declaration(name: &Name) -> Option<Declaration> {
     )
 }
 
+/// The dependent branch of Init.Coe. A relation returns Prop even when its
+/// caller expects Bool. Let ordinary CoeT search insert the checked decision
+/// (and fail if there is no Decidable instance).
+fn decision_coercion(seed: &mut NumericSeed) -> Result<(), RecordError> {
+    crate::instances::coercions::dependent(seed)?;
+    let prop = Expr::sort(Level::zero());
+    let p = local("p", prop.clone(), BinderInfo::Default);
+    let dec = local(
+        "inst",
+        Expr::app(c("Decidable", &[]), fv(&p)),
+        BinderInfo::InstImplicit,
+    );
+    let decision = app(c("decide", &[]), [fv(&p), fv(&dec)]);
+    let target = |name| {
+        app(
+            c(name, &[Level::one(), Level::one()]),
+            [prop.clone(), fv(&p), c("Bool", &[])],
+        )
+    };
+    let result = target("CoeDep");
+    let value = Expr::app(target("CoeDep.mk"), decision);
+    seed.named_instance("decPropToBool", &[], &[p, dec], result, value, None)?;
+
+    // With CoeT registered, Boolean conditions take the same search path.
+    // Specialize the pin's Bool → Prop coercion to the seed's single step.
+    let b = local("b", c("Bool", &[]), BinderInfo::Implicit);
+    let target = |name| {
+        app(
+            c(name, &[Level::one(), Level::one()]),
+            [c("Bool", &[]), fv(&b), prop.clone()],
+        )
+    };
+    let result = target("CoeT");
+    let value = Expr::app(target("CoeT.mk"), bool_proposition(fv(&b)));
+    seed.named_instance("_fln_numeric.boolToProp", &[], &[b], result, value, None)
+}
+
+fn bool_proposition(bit: Expr) -> Expr {
+    app(
+        c("Eq", &[Level::one()]),
+        [c("Bool", &[]), bit, c("Bool.true", &[])],
+    )
+}
+
+/// Init.Prelude defines > and ≥ by reversing the corresponding relation.
+/// They share its dictionary and decision procedure.
+fn reverse_relation(class: &str, method: &str, reverse: &str) -> Result<Declaration, RecordError> {
+    let u = Level::param(n("u"));
+    let alpha = local("α", Expr::sort(succ(&u)?), BinderInfo::Implicit);
+    let inst = local(
+        "inst",
+        Expr::app(c(class, std::slice::from_ref(&u)), fv(&alpha)),
+        BinderInfo::InstImplicit,
+    );
+    let a = local("a", fv(&alpha), BinderInfo::Default);
+    let b = local("b", fv(&alpha), BinderInfo::Default);
+    let relation = app(
+        c(&format!("{class}.{method}"), &[u]),
+        [fv(&alpha), fv(&inst), fv(&b), fv(&a)],
+    );
+    let params = [alpha, inst, a, b];
+    Ok(Declaration::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: n(reverse),
+            level_params: vec![n("u")],
+            type_: close(&params, Expr::sort(Level::zero()), false)?,
+        },
+        value: close(&params, relation, true)?,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n(reverse)],
+    }))
+}
+
+/// In the pin the Float comparisons compute a Bool. The relation asserts that
+/// it is true, and its decision procedure is ordinary decidable Bool equality.
+/// Registering LT and LE also routes Nat notation through instance search, so
+/// lift the bounded seed's existing Boolean Nat.decLt/decLe in the same way.
+fn ordering_instances(seed: &mut NumericSeed) -> Result<(), RecordError> {
+    let u = Level::param(n("u"));
+    let parameters = |type_: Expr| {
+        [
+            local("a", type_.clone(), BinderInfo::Default),
+            local("b", type_, BinderInfo::Default),
+        ]
+    };
+    for (class, method, decision, reverse) in [
+        ("LT", "lt", "decLt", "GT.gt"),
+        ("LE", "le", "decLe", "GE.ge"),
+    ] {
+        let carrier = local("α", Expr::sort(succ(&u)?), BinderInfo::Default);
+        let field = close(&parameters(fv(&carrier)), Expr::sort(Level::zero()), false)?;
+        seed.class(class, &["u"], vec![carrier], method, field, succ(&u)?)?;
+        seed.declarations
+            .push(reverse_relation(class, method, reverse)?);
+        for scalar in ["Nat", "Float", "Float32"] {
+            let ty = c(scalar, &[]);
+            let args = parameters(ty.clone());
+            let (primitive, procedure) = if scalar == "Nat" {
+                (
+                    format!("Nat.{decision}"),
+                    format!("_fln_numeric.{decision}Nat"),
+                )
+            } else {
+                (format!("{scalar}.{method}"), format!("{scalar}.{decision}"))
+            };
+            let bit = app(c(&primitive, &[]), [fv(&args[0]), fv(&args[1])]);
+            let proposition = bool_proposition(bit.clone());
+            let instance = format!("inst{class}{scalar}");
+            seed.named_instance(
+                &instance,
+                &[],
+                &[],
+                Expr::app(c(class, &[Level::zero()]), ty.clone()),
+                app(
+                    c(&format!("{class}.mk"), &[Level::zero()]),
+                    [ty.clone(), close(&args, proposition, true)?],
+                ),
+                None,
+            )?;
+            let relation = app(
+                c(&format!("{class}.{method}"), &[Level::zero()]),
+                [ty, c(&instance, &[]), fv(&args[0]), fv(&args[1])],
+            );
+            seed.named_instance(
+                &procedure,
+                &[],
+                &args,
+                Expr::app(c("Decidable", &[]), relation),
+                app(c("instDecidableEqBool", &[]), [bit, c("Bool.true", &[])]),
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Numeric notation with checked dictionary bodies, including both float widths.
 /// Registrations are returned separately so callers can publish them only after
 /// every declaration has passed the ordinary admission council.
 pub fn float_numeric_seed() -> Result<NumericSeed, RecordError> {
     let mut seed = crate::instances::numeric::declarations()?;
     seed.declarations.extend(float_seed_declarations());
+    ordering_instances(&mut seed)?;
+    decision_coercion(&mut seed)?;
     let u = Level::param(n("u"));
     let carrier = local("α", Expr::sort(succ(&u)?), BinderInfo::Default);
     seed.class(

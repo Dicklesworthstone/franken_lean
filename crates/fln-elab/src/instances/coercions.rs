@@ -84,9 +84,6 @@ fn class(name: &str) -> Result<Vec<Declaration>, RecordError> {
     let a = local("A", a_type, BinderInfo::Default);
     let x = local("x", fv(&a), BinderInfo::Default);
     let mut params = vec![a.clone()];
-    if matches!(name, "CoeDep" | "CoeT") {
-        params.push(x.clone());
-    }
     let mut b_type = if name == "CoeFun" {
         arrow(fv(&a), Expr::sort(v.clone()))?
     } else {
@@ -108,7 +105,6 @@ fn class(name: &str) -> Result<Vec<Declaration>, RecordError> {
     let b = local("B", b_type, BinderInfo::Default);
     params.push(b.clone());
     let field_type = match name {
-        "CoeDep" | "CoeT" => fv(&b),
         "CoeFun" => close(std::slice::from_ref(&x), Expr::app(fv(&b), fv(&x)), false)?,
         _ => arrow(fv(&a), fv(&b))?,
     };
@@ -287,35 +283,22 @@ impl Build {
         let x = local("x", fv(&a), BinderInfo::Implicit);
         let b = local("B", Expr::sort(v), BinderInfo::Implicit);
         let axb = [fv(&a), fv(&x), fv(&b)];
-        for base in ["CoeHTCT", "CoeDep"] {
-            let args = if base == "CoeDep" {
-                axb.to_vec()
-            } else {
-                vec![fv(&a), fv(&b)]
-            };
-            let d = local(
-                "dict",
-                app(constant(base, &uv), args.clone()),
-                BinderInfo::InstImplicit,
-            );
-            let mut value = app(
-                constant(&format!("{base}.coe"), &uv),
-                args.into_iter().chain([fv(&d)]),
-            );
-            if base == "CoeHTCT" {
-                value = Expr::app(value, fv(&x));
-            }
-            self.definition(
-                &format!("CoeT_{base}"),
-                &["u", "v"],
-                &[a.clone(), x.clone(), b.clone(), d],
-                app(constant("CoeT", &uv), axb.clone()),
-                app(
-                    constant("CoeT.mk", &uv),
-                    axb.clone().into_iter().chain([value]),
-                ),
-            )?;
-        }
+        let d = local(
+            "dict",
+            app(constant("CoeHTCT", &uv), [fv(&a), fv(&b)]),
+            BinderInfo::InstImplicit,
+        );
+        let value = app(
+            constant("CoeHTCT.coe", &uv),
+            [fv(&a), fv(&b), fv(&d), fv(&x)],
+        );
+        self.definition(
+            "CoeT_CoeHTCT",
+            &["u", "v"],
+            &[a.clone(), x.clone(), b, d],
+            app(constant("CoeT", &uv), axb.clone()),
+            app(constant("CoeT.mk", &uv), axb.into_iter().chain([value])),
+        )?;
         let uu = [u.clone(), u];
         let axa = [fv(&a), fv(&x), fv(&a)];
         self.definition(
@@ -328,13 +311,50 @@ impl Build {
     }
 }
 
-/// Build the staged path `CoeHead? CoeOut* Coe* CoeTail?`, with `CoeDep`
-/// tried as a value-dependent alternative. These are ordinary checked instance
-/// definitions; native instance search supplies all composition and rollback.
-pub fn declarations() -> Result<CoercionSeed, RecordError> {
+/// The source seed needs the dependent branch of Init.Coe to turn a
+/// decidable relation into a Bool. The full hierarchy extends this same
+/// pair of classes and keeps the original instance registrations.
+pub(crate) fn dependent(seed: &mut super::numeric::NumericSeed) -> Result<(), RecordError> {
+    let levels = [Level::param(n("u")), Level::param(n("v"))];
+    let parameters = |style| {
+        let alpha = local("α", Expr::sort(levels[0].clone()), style);
+        let a = local("a", fv(&alpha), style);
+        let beta = local("β", Expr::sort(levels[1].clone()), style);
+        [alpha, a, beta]
+    };
+    for class in ["CoeDep", "CoeT"] {
+        let params = parameters(BinderInfo::Default);
+        let field = fv(&params[2]);
+        seed.class(
+            class,
+            &["u", "v"],
+            params.into(),
+            "coe",
+            field,
+            max(Level::one(), levels[1].clone())?,
+        )?;
+    }
+    let [alpha, a, beta] = parameters(BinderInfo::Implicit);
+    let args = [fv(&alpha), fv(&a), fv(&beta)];
+    let applied = |name| app(constant(name, &levels), args.clone());
+    let inst = local("inst", applied("CoeDep"), BinderInfo::InstImplicit);
+    let value = Expr::app(applied("CoeDep.coe"), fv(&inst));
+    seed.named_instance(
+        "instCoeTOfCoeDep",
+        &["u", "v"],
+        &[alpha, a, beta, inst],
+        applied("CoeT"),
+        Expr::app(applied("CoeT.mk"), value),
+        None,
+    )
+}
+
+/// Extend the numeric source seed with `CoeHead? CoeOut* Coe* CoeTail?`,
+/// reflexivity and the function and sort coercion classes.
+pub fn extension_declarations() -> Result<CoercionSeed, RecordError> {
     let names = [
-        "Coe", "CoeTC", "CoeOut", "CoeOTC", "CoeHead", "CoeHTC", "CoeTail", "CoeHTCT", "CoeDep",
-        "CoeT", "CoeFun", "CoeSort",
+        "Coe", "CoeTC", "CoeOut", "CoeOTC", "CoeHead", "CoeHTC", "CoeTail", "CoeHTCT", "CoeFun",
+        "CoeSort",
     ];
     let mut build = Build {
         seed: CoercionSeed {

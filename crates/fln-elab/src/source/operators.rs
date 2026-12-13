@@ -25,8 +25,8 @@
 //! while retaining untagged conversion functions such as `Nat.cast`, so the
 //! stored operator term contains the same explicit conversion as the pin.
 //!
-//! A notation whose pin function is absent from the environment (the bounded
-//! source seed has no `LT`/`LE`, and the raw Nat fixture has no classes at all)
+//! A notation whose pin function is absent from the environment (for example,
+//! the raw Nat fixture has no classes, unlike the numeric source seed)
 //! does not reach this module: the pin itself would refuse it as an unknown
 //! constant, and the caller keeps its pre-existing seed bridge for it.
 use super::instances::{nonmatch, registry_error};

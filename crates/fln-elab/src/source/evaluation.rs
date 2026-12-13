@@ -10,7 +10,8 @@ pub enum PrintingError {
     MissingPrinter,
     MissingComponent(Name),
     MessageData,
-    ProofOrType,
+    Proof,
+    Type,
     UnsupportedOption(Name),
 }
 
@@ -28,9 +29,8 @@ impl std::fmt::Display for PrintingError {
             Self::MessageData => f.write_str(
                 "#eval printing through Lean.MessageData and its higher-priority ToExpr instances is not implemented",
             ),
-            Self::ProofOrType => f.write_str(
-                "#eval presentation of proofs, propositions and types is not implemented",
-            ),
+            Self::Proof => f.write_str("Cannot evaluate, proofs are not computationally relevant"),
+            Self::Type => f.write_str("Cannot evaluate, types are not computationally relevant"),
             Self::UnsupportedOption(name) => write!(
                 f,
                 "#eval presentation does not implement the selected `{}` option",
@@ -46,6 +46,64 @@ fn error(reason: PrintingError) -> NatDefinitionElabError {
 
 fn name(text: &str) -> Name {
     Name::from_components(text.split('.'))
+}
+
+fn decide(context: &mut Context, proposition: Expr) -> Result<Typed, NatDefinitionElabError> {
+    let dictionary = context.decision_dictionary(&proposition)?;
+    Ok(Typed {
+        value: Expr::app(
+            Expr::app(context.decide_constant(), proposition),
+            dictionary,
+        ),
+        type_: Expr::const_(name("Bool"), vec![]),
+    })
+}
+
+/// BuiltinEvalCommand.elabTermForEval decides propositions after synthesis,
+/// before choosing a printer. Raw callers must compile the same Bool.
+fn eval_term(
+    syntax: &Syntax,
+    generated_name: &Name,
+    context: &mut Context,
+) -> Result<Typed, NatDefinitionElabError> {
+    let (term, _, _) = query_term(syntax, generated_name, context, true)?;
+    let type_ = context.whnf(&term.type_)?;
+    if let ExprNode::Sort { level } = type_.node() {
+        if !level.is_zero() {
+            return Err(error(PrintingError::Type));
+        }
+        let term = decide(context, term.value)?;
+        let term = context.finish(term)?;
+        context.check_compiled_recursors(&term)?;
+        return Ok(term);
+    }
+    if let Some(sort) = context.known_type(&term.type_)?
+        && matches!(context.whnf(&sort)?.node(), ExprNode::Sort { level } if level.is_zero())
+    {
+        return Err(error(PrintingError::Proof));
+    }
+    Ok(term)
+}
+
+pub(crate) fn raw(
+    syntax: &Syntax,
+    name: Name,
+    environment: &Environment,
+    budget: Budget,
+    scope: Option<&SourceScope>,
+) -> Result<Declaration, NatDefinitionElabError> {
+    let mut context = match scope {
+        Some(scope) => Context::scoped(environment, budget, scope)?,
+        None => Context::new(environment, budget),
+    };
+    context.txn.allow_unsafe = true;
+    let term = eval_term(syntax, &name, &mut context)?;
+    Ok(query_declaration(
+        name,
+        term,
+        Vec::new(),
+        DefinitionSafety::Unsafe,
+    ))
 }
 
 /// `#guard e` (`syntax (name := guardCmd) "#guard " term : command`, Init/Guard.lean:127). The pin's
@@ -67,11 +125,7 @@ fn guard_term(syntax: &Syntax, context: &mut Context) -> Result<Typed, NatDefini
         term
     } else if matches!(type_.node(), ExprNode::Sort { level } if level.is_zero()) {
         // `decPropToBool` (Init/Coe.lean): the proposition is decided.
-        let dictionary = context.decision_dictionary(&term.value)?;
-        Typed {
-            value: Expr::app(Expr::app(context.decide_constant(), term.value), dictionary),
-            type_: bool_type,
-        }
+        decide(context, term.value)?
     } else {
         return Err(failure(SourceInferenceError::ExpectedType));
     };
@@ -115,7 +169,7 @@ impl PreparedEvaluation {
                 Ok(term)
             })
         } else {
-            query_term(syntax, &generated_name, &mut context, true).map(|(term, _, _)| term)
+            eval_term(syntax, &generated_name, &mut context)
         }
         .map_err(|error| with_pin_unknown_name_wording(error, environment))?;
         Ok(Self {
@@ -366,15 +420,6 @@ impl PreparedEvaluation {
             {
                 return Err(error(PrintingError::UnsupportedOption(option)));
             }
-        }
-        let type_ = self.context.whnf(&self.term.type_)?;
-        let sort = self.context.known_type(&self.term.type_)?;
-        if matches!(type_.node(), ExprNode::Sort { .. })
-            || sort.as_ref().is_some_and(
-                |sort| matches!(sort.node(), ExprNode::Sort { level } if level.is_zero()),
-            )
-        {
-            return Err(error(PrintingError::ProofOrType));
         }
         let result = if let Some(repr) = self.try_printer("Repr", "repr")? {
             repr

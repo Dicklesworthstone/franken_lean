@@ -399,8 +399,8 @@ impl Context {
     /// Whether a coercion search here is the pin's own: the coercion classes came from
     /// the pin's library through an import (the imported-instance journal records
     /// them), so the instances searched are the pin's, plus the file's own. FrankenLean's
-    /// seeds stage the classes without the pin's concrete coercions (no `Bool` to `Prop`,
-    /// for one), so a search that finds nothing there says nothing about the pin.
+    /// seeds provide only a subset of the pin's coercions, so a search that finds
+    /// nothing there says nothing about the pin.
     fn coercions_are_the_pins(&self) -> Result<bool, NatDefinitionElabError> {
         let class = Name::from_components(["CoeT"]);
         Ok(self.txn.env.contains(&class)

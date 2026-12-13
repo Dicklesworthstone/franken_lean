@@ -548,7 +548,7 @@ pub fn elaborate_evaluation_in_with_budget(
     budget: Budget,
 ) -> Result<Declaration, NatDefinitionElabError> {
     // As for definitions: an unknown name is the pin's elaboration error, not a K1 rejection.
-    source::query(syntax, generated_name, environment, budget, true)
+    source::evaluation::raw(syntax, generated_name, environment, budget, None)
         .map_err(|error| with_pin_unknown_name_wording(error, environment))
 }
 

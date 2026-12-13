@@ -194,6 +194,7 @@ pub fn classify_parse_error(
 /// 4 or 5 and claims no authority.
 pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
     use fln_elab::constraint::unify::UnificationError;
+    use fln_elab::source::evaluation::PrintingError;
     use fln_elab::universe::UniverseInstantiationError;
     use fln_elab::{NatDefinitionElabError, source::SourceInferenceError};
     match error {
@@ -295,6 +296,11 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
                 fln_elab::native::NativeEvaluationError::Fault(_),
             ) => ("internal-fault", false, 4),
             SourceInferenceError::NativeEvaluation(_) => ("capability", false, 5),
+            // elabTermForEval refuses proof and type values even when all
+            // printers are available. Missing printer support stays a gap.
+            SourceInferenceError::EvaluationPrinting(
+                PrintingError::Proof | PrintingError::Type,
+            ) => ("elaboration", false, 1),
             SourceInferenceError::EvaluationPrinting(_)
             | SourceInferenceError::EquationTheorem(_)
             | SourceInferenceError::UnsupportedFinLiteralPattern(_)

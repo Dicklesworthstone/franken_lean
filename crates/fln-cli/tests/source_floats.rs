@@ -51,6 +51,46 @@ fn float_programs_execute_through_both_installed_source_personalities() {
 }
 
 #[test]
+fn comparison_propositions_print_as_booleans_but_proofs_and_types_are_errors() {
+    let dir = directory();
+    let source = dir.join("Ordering.lean");
+    std::fs::write(
+        &source,
+        r#"#eval (1.5 : Float) < 2.25
+#eval (2.25 : Float32) ≤ 1.5
+#eval if 0 == 0 then true else false
+#eval (1.5 : Float32) ≥ 1.5
+"#,
+    )
+    .unwrap();
+    let lean = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(lean.status.success(), "{lean:?}");
+    assert!(lean.stderr.is_empty(), "{lean:?}");
+    assert_eq!(lean.stdout, b"true\nfalse\ntrue\ntrue\n");
+    let result = run(&source);
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("\"evaluations\":4"), "{json}");
+    assert!(json.contains("\"finalKind\":\"bool\""), "{json}");
+    assert!(json.contains("\"finalValue\":true"), "{json}");
+    for (term, kind) in [("True.intro", "proofs"), ("Nat", "types")] {
+        std::fs::write(&source, format!("#eval {term}\n")).unwrap();
+        let result = run(&source);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains(&format!("Cannot evaluate, {kind}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn ieee_special_values_have_valid_json_and_pinned_human_rendering() {
     let dir = directory();
     let source = dir.join("Main.lean");

@@ -204,6 +204,27 @@ fn reject_unsupported_mutual_attributes(
 }
 
 impl Engine {
+    /// Init.Coe marks these class projections semireducible and tags them
+    /// with coe_decl. Bare Abbrev hints leave stuck Proj nodes instead of
+    /// selecting the field (e.g. the Bool equality needed by source IR).
+    pub(super) fn register_seed_coercion(
+        &mut self,
+        class: Name,
+    ) -> Result<(), EngineAdmissionError> {
+        let projection = Name::str(class, "coe");
+        self.environment = fln_elab::reducibility::register_default(&self.environment, &projection)
+            .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                detail: "coercion field reducibility registration failed",
+            })?;
+        self.environment =
+            fln_elab::coe_decl::register(&self.environment, &projection).map_err(|_| {
+                EngineAdmissionError::UnexpectedPublication {
+                    detail: "coercion field tag registration failed",
+                }
+            })?;
+        Ok(())
+    }
+
     /// Register the seed's explicitly declared structures, including its generated
     /// numeric and coercion dictionaries. The normal structure journal checks
     /// each projection body against the admitted constructor and its field index.
@@ -255,7 +276,7 @@ impl EngineBuilder {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let seed = fln_elab::instances::coercions::declarations().map_err(|_| {
+        let seed = fln_elab::instances::coercions::extension_declarations().map_err(|_| {
             EngineAdmissionError::UnexpectedPublication {
                 detail: "coercion seed construction failed",
             }
@@ -272,19 +293,7 @@ impl EngineBuilder {
                 .map_err(|_| EngineAdmissionError::UnexpectedPublication {
                     detail: "coercion class registration failed",
                 })?;
-            // Seeded class fields carry the same elaboration metadata as the
-            // checked source declarations in Init/Coe: a semireducible field
-            // selected by coe_decl, not a consumer-side spelling exception.
-            let projection = fln_core::name::Name::str(name, "coe");
-            engine.environment =
-                fln_elab::reducibility::register_default(&engine.environment, &projection)
-                    .map_err(|_| EngineAdmissionError::UnexpectedPublication {
-                        detail: "coercion field reducibility registration failed",
-                    })?;
-            engine.environment = fln_elab::coe_decl::register(&engine.environment, &projection)
-                .map_err(|_| EngineAdmissionError::UnexpectedPublication {
-                    detail: "coercion field tag registration failed",
-                })?;
+            engine.register_seed_coercion(name)?;
         }
         for name in seed.instances {
             engine.environment =
