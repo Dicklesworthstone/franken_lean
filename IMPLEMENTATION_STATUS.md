@@ -115,10 +115,11 @@ excludes 25 unsafe or partial entries. These are author observations on
 successive shared builds. Bead `franken_lean-z8j.1.12` records the inputs.
 
 **Proofs and executable consumers.** The pinned reader found all 131 new
-constructor definitions in the full artifact, 130 of them public. After
-aligning universes, 127 bodies matched by expression comparison. The four
-others were definitionally equal in both environments. This proof now
-checks against the native library.
+constructor definitions in the full artifact, 130 of them public. In the
+December 13 rebuild, 130 bodies matched by expression comparison after
+aligning universes. The pinned kernel found the remaining body,
+`Trans.mk.noConfusion`, definitionally equal in both environments.
+This proof checks against the native library.
 
 ```lean
 prelude
@@ -127,10 +128,10 @@ theorem rebuilt_succ (a b : Nat) (h : Eq (Nat.succ a) (Nat.succ b)) : Eq a b :=
   Nat.succ.noConfusion h (fun e => e)
 ```
 
-The pinned reader found **zero of the 131 constructor entries** in
-`Lean.noConfusionExt` on native output. In a separate executable test,
-the pin compiled this definition with its own library and reported a
-missing LCNF signature for `Nat.succ.noConfusion` with the native one.
+Before the [module writer](crates/fln-olean/src/write/source/no_confusion.rs)
+exported `Lean.noConfusionExt`, the pinned reader found none of the 131
+constructor annotations. It accepted the theorem above but reported a
+missing LCNF signature for `Nat.succ.noConfusion` when compiling this definition.
 
 ```lean
 prelude
@@ -139,9 +140,31 @@ def onlyProof {A : Type} (x : A) (h : Eq (Nat.succ Nat.zero) (Nat.succ Nat.zero)
   Nat.succ.noConfusion h (fun _ => x)
 ```
 
-An ordinary `Nat` identity function independently failed because the
-native library lacked compiled `Nat` data. The metadata and executable
-checks remain separate obligations under `fln-constructor-no-confusion-g2ej`.
+Lean v4.36.0 now compiles that definition against the rebuilt native Prelude.
+The pinned reader agreed on every entry in the map, including 115 family
+annotations and 131 constructor annotations, with no extras. The
+[recursive module test](crates/fln/tests/source_module_artifacts/recursive_data.rs)
+also compiles and runs a downstream use of a generated helper. Ordinary
+definitions with similar names retain their executable entries.
+
+The first repair left a separate error when compiling an ordinary `Nat`
+identity or a function on `List`. After extending the
+[compiler data writer](crates/fln-olean/src/write/source/compiler/data.rs),
+the pinned readers could also recover matching compiler data for `Nat`,
+`List`, `Option`, `Prod`, `Except`, `MProd` and `EStateM.Result`.
+In a local differential run the pinned compiler wrote byte-identical
+artifacts for three small downstream modules with either Prelude. The
+first two used the helpers and data constructors. The third imported both.
+This covers those consumers only. The native Prelude still differs from
+the pinned artifact, and native executable lowering has its own limits.
+Bead `fln-constructor-no-confusion-g2ej` records the inputs and checks.
+
+The [stored-record test](crates/fln/src/source_check/modules/persisted.rs)
+checks a four-module diamond. A native Lake run separately reported four
+record hits on the second build. Adding an injectivity proof to the leaf
+changed only its artifact. On the two Prelude builds differing in compiler
+data, the fresh checker verified each build's own receipt. Swapping them in
+either direction failed at row 1, byte 415, with authority false.
 
 **What still differs.** The remaining public type disagreement is
 `String.decEq.match_1`. The native declaration matches the outer strings,
