@@ -939,11 +939,23 @@ impl Engine {
                 limits,
                 public_scope,
             )? {
-                Outcome::Complete(public) => Outcome::Complete(PublicSourceAdmission {
-                    public: public_body::prepend_auxiliaries(public, auxiliaries.public),
-                    private_implementation: Some(private_implementation),
-                    metadata_complete: false,
-                }),
+                Outcome::Complete(public) => {
+                    let private_implementation = match public_body::sync_public_post_declarations(
+                        private_implementation,
+                        &public,
+                        options,
+                        limits,
+                    )? {
+                        Outcome::Complete(checked) => checked,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    Outcome::Complete(PublicSourceAdmission {
+                        public: public_body::prepend_auxiliaries(public, auxiliaries.public),
+                        private_implementation: Some(private_implementation),
+                        metadata_complete: false,
+                    })
+                }
                 Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
                 Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
             },

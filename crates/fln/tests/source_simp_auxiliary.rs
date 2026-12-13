@@ -259,3 +259,102 @@ fn explicit_rules_and_mixed_batches_preserve_their_own_selection() {
     );
     assert!(simp::read(base.environment()).unwrap().is_empty());
 }
+
+#[test]
+fn public_simp_auxiliaries_sync_into_private_world_for_theorems_and_hidden_defs() {
+    use fln::source_check::modules::SourceModuleCheckLimits;
+    use fln_env::constants::ConstantInfo;
+
+    let base = Engine::with_source_seed(limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let support = r#"prelude
+theorem eq_true {a : Prop} (h : a) : a = True :=
+  propext (Iff.intro (fun _ => True.intro) (fun _ => h))
+"#;
+    let api = r#"module
+prelude
+public import Support
+public inductive Good : Prop where
+| make
+public inductive Also : Prop where
+| make
+@[simp] public theorem iff_prop (p : Prop) : (p ∧ p) ↔ p :=
+  Iff.intro (fun h => h.left) (fun h => And.intro h h)
+@[simp] public theorem both_props : Good ∧ Also :=
+  And.intro Good.make Also.make
+@[simp] public def hidden_iff_def (p q : Prop) : (p ∧ (p ∧ q)) ↔ (p ∧ q) :=
+  Iff.intro (fun h => h.right) (fun h => And.intro h.left h)
+private theorem local_use_iff (p : Prop) (h : p ∧ p) : p := by
+  simp at h
+  exact h
+private theorem local_use_good : Good := by simp
+private theorem local_use_also : Also := by simp
+private theorem local_use_hidden_def (p q : Prop) (h : p ∧ (p ∧ q)) : p ∧ q := by
+  simp at h
+  exact h
+"#;
+    let main = r#"module
+prelude
+public import Api
+public theorem client_use_iff (p : Prop) (h : p ∧ p) : p := by
+  simp at h
+  exact h
+public theorem client_use_good : Good := by simp
+public theorem client_use_also : Also := by simp
+public theorem client_use_hidden_def (p q : Prop) (h : p ∧ (p ∧ q)) : p ∧ q := by
+  simp at h
+  exact h
+"#;
+    let module_limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(limits()));
+    let check_modules = |files: &[(&str, &str)]| {
+        let names: Vec<_> = files.iter().map(|(name, _)| n(name)).collect();
+        let inputs: Vec<_> = files
+            .iter()
+            .zip(&names)
+            .map(|((_, source), name)| SourceModuleInput {
+                name,
+                source: source.as_bytes(),
+            })
+            .collect();
+        base.check_source_modules(&inputs, &names[0], &KVMap::new(), module_limits)
+            .unwrap_or_else(|error| panic!("{files:?}: {error:?}"))
+            .into_complete()
+            .unwrap()
+    };
+
+    let local = check_modules(&[("Api", api), ("Support", support)]);
+    let local_env = local.checked.engine.environment();
+    for aux in [
+        "iff_prop._simp_1",
+        "both_props._simp_1",
+        "both_props._simp_2",
+        "hidden_iff_def._simp_1",
+    ] {
+        assert!(
+            local_env.contains(&n(aux)),
+            "private world missing generated simp auxiliary {aux}"
+        );
+    }
+
+    let imported = check_modules(&[("Main", main), ("Api", api), ("Support", support)]);
+    let imported_env = imported.checked.engine.environment();
+    for owner in ["iff_prop", "both_props", "hidden_iff_def"] {
+        assert!(
+            matches!(imported_env.find(&n(owner)), Some(ConstantInfo::Axiom(_))),
+            "{owner} should export only its interface"
+        );
+    }
+    for aux in [
+        "iff_prop._simp_1",
+        "both_props._simp_1",
+        "both_props._simp_2",
+        "hidden_iff_def._simp_1",
+    ] {
+        assert!(
+            imported_env.contains(&n(aux)),
+            "imported public world missing generated simp auxiliary {aux}"
+        );
+    }
+}

@@ -20,6 +20,45 @@ pub(super) fn prepend_auxiliaries(
     owner
 }
 
+/// Admit any post-owner declarations generated during public interface
+/// publication (such as `@[simp]` `_simp_1` auxiliary proofs for `Iff` rules)
+/// into the paired private world through both checkers before metadata replay.
+pub(super) fn sync_public_post_declarations(
+    mut private_implementation: DeclarationBatchAdmission,
+    public: &DeclarationBatchAdmission,
+    options: &KVMap,
+    limits: EngineAdmissionLimits,
+) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+    let generated: Vec<_> = public
+        .admissions
+        .iter()
+        .skip(1)
+        .filter(|admitted| {
+            declared_name(&admitted.declaration)
+                .is_none_or(|name| !private_implementation.engine.environment().contains(name))
+        })
+        .map(|admitted| admitted.declaration.clone())
+        .collect();
+    if generated.is_empty() {
+        return Ok(Outcome::Complete(private_implementation));
+    }
+    Ok(
+        match private_implementation
+            .engine
+            .admit_auxiliary_prefix(&generated, options, limits)?
+        {
+            Outcome::Complete(checked) => {
+                private_implementation.engine = checked.engine;
+                private_implementation.result_logical_root = checked.result_logical_root;
+                private_implementation.admissions.extend(checked.admissions);
+                Outcome::Complete(private_implementation)
+            }
+            Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+            Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+        },
+    )
+}
+
 impl Engine {
     /// An absent predecessor is an identity transition, not an empty request
     /// to the public declaration-admission API, which deliberately rejects one.
@@ -687,11 +726,23 @@ impl Engine {
                     public_scope,
                     Some((&private_implementation.engine, private_scope)),
                 )? {
-                Outcome::Complete(public) => Outcome::Complete(PublicSourceAdmission {
-                    public: prepend_auxiliaries(public, auxiliaries.public),
-                    private_implementation: Some(private_implementation),
-                    metadata_complete: false,
-                }),
+                Outcome::Complete(public) => {
+                    let private_implementation = match sync_public_post_declarations(
+                        private_implementation,
+                        &public,
+                        options,
+                        limits,
+                    )? {
+                        Outcome::Complete(checked) => checked,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    Outcome::Complete(PublicSourceAdmission {
+                        public: prepend_auxiliaries(public, auxiliaries.public),
+                        private_implementation: Some(private_implementation),
+                        metadata_complete: false,
+                    })
+                }
                 Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
                 Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
             },
