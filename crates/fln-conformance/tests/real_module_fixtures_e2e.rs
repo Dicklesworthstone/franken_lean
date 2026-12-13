@@ -55,6 +55,8 @@ fn workspace_root() -> PathBuf {
     fln_conformance::checked_workspace_root!()
 }
 
+// The checked-in C3 import oracle and mathlib fixtures remain at v4.32.0.
+// The installed companion-chain test supplies the live epoch explicitly.
 fn pinned_epoch() -> ModuleEpoch {
     ModuleEpoch::new("v4.32.0", "8c9756b28d64dab099da31a4c09229a9e6a2ef35")
 }
@@ -215,10 +217,10 @@ fn real_shared_extension_modules() -> (ModuleApplyState, Vec<DecodedOleanModule>
             .unwrap()
         })
         .collect();
-    (empty_base_for_modules(&modules), modules)
+    (empty_base_for_modules(&modules, pinned_epoch()), modules)
 }
 
-fn empty_base_for_modules(modules: &[DecodedOleanModule]) -> ModuleApplyState {
+fn empty_base_for_modules(modules: &[DecodedOleanModule], epoch: ModuleEpoch) -> ModuleApplyState {
     let mut environment = Environment::new();
     for module in modules {
         for contribution in &module.extension_contributions {
@@ -230,16 +232,12 @@ fn empty_base_for_modules(modules: &[DecodedOleanModule]) -> ModuleApplyState {
     }
     ModuleApplyState::from_parts_with_options(
         environment,
-        ModuleGraph::new(pinned_epoch(), ModuleGraphLimits::default())
+        ModuleGraph::new(epoch.clone(), ModuleGraphLimits::default())
             .into_admitted_value()
             .unwrap(),
         Arc::new(
-            ModuleProvenanceManifest::new(
-                pinned_epoch(),
-                vec![],
-                ModuleProvenanceLimits::default(),
-            )
-            .unwrap(),
+            ModuleProvenanceManifest::new(epoch, vec![], ModuleProvenanceLimits::default())
+                .unwrap(),
         ),
         KVMap::from_entries(vec![(
             parse_dot_name("pp.universes"),
@@ -326,11 +324,23 @@ fn real_private_companion_chains_commit_full_declarations_and_selected_extension
         let server = read(".server");
         let private = read(".private");
         let total = exported.len() + server.len() + private.len();
-        let evidence = provisional_reference_evidence(OleanModuleAdapter::chain_content_digest(
-            &exported, &server, &private,
+        let digest = OleanModuleAdapter::chain_content_digest(&exported, &server, &private);
+        let module_id = ModuleId::new(parse_dot_name(&module.replace('/', ".")));
+        let archived = provisional_reference_evidence(digest);
+        assert!(matches!(
+            OleanModuleAdapter::decode_chain_bytes(
+                module_id.clone(), &exported, &server, &private, archived.clone(), ChainLimits::new(total)
+            ),
+            Err(fln_conformance::module_adapter::ModuleAdapterError::ArtifactEpochMismatch {
+                part: "exported", expected, actual
+            }) if expected == pinned_epoch() && actual.commit() == fln_olean::format::PIN_COMMIT
         ));
+        let evidence = ArtifactEvidence {
+            epoch: ModuleEpoch::new(tag, fln_olean::format::PIN_COMMIT),
+            ..archived
+        };
         let decoded = OleanModuleAdapter::decode_chain_bytes(
-            ModuleId::new(parse_dot_name(&module.replace('/', "."))),
+            module_id,
             &exported,
             &server,
             &private,
@@ -383,30 +393,49 @@ fn real_private_companion_chains_commit_full_declarations_and_selected_extension
         let exported_view = OleanView::parse(&exported).unwrap();
         let private_view =
             OleanView::parse_with_dependencies(&private, &[&exported, &server]).unwrap();
-        let mut ir_names = exported_view
+        let exported_names = exported_view
             .extra_const_names(WalkBudget::default())
             .unwrap();
-        for name in private_view
+        let private_names = private_view
             .extra_const_names(WalkBudget::default())
-            .unwrap()
-        {
+            .unwrap();
+        if module.ends_with("QSort/Basic") {
+            // Reference readModuleDataParts, via council_inventory.lean --ir.
+            // v4.32.0 had 101 names. Both parts lost exactly
+            // Array.qsort._auto_1._closed_50 in v4.36.0.
+            let mut rows = include_str!("../fixtures/qsort-ir-v4.36.0.tsv").lines();
+            assert_eq!(
+                rows.next().unwrap(),
+                format!("reference\t{}\t{module}", fln_olean::format::PIN_COMMIT)
+            );
+            for (part, names) in [("exported", &exported_names), ("private", &private_names)] {
+                for name in names {
+                    let (label, key) = rows.next().unwrap().split_once('\t').unwrap();
+                    assert_eq!(label, part);
+                    let expected = fln_olean::ir_archive::parse_name_key(key, 65536, 256).unwrap();
+                    assert_eq!(name, &expected, "wrong {part} IR name");
+                }
+            }
+            assert!(rows.next().is_none(), "unread Reference IR names");
+        }
+        let part_sizes = (exported_names.len(), private_names.len());
+        let mut ir_names = exported_names;
+        for name in private_names {
             if !ir_names.contains(&name) {
                 ir_names.push(name);
             }
         }
         assert_eq!(decoded.ir_extra_const_names, ir_names);
         if module.ends_with("QSort/Basic") {
-            assert_eq!(
-                ir_names.len(),
-                101,
-                "neither part alone contains the full IR-name population"
-            );
+            assert_eq!(ir_names.len(), 100);
+            assert!(ir_names.len() > part_sizes.0);
+            assert!(ir_names.len() > part_sizes.1);
         }
         let private_blocks = private_view
             .extension_payloads(WalkBudget::default(), 64 * 1024 * 1024)
             .unwrap();
         assert!(private_blocks.iter().any(|block| !block.entries.is_empty()));
-        let base = empty_base_for_modules(std::slice::from_ref(&decoded));
+        let base = empty_base_for_modules(std::slice::from_ref(&decoded), evidence.epoch.clone());
         let completeness = partial_opaque_completeness(std::slice::from_ref(&decoded));
         let plan = ModuleBatchApplyPlan::stage_decoded(
             &base,
@@ -526,11 +555,14 @@ fn real_private_companion_chains_commit_full_declarations_and_selected_extension
                     &exported,
                     server_part,
                     private_part,
-                    provisional_reference_evidence(OleanModuleAdapter::chain_content_digest(
-                        &exported,
-                        server_part,
-                        private_part
-                    )),
+                    ArtifactEvidence {
+                        content_digest: OleanModuleAdapter::chain_content_digest(
+                            &exported,
+                            server_part,
+                            private_part,
+                        ),
+                        ..evidence.clone()
+                    },
                     ChainLimits::new(total)
                 )
                 .is_err()

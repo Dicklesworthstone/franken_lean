@@ -59,7 +59,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn pinned_epoch() -> ModuleEpoch {
-    ModuleEpoch::new("v4.36.0", "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9")
+    ModuleEpoch::new(fln_olean::format::PIN_TAG, fln_olean::format::PIN_COMMIT)
 }
 
 fn load_census_state() -> AttributeState {
@@ -221,21 +221,17 @@ fn pinned_module_fixtures_integrated_with_attribute_state_and_provenance() {
     let epoch = pinned_epoch();
     let census_state = load_census_state();
 
+    let archive = root.join("tribunal/fixtures/c3");
+    let current = archive.join(fln_olean::format::PIN_TAG);
     let c3_fixtures = [
-        ("Init.olean", "tribunal/fixtures/c3/Init.olean"),
-        (
-            "Init.BinderNameHint.olean",
-            "tribunal/fixtures/c3/Init.BinderNameHint.olean",
-        ),
-        (
-            "Init.SizeOfLemmas.olean",
-            "tribunal/fixtures/c3/Init.SizeOfLemmas.olean",
-        ),
+        "Init.olean",
+        "Init.BinderNameHint.olean",
+        "Init.SizeOfLemmas.olean",
     ];
 
     let mut base_env = Environment::new();
-    for (_, rel_path) in &c3_fixtures {
-        let olean_path = root.join(rel_path);
+    for fixture_name in &c3_fixtures {
+        let olean_path = current.join(fixture_name);
         let bytes = fs::read(&olean_path).unwrap();
         let view = fln_olean::region::OleanView::parse(&bytes).unwrap();
         let extensions = view
@@ -264,8 +260,8 @@ fn pinned_module_fixtures_integrated_with_attribute_state_and_provenance() {
         ModuleApplyState::from_parts(base_env, base_graph, base_manifest).unwrap();
     let combined_state = CombinedState::new(base_module_state, census_state);
 
-    for (fixture_name, rel_path) in c3_fixtures {
-        let olean_path = root.join(rel_path);
+    for fixture_name in c3_fixtures {
+        let olean_path = current.join(fixture_name);
         let bytes = fs::read(&olean_path)
             .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", olean_path.display()));
 
@@ -279,6 +275,17 @@ fn pinned_module_fixtures_integrated_with_attribute_state_and_provenance() {
             // This local resolver has not authenticated the fixture manifest.
             grade: ArtifactGrade::Provisional,
         };
+        let old = fs::read(archive.join(fixture_name)).unwrap();
+        let stale = ArtifactEvidence {
+            content_digest: hash(Domain::Fixture, &old),
+            ..evidence.clone()
+        };
+        assert!(matches!(
+            OleanModuleAdapter::decode_bytes(mod_id.clone(), &old, stale),
+            Err(fln_conformance::module_adapter::ModuleAdapterError::ArtifactEpochMismatch {
+                part: "standalone", expected, actual
+            }) if expected == epoch && actual.commit() == "8c9756b28d64dab099da31a4c09229a9e6a2ef35"
+        ));
         let decoded = OleanModuleAdapter::decode_bytes(mod_id.clone(), &bytes, evidence.clone())
             .unwrap_or_else(|e| panic!("failed to decode {fixture_name}: {e:?}"));
         assert_eq!(decoded.evidence, evidence);

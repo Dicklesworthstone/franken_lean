@@ -1,5 +1,6 @@
 /- Tribunal only. Run the release binary with --run, its lib/lean directory
    and the original slash-separated seed modules of pinned_nat_council.
+   Use LIB --ir MODULE for the separate public/private IR name lists.
    The output is a reviewable fixture. Verification never rewrites it. -/
 import Lean
 open Lean
@@ -21,6 +22,15 @@ private def kind : ConstantInfo → String
 
 def main (args : List String) : IO Unit := do
   let lib :: roots := args | throw <| IO.userError "expected lib/lean and roots"
+  if let ["--ir", module] := roots then
+    let base := System.FilePath.mk lib / (module ++ ".olean")
+    let parts ← readModuleDataParts #[base, OLeanLevel.server.adjustFileName base,
+      OLeanLevel.private.adjustFileName base]
+    let #[(ex, _), _, (full, _)] := parts | throw <| IO.userError "missing module part"
+    IO.println s!"reference\t{Lean.githash}\t{module}"
+    for n in ex.extraConstNames do IO.println s!"exported\t{key n}"
+    for n in full.extraConstNames do IO.println s!"private\t{key n}"
+    return
   unless !roots.isEmpty && roots.eraseDups == roots do
     throw <| IO.userError "empty or duplicate seed list"
   IO.println s!"reference\t{Lean.githash}"

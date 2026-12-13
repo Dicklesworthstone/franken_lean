@@ -42,7 +42,7 @@ def throwKernelException (ex : Kernel.Exception) : M Unit := do
   throw <| .userError <| (← ex.toMessageData {} |>.toString)
 
 def addDeclRaw (d : Declaration) : M Unit := do
-  match (← get).env.addDeclCore 0 d (cancelTk? := none) with
+  match (← get).env.addDeclCore 0 0 d (cancelTk? := none) with
   | .ok env => modify fun s => { s with env := env }
   | .error ex => throwKernelException ex
 
@@ -215,7 +215,7 @@ unsafe def runForDeclaration (module : Name) (declName : Name) : IO Unit := do
 
     let envBefore := st.env.enableDiag true |>.resetDiag
     let t0 ← IO.monoNanosNow
-    match envBefore.addDeclCore 0 decl (cancelTk? := none) with
+    match envBefore.addDeclCore 0 0 decl (cancelTk? := none) with
     | .ok envAfter =>
       let elapsedNs := (← IO.monoNanosNow) - t0
       let diag := Kernel.Environment.getDiagnostics envAfter
