@@ -449,3 +449,86 @@ def underBinder (x : A) := result x x
         "fun x => ↑x x"
     );
 }
+
+#[test]
+fn concrete_sort_expected_types_use_coet_while_sort_holes_require_coesort() {
+    let base = checked(
+        &seed(),
+        r#"
+inductive Flag where
+  | yes
+  | no
+
+instance flagToProp : Coe Flag Prop where
+  coe f := Eq f Flag.yes
+
+def asProp (f : Flag) : Prop := f
+theorem checkProp : asProp Flag.yes := rfl
+"#,
+    );
+    // Without a CoeSort instance, Coe Flag Prop must NOT trigger in type position `(h : f)`.
+    let root = base.logical_root(&KVMap::new());
+    let refused_binder = base.check_source_files(
+        &[b"def badBinder (f : Flag) (h : f) : Eq f Flag.yes := h"],
+        &KVMap::new(),
+        limits(),
+    );
+    assert!(
+        refused_binder.is_err(),
+        "Coe without CoeSort must not coerce a type-position Sort hole"
+    );
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+
+    // Mirrors Init/Coe.lean's `instance boolToSort : CoeSort Bool Prop where coe b := b`:
+    // concrete `Prop` expected type coerces via `CoeT` (`flagToProp`), then `CoeSort`
+    // enables type-position binders.
+    let with_sort = checked(
+        &base,
+        r#"
+instance flagToSort : CoeSort Flag Prop where
+  coe f := f
+
+def asBinder (f : Flag) (h : f) : Eq f Flag.yes := h
+theorem checkBinder : Eq (asBinder Flag.yes rfl) rfl := rfl
+"#,
+    );
+    assert!(
+        with_sort
+            .environment()
+            .contains(&Name::from_components(["checkBinder"]))
+    );
+
+    // Coexistence: `CoeSort Other Type` + `Coe Other Prop` resolves Prop via CoeT
+    // and Type/binder via CoeSort; `CoeSort OnlyType Type` alone still refuses Prop.
+    let coexist = checked(
+        &base,
+        r#"
+inductive Other where
+  | mk
+instance : CoeSort Other Type where
+  coe _ := Nat
+instance : Coe Other Prop where
+  coe o := Eq o Other.mk
+def otherProp (o : Other) : Prop := o
+def otherType (o : Other) : Type := o
+def otherBinder (o : Other) (x : o) : Nat := x
+
+inductive OnlyType where
+  | mk
+instance : CoeSort OnlyType Type where
+  coe _ := Nat
+def onlyTypeOk (o : OnlyType) : Type := o
+"#,
+    );
+    let root2 = coexist.logical_root(&KVMap::new());
+    let refused_prop = coexist.check_source_files(
+        &[b"def onlyTypeBadProp (o : OnlyType) : Prop := o"],
+        &KVMap::new(),
+        limits(),
+    );
+    assert!(
+        refused_prop.is_err(),
+        "CoeSort to Type must not satisfy a concrete Prop expected type"
+    );
+    assert_eq!(coexist.logical_root(&KVMap::new()), root2);
+}

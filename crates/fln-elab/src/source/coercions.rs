@@ -728,25 +728,44 @@ impl Context {
             return Ok(function);
         }
         let mut trial = self.clone();
-        let result = (|| {
-            let expected_head = trial.whnf(expected)?;
-            let candidate = if matches!(expected_head.node(), ExprNode::Sort { .. }) {
-                trial.coerce_shape(&term, false)?
-            } else {
-                trial.coerce_value(&term, expected)?
-            };
-            let Some(candidate) = candidate else {
-                return Ok(None);
-            };
-            if !trial.coercion_eq(&candidate.type_, expected)? {
-                return Ok(None);
-            }
-            Ok(Some(candidate))
-        })();
+        let expected_head = trial.whnf(expected)?;
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-        if let Some(candidate) = result? {
-            *self = trial;
-            return Ok(candidate);
+        let is_sort = matches!(expected_head.node(), ExprNode::Sort { .. });
+        let is_sort_hole =
+            matches!(expected_head.node(), ExprNode::Sort { level } if level.has_mvar());
+        if !is_sort_hole {
+            let mut trial = self.clone();
+            let result = (|| {
+                let Some(candidate) = trial.coerce_value(&term, expected)? else {
+                    return Ok(None);
+                };
+                if !trial.coercion_eq(&candidate.type_, expected)? {
+                    return Ok(None);
+                }
+                Ok(Some(candidate))
+            })();
+            self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+            if let Some(candidate) = result? {
+                *self = trial;
+                return Ok(candidate);
+            }
+        }
+        if is_sort {
+            let mut trial = self.clone();
+            let result = (|| {
+                let Some(candidate) = trial.coerce_shape(&term, false)? else {
+                    return Ok(None);
+                };
+                if !trial.coercion_eq(&candidate.type_, expected)? {
+                    return Ok(None);
+                }
+                Ok(Some(candidate))
+            })();
+            self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+            if let Some(candidate) = result? {
+                *self = trial;
+                return Ok(candidate);
+            }
         }
         // No path yet. While the value is open, the pin postpones a coercion
         // (`mkCoe`'s `.undef`); instance synthesis resumes it.
