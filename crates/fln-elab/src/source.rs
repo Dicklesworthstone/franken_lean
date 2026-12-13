@@ -22,6 +22,7 @@ pub use deprecated::{
     deprecated_registration, deprecation_entry, reducibly_same_type, validate_deprecated_args,
 };
 pub mod deriving;
+pub use deriving::DerivingError;
 mod diagnostics;
 mod do_notation;
 mod dotted_ident;
@@ -47,6 +48,7 @@ pub mod matcher;
 pub use level_syntax::LevelSyntaxError;
 pub mod inspect;
 mod matching;
+pub use matching::MatchError;
 mod numeric;
 mod opaque;
 mod operators;
@@ -62,6 +64,7 @@ mod patterns;
 mod record;
 mod record_terms;
 mod recursion;
+pub use recursion::RecursionError;
 mod reduce;
 pub mod size_of;
 mod tactics;

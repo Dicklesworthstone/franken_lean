@@ -4364,3 +4364,96 @@ fn lean_door_elaborates_around_parse_errors_and_splits_trailing_commands() {
         String::from_utf8_lossy(&cap.stderr)
     );
 }
+
+#[test]
+fn elaboration_subset_stops_classify_as_capability_exit_5_not_rejection() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let records = root.join("records");
+
+    // Pin-accepted programs hitting FrankenLean's bounded deriving, recursion,
+    // or contradiction subsets must exit 5 (`lean: capability:`), NEVER exit 1
+    // (FL-INV-07, bead `fln-elaboration-limits-reported-as-rejections-dz1l`).
+    for (label, source, expected_fragment) in [
+        (
+            "contradiction-subset",
+            "prelude\nimport Init.Core\ndef foo (x : Nat) (h : Nat.succ x < 0) : Bool := by contradiction\n",
+            "no supported contradictory evidence",
+        ),
+        (
+            "deriving-unsupported-family",
+            "prelude\nimport Init.Data.Ord.Basic\ninductive Ty where | int | bool\ninductive Expr : Ty → Type where | a : Expr Ty.int | b : Expr Ty.bool\nderiving Ord\n",
+            "unsupported deriving telescope",
+        ),
+        (
+            "deriving-unsupported-handler",
+            "prelude\nimport Init.LawfulBEqTactics\nstructure Power where\n  k : Nat\n  deriving BEq, ReflBEq\n",
+            "unsupported deriving handler",
+        ),
+        (
+            "mutual-structural-unsupported",
+            "prelude\nimport Init.Data.List.Basic\ninductive Tree (α : Type) : Type where\n  | node : α → (Bool → List (Tree α)) → Tree α\nmutual\ndef Tree.size : Tree α → Nat\n  | .node _ tsf => Nat.add 1 (Nat.add (size_aux (tsf true)) (size_aux (tsf false)))\ntermination_by structural t => t\ndef Tree.size_aux : List (Tree α) → Nat\n  | [] => 0\n  | t :: ts => Nat.add (size t) (size_aux ts)\nend\n",
+            "mutual structural recursion is not supported here",
+        ),
+    ] {
+        let path = root.join(format!("Dz1l_{label}.lean"));
+        std::fs::write(&path, source).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&path)
+            .env("LEAN_PATH", &lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        assert_eq!(pin.status.code(), Some(0), "{label} pin: {pin:?}");
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&path)
+            .env("LEAN_PATH", &lib)
+            .env("FLN_IMPORT_REUSE_DIR", &records)
+            .output()
+            .unwrap();
+        assert_eq!(ours.status.code(), Some(5), "{label} ours: {ours:?}");
+        assert!(ours.stdout.is_empty(), "{label} stdout: {ours:?}");
+        let stderr = String::from_utf8_lossy(&ours.stderr);
+        assert!(
+            stderr.contains("lean: capability:") && stderr.contains(expected_fragment),
+            "{label} stderr: {stderr}"
+        );
+    }
+
+    // Negative control: a genuine Lean elaboration rejection stays exit 1 on stdout.
+    let rej_path = root.join("Dz1l_genuine_rejection.lean");
+    std::fs::write(
+        &rej_path,
+        "prelude\nimport Init.Core\ntheorem bad : False := by exact Nat.zero\n",
+    )
+    .unwrap();
+    let pin_rej = Command::new(&pinned)
+        .arg(&rej_path)
+        .env("LEAN_PATH", &lib)
+        .env("LEAN_BACKTRACE", "0")
+        .output()
+        .unwrap();
+    let ours_rej = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&rej_path)
+        .env("LEAN_PATH", &lib)
+        .env("FLN_IMPORT_REUSE_DIR", &records)
+        .output()
+        .unwrap();
+    assert_eq!(pin_rej.status.code(), Some(1), "pin rej: {pin_rej:?}");
+    assert_eq!(ours_rej.status.code(), Some(1), "ours rej: {ours_rej:?}");
+    assert!(ours_rej.stderr.is_empty(), "ours rej stderr: {ours_rej:?}");
+}

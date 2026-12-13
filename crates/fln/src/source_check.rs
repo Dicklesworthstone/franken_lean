@@ -263,7 +263,32 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
                 | fln_elab::source::TacticError::SimprocUnsupported(_)
                 | fln_elab::source::TacticError::SimpSetUnsupported(_)
                 | fln_elab::source::TacticError::SimpTraceUnsupported(_)
-                | fln_elab::source::TacticError::ClearNamedPatternEquality,
+                | fln_elab::source::TacticError::ClearNamedPatternEquality
+                | fln_elab::source::TacticError::NoContradiction
+                | fln_elab::source::TacticError::MalformedScript,
+            ) => ("capability", false, 5),
+            // Engine-subset elaboration stops (FL-INV-07, bead `dz1l`): these
+            // variants report that FrankenLean's bounded deriving, recursion,
+            // or pattern-matching subset was exceeded rather than proving that
+            // the pinned Reference rejects the program.
+            SourceInferenceError::Deriving(
+                fln_elab::source::DerivingError::UnsupportedHandler(_)
+                | fln_elab::source::DerivingError::UnsupportedFamily(_),
+            )
+            | SourceInferenceError::Recursion(
+                fln_elab::source::RecursionError::MutualStructuralUnsupported(_)
+                | fln_elab::source::RecursionError::MutualWellFoundedUnsupported(_)
+                | fln_elab::source::RecursionError::WellFoundedMeasureRequired
+                | fln_elab::source::RecursionError::WellFoundedMeasureSearchFailed
+                | fln_elab::source::RecursionError::WellFoundedRelationUnsupported
+                | fln_elab::source::RecursionError::WellFoundedMeasureOrderUnsupported
+                | fln_elab::source::RecursionError::FixedArgumentConversionUnsupported,
+            )
+            | SourceInferenceError::Match(
+                fln_elab::source::MatchError::UnsupportedFamily
+                | fln_elab::source::MatchError::UnsupportedGeneralization
+                | fln_elab::source::MatchError::UnsupportedExplicitMotive
+                | fln_elab::source::MatchError::UnsupportedDefinitionPattern(_),
             ) => ("capability", false, 5),
             // A native evaluation this engine could not run is not a verdict on the source.
             SourceInferenceError::NativeEvaluation(
@@ -2275,6 +2300,8 @@ mod classify_tests {
             TacticError::SimpSetUnsupported("test"),
             TacticError::SimpTraceUnsupported("test"),
             TacticError::ClearNamedPatternEquality,
+            TacticError::NoContradiction,
+            TacticError::MalformedScript,
         ] {
             assert_eq!(
                 classify(&wrap(gap.clone())),
@@ -2433,5 +2460,75 @@ mod classify_tests {
             }),
             ("internal-fault", false, 4),
         );
+    }
+
+    #[test]
+    fn elaboration_subset_limits_classify_as_capability_exit_5_while_pin_rules_stay_exit_1() {
+        use fln_elab::source::{DerivingError, MatchError, RecursionError};
+
+        let wrap_inf = |reason: SourceInferenceError| {
+            EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                NatDefinitionElabError::Inference(reason),
+            ))
+        };
+
+        for capability in [
+            SourceInferenceError::Deriving(DerivingError::UnsupportedHandler(
+                Name::from_components(["ReflBEq"]),
+            )),
+            SourceInferenceError::Deriving(DerivingError::UnsupportedFamily(
+                Name::from_components(["Expr"]),
+            )),
+            SourceInferenceError::Recursion(RecursionError::MutualStructuralUnsupported(
+                "nested inductive",
+            )),
+            SourceInferenceError::Recursion(RecursionError::MutualWellFoundedUnsupported(
+                "non-Nat measure",
+            )),
+            SourceInferenceError::Recursion(RecursionError::WellFoundedMeasureRequired),
+            SourceInferenceError::Recursion(RecursionError::WellFoundedMeasureSearchFailed),
+            SourceInferenceError::Recursion(RecursionError::WellFoundedRelationUnsupported),
+            SourceInferenceError::Recursion(RecursionError::WellFoundedMeasureOrderUnsupported),
+            SourceInferenceError::Recursion(RecursionError::FixedArgumentConversionUnsupported),
+            SourceInferenceError::Match(MatchError::UnsupportedFamily),
+            SourceInferenceError::Match(MatchError::UnsupportedGeneralization),
+            SourceInferenceError::Match(MatchError::UnsupportedExplicitMotive),
+            SourceInferenceError::Match(MatchError::UnsupportedDefinitionPattern("test")),
+            SourceInferenceError::Tactic(TacticError::NoContradiction),
+            SourceInferenceError::Tactic(TacticError::MalformedScript),
+        ] {
+            assert_eq!(
+                classify(&wrap_inf(capability.clone())),
+                ("capability", false, 5),
+                "engine subset stop must classify as capability exit 5: {capability:?}"
+            );
+        }
+
+        for rejection in [
+            SourceInferenceError::Deriving(DerivingError::CannotDerive(Name::from_components([
+                "Empty",
+            ]))),
+            SourceInferenceError::Deriving(DerivingError::CannotDeriveBEq(Name::from_components(
+                ["Fn"],
+            ))),
+            SourceInferenceError::Recursion(RecursionError::NotDecreasing),
+            SourceInferenceError::Recursion(RecursionError::TerminationBinderCount {
+                bound: 2,
+                available: 1,
+            }),
+            SourceInferenceError::Recursion(RecursionError::StructuralMeasureNotParameter),
+            SourceInferenceError::Recursion(RecursionError::StructuralParameterNotInductive),
+            SourceInferenceError::Match(MatchError::MissingConstructor),
+            SourceInferenceError::Match(MatchError::DuplicateConstructor),
+            SourceInferenceError::Match(MatchError::WrongArity),
+            SourceInferenceError::Tactic(TacticError::ExplicitFailure),
+            SourceInferenceError::Tactic(TacticError::UnsolvedGoals { count: 1 }),
+        ] {
+            assert_eq!(
+                classify(&wrap_inf(rejection.clone())),
+                ("elaboration", false, 1),
+                "pin elaboration rejection must keep exit 1: {rejection:?}"
+            );
+        }
     }
 }

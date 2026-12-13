@@ -296,8 +296,11 @@ decreasing_by omega
     }
 }
 
-/// `(file, program, this engine's reason)`: programs the pin rejects.
-const REFUSED: &[(&str, &str, &str)] = &[
+/// `(file, program, expected exit, this engine's reason)`: programs the pin rejects.
+/// `NondecreasingMutualVarying.lean` stops on our Nat-only well-founded search
+/// (`WellFoundedMeasureSearchFailed`, bead `dz1l`), which is an engine subset stop
+/// and therefore reports FL-INV-07 capability exit 5 rather than coincidental exit 1.
+const REFUSED: &[(&str, &str, i32, &str)] = &[
     (
         r#"DecTacRefused.lean"#,
         r#"prelude
@@ -305,6 +308,7 @@ import Init.WFTactics
 def bad (n : Nat) : Nat := bad (n + 1)
 decreasing_by decreasing_tactic
 "#,
+        1,
         r#"elaboration refused source: omega requires its native provider and checked Init.Omega declarations"#,
     ),
     (
@@ -321,6 +325,7 @@ def spinL (n : Nat) : Nat :=
 def spinR (n : Nat) : Nat := spinL n
 end
 "#,
+        5,
         r#"elaboration refused source: could not find a Nat parameter decreasing on every recursive call; provide termination_by or decreasing_by"#,
     ),
 ];
@@ -332,20 +337,28 @@ fn wf_tactic_macros_fail_where_the_pin_fails() {
         return;
     };
     let root = workspace("refused");
-    for (name, program, reason) in REFUSED {
+    for (name, program, expected_exit, reason) in REFUSED {
         std::fs::write(root.join(name), program).unwrap();
         if let Some((code, stdout)) = pinned(&lib, &root, name) {
             assert_eq!(code, 1, "{name}: the pin moved: {stdout}");
         }
         let (code, stdout, stderr) = ours(&lib, &root, name);
-        assert_eq!(code, 1, "{name}: {stdout}{stderr}");
-        let reason = reason.strip_prefix("elaboration refused source: ").unwrap();
-        assert!(
-            stdout.trim_end().ends_with(&format!(": error: {reason}")),
-            "{name}: {stdout}{stderr}"
-        );
-        assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
-        assert!(stderr.is_empty(), "{name}: {stderr}");
+        assert_eq!(code, *expected_exit, "{name}: {stdout}{stderr}");
+        if *expected_exit == 1 {
+            let reason = reason.strip_prefix("elaboration refused source: ").unwrap();
+            assert!(
+                stdout.trim_end().ends_with(&format!(": error: {reason}")),
+                "{name}: {stdout}{stderr}"
+            );
+            assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
+            assert!(stderr.is_empty(), "{name}: {stderr}");
+        } else {
+            assert!(stdout.is_empty(), "{name}: {stdout}");
+            assert!(
+                stderr.contains("lean: capability:") && stderr.contains(reason),
+                "{name}: {stderr}"
+            );
+        }
     }
 }
 
