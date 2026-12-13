@@ -114,17 +114,18 @@ fn lean_keeps_completed_query_output_before_a_later_source_failure() {
         assert!(output.stderr.is_empty(), "{output:?}");
     }
 
-    // Whole-program syntax preflight still prevents any execution. Prefix
-    // retention does not weaken that gate or invent a successful parsed row.
-    // The parse refusal itself is printed positioned on stdout as at the pin.
+    // On the Lean door, an earlier command elaborates and prints its output
+    // before a later command's parse error, matching pinned Lean v4.36.0
+    // (bead `fln-lean-door-frontend-refusal-route-2pxy` Part 3).
     let mut input = std::io::Cursor::new(b"prelude\n#check Type\n#check (\n");
     let rejected = fln_cli::run_lean_with_input([OsString::from("--stdin")], &mut input);
     assert_eq!(rejected.exit_code, 1, "{rejected:?}");
     assert!(
-        rejected.stdout.starts_with("<stdin>:") && rejected.stdout.contains(": error: "),
+        rejected
+            .stdout
+            .starts_with("Type : Type 1\n<stdin>:4:0: error: "),
         "{rejected:?}"
     );
-    assert!(!rejected.stdout.contains("Type : Type 1"), "{rejected:?}");
     assert!(rejected.stderr.is_empty(), "{rejected:?}");
 
     let mut input = std::io::Cursor::new(b"prelude\n#check Type\n#check Prop\n");
@@ -4181,5 +4182,185 @@ fn lean_door_init_world_recovers_failed_declaration_bodies_with_sorry_ax() {
     assert!(
         !olean_out.exists(),
         "recovered declaration error must not publish .olean artifact"
+    );
+}
+
+#[test]
+fn lean_door_elaborates_around_parse_errors_and_splits_trailing_commands() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let records = root.join("records");
+
+    for (label, source) in [
+        (
+            "frob-between",
+            "prelude\nimport Init.Core\n#check Nat\npartial def frob : Nat → Nat | i =>\ni\n#check Nat\n",
+        ),
+        (
+            "def-trailing-same-line",
+            "prelude\nimport Init.Core\ndef a : Nat := 1 ) \n#check a\n",
+        ),
+        (
+            "bad-trailing-token-midfile",
+            "prelude\nimport Init.Core\ndef ok : Nat := 1\n2\n#check ok\n",
+        ),
+        (
+            "open-with-trailing-token",
+            "prelude\nimport Init.Core\nopen Nat\n2\n#check succ\n",
+        ),
+        (
+            "open-in-with-trailing-token",
+            "prelude\nimport Init.Core\nopen Nat in def a : Nat := succ 0\n2\n#check a\n",
+        ),
+    ] {
+        let path = root.join(format!("ParseCont_{label}.lean"));
+        std::fs::write(&path, source).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&path)
+            .env("LEAN_PATH", &lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&path)
+            .env("LEAN_PATH", &lib)
+            .env("FLN_IMPORT_REUSE_DIR", &records)
+            .output()
+            .unwrap();
+        assert_eq!(pin.status.code(), Some(1), "{label} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(1), "{label} ours: {ours:?}");
+        assert!(pin.stderr.is_empty(), "{label} pin stderr: {pin:?}");
+        assert!(ours.stderr.is_empty(), "{label} ours stderr: {ours:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&pin.stdout),
+            "{label}: stdout diverged from pin"
+        );
+    }
+
+    // 2pxy's Layout0 probe: `def g : Nat := f\n2\n#check g\n` elaborates `def f`,
+    // splits `def g : Nat := f` from column-0 `2`, reports both the elaboration
+    // Type mismatch at 4:15 and `5:0: error: unexpected token; expected command`,
+    // and recovers `g : Nat` via sorryAx so `#check g` prints `g : Nat`.
+    let layout0 = root.join("ParseCont_layout0.lean");
+    std::fs::write(
+        &layout0,
+        "prelude\nimport Init.Core\ndef f (n : Nat) : Nat := n\ndef g : Nat := f\n2\n#check g\n",
+    )
+    .unwrap();
+    let pin_layout0 = Command::new(&pinned)
+        .arg(&layout0)
+        .env("LEAN_PATH", &lib)
+        .env("LEAN_BACKTRACE", "0")
+        .output()
+        .unwrap();
+    let ours_layout0 = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&layout0)
+        .env("LEAN_PATH", &lib)
+        .env("FLN_IMPORT_REUSE_DIR", &records)
+        .output()
+        .unwrap();
+    assert_eq!(pin_layout0.status.code(), Some(1), "{pin_layout0:?}");
+    assert_eq!(ours_layout0.status.code(), Some(1), "{ours_layout0:?}");
+    assert!(ours_layout0.stderr.is_empty(), "{ours_layout0:?}");
+    let pin_layout0_out = String::from_utf8_lossy(&pin_layout0.stdout);
+    let ours_layout0_out = String::from_utf8_lossy(&ours_layout0.stdout);
+    assert!(
+        pin_layout0_out.contains(":4:15: error: Type mismatch")
+            && pin_layout0_out
+                .contains(":5:0: error: unexpected token; expected command\ng : Nat\n"),
+        "pin layout0: {pin_layout0_out}"
+    );
+    assert!(
+        ours_layout0_out.contains(": error: Type mismatch")
+            && ours_layout0_out
+                .contains(":5:0: error: unexpected token; expected command\ng : Nat\n"),
+        "ours layout0: {ours_layout0_out}"
+    );
+
+    // Commands before and after a broken command still elaborate and print.
+    for (label, source, expected_prefix, expected_suffix) in [
+        (
+            "bad-first-then-good",
+            "prelude\nimport Init.Core\ndef bad :=\ndef ok : Nat := 1\n#check ok\n",
+            "",
+            "\nok : Nat\n",
+        ),
+        (
+            "garbage-after-valid",
+            "prelude\nimport Init.Core\ndef ok : Nat := 1\n#check ok\ndef bad :=\n#check ok\n",
+            "ok : Nat\n",
+            "\nok : Nat\n",
+        ),
+    ] {
+        let path = root.join(format!("ParseCont_{label}.lean"));
+        std::fs::write(&path, source).unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&path)
+            .env("LEAN_PATH", &lib)
+            .env("FLN_IMPORT_REUSE_DIR", &records)
+            .output()
+            .unwrap();
+        assert_eq!(ours.status.code(), Some(1), "{label}: {ours:?}");
+        assert!(ours.stderr.is_empty(), "{label}: {ours:?}");
+        let stdout = String::from_utf8_lossy(&ours.stdout);
+        assert!(
+            stdout.starts_with(expected_prefix)
+                && stdout.contains(": error: ")
+                && stdout.ends_with(expected_suffix),
+            "{label} stdout: {stdout}"
+        );
+    }
+
+    // Negative control 1: `-o` must NOT emit an `.olean` when any command has a parse error.
+    let frob_between = root.join("ParseCont_frob-between.lean");
+    let olean_out = root.join("ParseCont_frob-between.olean");
+    let compile = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg("-o")
+        .arg(&olean_out)
+        .arg(&frob_between)
+        .env("LEAN_PATH", &lib)
+        .env("FLN_IMPORT_REUSE_DIR", &records)
+        .output()
+        .unwrap();
+    assert_eq!(compile.status.code(), Some(1), "compile: {compile:?}");
+    assert!(
+        !olean_out.exists(),
+        "parse errors must never produce an .olean artifact"
+    );
+
+    // Negative control 2 (FL-INV-07): a capability stop (exit 5) in a later command
+    // after an earlier parse error must still exit 5 and never be demoted to exit 1.
+    let cap_path = root.join("ParseCont_capability_not_demoted.lean");
+    std::fs::write(
+        &cap_path,
+        "prelude\nimport Init.Core\ndef bad :=\ndef broken : Prop := Prop § Prop\n",
+    )
+    .unwrap();
+    let cap = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&cap_path)
+        .env("LEAN_PATH", &lib)
+        .env("FLN_IMPORT_REUSE_DIR", &records)
+        .output()
+        .unwrap();
+    assert_eq!(cap.status.code(), Some(5), "cap: {cap:?}");
+    assert!(
+        String::from_utf8_lossy(&cap.stderr).contains("lean: capability:"),
+        "cap stderr: {}",
+        String::from_utf8_lossy(&cap.stderr)
     );
 }

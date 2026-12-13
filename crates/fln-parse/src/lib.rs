@@ -5201,6 +5201,19 @@ pub fn parse_source_command(source: &[u8]) -> Result<ParsedSourceCommand, Defini
     })
 }
 
+/// If `source` begins with a complete valid top-level command followed by
+/// trailing lexable input, return the original byte offset where the trailing
+/// input starts (strictly within `0..source.len()`).
+pub fn split_leading_source_command(
+    source: &[u8],
+) -> Result<Option<BytePos>, DefinitionParseError> {
+    extensions::with_parse_errors(|| {
+        let original = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
+        let view = SourceView::of(&original);
+        extensions::split_active_leading_command(&view, source)
+    })
+}
+
 /// `binderDefault := " := " term` or, for a proof, `binderTactic := " := " " by " tacticSeq`
 /// (`Lean/Parser/Term.lean`): the `by` block's own two parts, with no `byTactic` node.
 #[inline(never)]

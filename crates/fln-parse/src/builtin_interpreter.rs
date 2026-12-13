@@ -746,15 +746,12 @@ impl BuiltinInterpreter {
         Ok(st.pop_or_missing().to_syntax())
     }
 
-    /// Parse one complete top-level command through the unified registry engine,
-    /// enforcing full-buffer consumption, lossless trivia tiling, CRLF-mapped
-    /// error positions, and sticky `FL-INV-07` resource/recovery diagnostics.
-    pub fn parse_single_command(
+    fn exec_single_command<'a>(
         &self,
-        view: &SourceView,
+        view: &'a SourceView,
         docs: crate::extensions::DocOptions,
         max_steps: usize,
-    ) -> Result<(Syntax, ByteSpan, usize), crate::NatDefinitionParseError> {
+    ) -> Result<RuntimeState<'a>, crate::NatDefinitionParseError> {
         let source = view.normalized();
         if max_steps == 0 {
             return Err(crate::NatDefinitionParseError::GeneratedParser {
@@ -846,6 +843,20 @@ impl BuiltinInterpreter {
                 },
             });
         }
+        Ok(st)
+    }
+
+    /// Parse one complete top-level command through the unified registry engine,
+    /// enforcing full-buffer consumption, lossless trivia tiling, CRLF-mapped
+    /// error positions, and sticky `FL-INV-07` resource/recovery diagnostics.
+    pub fn parse_single_command(
+        &self,
+        view: &SourceView,
+        docs: crate::extensions::DocOptions,
+        max_steps: usize,
+    ) -> Result<(Syntax, ByteSpan, usize), crate::NatDefinitionParseError> {
+        let source = view.normalized();
+        let mut st = self.exec_single_command(view, docs, max_steps)?;
         if st.pos < source.len_bytes() {
             match fln_syntax::trivia::scan_trivia(source, BytePos(st.pos)) {
                 Err(err) => {
@@ -886,6 +897,53 @@ impl BuiltinInterpreter {
         let epilogue = ByteSpan::new(tail_end, BytePos(source.len_bytes()))
             .unwrap_or_else(|| ByteSpan::empty_at(BytePos(source.len_bytes())));
         Ok((cmd_stx, epilogue, st.steps))
+    }
+
+    /// If `view` starts with a complete valid top-level command followed by
+    /// trailing lexable input (e.g. a column-0 non-command token such as `2` or
+    /// `)` that the hand partitioner left attached to the preceding command),
+    /// return the split offset in original bytes so command-by-command
+    /// execution can elaborate the leading command and then parse the trailing
+    /// input as the next command.
+    pub fn split_leading_command(
+        &self,
+        view: &SourceView,
+        original: &[u8],
+        docs: crate::extensions::DocOptions,
+        max_steps: usize,
+    ) -> Result<Option<(BytePos, usize)>, crate::NatDefinitionParseError> {
+        let source = view.normalized();
+        let st = self.exec_single_command(view, docs, max_steps)?;
+        if st.pos >= source.len_bytes() {
+            return Ok(None);
+        }
+        match fln_syntax::trivia::scan_trivia(source, BytePos(st.pos)) {
+            Ok(token_pos) if token_pos.0 < source.len_bytes() => {
+                if lex_token(source, &self.builtin_tokens, token_pos).is_err() {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+        let split = view.to_original(BytePos(st.pos)).0;
+        let line_start = original[..split]
+            .iter()
+            .rposition(|byte| matches!(byte, b'\n' | b'\r'))
+            .map_or(0, |newline| newline + 1);
+        let split = if line_start > 0
+            && original[line_start..split]
+                .iter()
+                .all(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            line_start
+        } else {
+            split
+        };
+        if split > 0 && split < original.len() {
+            Ok(Some((BytePos(split), st.steps)))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Parse a complete Lean module (`header` + top-level commands until EOI),

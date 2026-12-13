@@ -175,6 +175,80 @@ pub fn preflight_source_program_headers(
     preflight::check_headers(modules, limits, implicit_init)
 }
 
+/// Whether a preflight refusal on the Lean door can be deferred to
+/// command-by-command execution so earlier and later valid commands still
+/// elaborate and emit diagnostics in source order (`2pxy` Part 3), while
+/// preserving zero-`.olean` fast-fail for single-command unparseable files
+/// (`j8p6`) and immediate failure for headers, dependencies, limits, and
+/// nonanswers (`FL-INV-07`).
+pub fn lean_preflight_allows_command_continuation(
+    error: &SourceModuleCheckError,
+    inputs: &[SourceModuleInput<'_>],
+    entry_name: &Name,
+) -> bool {
+    let Some(entry) = inputs.iter().find(|module| module.name == entry_name) else {
+        return false;
+    };
+    let SourceModuleCheckError::Source {
+        module,
+        error:
+            SourceCheckError::Command {
+                command,
+                error: execution,
+                ..
+            },
+    } = error
+    else {
+        return false;
+    };
+    if module != entry.name {
+        return false;
+    }
+    let mut unwrapped = execution.as_ref();
+    while let EngineExecutionError::BatchCommand { error, .. } = unwrapped {
+        unwrapped = error;
+    }
+    let EngineExecutionError::Frontend(crate::DefinitionFrontendError::Parse(parse_error)) =
+        unwrapped
+    else {
+        return false;
+    };
+    if crate::is_unexpected_trailing_input_parse_error(parse_error) {
+        return true;
+    }
+    let Ok(header) = parse_source_header(entry.source) else {
+        return false;
+    };
+    let grammar = grammar::SourceGrammar::for_header(
+        Some(entry.name),
+        header.module_system,
+        header.prelude,
+        &header.imports,
+    );
+    let Ok(commands) = grammar.enter(|| command_bytes(entry.source, &header)) else {
+        return false;
+    };
+    // A scope command followed by a non-command token (e.g. `open Nat\n2\n`)
+    // reports `EndOfCommand` from `command_scope::parse`; only defer when the
+    // generated parser actually splits a complete leading command before
+    // lexable trailing input, keeping genuine capability stops at exit 5.
+    if crate::is_splittable_trailing_parse_error(parse_error) {
+        return commands.get(*command).is_some_and(|(_, slice)| {
+            grammar
+                .enter(|| fln_parse::split_leading_source_command(slice))
+                .ok()
+                .flatten()
+                .is_some()
+        });
+    }
+    if crate::source_check::classify(execution).2 != 1
+        || crate::lean_parse_diagnostic(parse_error).is_none()
+    {
+        return false;
+    }
+    commands.len() > 1
+}
+
 fn declarations(
     completed: &SourceCommandBatchExecution,
     meter: &mut Meter,
@@ -440,11 +514,19 @@ impl imported::SourceOleanImport {
                 "source-program/before-plan",
             )));
         }
+        let continue_entry = observe.is_some() && presentation == EvaluationPresentation::Lean;
         // Ordinary programs retain their early syntax preflight. Artifact
         // syntax needs the authoritative import plan before its preflight,
         // which still finishes for the whole graph before any execution.
-        if macros.is_none() {
-            preflight::check(modules, limits.modules, implicit_init)?;
+        // On the Lean door with an observer, exit-1 body parse errors in a
+        // multi-command or trailing-input entry module defer to command-by-command
+        // execution (`2pxy` Part 3).
+        if macros.is_none()
+            && let Err(error) = preflight::check(modules, limits.modules, implicit_init)
+            && !(continue_entry
+                && lean_preflight_allows_command_continuation(&error, modules, entry))
+        {
+            return Err(error.into());
         }
         let mut meter = Meter {
             work: 0,
@@ -473,7 +555,7 @@ impl imported::SourceOleanImport {
                 .enumerate()
                 .map(|(index, module)| (module.name, index))
                 .collect();
-            preflight::check_with_parsers(
+            if let Err(error) = preflight::check_with_parsers(
                 modules,
                 limits.modules,
                 implicit_init,
@@ -496,7 +578,11 @@ impl imported::SourceOleanImport {
                             error,
                         })
                 },
-            )?;
+            ) && !(continue_entry
+                && lean_preflight_allows_command_continuation(&error, modules, entry))
+            {
+                return Err(error.into());
+            }
         }
         let mut exports = BTreeMap::<usize, replay::Export>::new();
         let mut completed_modules = Vec::new();

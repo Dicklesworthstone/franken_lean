@@ -1045,6 +1045,38 @@ pub(crate) fn parse_active_command(
     Ok((syntax, epilogue))
 }
 
+/// Split a complete leading command from trailing lexable input using the
+/// active unified registry interpreter.
+pub(crate) fn split_active_leading_command(
+    view: &SourceView,
+    original: &[u8],
+) -> Result<Option<BytePos>, crate::NatDefinitionParseError> {
+    let max_steps = generated::remaining_steps();
+    let result = if let Some(grammar) = active() {
+        let interp = grammar
+            .generated_interpreter(crate::builtin_interpreter::reference_builtin_interpreter())
+            .map_err(|error| crate::NatDefinitionParseError::GeneratedParser {
+                at: view.to_original(BytePos(0)),
+                error: crate::builtin_interpreter::ParserFailure::Description(error),
+            })?;
+        interp.split_leading_command(view, original, grammar.docs, max_steps)
+    } else {
+        default_init_interpreter().split_leading_command(
+            view,
+            original,
+            DocOptions::default(),
+            max_steps,
+        )
+    };
+    match result? {
+        Some((split, steps)) => {
+            generated::charge_steps(steps);
+            Ok(Some(split))
+        }
+        None => Ok(None),
+    }
+}
+
 /// The options that change how a doc comment parses (`Lean.Doc.Parser.ifVerso`,
 /// `ifVersoModuleDocs`): `doc.verso`, and `doc.verso.module` for a module doc where it is set.
 /// `set_option … in` does not change them for the command after it: the pin parses that command

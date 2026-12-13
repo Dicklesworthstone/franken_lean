@@ -3340,7 +3340,13 @@ impl Engine {
         // keeps them: they change name resolution and declaration names, never the
         // environment. `open A in c` is the pin's `section open A c end`.
         enum Step<'s> {
-            Command(usize, fln_parse::BytePos, &'s [u8], bool),
+            Command {
+                assigned_index: Option<usize>,
+                raw_file_index: Option<usize>,
+                offset: fln_parse::BytePos,
+                source: &'s [u8],
+                top_level: bool,
+            },
             Scope(
                 usize,
                 fln_parse::BytePos,
@@ -3348,15 +3354,18 @@ impl Engine {
             ),
         }
         impl Step<'_> {
-            fn command_index(&self) -> usize {
+            fn command_index(&self, next_command_index: usize) -> usize {
                 match self {
-                    Self::Command(index, ..) | Self::Scope(index, ..) => *index,
+                    Self::Command { assigned_index, .. } => {
+                        assigned_index.unwrap_or(next_command_index)
+                    }
+                    Self::Scope(index, ..) => *index,
                 }
             }
 
             fn offset(&self) -> fln_parse::BytePos {
                 match self {
-                    Self::Command(_, offset, ..) | Self::Scope(_, offset, _) => *offset,
+                    Self::Command { offset, .. } | Self::Scope(_, offset, _) => *offset,
                 }
             }
         }
@@ -3409,8 +3418,15 @@ impl Engine {
         let mut queue: std::collections::VecDeque<Step<'_>> = commands
             .into_iter()
             .enumerate()
-            .map(|(index, (offset, source))| Step::Command(index, offset, source, true))
+            .map(|(index, (offset, source))| Step::Command {
+                assigned_index: None,
+                raw_file_index: Some(index),
+                offset,
+                source,
+                top_level: true,
+            })
             .collect();
+        let mut next_command_index = 0usize;
         let scope_error = |index: usize, at: fln_parse::BytePos, message: String| {
             EngineExecutionError::BatchCommand {
                 index,
@@ -3469,10 +3485,14 @@ impl Engine {
                     // A nested body or pending scope restoration still belongs
                     // to the enclosing command's earlier boundary.
                     if observe.is_some()
-                        && let Step::Command(index, _, _, true) = &step
+                        && let Step::Command {
+                            assigned_index,
+                            top_level: true,
+                            ..
+                        } = &step
                     {
                         prefix = Some((
-                            *index,
+                            assigned_index.unwrap_or(next_command_index),
                             engine.clone(),
                             scopes.current.clone(),
                             file_base.clone(),
@@ -3490,15 +3510,31 @@ impl Engine {
                         limits.kernel,
                     )?);
                 }
-                let step_command_index = step.command_index();
+                let step_command_index = step.command_index(next_command_index);
                 let step_offset = step.offset();
+                let step_command_meta = match &step {
+                    Step::Command {
+                        assigned_index,
+                        source,
+                        top_level,
+                        ..
+                    } => Some((*assigned_index, *source, *top_level)),
+                    Step::Scope(..) => None,
+                };
+                let step_allocates_index = matches!(
+                    &step,
+                    Step::Command {
+                        assigned_index: None,
+                        ..
+                    }
+                );
                 let step_opens_temp_section = matches!(
                     &step,
                     Step::Scope(_, _, fln_parse::command_scope::ScopeCommand::Section(None))
                 );
                 let step_snapshot = continue_on_command_error.then(|| {
                     let step_grammar = match &step {
-                        Step::Command(_, _, source, _) => grammar.snapshot_if_declaring(source),
+                        Step::Command { source, .. } => grammar.snapshot_if_declaring(source),
                         Step::Scope(..) => None,
                     };
                     StepSnapshot {
@@ -3527,42 +3563,53 @@ impl Engine {
                     }
                 });
                 let step_result: Result<Outcome<()>, EngineExecutionError> = (|| {
-                    let (command_index, original_offset, command_source, top_level) = match step {
-                        Step::Command(index, offset, source, top_level) => {
-                            (index, offset, source, top_level)
-                        }
-                        Step::Scope(index, offset, transition) => {
-                            if let Some(session) = macros.as_deref() {
-                                session
-                                    .check_native_control(
-                                        scopes
-                                            .imported_macros()
-                                            .expect("imported macro file scope"),
-                                        &transition,
+                    let (command_index, raw_file_index, original_offset, command_source, top_level) =
+                        match step {
+                            Step::Command {
+                                assigned_index,
+                                raw_file_index,
+                                offset,
+                                source,
+                                top_level,
+                            } => (
+                                assigned_index.unwrap_or(next_command_index),
+                                raw_file_index,
+                                offset,
+                                source,
+                                top_level,
+                            ),
+                            Step::Scope(index, offset, transition) => {
+                                if let Some(session) = macros.as_deref() {
+                                    session
+                                        .check_native_control(
+                                            scopes
+                                                .imported_macros()
+                                                .expect("imported macro file scope"),
+                                            &transition,
+                                        )
+                                        .map_err(|error| macro_error(index, offset, error))?;
+                                }
+                                let transition_for_grammar = transition.clone();
+                                scopes
+                                    .check_limits(&transition)
+                                    .map_err(|(resource, limit)| {
+                                        scope_error(
+                                            index,
+                                            offset,
+                                            format!("{resource} limit {limit} exceeded"),
+                                        )
+                                    })?;
+                                scopes
+                                    .transition_worlds(
+                                        transition,
+                                        engine.environment(),
+                                        public.as_ref().map(|world| world.engine().environment()),
                                     )
-                                    .map_err(|error| macro_error(index, offset, error))?;
+                                    .map_err(|error| error.into_command(index, offset))?;
+                                grammar.observe(&transition_for_grammar);
+                                return Ok(Outcome::Complete(()));
                             }
-                            let transition_for_grammar = transition.clone();
-                            scopes
-                                .check_limits(&transition)
-                                .map_err(|(resource, limit)| {
-                                    scope_error(
-                                        index,
-                                        offset,
-                                        format!("{resource} limit {limit} exceeded"),
-                                    )
-                                })?;
-                            scopes
-                                .transition_worlds(
-                                    transition,
-                                    engine.environment(),
-                                    public.as_ref().map(|world| world.engine().environment()),
-                                )
-                                .map_err(|error| error.into_command(index, offset))?;
-                            grammar.observe(&transition_for_grammar);
-                            return Ok(Outcome::Complete(()));
-                        }
-                    };
+                        };
                     if top_level && observe.is_some() {
                         prefix = Some((
                             command_index,
@@ -3574,7 +3621,7 @@ impl Engine {
                     elaborated_command = Some((command_index, original_offset));
                     // Consume each file boundary once, including when a temporary
                     // scope expansion revisits its original command index.
-                    if file_starts.peek() == Some(&command_index) {
+                    if raw_file_index.is_some() && file_starts.peek() == raw_file_index.as_ref() {
                         file_starts.next();
                         if sites[source_file].1.is_some() {
                             engine.environment =
@@ -3722,12 +3769,13 @@ impl Engine {
                                         ScopeCommand::Section(None),
                                     ),
                                     Step::Scope(command_index, original_offset, open),
-                                    Step::Command(
-                                        command_index,
-                                        fln_parse::BytePos(original_offset.0 + body),
-                                        &command_source[body..],
-                                        false,
-                                    ),
+                                    Step::Command {
+                                        assigned_index: Some(command_index),
+                                        raw_file_index: None,
+                                        offset: fln_parse::BytePos(original_offset.0 + body),
+                                        source: &command_source[body..],
+                                        top_level: false,
+                                    },
                                     Step::Scope(
                                         command_index,
                                         original_offset,
@@ -3749,18 +3797,20 @@ impl Engine {
                                         original_offset,
                                         ScopeCommand::Section(None),
                                     ),
-                                    Step::Command(
-                                        command_index,
-                                        original_offset,
-                                        &command_source[..head],
-                                        false,
-                                    ),
-                                    Step::Command(
-                                        command_index,
-                                        fln_parse::BytePos(original_offset.0 + body),
-                                        &command_source[body..],
-                                        false,
-                                    ),
+                                    Step::Command {
+                                        assigned_index: Some(command_index),
+                                        raw_file_index: None,
+                                        offset: original_offset,
+                                        source: &command_source[..head],
+                                        top_level: false,
+                                    },
+                                    Step::Command {
+                                        assigned_index: Some(command_index),
+                                        raw_file_index: None,
+                                        offset: fln_parse::BytePos(original_offset.0 + body),
+                                        source: &command_source[body..],
+                                        top_level: false,
+                                    },
                                     Step::Scope(
                                         command_index,
                                         original_offset,
@@ -3786,12 +3836,13 @@ impl Engine {
                                         original_offset,
                                         ScopeCommand::SetOption { name, value },
                                     ),
-                                    Step::Command(
-                                        command_index,
-                                        fln_parse::BytePos(original_offset.0 + body),
-                                        &command_source[body..],
-                                        false,
-                                    ),
+                                    Step::Command {
+                                        assigned_index: Some(command_index),
+                                        raw_file_index: None,
+                                        offset: fln_parse::BytePos(original_offset.0 + body),
+                                        source: &command_source[body..],
+                                        top_level: false,
+                                    },
                                     Step::Scope(
                                         command_index,
                                         original_offset,
@@ -3914,12 +3965,13 @@ impl Engine {
                                     expected,
                                     spec,
                                 });
-                                queue.push_front(Step::Command(
-                                    command_index,
-                                    fln_parse::BytePos(original_offset.0 + body),
-                                    &command_source[body..],
-                                    false,
-                                ));
+                                queue.push_front(Step::Command {
+                                    assigned_index: Some(command_index),
+                                    raw_file_index: None,
+                                    offset: fln_parse::BytePos(original_offset.0 + body),
+                                    source: &command_source[body..],
+                                    top_level: false,
+                                });
                             }
                             ScopeCommand::Namespace(_)
                             | ScopeCommand::InitQuot
@@ -6263,7 +6315,11 @@ impl Engine {
                     Ok(Outcome::Complete(()))
                 })();
                 match step_result {
-                    Ok(Outcome::Complete(())) => {}
+                    Ok(Outcome::Complete(())) => {
+                        if step_allocates_index {
+                            next_command_index += 1;
+                        }
+                    }
                     Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
                     Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
                     Err(mut error) => {
@@ -6271,15 +6327,55 @@ impl Engine {
                             .last()
                             .is_some_and(|guard| guard.command_index == step_command_index);
                         if continue_on_command_error && !guarded_command {
-                            attach_lean_elaboration_diagnostics_with_notations(
-                                &mut error,
-                                engine.environment(),
-                                &scopes.current,
-                                Some(&grammar.notations()),
-                            );
-                            if let Some((at, tag, message)) = error
-                                .lean_command_diagnostic(source_files[source_file].0, step_offset)
+                            enum ContinuationAction<'s> {
+                                Split {
+                                    split_at: fln_parse::BytePos,
+                                    assigned_index: Option<usize>,
+                                    source: &'s [u8],
+                                    top_level: bool,
+                                },
+                                RecordError {
+                                    at: fln_parse::BytePos,
+                                    tag: &'static str,
+                                    message: String,
+                                },
+                            }
+                            // If a partitioned slice holds a complete leading command followed
+                            // by trailing lexable tokens (e.g. column-0 `2` or `)`), split it
+                            // at the leading command's exact boundary so the leading command
+                            // elaborates and the trailing input parses as the next command.
+                            let action = if is_unexpected_trailing_input_error(&error)
+                                && let Some((assigned_index, source, top_level)) = step_command_meta
+                                && let Ok(Some(split_at)) = grammar
+                                    .enter(|| fln_parse::split_leading_source_command(source))
+                                && split_at.0 > 0
+                                && split_at.0 < source.len()
                             {
+                                Some(ContinuationAction::Split {
+                                    split_at,
+                                    assigned_index,
+                                    source,
+                                    top_level,
+                                })
+                            } else {
+                                attach_lean_elaboration_diagnostics_with_notations(
+                                    &mut error,
+                                    engine.environment(),
+                                    &scopes.current,
+                                    Some(&grammar.notations()),
+                                );
+                                error
+                                    .lean_command_diagnostic(
+                                        source_files[source_file].0,
+                                        step_offset,
+                                    )
+                                    .map(|(at, tag, message)| ContinuationAction::RecordError {
+                                        at,
+                                        tag,
+                                        message,
+                                    })
+                            };
+                            if let Some(action) = action {
                                 if let Some(saved) = step_snapshot {
                                     engine = saved.engine;
                                     scopes = saved.scopes;
@@ -6325,50 +6421,105 @@ impl Engine {
                                 }
                                 let _ = deprecation_sink.take();
                                 elaborated_command = None;
-                                // If an `... in` temporary `Section(None)` itself failed to open,
-                                // skip through its matching `End(None)` so the unbalanced closer
-                                // cannot pop an enclosing user section. Other failed `... in`
-                                // steps (e.g., `open NoSuchNs in <body>`) leave the temporary
-                                // section open so the body and its `End(None)` still run, matching
-                                // pinned Lean v4.36.0.
-                                if step_opens_temp_section {
-                                    let mut depth = 1usize;
-                                    while depth > 0
-                                        && queue.front().is_some_and(|next| {
-                                            next.command_index() == step_command_index
-                                        })
-                                    {
-                                        match queue.pop_front() {
-                                            Some(Step::Scope(
-                                                _,
-                                                _,
-                                                fln_parse::command_scope::ScopeCommand::Section(
-                                                    None,
-                                                ),
-                                            )) => depth += 1,
-                                            Some(Step::Scope(
-                                                _,
-                                                _,
-                                                fln_parse::command_scope::ScopeCommand::End(None),
-                                            )) => depth -= 1,
-                                            _ => {}
+                                match action {
+                                    ContinuationAction::Split {
+                                        split_at,
+                                        assigned_index,
+                                        source,
+                                        top_level,
+                                    } => {
+                                        let mut insert_at = 0usize;
+                                        if !top_level {
+                                            while queue.get(insert_at).is_some_and(|next| {
+                                                matches!(
+                                                    next,
+                                                    Step::Scope(
+                                                        idx,
+                                                        _,
+                                                        fln_parse::command_scope::ScopeCommand::End(
+                                                            None,
+                                                        ),
+                                                    ) if *idx == step_command_index
+                                                )
+                                            }) {
+                                                insert_at += 1;
+                                            }
                                         }
+                                        queue.insert(
+                                            insert_at,
+                                            Step::Command {
+                                                assigned_index: None,
+                                                raw_file_index: None,
+                                                offset: fln_parse::BytePos(
+                                                    step_offset.0 + split_at.0,
+                                                ),
+                                                source: &source[split_at.0..],
+                                                top_level: true,
+                                            },
+                                        );
+                                        queue.push_front(Step::Command {
+                                            assigned_index,
+                                            raw_file_index: None,
+                                            offset: step_offset,
+                                            source: &source[..split_at.0],
+                                            top_level,
+                                        });
+                                        continue;
+                                    }
+                                    ContinuationAction::RecordError { at, tag, message } => {
+                                        // If an `... in` temporary `Section(None)` itself failed to open,
+                                        // skip through its matching `End(None)` so the unbalanced closer
+                                        // cannot pop an enclosing user section. Other failed `... in`
+                                        // steps (e.g., `open NoSuchNs in <body>`) leave the temporary
+                                        // section open so the body and its `End(None)` still run, matching
+                                        // pinned Lean v4.36.0.
+                                        if step_opens_temp_section {
+                                            let mut depth = 1usize;
+                                            while depth > 0
+                                                && queue.front().is_some_and(|next| {
+                                                    next.command_index(next_command_index)
+                                                        == step_command_index
+                                                })
+                                            {
+                                                match queue.pop_front() {
+                                                    Some(Step::Scope(
+                                                        _,
+                                                        _,
+                                                        fln_parse::command_scope::ScopeCommand::Section(
+                                                            None,
+                                                        ),
+                                                    )) => depth += 1,
+                                                    Some(Step::Scope(
+                                                        _,
+                                                        _,
+                                                        fln_parse::command_scope::ScopeCommand::End(
+                                                            None,
+                                                        ),
+                                                    )) => depth -= 1,
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        command_errors.push(SourceWarning {
+                                            command_index: step_command_index,
+                                            at,
+                                            message,
+                                            severity: SourceSeverity::CommandError(tag),
+                                            follows_output: false,
+                                        });
+                                        if step_allocates_index {
+                                            next_command_index += 1;
+                                        }
+                                        continue;
                                     }
                                 }
-                                command_errors.push(SourceWarning {
-                                    command_index: step_command_index,
-                                    at,
-                                    message,
-                                    severity: SourceSeverity::CommandError(tag),
-                                    follows_output: false,
-                                });
-                                continue;
                             }
                         }
                         return Err(error);
                     }
                 }
             }
+            command_count = next_command_index;
 
             if let Some((index, offset)) = elaborated_command.take() {
                 deprecations.extend(deprecation_warnings(
@@ -11761,6 +11912,43 @@ impl EngineExecutionError {
         }
         None
     }
+}
+
+pub(crate) fn is_unexpected_trailing_input_parse_error(
+    error: &fln_parse::NatDefinitionParseError,
+) -> bool {
+    matches!(
+        error,
+        fln_parse::NatDefinitionParseError::GeneratedParser {
+            error: fln_parse::builtin_interpreter::ParserFailure::Syntax { unexpected, .. },
+            ..
+        } if unexpected == "unexpected trailing input"
+    )
+}
+
+pub(crate) fn is_splittable_trailing_parse_error(
+    error: &fln_parse::NatDefinitionParseError,
+) -> bool {
+    is_unexpected_trailing_input_parse_error(error)
+        || matches!(
+            error,
+            fln_parse::NatDefinitionParseError::OutsideSeedGrammar {
+                expected: fln_parse::NatDefinitionExpectation::EndOfCommand,
+                ..
+            }
+        )
+}
+
+fn is_unexpected_trailing_input_error(error: &EngineExecutionError) -> bool {
+    let mut current = error;
+    while let EngineExecutionError::BatchCommand { error, .. } = current {
+        current = error;
+    }
+    matches!(
+        current,
+        EngineExecutionError::Frontend(DefinitionFrontendError::Parse(parse_error))
+            if is_splittable_trailing_parse_error(parse_error)
+    )
 }
 
 /// Authoritative parse rejections that Lean prints as positioned `error:` lines

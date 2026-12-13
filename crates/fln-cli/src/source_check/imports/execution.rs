@@ -731,8 +731,19 @@ fn run_loaded(
             } else {
                 preflight_source_program(&inputs, limits.modules)
             };
-            if let Err(error) = preflight {
-                return Some(module_failure(error, presentation, &names[0], &sources[0], &display));
+            if let Err(error) = preflight
+                && !(ordinary_lean
+                    && fln::source_check::modules::execution::lean_preflight_allows_command_continuation(
+                        &error, &inputs, &names[0],
+                    ))
+            {
+                return Some(module_failure(
+                    error,
+                    presentation,
+                    &names[0],
+                    &sources[0],
+                    &display,
+                ));
             }
             if matches!(&publication, SourcePublication::LeanArtifacts { ilean: Some(_), .. })
                 && let Err(error) = preflight_ilean(&inputs)
