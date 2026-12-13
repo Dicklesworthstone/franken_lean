@@ -51,6 +51,16 @@ def baseIOPipeline (n : Nat) : BaseIO Nat := do
   let c ← IO.wait third
   return a + b + c + (← ref.get)
 
+-- Keep the original pipeline's set/swap path and exercise the separate
+-- take/put pair emitted for a read-modify-write inside a real task.
+def baseIOModify (n : Nat) : BaseIO Nat := do
+  let ref ← IO.mkRef n
+  let task ← BaseIO.asTask (do
+    ref.modify (fun x => x + 1)
+    ref.get) 0
+  let observed ← IO.wait task
+  return observed + (← ref.get)
+
 def baseIOObserve (n : Nat) : BaseIO Nat := do
   let first := Task.pure n
   let second := Task.pure (n + 10)

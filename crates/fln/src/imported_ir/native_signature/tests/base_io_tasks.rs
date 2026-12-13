@@ -751,6 +751,8 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
             "ST.Prim.mkRef",
             "ST.Prim.Ref.get",
             "ST.Prim.Ref.put",
+            "ST.Prim.Ref.take",
+            "ST.Prim.Ref.swap",
         ])
         .map(name)
         .collect();
@@ -784,6 +786,7 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
         "baseIOBindTask",
         "baseIOShared",
         "baseIOPipeline",
+        "baseIOModify",
         "baseIOObserve",
         "baseIOCallable",
         "baseIOBoundCallable",
@@ -848,6 +851,17 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
             .unwrap_or_else(|error| {
                 panic!("{target} {value}, prototypes={include_prototypes}: {error}; {directory:?}")
             });
+            let required: &[&str] = match target {
+                "baseIOPipeline" => &["extern:ST.Prim.Ref.swap"],
+                "baseIOModify" => &["extern:ST.Prim.Ref.take", "extern:ST.Prim.Ref.put"],
+                _ => &[],
+            };
+            for operation in required {
+                assert!(
+                    compiled.native_externs().iter().any(|row| row == operation),
+                    "{target} {value}, prototypes={include_prototypes}: missing {operation}"
+                );
+            }
             exercised.extend(compiled.native_externs().iter().cloned());
             arrays_reference::assert_nat_replay(&compiled, expected);
             assert!(

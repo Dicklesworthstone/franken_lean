@@ -96,12 +96,20 @@ public section
   let current ← localStateRunAction read
   return before + previous + current
 
+-- Ref.set uses swap at this pin. Restore the empty cell exactly once
+-- with put before permitting any read or exchange, including through aliases.
+@[noinline, nospecialize] def localStateRestore {σ : Type}
+    (restore : Nat → ST σ Unit) (value : Nat) : ST σ Unit :=
+  restore value
+
 @[noinline] unsafe def localStateBoxedTakeAnswer (n : Nat) : Nat := runST fun σ => do
   let r ← localStateUseAllocator (σ := σ) ST.Prim.mkRef n
   let take := ST.Prim.Ref.take r
   let first ← localStateRunAction take
-  localStateUseSetter (ST.Prim.Ref.set r) (n + 1) (n + 2)
+  let restore := ST.Prim.Ref.put r
+  localStateRestore restore (n + 1)
+  ST.Prim.Ref.set r (n + 2)
   let second ← localStateRunAction take
-  ST.Prim.Ref.set r (n + 3)
+  localStateRestore restore (n + 3)
   let current ← localStateRunAction (ST.Prim.Ref.get r)
   return first + second + current
