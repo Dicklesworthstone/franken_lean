@@ -25,6 +25,7 @@ pub(in crate::source) struct Argument<'a> {
     blocker: Blocker,
     lctx: LocalContext,
     options: KVMap,
+    source_scope: Box<SourceScope>,
     hole: Expr,
 }
 
@@ -115,6 +116,7 @@ pub(in crate::source) struct Checkpoint<'a> {
     context: Box<Context>,
     queue: Queue<'a>,
     options: KVMap,
+    source_scope: Box<SourceScope>,
     pub syntax: &'a Syntax,
     pub expected: Expr,
     pub hole: Option<Expr>,
@@ -139,6 +141,7 @@ impl<'a> Checkpoint<'a> {
             context: Box::new(context.clone()),
             queue: queue.clone(),
             options: context.txn.options.clone(),
+            source_scope: context.source_scope.clone(),
             syntax,
             expected,
             hole: None,
@@ -158,6 +161,7 @@ impl<'a> Checkpoint<'a> {
             context: Box::new(context.clone()),
             queue: queue.clone(),
             options: argument.options,
+            source_scope: argument.source_scope,
             syntax: argument.syntax,
             expected: argument.expected,
             hole: Some(argument.hole),
@@ -166,14 +170,17 @@ impl<'a> Checkpoint<'a> {
         }
     }
 
-    /// A delayed argument keeps the options at its source occurrence. The
-    /// surrounding worklist may now be inside a different `set_option` region.
+    /// A delayed argument keeps the options and lexical `open` scope at its
+    /// source occurrence. The surrounding worklist may now be inside a
+    /// different `set_option` or `open ... in` region.
     pub fn enter_options(&self, context: &mut Context) {
         context.txn.options = self.options.clone();
+        context.source_scope = self.source_scope.clone();
     }
 
     pub fn finish_options(&self, context: &mut Context) {
         context.txn.options = self.context.txn.options.clone();
+        context.source_scope = self.context.source_scope.clone();
     }
 
     pub fn restore(&self, context: &mut Context, queue: &mut Queue<'a>) {
@@ -295,6 +302,7 @@ impl<'a> Checkpoint<'a> {
             },
             lctx: context.txn.lctx.clone(),
             options: self.options.clone(),
+            source_scope: self.source_scope.clone(),
             hole: hole.clone(),
         });
         Ok(Some(Typed {

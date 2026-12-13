@@ -29,6 +29,8 @@ pub(in crate::source) struct SimpConfig {
     pub(super) unfold_partial_app: bool,
     /// `failIfUnchanged`: a call that changes nothing fails, rather than leaving its goal.
     pub(super) fail_if_unchanged: bool,
+    /// `singlePass`: do not re-simplify the replacement produced by a rule step.
+    pub(super) single_pass: bool,
 }
 
 impl Default for SimpConfig {
@@ -40,6 +42,7 @@ impl Default for SimpConfig {
             auto_unfold: false,
             unfold_partial_app: false,
             fail_if_unchanged: true,
+            single_pass: false,
         }
     }
 }
@@ -204,6 +207,7 @@ fn set_field(
         "autoUnfold" => config.auto_unfold = value,
         "unfoldPartialApp" => config.unfold_partial_app = value,
         "failIfUnchanged" => config.fail_if_unchanged = value,
+        "singlePass" => config.single_pass = value,
         _ if value == default => {}
         _ => return Err(unsupported()),
     }

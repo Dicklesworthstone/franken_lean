@@ -590,16 +590,23 @@ impl Context {
         } else {
             (to, value)
         };
+        let target_type = self
+            .known_type(target)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let target_type = self.instantiate(&target_type)?;
         let (marker, template, matched) = match pre_abstracted {
             Some((marker, template)) => (marker, template, true),
             None => {
                 let marker = FVarId(self.fresh_name()?);
-                let (template, matched) = if kabstract {
-                    self.rewrite_kabstract(target, &pattern, &Expr::fvar(marker.clone()))?
+                if kabstract {
+                    let (template, matched) =
+                        self.rewrite_kabstract(target, &pattern, &Expr::fvar(marker.clone()))?;
+                    (marker, template, matched)
                 } else {
-                    self.rewrite_template(target, &pattern, &Expr::fvar(marker.clone()))?
-                };
-                (marker, template, matched)
+                    let (template, matched) =
+                        self.select_simp_template(target, &pattern, &marker, &alpha, &target_type)?;
+                    (marker, template, matched)
+                }
             }
         };
         if !matched {
@@ -610,10 +617,6 @@ impl Context {
             .map_err(|_| failure(SourceInferenceError::Scope))?;
         let next = self.substitute(&abstracted, &replacement)?;
         let next = self.instantiate(&next)?;
-        let target_type = self
-            .known_type(target)?
-            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
-        let target_type = self.instantiate(&target_type)?;
         let sort = self
             .known_type(&target_type)?
             .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
@@ -630,12 +633,15 @@ impl Context {
         let proof = self.selector_congruence(
             &Typed {
                 value: equation,
-                type_: equality::equation(u, alpha, pattern, replacement),
+                type_: equality::equation(u, alpha, pattern, replacement.clone()),
             },
             &target_type,
             &v,
             &motive,
         )?;
+        if !kabstract && self.simp_single_pass {
+            self.simp_single_pass_frozen.push(replacement);
+        }
         Ok((next, proof.value))
     }
 
@@ -733,12 +739,18 @@ impl Context {
             Some((marker, template)) => (marker, template, true),
             None => {
                 let marker = FVarId(self.fresh_name()?);
-                let (template, matched) = if kabstract {
-                    self.rewrite_kabstract(&target, pattern, &Expr::fvar(marker.clone()))?
+                if kabstract {
+                    let (template, matched) =
+                        self.rewrite_kabstract(&target, pattern, &Expr::fvar(marker.clone()))?;
+                    (marker, template, matched)
                 } else {
-                    self.rewrite_template(&target, pattern, &Expr::fvar(marker.clone()))?
-                };
-                (marker, template, matched)
+                    let target_sort = self
+                        .known_type(&target)?
+                        .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+                    let (template, matched) =
+                        self.select_simp_template(&target, pattern, &marker, &alpha, &target_sort)?;
+                    (marker, template, matched)
+                }
             }
         };
         if !matched {
@@ -793,6 +805,9 @@ impl Context {
         .abstract_fvar(&marker, 0)
         .map_err(|_| failure(SourceInferenceError::Scope))?;
         let motive = Expr::lam(marker.0, alpha.clone(), motive_body, BinderInfo::Default);
+        if !kabstract && self.simp_single_pass {
+            self.simp_single_pass_frozen.push(replacement.clone());
+        }
         let transport = app(
             Expr::const_(Name::from_components(["Eq", "rec"]), vec![v.clone(), u]),
             [alpha, from, motive, minor, to, rule_value],
@@ -909,6 +924,356 @@ impl Context {
 
     /// Allocation-memoized replacement of exact elaborated occurrences. The
     /// rule has no loose bvars, so no binder-dependent lift of it is required.
+    pub(super) fn is_simp_single_pass_frozen(
+        &mut self,
+        term: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let frozen = self.simp_single_pass_frozen.clone();
+        for entry in &frozen {
+            if self.rewrite_same(term, entry)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn motive_well_typed(
+        &mut self,
+        motive: &Expr,
+        expected_type: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut trial = self.rewrite_trial();
+        let hole = trial.hole(expected_type.clone())?;
+        let result = trial
+            .txn
+            .unify(&hole, motive, UnificationBudget::new(trial.kernel));
+        self.charge_rewrite_trial(&trial);
+        Ok(result.is_ok())
+    }
+
+    pub(super) fn select_simp_template(
+        &mut self,
+        target: &Expr,
+        pattern: &Expr,
+        marker: &FVarId,
+        alpha: &Expr,
+        result_type: &Expr,
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        let replacement = Expr::fvar(marker.clone());
+        let (template, matched, skipped_non_visitable, skipped_frozen) =
+            self.rewrite_simp_template(target, pattern, &replacement)?;
+        if matched && skipped_non_visitable {
+            let abstracted = template
+                .abstract_fvar(marker, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let motive = Expr::lam(
+                Name::from_components(["_a"]),
+                alpha.clone(),
+                abstracted,
+                BinderInfo::Default,
+            );
+            let expected_motive = Expr::forall_e(
+                Name::anonymous(),
+                alpha.clone(),
+                result_type.clone(),
+                BinderInfo::Default,
+            );
+            if self.motive_well_typed(&motive, &expected_motive)? {
+                Ok((template, true))
+            } else if skipped_frozen {
+                // Never unfreeze a `simp +singlePass` subtree via fallback.
+                Ok((target.clone(), false))
+            } else {
+                self.rewrite_template(target, pattern, &replacement)
+            }
+        } else if matched {
+            Ok((template, true))
+        } else if skipped_frozen {
+            Ok((target.clone(), false))
+        } else {
+            self.rewrite_template(target, pattern, &replacement)
+        }
+    }
+
+    /// Replace matching subterms ONLY inside `simp`-visitable congruence positions
+    /// (skipping `Fixed`/`Cast`/`SubsingletonInst` application arguments, lambda
+    /// binder domains, dependent `ForallE` domains, `LetE` type annotations, and
+    /// `simp +singlePass` frozen subtrees). Returns
+    /// `(rebuilt, matched, skipped_non_visitable, skipped_frozen)` so callers can
+    /// K1-validate selective motives when a non-visitable argument may need to
+    /// co-vary without ever unfreezing a `simp +singlePass` subtree.
+    pub(super) fn rewrite_simp_template(
+        &mut self,
+        target: &Expr,
+        pattern: &Expr,
+        replacement: &Expr,
+    ) -> Result<(Expr, bool, bool, bool), NatDefinitionElabError> {
+        fn contains_pattern(
+            ctx: &mut Context,
+            root: &Expr,
+            pattern: &Expr,
+        ) -> Result<bool, NatDefinitionElabError> {
+            let mut seen = HashSet::new();
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if !seen.insert(node.allocation_identity()) {
+                    continue;
+                }
+                ctx.tick()?;
+                if ctx.rewrite_same(node, pattern)? {
+                    return Ok(true);
+                }
+                for child in children(node).into_iter().flatten() {
+                    stack.push(child);
+                }
+            }
+            Ok(false)
+        }
+
+        enum Step<'e> {
+            Enter(&'e Expr),
+            ExitApp {
+                term: &'e Expr,
+                head: &'e Expr,
+                args: Vec<&'e Expr>,
+                visit: Vec<bool>,
+            },
+            ExitOther(&'e Expr),
+        }
+
+        let mut done: HashMap<usize, (Expr, bool)> = HashMap::new();
+        let mut skipped_match = false;
+        let mut skipped_frozen = false;
+        let mut work = vec![Step::Enter(target)];
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Enter(term) => {
+                    let key = term.allocation_identity();
+                    if done.contains_key(&key) {
+                        continue;
+                    }
+                    self.tick()?;
+                    if self.simp_single_pass && self.is_simp_single_pass_frozen(term)? {
+                        if !skipped_frozen && contains_pattern(self, term, pattern)? {
+                            skipped_frozen = true;
+                        }
+                        done.insert(key, (term.clone(), false));
+                        continue;
+                    }
+                    if !term.has_loose_bvars() && self.rewrite_same(term, pattern)? {
+                        done.insert(key, (replacement.clone(), true));
+                        continue;
+                    }
+                    match term.node() {
+                        ExprNode::App { .. } => {
+                            let mut head = term;
+                            let mut args = Vec::new();
+                            while let ExprNode::App { f, a } = head.node() {
+                                args.push(a);
+                                head = f;
+                            }
+                            args.reverse();
+                            let visit = self
+                                .simp_application_argument_kinds(head, args.len())
+                                .unwrap_or_else(|| vec![true; args.len()]);
+                            let mut enter_nodes = vec![head];
+                            for (arg, &vis) in args.iter().zip(&visit) {
+                                if vis {
+                                    enter_nodes.push(arg);
+                                } else if !skipped_match && contains_pattern(self, arg, pattern)? {
+                                    skipped_match = true;
+                                }
+                            }
+                            work.push(Step::ExitApp {
+                                term,
+                                head,
+                                args,
+                                visit,
+                            });
+                            for node in enter_nodes.into_iter().rev() {
+                                work.push(Step::Enter(node));
+                            }
+                        }
+                        ExprNode::Lam {
+                            binder_type, body, ..
+                        } => {
+                            if !skipped_match && contains_pattern(self, binder_type, pattern)? {
+                                skipped_match = true;
+                            }
+                            work.push(Step::ExitOther(term));
+                            work.push(Step::Enter(body));
+                        }
+                        ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            let dep = body.has_loose_bvar(0);
+                            if dep
+                                && !skipped_match
+                                && contains_pattern(self, binder_type, pattern)?
+                            {
+                                skipped_match = true;
+                            }
+                            work.push(Step::ExitOther(term));
+                            work.push(Step::Enter(body));
+                            if !dep {
+                                work.push(Step::Enter(binder_type));
+                            }
+                        }
+                        ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            if !skipped_match && contains_pattern(self, type_, pattern)? {
+                                skipped_match = true;
+                            }
+                            work.push(Step::ExitOther(term));
+                            work.push(Step::Enter(body));
+                            work.push(Step::Enter(value));
+                        }
+                        ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                            work.push(Step::ExitOther(term));
+                            work.push(Step::Enter(expr));
+                        }
+                        _ => {
+                            done.insert(key, (term.clone(), false));
+                        }
+                    }
+                }
+                Step::ExitApp {
+                    term,
+                    head,
+                    args,
+                    visit,
+                } => {
+                    let key = term.allocation_identity();
+                    let (new_head, head_changed) = done[&head.allocation_identity()].clone();
+                    let any_arg_changed = args
+                        .iter()
+                        .zip(&visit)
+                        .any(|(arg, &vis)| vis && done[&arg.allocation_identity()].1);
+                    if !head_changed && !any_arg_changed {
+                        done.insert(key, (term.clone(), false));
+                    } else {
+                        let mut acc = new_head;
+                        for (arg, &vis) in args.iter().zip(&visit) {
+                            let next_arg = if vis {
+                                done[&arg.allocation_identity()].0.clone()
+                            } else {
+                                (*arg).clone()
+                            };
+                            acc = Expr::app(acc, next_arg);
+                        }
+                        done.insert(key, (acc, true));
+                    }
+                }
+                Step::ExitOther(term) => {
+                    let key = term.allocation_identity();
+                    let result = match term.node() {
+                        ExprNode::Lam {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => {
+                            let (new_body, changed) = done[&body.allocation_identity()].clone();
+                            if changed {
+                                (
+                                    Expr::lam(
+                                        binder_name.clone(),
+                                        binder_type.clone(),
+                                        new_body,
+                                        *binder_info,
+                                    ),
+                                    true,
+                                )
+                            } else {
+                                (term.clone(), false)
+                            }
+                        }
+                        ExprNode::ForallE {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => {
+                            let dep = body.has_loose_bvar(0);
+                            let (new_dom, dom_changed) = if dep {
+                                (binder_type.clone(), false)
+                            } else {
+                                done[&binder_type.allocation_identity()].clone()
+                            };
+                            let (new_body, body_changed) =
+                                done[&body.allocation_identity()].clone();
+                            if dom_changed || body_changed {
+                                (
+                                    Expr::forall_e(
+                                        binder_name.clone(),
+                                        new_dom,
+                                        new_body,
+                                        *binder_info,
+                                    ),
+                                    true,
+                                )
+                            } else {
+                                (term.clone(), false)
+                            }
+                        }
+                        ExprNode::LetE {
+                            decl_name,
+                            type_,
+                            value,
+                            body,
+                            non_dep,
+                        } => {
+                            let (new_val, val_changed) = done[&value.allocation_identity()].clone();
+                            let (new_body, body_changed) =
+                                done[&body.allocation_identity()].clone();
+                            if val_changed || body_changed {
+                                (
+                                    Expr::let_e(
+                                        decl_name.clone(),
+                                        type_.clone(),
+                                        new_val,
+                                        new_body,
+                                        *non_dep,
+                                    ),
+                                    true,
+                                )
+                            } else {
+                                (term.clone(), false)
+                            }
+                        }
+                        ExprNode::MData { data, expr } => {
+                            let (new_expr, changed) = done[&expr.allocation_identity()].clone();
+                            if changed {
+                                (Expr::mdata(data.clone(), new_expr), true)
+                            } else {
+                                (term.clone(), false)
+                            }
+                        }
+                        ExprNode::Proj {
+                            struct_name,
+                            idx,
+                            expr,
+                        } => {
+                            let (new_expr, changed) = done[&expr.allocation_identity()].clone();
+                            if changed {
+                                (Expr::proj(struct_name.clone(), *idx, new_expr), true)
+                            } else {
+                                (term.clone(), false)
+                            }
+                        }
+                        _ => (term.clone(), false),
+                    };
+                    done.insert(key, result);
+                }
+            }
+        }
+        let (rebuilt, matched) = done
+            .remove(&target.allocation_identity())
+            .expect("rewrite_simp_template finishes root");
+        Ok((rebuilt, matched, skipped_match, skipped_frozen))
+    }
+
     pub(super) fn rewrite_template(
         &mut self,
         target: &Expr,

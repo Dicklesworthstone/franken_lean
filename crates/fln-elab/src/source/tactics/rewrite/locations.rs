@@ -294,7 +294,12 @@ impl Context {
                 let (template, matched) = if kabstract {
                     self.rewrite_kabstract(&original, occurrence, &Expr::fvar(marker.id.clone()))?
                 } else {
-                    self.rewrite_template(&original, occurrence, &Expr::fvar(marker.id.clone()))?
+                    let orig_sort = self
+                        .known_type(&original)?
+                        .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+                    self.select_simp_template(
+                        &original, occurrence, &marker.id, &alpha, &orig_sort,
+                    )?
                 };
                 (marker, template, matched)
             }
@@ -318,6 +323,9 @@ impl Context {
         ))?;
         let motive = self.close_equality_binder(&witness, template, true)?;
         let motive = self.close_equality_binder(&marker, motive, true)?;
+        if !kabstract && self.simp_single_pass {
+            self.simp_single_pass_frozen.push(end.clone());
+        }
         let value = [
             alpha,
             start,

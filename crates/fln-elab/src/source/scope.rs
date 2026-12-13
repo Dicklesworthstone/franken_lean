@@ -5,6 +5,7 @@ pub mod computability;
 pub mod constructor_elims;
 pub mod eliminators;
 pub mod executable;
+mod open;
 pub mod options;
 mod reserved;
 pub use reserved::is_reserved as is_reserved_name;

@@ -1165,6 +1165,11 @@ struct Context {
     /// un-opened binders in `simp_unfold_selected` / `source_eta_types_equal`,
     /// so `source_structure_eta_iota` can typecheck loose `BVar` majors.
     source_bvar_types: Vec<Expr>,
+    /// Active when `simp +singlePass` is set: replacement subtrees produced by
+    /// earlier rule applications in the same `simp` call are frozen so neither
+    /// they nor their subterms are re-simplified in the same pass.
+    simp_single_pass: bool,
+    simp_single_pass_frozen: Vec<Expr>,
     /// Only the definition body's root match is watched. Its borrowed syntax
     /// stays alive through equation capture, and the watch is cleared before
     /// definition elaboration returns. No owned macro allocation is registered.
@@ -1322,6 +1327,8 @@ impl Context {
             matcher_state: None,
             matcher_unfold: false,
             source_bvar_types: Vec::new(),
+            simp_single_pass: false,
+            simp_single_pass_frozen: Vec::new(),
             equation_pattern_source: None,
             equation_patterns: None,
             equation_macros: None,
@@ -3234,7 +3241,7 @@ impl Context {
         initial_finish: bool,
     ) -> Result<TermResult, NatDefinitionElabError> {
         let observations = self.application_syntax.depth();
-        let provider = self.source_scope.tactic_macros.clone();
+        let saved_scope = self.source_scope.clone();
         let result = self.term_prepared_scoped_inner(
             syntax,
             expected,
@@ -3243,7 +3250,7 @@ impl Context {
             initial_finish,
             true,
         );
-        self.source_scope.tactic_macros = provider;
+        self.source_scope = saved_scope;
         // A failed proof alternative or suspended argument can abandon a
         // queued check. Its syntax identities expire with this worklist.
         self.application_syntax.truncate(observations);
@@ -3259,9 +3266,9 @@ impl Context {
         finish: bool,
     ) -> Result<TermResult, NatDefinitionElabError> {
         let observations = self.application_syntax.depth();
-        let provider = self.source_scope.tactic_macros.clone();
+        let saved_scope = self.source_scope.clone();
         let result = self.term_prepared_scoped_inner(syntax, expected, None, None, finish, false);
-        self.source_scope.tactic_macros = provider;
+        self.source_scope = saved_scope;
         self.application_syntax.truncate(observations);
         result
     }
@@ -3344,6 +3351,7 @@ impl Context {
         }
         enum Task<'a> {
             RestoreOptions(KVMap),
+            RestoreScope(Box<SourceScope>, usize),
             RestoreMacroTerms(usize),
             EquationRhs,
             ApplicationTyping(&'a Syntax, pattern_typing::ApplicationCheck),
@@ -3752,6 +3760,12 @@ impl Context {
                         match task {
                             Task::EquationRhs => self.finish_equation_rhs()?,
                             Task::RestoreOptions(options) => self.txn.options = options,
+                            Task::RestoreScope(saved_scope, instance_start) => {
+                                let result =
+                                    self.resolve_instances_from(instance_start, true, false);
+                                self.source_scope = saved_scope;
+                                result?;
+                            }
                             Task::ApplicationTyping(syntax, check) => {
                                 self.finish_application_typing(syntax, check)?;
                             }
@@ -4091,6 +4105,13 @@ impl Context {
                                     if kind == &parser_kind(&["Term", "set_option"]) {
                                         let (body, options) = self.enter_source_options(args)?;
                                         tasks.push(Task::RestoreOptions(options));
+                                        tasks.push(Task::Visit(body, expected, finish));
+                                        continue;
+                                    }
+                                    if kind == &parser_kind(&["Term", "open"]) {
+                                        let instance_start = self.instance_goals.len();
+                                        let (body, saved_scope) = self.enter_source_open(args)?;
+                                        tasks.push(Task::RestoreScope(saved_scope, instance_start));
                                         tasks.push(Task::Visit(body, expected, finish));
                                         continue;
                                     }

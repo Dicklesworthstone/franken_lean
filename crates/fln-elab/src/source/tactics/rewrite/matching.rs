@@ -1069,6 +1069,13 @@ impl Context {
                 if !visited.insert((term.allocation_identity(), prefix_only)) {
                     continue;
                 }
+                if (inside_out || preorder)
+                    && self.simp_single_pass
+                    && !prefix_only
+                    && self.is_simp_single_pass_frozen(term)?
+                {
+                    continue;
+                }
                 if preorder {
                     position += 1;
                     if reach_limit.is_some_and(|limit| position > limit) {
@@ -1117,11 +1124,14 @@ impl Context {
                             }
                             pending.push((head, false, false));
                         } else {
+                            // Mirror Lean's `simpLambda`/`simpForall`: post-order
+                            // `simp` only visits propositional subterms (body-only
+                            // for `Lam` and dependent `ForallE`), never rewriting
+                            // binder domains propositionally.
                             pending.extend(
-                                children(term)
+                                self.simp_visited_children(term)
                                     .into_iter()
                                     .rev()
-                                    .flatten()
                                     .map(|child| (child, false, false)),
                             );
                         }

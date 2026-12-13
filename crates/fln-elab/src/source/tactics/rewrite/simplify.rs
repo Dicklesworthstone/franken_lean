@@ -1025,9 +1025,14 @@ impl Context {
         let previous =
             std::mem::replace(&mut self.simp_unfold_partial_app, config.unfold_partial_app);
         let previous_reductions = self.simp_reductions.replace(config.reductions);
+        let previous_single_pass =
+            std::mem::replace(&mut self.simp_single_pass, config.single_pass);
+        let previous_frozen = std::mem::take(&mut self.simp_single_pass_frozen);
         let result = run(self);
         self.simp_unfold_partial_app = previous;
         self.simp_reductions = previous_reductions;
+        self.simp_single_pass = previous_single_pass;
+        self.simp_single_pass_frozen = previous_frozen;
         result
     }
 
@@ -1461,9 +1466,11 @@ impl Context {
                 _ => return Err(error(TacticError::MalformedScript)),
             };
             if let Some((entries, tombstones)) = self.simp_named_set(&parts[2])? {
-                // The pin ignores the argument's phase and direction on an
-                // extension: every stored entry keeps its registered metadata.
-                // Still validate the native syntax supplied by direct callers.
+                // elabSimpArg checks inversion after name resolution. The
+                // extension keeps the registered phase of each entry.
+                if reverse {
+                    return Err(error(TacticError::ReverseSimpExtension));
+                }
                 match expect_null_args(&parts[0], "named simp set phase")? {
                     [] => {}
                     [phase] => {
@@ -1491,11 +1498,12 @@ impl Context {
                 continue;
             }
             let mut post = scope::simp::post_phase(&parts[0])?;
-            // A procedure's name adds the procedure, `post` and with any `←` unread
-            // (`resolveSimpIdTheorem?`'s `.simproc`, then `.addSimproc declName post`).
             if let Syntax::Ident { val, .. } = &parts[2]
                 && let Some(procedure) = self.simp_procedure_argument(val)?
             {
+                if reverse {
+                    return Err(error(TacticError::ReverseSimproc(val.clone())));
+                }
                 if !post {
                     return Err(error(TacticError::SimpSetUnsupported(
                         "pre-order simproc selection",
@@ -1507,6 +1515,9 @@ impl Context {
             if let Syntax::Ident { val, .. } = &parts[2]
                 && let Some((is_ite, is_dite)) = self.simp_conditional_procedure_argument(val)?
             {
+                if reverse {
+                    return Err(error(TacticError::ReverseSimproc(val.clone())));
+                }
                 let explicit_post = matches!(
                     expect_null_args(&parts[0], "conditional simproc phase")?,
                     [phase] if phase.kind() == Some(&parser_kind(&["Tactic", "simpPost"]))

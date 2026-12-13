@@ -908,7 +908,10 @@ impl Context {
 
     /// The subterms simp visits with `simp` rather than `dsimp`: an application's `eq`
     /// arguments (`getCongrSimpKinds`), never a type, instance or proof argument.
-    pub(super) fn simp_visited_children<'e>(&self, term: &'e Expr) -> Vec<&'e Expr> {
+    pub(in crate::source::tactics::rewrite) fn simp_visited_children<'e>(
+        &self,
+        term: &'e Expr,
+    ) -> Vec<&'e Expr> {
         match term.node() {
             ExprNode::App { .. } => {
                 let mut head = term;

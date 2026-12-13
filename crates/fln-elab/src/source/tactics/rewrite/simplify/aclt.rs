@@ -409,7 +409,7 @@ impl Context {
                 self.restore_simp_trial(original);
                 continue;
             };
-            if !permute {
+            if !permute && !self.simp_single_pass {
                 return Ok(Some((index, found)));
             }
             let earlier = match &chosen {

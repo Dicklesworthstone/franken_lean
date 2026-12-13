@@ -72,6 +72,8 @@ pub enum TacticError {
     /// A non-identifier simp argument whose type does not conclude in a proposition (the
     /// pin's `checkTypeIsProp`).
     InvalidSimpTheorem,
+    ReverseSimpExtension,
+    ReverseSimproc(Name),
     DecisionNotTrue,
     DecideConflictingModes {
         native_tactic: bool,
@@ -341,6 +343,17 @@ impl std::fmt::Display for TacticError {
             Self::InvalidSimpTheorem => {
                 write!(f, "Invalid simp theorem: Expected a proposition")
             }
+            Self::ReverseSimpExtension => {
+                write!(
+                    f,
+                    "Invalid `←` modifier: Cannot be used on a simp extension"
+                )
+            }
+            Self::ReverseSimproc(name) => write!(
+                f,
+                "Invalid `←` modifier: `{}` is a simproc",
+                name.to_display_string()
+            ),
             Self::DecisionNotTrue => write!(f, "decision did not reduce to a proof of the goal"),
             Self::DecideConflictingModes { native_tactic } => {
                 let tactic = if *native_tactic {
@@ -745,6 +758,7 @@ enum Work<'a> {
 struct OptionScope<'a> {
     options: KVMap,
     instance_scopes: crate::instances::scoped::ActiveScopes,
+    source_scope: Option<(Box<SourceScope>, usize)>,
     transparency: Option<UnificationTransparency>,
     instructions: Vec<&'a Syntax>,
     cursor: usize,
@@ -2275,6 +2289,12 @@ impl Context {
             self.inject_proof_goal(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "injections"]) {
             self.injections_proof_goal(proof, goal, args)?;
+        } else if kind == &parser_kind(&["Tactic", "substEqs"]) {
+            let [keyword] = args.as_slice() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            expect_atom(keyword, "subst_eqs", "equality elimination tactic")?;
+            self.substitute_equations(proof, goal)?;
         } else if kind == &parser_kind(&["Tactic", "subst"]) {
             let [keyword, names] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));

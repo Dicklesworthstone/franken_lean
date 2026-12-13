@@ -42,6 +42,7 @@ pub(super) fn mode(kind: &Name) -> Option<Mode> {
 pub(super) fn is_scope(kind: &Name) -> bool {
     kind == &parser_kind(&["Tactic", "set_option"])
         || kind == &parser_kind(&["Tactic", "classical"])
+        || kind == &parser_kind(&["Tactic", "open"])
         || transparency_scope(kind).is_some()
 }
 
@@ -341,6 +342,7 @@ impl Context {
         args: &'a [Syntax],
     ) -> Result<(), NatDefinitionElabError> {
         let instance_scopes = self.source_scope.instance_scopes.clone();
+        let mut saved_source_scope = None;
         let transparency = self.tactic_transparency;
         let (body, options) = if let Some((word, component, ambient)) = transparency_scope(kind) {
             let [keyword, sequence] = args else {
@@ -375,6 +377,18 @@ impl Context {
                 .register_local(&self.txn.env, &provider, 10)
                 .map_err(instances::registry_error)?;
             (body, self.txn.options.clone())
+        } else if kind == &parser_kind(&["Tactic", "open"]) {
+            let instance_start = self.instance_goals.len();
+            let (syntax, saved) = self.enter_source_open(args)?;
+            let body = match self.proof_instructions(syntax) {
+                Ok(body) => body,
+                Err(error) => {
+                    self.source_scope = saved;
+                    return Err(error);
+                }
+            };
+            saved_source_scope = Some((saved, instance_start));
+            (body, self.txn.options.clone())
         } else {
             let (syntax, options) = self.enter_source_options(args)?;
             (self.proof_instructions(syntax)?, options)
@@ -395,6 +409,7 @@ impl Context {
         let scope = OptionScope {
             options,
             instance_scopes,
+            source_scope: saved_source_scope,
             transparency,
             instructions: std::mem::replace(&mut proof.instructions, body),
             cursor: proof.cursor + 1,
@@ -434,6 +449,7 @@ impl Context {
         let scope = OptionScope {
             options: self.txn.options.clone(),
             instance_scopes: self.source_scope.instance_scopes.clone(),
+            source_scope: None,
             transparency: self.tactic_transparency,
             instructions: std::mem::replace(&mut proof.instructions, body),
             cursor: proof.cursor,
@@ -454,7 +470,13 @@ impl Context {
             return Err(no_goals(proof.instructions.get(proof.cursor).copied()));
         }
         self.txn.options = scope.options;
-        self.source_scope.instance_scopes = scope.instance_scopes;
+        if let Some((source_scope, instance_start)) = scope.source_scope {
+            let result = self.resolve_instances_from(instance_start, true, false);
+            self.source_scope = source_scope;
+            result?;
+        } else {
+            self.source_scope.instance_scopes = scope.instance_scopes;
+        }
         self.tactic_transparency = scope.transparency;
         proof.instructions = scope.instructions;
         proof.cursor = scope.cursor;

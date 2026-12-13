@@ -967,12 +967,18 @@ impl Context {
         &mut self,
         final_pass: bool,
     ) -> Result<(), NatDefinitionElabError> {
-        if self
-            .instance_goals
-            .iter()
-            .all(|id| self.txn.mvars.is_assigned(id))
-            && self.postponed_coercions.is_empty()
-            && self.postponed_fields.is_empty()
+        self.resolve_instances_from(0, false, final_pass)
+    }
+
+    pub(super) fn resolve_instances_from(
+        &mut self,
+        start: usize,
+        scoped: bool,
+        final_pass: bool,
+    ) -> Result<(), NatDefinitionElabError> {
+        let slice = self.instance_goals.get(start..).unwrap_or(&[]);
+        if slice.iter().all(|id| self.txn.mvars.is_assigned(id))
+            && (scoped || (self.postponed_coercions.is_empty() && self.postponed_fields.is_empty()))
         {
             return Ok(());
         }
@@ -983,7 +989,8 @@ impl Context {
             .map_err(registry_error)?;
         loop {
             let before = self.txn.mvars.assignments().len();
-            for id in self.instance_goals.clone() {
+            let goals: Vec<MVarId> = self.instance_goals.get(start..).unwrap_or(&[]).to_vec();
+            for id in goals {
                 self.tick()?;
                 if self.txn.mvars.is_assigned(&id) {
                     continue;
@@ -1012,7 +1019,9 @@ impl Context {
                     }
                     Ok(SearchResult::Stuck) => {}
                     Ok(SearchResult::Failed) => {
-                        self.failed_instance_search(&id)?;
+                        if !scoped {
+                            self.failed_instance_search(&id)?;
+                        }
                     }
                     Err(error) => return Err(error),
                 }
@@ -1024,6 +1033,9 @@ impl Context {
             // blocked OfNat/HAdd goals must not exhaust the command budget
             // before the final default-instance phase becomes eligible.
             if self.txn.mvars.assignments().len() == before {
+                if scoped {
+                    break;
+                }
                 // As the pin's synthesis loop: resume postponed coercions at
                 // the fixed point, and only then try a default instance.
                 if self.resume_postponed_coercions()? {
