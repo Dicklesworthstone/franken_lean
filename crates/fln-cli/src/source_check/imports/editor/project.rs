@@ -94,12 +94,7 @@ impl Project {
             }
             let bytes =
                 read_bounded(&config, 64 * 1024, "editor Lake configuration").map_err(|error| {
-                    Failure {
-                        class: error.class(),
-                        detail: error.to_string(),
-                        authority: false,
-                        exit: error.exit_code(),
-                    }
+                    Failure::new(error.class(), &error.to_string(), false, error.exit_code())
                 })?;
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| Failure::input("editor Lake configuration is not UTF-8"))?;

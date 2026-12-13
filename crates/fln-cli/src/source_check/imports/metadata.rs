@@ -33,12 +33,12 @@ pub(super) fn failure(error: SourceOleanImportError) -> Failure {
         SourceOleanImportError::Internal(_) => ("internal-fault", false, 4),
         _ => ("input", false, 1),
     };
-    Failure {
+    Failure::new(
         class,
+        &format!("importing .olean modules: {error}"),
         authority,
         exit,
-        detail: format!("importing .olean modules: {error}"),
-    }
+    )
 }
 
 impl OleanBase {

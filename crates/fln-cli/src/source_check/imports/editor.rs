@@ -276,22 +276,24 @@ pub(in crate::source_check) fn load(
                     (source.as_bytes().to_vec(), (*source_uri).to_owned())
                 }
                 Some((source_uri, None)) => {
-                    return Err(Failure {
-                        class: "inconclusive",
-                        authority: false,
-                        exit: 3,
-                        detail: format!(
+                    return Err(Failure::new(
+                        "inconclusive",
+                        &format!(
                             "open imported document {source_uri} has no valid retained source; disk fallback is forbidden"
                         ),
-                    });
+                        false,
+                        3,
+                    ));
                 }
                 None => {
                     let bytes = read_bounded(&path, remaining, "imported editor source").map_err(
-                        |error| Failure {
-                            class: error.class(),
-                            detail: error.to_string(),
-                            authority: false,
-                            exit: error.exit_code(),
+                        |error| {
+                            Failure::new(
+                                error.class(),
+                                &error.to_string(),
+                                false,
+                                error.exit_code(),
+                            )
                         },
                     )?;
                     (bytes, file_uri(&path)?)

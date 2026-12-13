@@ -136,17 +136,19 @@ fn applicative_notations_are_the_pins_applications() {
         if let Some((code, _)) = pinned(&lib, &entry) {
             assert_eq!(code, 1, "the pin rejects {program}");
         }
-        // An elaboration error is positioned on stdout, as the pin prints it. A frontend
-        // (parse) refusal is still reported on stderr with an empty stdout, where the pin
-        // prints a positioned parse error on stdout: a known difference
-        // (fln-lean-door-frontend-refusal-route-2pxy).
         let (code, stdout, stderr) = ours(&lib, &root, &entry);
         assert_eq!(code, 1, "{program}: {stdout}{stderr}");
         let positioned = stdout.starts_with(&format!("{}:", entry.display()))
             && stdout.contains(": error")
             && stderr.is_empty();
-        let frontend = stdout.is_empty() && stderr.contains("frontend refused source");
-        assert!(positioned || frontend, "{program}: {stdout}{stderr}");
+        // `UnexpectedSyntax` is an elaborator shape stop tracked by
+        // `fln-elab-unexpected-syntax-exit-class-gsah`, not a Lean diagnostic.
+        let unexpected_syntax =
+            stdout.is_empty() && stderr.contains("elaboration refused source: unexpected syntax");
+        assert!(
+            positioned || unexpected_syntax,
+            "{program}: {stdout}{stderr}",
+        );
     }
 }
 
@@ -214,16 +216,18 @@ fn init_control_operators_elaborate_with_the_pins_argument_order_and_hygiene() {
         if let Some((code, _)) = pinned(&lib, &entry) {
             assert_eq!(code, 1, "the pin rejects {program}");
         }
-        // An elaboration error is positioned on stdout, as the pin prints it. A frontend
-        // (parse) refusal is still reported on stderr with an empty stdout, where the pin
-        // prints a positioned parse error on stdout: a known difference
-        // (fln-lean-door-frontend-refusal-route-2pxy).
         let (code, stdout, stderr) = ours(&lib, &root, &entry);
         assert_eq!(code, 1, "{program}: {stdout}{stderr}");
         let positioned = stdout.starts_with(&format!("{}:", entry.display()))
             && stdout.contains(": error")
             && stderr.is_empty();
-        let frontend = stdout.is_empty() && stderr.contains("frontend refused source");
-        assert!(positioned || frontend, "{program}: {stdout}{stderr}");
+        // `UnexpectedSyntax` is an elaborator shape stop tracked by
+        // `fln-elab-unexpected-syntax-exit-class-gsah`, not a Lean diagnostic.
+        let unexpected_syntax =
+            stdout.is_empty() && stderr.contains("elaboration refused source: unexpected syntax");
+        assert!(
+            positioned || unexpected_syntax,
+            "{program}: {stdout}{stderr}",
+        );
     }
 }

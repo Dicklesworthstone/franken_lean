@@ -97,20 +97,13 @@ fn interpolation_matches_the_pin_with_imported_and_local_instances_and_recovers_
         assert_eq!(pin.status.code(), Some(1), "Reference: {pin:?}");
         let refused = lean(&workspace, executable, &entry, &lib);
         assert_eq!(refused.status.code(), Some(1), "FrankenLean: {refused:?}");
-        if index < 2 {
+        let stdout = String::from_utf8_lossy(&refused.stdout);
+        assert!(stdout.contains(": error"), "{refused:?}");
+        assert!(refused.stderr.is_empty(), "{refused:?}");
+        if index >= 2 {
             assert!(
-                String::from_utf8_lossy(&refused.stdout).contains(": error"),
-                "{refused:?}"
-            );
-            assert!(refused.stderr.is_empty(), "{refused:?}");
-        } else {
-            assert!(
-                refused.stdout.is_empty(),
-                "a syntax-preflight refusal produced output: {refused:?}"
-            );
-            assert!(
-                String::from_utf8_lossy(&refused.stderr).starts_with("lean: input:"),
-                "{refused:?}"
+                !stdout.contains("hello"),
+                "a syntax-preflight refusal executed commands: {refused:?}"
             );
         }
     }

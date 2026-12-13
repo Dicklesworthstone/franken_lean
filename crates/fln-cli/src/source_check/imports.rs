@@ -52,6 +52,7 @@ pub(super) struct Failure {
     pub(super) detail: String,
     pub(super) authority: bool,
     pub(super) exit: u8,
+    pub(super) lean_diagnostic: Option<(usize, &'static str, String)>,
 }
 impl Failure {
     pub(super) fn new(class: &'static str, detail: &str, authority: bool, exit: u8) -> Self {
@@ -60,7 +61,17 @@ impl Failure {
             detail: detail.to_owned(),
             authority,
             exit,
+            lean_diagnostic: None,
         }
+    }
+    pub(super) fn with_lean_diagnostic(
+        mut self,
+        at: usize,
+        tag: &'static str,
+        message: String,
+    ) -> Self {
+        self.lean_diagnostic = Some((at, tag, message));
+        self
     }
     pub(super) fn input(detail: impl Into<String>) -> Self {
         Self {
@@ -68,6 +79,7 @@ impl Failure {
             detail: detail.into(),
             authority: false,
             exit: 1,
+            lean_diagnostic: None,
         }
     }
     pub(super) fn resource(detail: impl Into<String>) -> Self {
@@ -76,6 +88,7 @@ impl Failure {
             detail: detail.into(),
             authority: false,
             exit: 3,
+            lean_diagnostic: None,
         }
     }
     pub(super) fn io(path: &Path, error: std::io::Error) -> Self {
@@ -84,6 +97,7 @@ impl Failure {
             detail: format!("{}: {error}", path.display()),
             authority: false,
             exit: 2,
+            lean_diagnostic: None,
         }
     }
 }
@@ -185,12 +199,12 @@ impl Loaded {
         cancellation: Option<&dyn fln::CancellationProbe>,
     ) -> Result<(fln::Engine, Option<OleanBase>), Failure> {
         if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
-            return Err(Failure {
-                class: "cancelled",
-                detail: "importing .olean modules was cancelled".to_owned(),
-                authority: false,
-                exit: 3,
-            });
+            return Err(Failure::new(
+                "cancelled",
+                "importing .olean modules was cancelled",
+                false,
+                3,
+            ));
         }
         let oleans = self.oleans()?;
         if oleans.is_empty() {
@@ -277,19 +291,19 @@ impl Loaded {
                 } else {
                     "inconclusive"
                 };
-                Err(Failure {
+                Err(Failure::new(
                     class,
-                    detail: format!("importing .olean modules did not finish: {reason:?}"),
-                    authority: false,
-                    exit: 3,
-                })
+                    &format!("importing .olean modules did not finish: {reason:?}"),
+                    false,
+                    3,
+                ))
             }
-            Outcome::InternalFault(fault) => Err(Failure {
-                class: "internal-fault",
-                detail: format!("importing .olean modules faulted: {fault:?}"),
-                authority: false,
-                exit: 4,
-            }),
+            Outcome::InternalFault(fault) => Err(Failure::new(
+                "internal-fault",
+                &format!("importing .olean modules faulted: {fault:?}"),
+                false,
+                4,
+            )),
         }
     }
 
@@ -302,12 +316,7 @@ impl Loaded {
                 let inputs: Vec<_> = sources.iter().map(Vec::as_slice).collect();
                 fln::source_check::preflight_source_files(&inputs).map_err(|error| {
                     let (class, authority, exit) = error.disposition();
-                    Failure {
-                        class,
-                        authority,
-                        exit,
-                        detail: error.to_string(),
-                    }
+                    Failure::new(class, &error.to_string(), authority, exit)
                 })
             }
             Inputs::Modules { names, sources } => {
@@ -322,12 +331,7 @@ impl Loaded {
                 )
                 .map_err(|error| {
                     let (class, authority, exit) = error.disposition();
-                    Failure {
-                        class,
-                        authority,
-                        exit,
-                        detail: error.to_string(),
-                    }
+                    Failure::new(class, &error.to_string(), authority, exit)
                 })
             }
         }
@@ -346,12 +350,7 @@ impl Loaded {
                     .check_source_files(&inputs, &fln::KVMap::new(), limits)
                     .map_err(|error| {
                         let (class, authority, exit) = error.disposition();
-                        Failure {
-                            class,
-                            authority,
-                            exit,
-                            detail: error.to_string(),
-                        }
+                        Failure::new(class, &error.to_string(), authority, exit)
                     })
             }
             Inputs::Modules { names, sources } => {
@@ -383,12 +382,7 @@ impl Loaded {
                     .map(|outcome| outcome.map_complete(|result| result.checked))
                     .map_err(|error| {
                         let (class, authority, exit) = error.disposition();
-                        Failure {
-                            class,
-                            authority,
-                            exit,
-                            detail: error.to_string(),
-                        }
+                        Failure::new(class, &error.to_string(), authority, exit)
                     })
             }
         }
@@ -634,12 +628,7 @@ fn load_with_implicit_init(
                 .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
             let bytes =
                 read_bounded(&path, remaining, "imported Lean source").map_err(|error| {
-                    Failure {
-                        class: error.class(),
-                        detail: error.to_string(),
-                        authority: false,
-                        exit: error.exit_code(),
-                    }
+                    Failure::new(error.class(), &error.to_string(), false, error.exit_code())
                 })?;
             total_bytes = total_bytes
                 .checked_add(bytes.len())
@@ -919,19 +908,31 @@ fn load_olean_closure(roots: &[Name], source_root: &Path) -> Result<Vec<OleanImp
             let remaining = MAX_OLEAN_BYTES
                 .checked_sub(total)
                 .ok_or_else(|| Failure::resource(".olean import closure exceeds 1 GiB"))?;
-            *slot = read_bounded(&path, remaining, ".olean import").map_err(|error| Failure {
-                class: error.class(),
-                detail: error.to_string(),
-                authority: false,
-                exit: error.exit_code(),
+            *slot = read_bounded(&path, remaining, ".olean import").map_err(|error| {
+                Failure::new(error.class(), &error.to_string(), false, error.exit_code())
             })?;
             total += slot.len();
         }
         let imports = fln::olean_module_imports(&parts[0], decode).map_err(|error| {
+            let reason = match &error {
+                fln::OleanDecodeError::Region(
+                    fln::OleanRegionError::BadMagic
+                    | fln::OleanRegionError::Truncated { .. }
+                    | fln::OleanRegionError::UnsupportedVersion(_)
+                    | fln::OleanRegionError::MisalignedBase { .. },
+                ) => "invalid header".to_owned(),
+                fln::OleanDecodeError::HeaderNotPinned { .. } => "incompatible header".to_owned(),
+                _ => error.to_string(),
+            };
             Failure::input(format!(
                 "{}: cannot read its imports: {error}",
                 base.display()
             ))
+            .with_lean_diagnostic(
+                0,
+                "error",
+                format!("failed to read file '{}', {reason}", base.display()),
+            )
         })?;
         pending.extend(imports);
         loaded.push(OleanImport {
@@ -974,12 +975,12 @@ pub(super) fn load_build_base_with_cancel(
         return Ok(None);
     }
     if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
-        return Err(Failure {
-            class: "cancelled",
-            detail: "importing .olean modules was cancelled".to_owned(),
-            authority: false,
-            exit: 3,
-        });
+        return Err(Failure::new(
+            "cancelled",
+            "importing .olean modules was cancelled",
+            false,
+            3,
+        ));
     }
     let loaded = Loaded {
         inputs: Inputs::Files(Vec::new()),

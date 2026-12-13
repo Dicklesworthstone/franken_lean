@@ -354,21 +354,12 @@ fn push_report(output: &mut String, text: &str) -> Result<(), Failure> {
 }
 
 fn read_failure(error: BoundedReadFailure) -> Failure {
-    Failure {
-        class: error.class(),
-        detail: error.to_string(),
-        authority: false,
-        exit: error.exit_code(),
-    }
+    Failure::new(error.class(), &error.to_string(), false, error.exit_code())
 }
 
 fn policy_failure(detail: impl Into<String>) -> Failure {
-    Failure {
-        class: "policy-refusal",
-        detail: detail.into(),
-        authority: false,
-        exit: 1,
-    }
+    let detail = detail.into();
+    Failure::new("policy-refusal", &detail, false, 1)
 }
 
 fn census_ancestor(partition: &VerifiedPartition, name: &Name) -> bool {
@@ -564,15 +555,17 @@ impl Loaded {
             };
             let module =
                 fln::imported_ir::decode_ir_artifact_with_sig(&bytes, sig.as_deref(), remaining)
-                    .map_err(|error| Failure {
-                        class: if error.is_resource() {
-                            "resource"
-                        } else {
-                            "codec"
-                        },
-                        detail: format!("{}: {error}", path.display()),
-                        authority: false,
-                        exit: if error.is_resource() { 3 } else { 1 },
+                    .map_err(|error| {
+                        Failure::new(
+                            if error.is_resource() {
+                                "resource"
+                            } else {
+                                "codec"
+                            },
+                            &format!("{}: {error}", path.display()),
+                            false,
+                            if error.is_resource() { 3 } else { 1 },
+                        )
                     })?;
             modules.push(module);
             names.push(artifact.name.clone());
@@ -602,15 +595,17 @@ impl Prepared {
                     &self.syntax_modules,
                     fln::imported_parsers::ParserRegistryLimits::default(),
                 )
-                .map_err(|error| Failure {
-                    class: if error.is_resource() {
-                        "resource"
-                    } else {
-                        "capability"
-                    },
-                    authority: false,
-                    exit: if error.is_resource() { 3 } else { 5 },
-                    detail: error.to_string(),
+                .map_err(|error| {
+                    Failure::new(
+                        if error.is_resource() {
+                            "resource"
+                        } else {
+                            "capability"
+                        },
+                        &error.to_string(),
+                        false,
+                        if error.is_resource() { 3 } else { 5 },
+                    )
                 })?;
         }
         Ok(())
@@ -721,12 +716,7 @@ impl Prepared {
             Outcome::Complete(Ok(result)) => Ok(Outcome::Complete((result.checked, report))),
             Outcome::Complete(Err(error)) => {
                 let (class, authority, exit) = error.disposition();
-                Err(Failure {
-                    class,
-                    authority,
-                    exit,
-                    detail: error.to_string(),
-                })
+                Err(Failure::new(class, &error.to_string(), authority, exit))
             }
             Outcome::Inconclusive(reason) => Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => Ok(Outcome::InternalFault(fault)),

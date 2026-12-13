@@ -213,23 +213,35 @@ fn lean_refuses_unparseable_source_before_admitting_its_init_closure() {
                 Some(1),
                 "{label} stdout: {stdout}\nstderr: {stderr}"
             );
-            assert!(stdout.is_empty(), "{label}: {stdout}");
-            (stderr, elapsed)
+            (stdout, stderr, elapsed)
         };
-        let (stderr, elapsed) = run(&garbage_lean_path);
+        let (stdout, stderr, elapsed) = run(&garbage_lean_path);
+        let diagnostic = if label == "lean" {
+            assert!(stderr.is_empty(), "{label} stderr: {stderr}");
+            assert!(
+                stdout.contains(":1:0: error: failed to read file '")
+                    && stdout.contains("Init.olean', invalid header"),
+                "{label} did not report positioned unreadable import on stdout: {stdout}"
+            );
+            stdout
+        } else {
+            assert!(stdout.is_empty(), "{label}: {stdout}");
+            assert!(
+                stderr.contains("Init.olean") && !stderr.contains("parse refused source"),
+                "{label} reported the body before its unreadable import: {stderr}"
+            );
+            stderr
+        };
         assert!(
-            stderr.contains("Init.olean") && !stderr.contains("parse refused source"),
-            "{label} reported the body before its unreadable import: {stderr}"
-        );
-        assert!(
-            !stderr.contains("neither a source file"),
-            "{label} missed an Init.olean that is on LEAN_PATH: {stderr}"
+            !diagnostic.contains("neither a source file"),
+            "{label} missed an Init.olean that is on LEAN_PATH: {diagnostic}"
         );
         assert!(
             elapsed < Duration::from_secs(5),
             "{label} took {elapsed:?} refusing an unreadable import"
         );
-        let (stderr, _) = run(&empty_lean_path);
+        let (stdout, stderr, _) = run(&empty_lean_path);
+        assert!(stdout.is_empty(), "{label}: {stdout}");
         assert!(
             stderr.contains("import `Init` is neither a source file"),
             "{label} reported the body before its missing import: {stderr}"
@@ -269,10 +281,10 @@ fn lean_refuses_unparseable_source_before_admitting_its_init_closure() {
         Some(1),
         "stdout: {stdout}\nstderr: {stderr}"
     );
-    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
     assert!(
-        stderr.contains("parse refused source") || stderr.contains(":2:1: error:"),
-        "{stderr}"
+        stdout.contains(": error:"),
+        "expected positioned parse error on stdout: {stdout}"
     );
 }
 

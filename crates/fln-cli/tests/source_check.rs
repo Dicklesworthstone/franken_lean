@@ -116,11 +116,16 @@ fn lean_keeps_completed_query_output_before_a_later_source_failure() {
 
     // Whole-program syntax preflight still prevents any execution. Prefix
     // retention does not weaken that gate or invent a successful parsed row.
+    // The parse refusal itself is printed positioned on stdout as at the pin.
     let mut input = std::io::Cursor::new(b"prelude\n#check Type\n#check (\n");
     let rejected = fln_cli::run_lean_with_input([OsString::from("--stdin")], &mut input);
     assert_eq!(rejected.exit_code, 1, "{rejected:?}");
-    assert!(rejected.stdout.is_empty(), "{rejected:?}");
-    assert!(rejected.stderr.starts_with("lean: input:"), "{rejected:?}");
+    assert!(
+        rejected.stdout.starts_with("<stdin>:") && rejected.stdout.contains(": error: "),
+        "{rejected:?}"
+    );
+    assert!(!rejected.stdout.contains("Type : Type 1"), "{rejected:?}");
+    assert!(rejected.stderr.is_empty(), "{rejected:?}");
 
     let mut input = std::io::Cursor::new(b"prelude\n#check Type\n#check Prop\n");
     let recovered = fln_cli::run_lean_with_input([OsString::from("--stdin")], &mut input);
@@ -3217,5 +3222,92 @@ fn rw_keeps_the_pins_bound_proof_choice_for_a_definition_head() {
                 assert!(stderr.is_empty(), "{executable:?} {name}: {stderr}");
             }
         }
+    }
+}
+
+#[test]
+fn lean_door_positions_parse_compilation_and_corrupt_import_refusals_on_stdout() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let empty_lib = root.join("empty-lib");
+    let bad_lib = root.join("bad-lib");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+    std::fs::create_dir_all(&bad_lib).unwrap();
+    std::fs::write(bad_lib.join("Init.olean"), b"not an olean\n").unwrap();
+
+    // 1. Parse refusal (layout column error) matches the pin byte-for-byte on stdout.
+    let frob = root.join("Frob.lean");
+    std::fs::write(
+        &frob,
+        "prelude\nimport Init.Core\npartial def frob : Nat → Nat | i =>\ni\n",
+    )
+    .unwrap();
+    // 2. Compilation refusal (`lcAny`) matches the pin byte-for-byte on stdout.
+    let shared = root.join("Shared.lean");
+    std::fs::write(
+        &shared,
+        "prelude\ndef Shared.identity (A : Type) (a : A) : A := a\n",
+    )
+    .unwrap();
+    // 3. Corrupted `.olean` import refusal matches the pin byte-for-byte on stdout.
+    let bad_init = root.join("BadInit.lean");
+    std::fs::write(&bad_init, "import Init\ndef x := 1\n").unwrap();
+    // 4. `dependsOnNoncomputable` matches the pin's column and diagnostic tag on stdout.
+    let noncomp = root.join("LeftComputable.lean");
+    std::fs::write(
+        &noncomp,
+        "prelude\nnoncomputable def helper (A : Type) (a : A) : A := a\ndef user (A : Type) (a : A) : A := helper A a\n",
+    )
+    .unwrap();
+
+    for (label, path, lean_path) in [
+        ("parse-layout", &frob, &lib),
+        ("compile-lcAny", &shared, &empty_lib),
+        ("corrupt-olean", &bad_init, &bad_lib),
+        ("depends-on-noncomputable", &noncomp, &empty_lib),
+    ] {
+        let pin = Command::new(&pinned)
+            .arg(path)
+            .env("LEAN_PATH", lean_path)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(path)
+            .env("LEAN_PATH", lean_path)
+            .env("FLN_IMPORT_REUSE_DIR", root.join("records"))
+            .output()
+            .unwrap();
+        assert_eq!(pin.status.code(), Some(1), "{label} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(1), "{label} ours: {ours:?}");
+        assert!(
+            pin.stderr.is_empty(),
+            "{label} pin stderr: {}",
+            String::from_utf8_lossy(&pin.stderr)
+        );
+        assert!(
+            ours.stderr.is_empty(),
+            "{label} ours stderr: {}",
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&pin.stdout),
+            "{label}: stdout diverged from pin"
+        );
     }
 }

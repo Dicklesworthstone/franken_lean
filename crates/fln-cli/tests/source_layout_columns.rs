@@ -447,17 +447,16 @@ fn judge(lib: &Path, root: &Path, refused: &[&str], accepted: &[(&str, &str)]) {
         if let Some((code, _)) = pinned(lib, &entry) {
             assert_eq!(code, 1, "the pin rejects {program}");
         }
-        // An elaboration error is positioned on stdout, as the pin prints it. A frontend
-        // (parse) refusal is still reported on stderr with an empty stdout, where the pin
-        // prints a positioned parse error on stdout: a known difference
-        // (fln-lean-door-frontend-refusal-route-2pxy).
         let (code, stdout, stderr) = ours(lib, root, &entry);
         assert_eq!(code, 1, "{program}: {stdout}{stderr}");
         let positioned = stdout.starts_with(&format!("{}:", entry.display()))
             && stdout.contains(": error")
             && stderr.is_empty();
-        let frontend = stdout.is_empty() && stderr.contains("frontend refused source");
-        assert!(positioned || frontend, "{program}: {stdout}{stderr}");
+        // `OutsideSeedGrammar` is an engine-side grammar stop tracked by
+        // `fln-parse-gaps-reported-as-rejections-9d6n`, not a Lean parse error.
+        let outside_seed =
+            stdout.is_empty() && stderr.contains("outside the bounded source grammar");
+        assert!(positioned || outside_seed, "{program}: {stdout}{stderr}");
     }
     for (index, (program, expected)) in accepted.iter().enumerate() {
         let entry = root.join(format!("Accepted{index}.lean"));

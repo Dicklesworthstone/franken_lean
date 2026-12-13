@@ -132,6 +132,180 @@ fn failure_with_evaluation_output(
     failed
 }
 
+fn render_lean_diagnostic(
+    display: &str,
+    source: &[u8],
+    at: usize,
+    fallback: usize,
+    tag: &str,
+    message: String,
+    exit: u8,
+) -> Option<MultiplexerOutput> {
+    let position = crate::source_position_at(source, at)
+        .or_else(|| crate::source_position_at(source, fallback))?;
+    let message = BoundedText::new(message);
+    Some(MultiplexerOutput {
+        stdout: format!(
+            "{display}:{}:{}: {tag}: {}{}\n",
+            position.line,
+            position.column,
+            message.text(),
+            if message.truncated() {
+                " [detail truncated]"
+            } else {
+                ""
+            },
+        ),
+        stderr: String::new(),
+        exit_code: exit,
+    })
+}
+
+fn failure_in_source(
+    error: Failure,
+    presentation: Presentation,
+    source: &[u8],
+    display: &str,
+) -> MultiplexerOutput {
+    if matches!(presentation, Presentation::Lean)
+        && let Some((at, tag, message)) = &error.lean_diagnostic
+        && let Some(output) =
+            render_lean_diagnostic(display, source, *at, 0, tag, message.clone(), error.exit)
+    {
+        return output;
+    }
+    failure(error, presentation)
+}
+
+/// Authoritative parse rejections that Lean prints as positioned `error:` lines
+/// on stdout. Engine-side stops (`OutsideSeedGrammar`, `NotUtf8`, `Build`,
+/// parser resource/boundary stops) keep operational stderr reporting.
+fn lean_parse_diagnostic(
+    error: &fln_parse::NatDefinitionParseError,
+) -> Option<(usize, &'static str, String)> {
+    match error {
+        fln_parse::NatDefinitionParseError::GeneratedParser { at, error }
+            if matches!(
+                error,
+                fln_parse::builtin_interpreter::ParserFailure::Syntax { .. }
+                    | fln_parse::builtin_interpreter::ParserFailure::Recovered { .. }
+            ) =>
+        {
+            Some((at.0, "error", error.to_string()))
+        }
+        fln_parse::NatDefinitionParseError::ModuleHeader { at, reason } => {
+            Some((at.0, "error", reason.to_string()))
+        }
+        fln_parse::NatDefinitionParseError::Lexical { diagnostics } => diagnostics
+            .first()
+            .map(|first| (first.at.0, "error", first.message.to_owned())),
+        _ => None,
+    }
+}
+
+/// Locate the declared identifier inside a declaration command starting at
+/// `command_start` so compiler diagnostics (`lcAny`, `dependsOnNoncomputable`)
+/// land on the declaration name column as at the pin, falling back to `None`.
+fn declaration_name_offset(source: &[u8], command_start: usize) -> Option<usize> {
+    let text = std::str::from_utf8(source.get(command_start..)?).ok()?;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let skip_trivia = |i: &mut usize| loop {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if bytes.get(*i..*i + 2) == Some(b"--") {
+            *i += 2;
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+            continue;
+        }
+        if bytes.get(*i..*i + 2) == Some(b"/-") {
+            *i += 2;
+            let mut depth = 1usize;
+            while *i < bytes.len() && depth > 0 {
+                if bytes.get(*i..*i + 2) == Some(b"/-") {
+                    depth += 1;
+                    *i += 2;
+                } else if bytes.get(*i..*i + 2) == Some(b"-/") {
+                    depth -= 1;
+                    *i += 2;
+                } else {
+                    *i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    };
+    loop {
+        skip_trivia(&mut i);
+        if bytes.get(i..i + 2) == Some(b"@[") {
+            i += 2;
+            let mut depth = 1usize;
+            let mut in_string = false;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if in_string {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_string = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' => in_string = true,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let word_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let word = &text[word_start..i];
+        match word {
+            "private" | "protected" | "public" | "meta" | "noncomputable" | "unsafe"
+            | "partial" | "scoped" | "local" | "nonrec" => continue,
+            "def" | "abbrev" | "theorem" | "opaque" | "axiom" | "instance" | "structure"
+            | "class" | "inductive" => {
+                skip_trivia(&mut i);
+                let next = text[i..].chars().next()?;
+                if next.is_alphabetic() || next == '_' || next == '«' {
+                    return Some(command_start + i);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn unwrap_batch_command(
+    mut error: &fln::EngineExecutionError,
+    mut command_start: usize,
+) -> (&fln::EngineExecutionError, usize) {
+    while let fln::EngineExecutionError::BatchCommand {
+        error: inner, at, ..
+    } = error
+    {
+        if let Some(at) = at {
+            command_start = at.0;
+        }
+        error = inner;
+    }
+    (error, command_start)
+}
+
 fn module_failure(
     error: fln::source_check::modules::SourceModuleCheckError,
     presentation: Presentation,
@@ -146,40 +320,84 @@ fn module_failure(
     // and its token position. Errors without a token location use the known
     // command start; unsupported syntax and other nonanswers keep their
     // distinct operational failure presentation.
-    if matches!(presentation, Presentation::Lean)
-        && class == "elaboration"
-        && let fln::source_check::modules::SourceModuleCheckError::Source {
-            module,
-            error:
-                fln::SourceCheckError::Command {
-                    offset: command_start,
-                    error: cause,
-                    ..
-                },
-        } = &error
-        && module == entry
-        && let Some((at, tag, message)) =
-            cause.lean_source_diagnostic(fln_parse::BytePos(*command_start))
-    {
-        let position = crate::source_position_at(source, at.0)
-            .or_else(|| crate::source_position_at(source, *command_start));
-        if let Some(position) = position {
-            let message = BoundedText::new(message);
-            return MultiplexerOutput {
-                stdout: format!(
-                    "{display}:{}:{}: {tag}: {}{}\n",
-                    position.line,
-                    position.column,
-                    message.text(),
-                    if message.truncated() {
-                        " [detail truncated]"
-                    } else {
-                        ""
+    if matches!(presentation, Presentation::Lean) {
+        match &error {
+            fln::source_check::modules::SourceModuleCheckError::Header {
+                module,
+                error: parse_error,
+            } if module == entry && exit == 1 => {
+                if let Some((at, tag, message)) = lean_parse_diagnostic(parse_error)
+                    && let Some(output) =
+                        render_lean_diagnostic(display, source, at, 0, tag, message, exit)
+                {
+                    return output;
+                }
+            }
+            fln::source_check::modules::SourceModuleCheckError::Source {
+                module,
+                error:
+                    fln::SourceCheckError::Command {
+                        offset: command_start,
+                        error: cause,
+                        ..
                     },
-                ),
-                stderr: String::new(),
-                exit_code: exit,
-            };
+            } if module == entry => {
+                let (unwrapped, cmd_start) = unwrap_batch_command(cause, *command_start);
+                if class == "elaboration"
+                    && let Some((at, mut tag, message)) =
+                        cause.lean_source_diagnostic(fln_parse::BytePos(*command_start))
+                {
+                    let mut at = at.0;
+                    if tag == "error"
+                        && message.starts_with(
+                            "failed to compile definition, consider marking it as 'noncomputable'",
+                        )
+                    {
+                        tag = "error(lean.dependsOnNoncomputable)";
+                        if at == cmd_start
+                            && let Some(name_at) = declaration_name_offset(source, cmd_start)
+                        {
+                            at = name_at;
+                        }
+                    }
+                    if let Some(output) =
+                        render_lean_diagnostic(display, source, at, cmd_start, tag, message, exit)
+                    {
+                        return output;
+                    }
+                }
+                if class == "compilation"
+                    && exit == 1
+                    && let fln::EngineExecutionError::MissingCompilerConstant { name } = unwrapped
+                {
+                    let at = declaration_name_offset(source, cmd_start).unwrap_or(cmd_start);
+                    if let Some(output) = render_lean_diagnostic(
+                        display,
+                        source,
+                        at,
+                        cmd_start,
+                        "error(lean.unknownIdentifier)",
+                        format!("Unknown constant `{}`", name.to_display_string()),
+                        exit,
+                    ) {
+                        return output;
+                    }
+                }
+                if exit == 1
+                    && let fln::EngineExecutionError::Frontend(fln::DefinitionFrontendError::Parse(
+                        parse_error,
+                    )) = unwrapped
+                    && let Some((at, tag, message)) = lean_parse_diagnostic(parse_error)
+                {
+                    let at = at.max(cmd_start);
+                    if let Some(output) =
+                        render_lean_diagnostic(display, source, at, cmd_start, tag, message, exit)
+                    {
+                        return output;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     failure(
@@ -452,6 +670,19 @@ fn run_loaded(
             let mut main_entered = false;
             let output = crate::stdout_capture::optional_json(
                 matches!(presentation, Presentation::Fln { json: true }), SCHEMA, || {
+            // The pin names the file as the command line did, and standard input `<stdin>`.
+            let display = match origin {
+                EntryOrigin::StandardInput => "<stdin>".to_owned(),
+                EntryOrigin::File => paths
+                    .first()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "<stdin>".to_owned()),
+            };
+            let entry_source = if ordinary_lean {
+                sources.first().cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let headers = match sources
                 .iter()
                 .map(|source| parse_source_header(source))
@@ -459,6 +690,12 @@ fn run_loaded(
             {
                 Ok(headers) => headers,
                 Err(error) if ordinary_lean => {
+                    if let Some((at, tag, message)) = lean_parse_diagnostic(&error)
+                        && let Some(output) =
+                            render_lean_diagnostic(&display, &entry_source, at, 0, tag, message, 1)
+                    {
+                        return Some(output);
+                    }
                     return Some(failure(Failure::input(error.to_string()), presentation));
                 }
                 Err(_) => return None,
@@ -512,7 +749,14 @@ fn run_loaded(
                 load(&paths, sources, total, max_bytes)
             } {
                 Ok(loaded) => loaded,
-                Err(error) => return Some(failure(error, presentation)),
+                Err(error) => {
+                    return Some(failure_in_source(
+                        error,
+                        presentation,
+                        &entry_source,
+                        &display,
+                    ));
+                }
             };
             let loaded = crate::output::CliFastExit::new(loaded);
             let Inputs::Modules { names, sources } = &loaded.inputs else {
@@ -527,7 +771,9 @@ fn run_loaded(
             }
             let macro_inputs = match loaded.resolve_macros(macro_config.as_ref()) {
                 Ok(prepared) => prepared,
-                Err(error) => return Some(failure(error, presentation)),
+                Err(error) => {
+                    return Some(failure_in_source(error, presentation, &sources[0], &display));
+                }
             };
             if let Err(error) = preflight_publication(&publication) {
                 return Some(failure(error, presentation));
@@ -551,7 +797,9 @@ fn run_loaded(
                 }
                 let imports = match loaded.oleans() {
                     Ok(imports) => imports,
-                    Err(error) => return Some(failure(error, presentation)),
+                    Err(error) => {
+                        return Some(failure_in_source(error, presentation, &sources[0], &display));
+                    }
                 };
                 let mut imported_paths = Vec::new();
                 for import in imports {
@@ -603,11 +851,6 @@ fn run_loaded(
             let inputs: Vec<_> = names.iter().zip(sources).map(|(name, source)| {
                 SourceModuleInput { name, source }
             }).collect();
-            // The pin names the file as the command line did, and standard input `<stdin>`.
-            let display = match origin {
-                EntryOrigin::StandardInput => "<stdin>".to_owned(),
-                EntryOrigin::File => paths[0].display().to_string(),
-            };
             let mut limits = SourceProgramLimits::new(fln::EngineExecutionLimits::for_user_program(
                 fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
             ));
@@ -636,7 +879,14 @@ fn run_loaded(
                     && let Some(cache) = base_cache.as_ref()
                     && let Some(key) = match loaded.closure_cache_key() {
                         Ok(key) => key,
-                        Err(error) => return Some(failure(error, presentation)),
+                        Err(error) => {
+                            return Some(failure_in_source(
+                                error,
+                                presentation,
+                                &sources[0],
+                                &display,
+                            ));
+                        }
                     }
                 {
                     let slot = cache.slot(key);
@@ -652,7 +902,14 @@ fn run_loaded(
                             posture,
                         ) {
                             Ok(base) => base,
-                            Err(error) => return Some(failure(error, presentation)),
+                            Err(error) => {
+                                return Some(failure_in_source(
+                                    error,
+                                    presentation,
+                                    &sources[0],
+                                    &display,
+                                ));
+                            }
                         };
                         let Some(admitted) = admitted else {
                             return Some(failure(
@@ -676,7 +933,9 @@ fn run_loaded(
                     posture,
                 ) {
                     Ok((_, base)) => base,
-                    Err(error) => return Some(failure(error, presentation)),
+                    Err(error) => {
+                        return Some(failure_in_source(error, presentation, &sources[0], &display));
+                    }
                 }
             });
             let mut empty;
