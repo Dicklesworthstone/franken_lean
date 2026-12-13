@@ -259,7 +259,9 @@ fn unsupported_ilean_keeps_previous_artifacts_and_does_not_leave_stale_reference
         .collect();
     let with_unobserved_control = TOP.replace(": P := h", ": P := by focus exact h");
     package.write("Lib/Top.lean", &with_unobserved_control);
-    let error = failure(&package.build(&targets));
+    let error = unsupported_failure(&package.build(&targets));
+    assert!(error.contains("\"status\":\"unsupported\""), "{error}");
+    assert!(error.contains("\"authority\":false"), "{error}");
     assert!(error.contains("\"class\":\"capability\""), "{error}");
     assert!(error.contains(".ilean"), "{error}");
     for (path, previous) in paths.iter().zip(&before) {
@@ -270,7 +272,9 @@ fn unsupported_ilean_keeps_previous_artifacts_and_does_not_leave_stale_reference
     let admission_only = library();
     admission_only.write("Lib/Top.lean", &with_unobserved_control);
     success(&admission_only.build(&["+Lib.Top:olean"]));
-    let error = failure(&package.build(&["+Lib.Top:olean"]));
+    let error = unsupported_failure(&package.build(&["+Lib.Top:olean"]));
+    assert!(error.contains("\"status\":\"unsupported\""), "{error}");
+    assert!(error.contains("\"authority\":false"), "{error}");
     assert!(error.contains("\"class\":\"capability\""), "{error}");
     assert!(error.contains(".ilean"), "{error}");
     for (path, previous) in paths.iter().zip(&before) {
