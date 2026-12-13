@@ -267,6 +267,232 @@ impl Context {
         Ok(Some(removed))
     }
 
+    /// Lean.MVarId.substEqs is casesRec on Eq and HEq. Use the checked
+    /// eliminator, including index refinement and impossible branches. A
+    /// successful split can replace dependent locals, so rescan its child.
+    pub(super) fn substitute_equations(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        mut goal: ProofGoal,
+    ) -> Result<(), NatDefinitionElabError> {
+        let input = eliminate::EliminationSyntax::RCases(Default::default());
+        // Follow source hypotheses through each transport. The internal
+        // reflexivity witnesses introduced by index refinement are not new
+        // equations to split, and their number need not decrease.
+        let mut pending: HashSet<_> = goal.lctx.decls().iter().map(|d| d.id.clone()).collect();
+        'rescan: loop {
+            self.txn.lctx = goal.lctx.clone();
+            for local in goal.lctx.decls() {
+                self.tick()?;
+                if !pending.contains(&local.id) || self.is_matrix_hypothesis(local) {
+                    continue;
+                }
+                let type_ = self.instantiate(&local.type_)?;
+                let equality = equality_target(&type_);
+                if equality.is_none() && heterogeneous_target(&type_).is_none() {
+                    continue;
+                }
+                if let Some((_, _, left, right)) = &equality
+                    && left == right
+                {
+                    let removed = HashSet::from([local.id.clone()]);
+                    if self.clear_blocker(&goal, &removed)?.is_none() {
+                        pending.remove(&local.id);
+                        goal = self.cleared_proof_goal(proof, goal, &removed)?;
+                        continue 'rescan;
+                    }
+                }
+                if let Some((level, alpha, left, right)) = &equality {
+                    // unifyEq? substitutes the later local regardless of the
+                    // equation's direction. A plain cases split would remove
+                    // the right endpoint even when it is the older binder.
+                    if let (ExprNode::FVar { id: a }, ExprNode::FVar { id: b }) =
+                        (left.node(), right.node())
+                        && let (Some(a), Some(b)) = (goal.lctx.find(a), goal.lctx.find(b))
+                        && a.index > b.index
+                        && !a.is_let()
+                        && !b.is_let()
+                    {
+                        let replacements = self.substitute_homogeneous_proof_goal(
+                            proof,
+                            goal.clone(),
+                            local,
+                            None,
+                            false,
+                            false,
+                        )?;
+                        let Some(Work::Goal(child)) = proof.work.pop() else {
+                            return Err(failure(SourceInferenceError::Scope));
+                        };
+                        pending.remove(&local.id);
+                        self.transport_pending_equations(&mut pending, replacements, 1)?;
+                        goal = child;
+                        continue 'rescan;
+                    }
+                    if *alpha == Expr::const_(Name::from_components(["Nat"]), vec![])
+                        && let Some(term) =
+                            self.refute_nat_cycle(&goal.target, local, level, left, right)?
+                    {
+                        return self.close_proof_goal(goal, term);
+                    }
+                }
+                let saved = self.clone();
+                let start = proof.work.len();
+                let attempt = self.eliminate_proof_goal_with_substitutions(
+                    proof,
+                    goal.clone(),
+                    &input,
+                    false,
+                    Some(&local.id),
+                    None,
+                );
+                let mut branches = match attempt {
+                    Ok(branches) => branches,
+                    Err(problem) if backtrack::recoverable(&problem) => {
+                        proof.work.truncate(start);
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        let aux_names = self.aux_names.take();
+                        *self = saved;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        self.aux_names = aux_names;
+                        continue;
+                    }
+                    Err(problem) => return Err(problem),
+                };
+                // Both families have one constructor. A contradiction leaves
+                // only the pending proof closures.
+                if branches.is_empty() {
+                    return Ok(());
+                }
+                let Some(Work::Goal(child)) = proof.work.pop() else {
+                    return Err(failure(SourceInferenceError::Scope));
+                };
+                let branch = branches
+                    .remove(&child.id)
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                pending.remove(&local.id);
+                for step in branch.substitutions {
+                    self.transport_pending_equations(
+                        &mut pending,
+                        step.replacements,
+                        step.eliminated,
+                    )?;
+                }
+                goal = child;
+                continue 'rescan;
+            }
+            proof.work.push(Work::Goal(goal));
+            return Ok(());
+        }
+    }
+
+    /// The Nat case of unifyEq?'s acyclicity check. For a positive number
+    /// of successors k, prove (n = succ^k n) → target by induction on n.
+    /// Zero contradicts a successor, and injection supplies the IH argument.
+    fn refute_nat_cycle(
+        &mut self,
+        target: &Expr,
+        local: &LocalDecl,
+        level: &Level,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let (x, chain, reverse) = match (left.node(), right.node()) {
+            (ExprNode::FVar { .. }, ExprNode::App { .. }) => (left, right, false),
+            (ExprNode::App { .. }, ExprNode::FVar { .. }) => (right, left, true),
+            _ => return Ok(None),
+        };
+        let succ = Expr::const_(Name::from_components(["Nat", "succ"]), vec![]);
+        let mut cursor = chain;
+        while let ExprNode::App { f, a } = cursor.node() {
+            self.tick()?;
+            if f != &succ {
+                return Ok(None);
+            }
+            cursor = a;
+        }
+        if cursor != x {
+            return Ok(None);
+        }
+        let nat = Expr::const_(Name::from_components(["Nat"]), vec![]);
+        let zero = Expr::const_(Name::from_components(["Nat", "zero"]), vec![]);
+        let ExprNode::FVar { id } = x.node() else {
+            return Err(failure(SourceInferenceError::Scope));
+        };
+        let pattern = equation(level.clone(), nat.clone(), x.clone(), chain.clone())
+            .abstract_fvar(id, 0)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let n = self.equality_local(nat.clone())?;
+        let var = Expr::fvar(n.id.clone());
+        let at_n = self.substitute(&pattern, &var)?;
+        let hypothesis = self.equality_local(at_n)?;
+        let motive_at_n = self.close_equality_binder(&hypothesis, target.clone(), false)?;
+        let motive = self.close_equality_binder(&n, motive_at_n.clone(), true)?;
+        let ih = self.equality_local(motive_at_n)?;
+        let universe = self
+            .known_type(target)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let universe = self.sort_level(&Typed {
+            value: target.clone(),
+            type_: universe,
+        })?;
+        let saved = self.txn.lctx.clone();
+        let result = (|| -> Result<_, NatDefinitionElabError> {
+            let at_zero = self.substitute(&pattern, &zero)?;
+            let base_eq = self.equality_local(at_zero)?;
+            eliminate::add_local(&mut self.txn.lctx, &base_eq);
+            let evidence = |d: &LocalDecl| Typed {
+                value: Expr::fvar(d.id.clone()),
+                type_: d.type_.clone(),
+            };
+            let base = self
+                .refute_index_evidence(&evidence(&base_eq), target)?
+                .ok_or_else(|| error(TacticError::UnsupportedEliminator))?;
+            let base = self.close_equality_binder(&base_eq, base, true)?;
+            self.txn.lctx = saved.clone();
+            eliminate::add_local(&mut self.txn.lctx, &n);
+            eliminate::add_local(&mut self.txn.lctx, &ih);
+            let at_succ = self.substitute(&pattern, &Expr::app(succ, var))?;
+            let step_eq = self.equality_local(at_succ)?;
+            eliminate::add_local(&mut self.txn.lctx, &step_eq);
+            let predecessor = self
+                .constructor_injection_evidence(&evidence(&step_eq), 0)?
+                .ok_or_else(|| error(TacticError::UnsupportedEliminator))?;
+            let step = Expr::app(Expr::fvar(ih.id.clone()), predecessor.value);
+            let step = self.close_equality_binder(&step_eq, step, true)?;
+            let step = self.close_equality_binder(&ih, step, true)?;
+            let step = self.close_equality_binder(&n, step, true)?;
+            Ok((base, step))
+        })();
+        self.txn.lctx = saved;
+        let (base, step) = result?;
+        let mut witness = Expr::fvar(local.id.clone());
+        if reverse {
+            witness = self.symmetric_equality(level, &nat, left, right, witness)?;
+        }
+        Ok(Some(app(
+            Expr::const_(Name::from_components(["Nat", "rec"]), vec![universe]),
+            [motive, base, step, x.clone(), witness],
+        )))
+    }
+
+    fn transport_pending_equations(
+        &mut self,
+        pending: &mut HashSet<FVarId>,
+        replacements: Vec<(FVarId, Expr)>,
+        eliminated: usize,
+    ) -> Result<(), NatDefinitionElabError> {
+        for (old, value) in replacements.into_iter().skip(eliminated) {
+            self.tick()?;
+            if pending.remove(&old)
+                && let ExprNode::FVar { id } = value.node()
+            {
+                pending.insert(id.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Substitute a named equality, or locate an equality solving a named local.
     /// The returned child has no original variable/witness in scope. The parent
     /// closes only after the child proof is available, preserving introduced scopes.
@@ -324,8 +550,8 @@ impl Context {
             .find(id)
             .cloned()
             .ok_or_else(|| error(TacticError::SubstitutionLocal))?;
-        // The shared transport currently selects by user name. Never let a
-        // shadowed name redirect this ID-selected pattern to another equation.
+        // A named rcases pattern still requires its witness to be visible.
+        // The transport itself uses the selected declaration's identity.
         if goal
             .lctx
             .find_by_user_name(&selected.user_name)
@@ -344,8 +570,8 @@ impl Context {
                     local: selected.user_name.clone(),
                 })
             })?;
-        let name = if equality_target(&type_).is_some() {
-            selected.user_name.clone()
+        let witness = if equality_target(&type_).is_some() {
+            selected.clone()
         } else {
             let derived = FVarId(self.fresh_name()?);
             let name = derived.0.clone();
@@ -355,17 +581,24 @@ impl Context {
                 evidence.type_,
                 evidence.value,
             );
-            goal.introduced.push(
-                self.txn
-                    .lctx
-                    .find(&derived)
-                    .expect("inserted equality bridge")
-                    .clone(),
-            );
+            let bridge = self
+                .txn
+                .lctx
+                .find(&derived)
+                .expect("inserted equality bridge")
+                .clone();
+            goal.introduced.push(bridge.clone());
             goal.lctx = self.txn.lctx.clone();
-            name
+            bridge
         };
-        self.substitute_homogeneous_proof_goal(proof, goal, &name, Some(&selected.id), false, true)
+        self.substitute_homogeneous_proof_goal(
+            proof,
+            goal,
+            &witness,
+            Some(&selected.id),
+            false,
+            true,
+        )
     }
 
     pub(super) fn substitute_proof_goal_preserving_names(
@@ -400,7 +633,7 @@ impl Context {
         let type_ = self.whnf(&selected.type_)?;
         if heterogeneous_target(&type_).is_none() {
             return self
-                .substitute_homogeneous_proof_goal(proof, goal, name, None, aliases, false)
+                .substitute_homogeneous_proof_goal(proof, goal, &selected, None, aliases, false)
                 .map(|replacements| {
                     vec![eliminate::CaseSubstitution {
                         eliminated: 1,
@@ -472,18 +705,18 @@ impl Context {
                 derived.type_,
                 derived.value,
             );
-            goal.introduced.push(
-                self.txn
-                    .lctx
-                    .find(&id)
-                    .expect("inserted bridge proof")
-                    .clone(),
-            );
+            let bridge = self
+                .txn
+                .lctx
+                .find(&id)
+                .expect("inserted bridge proof")
+                .clone();
+            goal.introduced.push(bridge.clone());
             goal.lctx = self.txn.lctx.clone();
             let replacements = self.substitute_homogeneous_proof_goal(
                 proof,
                 goal,
-                &derived_name,
+                &bridge,
                 same_type.then_some(&selected.id),
                 aliases,
                 false,
@@ -507,7 +740,7 @@ impl Context {
         &mut self,
         proof: &mut ProofState<'_>,
         goal: ProofGoal,
-        name: &Name,
+        selected: &LocalDecl,
         hide: Option<&FVarId>,
         aliases: bool,
         right_first: bool,
@@ -515,16 +748,11 @@ impl Context {
         self.txn.lctx = goal.lctx.clone();
         self.resolve_instances(false)?;
         self.flush(false)?;
-        let selected = goal
-            .lctx
-            .find_by_user_name(name)
-            .cloned()
-            .ok_or_else(|| error(TacticError::SubstitutionLocal))?;
         let selected_type = self.whnf(&selected.type_)?;
         let selected_is_eq = equality_target(&selected_type).is_some();
         let selected_id = selected.id.clone();
         let candidates: Vec<_> = if selected_is_eq {
-            vec![selected]
+            vec![selected.clone()]
         } else {
             // substVar uses findDeclM? in declaration order.
             goal.lctx
@@ -598,7 +826,7 @@ impl Context {
                     error(TacticError::SubstitutionLocal)
                 } else {
                     error(TacticError::SubstitutionNoEquation {
-                        local: name.clone(),
+                        local: selected.user_name.clone(),
                     })
                 }
             })?;
