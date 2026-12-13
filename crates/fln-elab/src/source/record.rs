@@ -428,6 +428,9 @@ fn elaborate_record_in_world(
     let constructor_name =
         context.record_constructor_name(name, &user_name, &constructor, private_fields)?;
     let mut output = std::mem::take(&mut inheritance.fields);
+    let mut projection_overrides = crate::records::ProjectionBinderOverrides::new();
+    let parameter_ids: std::collections::HashSet<_> =
+        parameters.iter().map(|local| local.id.clone()).collect();
     let parent_count = output.len();
     let mut defaults = Vec::new();
     let mut helpers = Vec::new();
@@ -602,11 +605,38 @@ fn elaborate_record_in_world(
             2,
             "field signature",
         )?;
+        let mut binders = expect_null_args(&sig[0], "field binders")?;
+        while let Some((first, rest)) = binders.split_first() {
+            let Some((info, ids)) =
+                context.field_parameter_binder(first, |id| record_header.find(id).is_some())?
+            else {
+                break;
+            };
+            for id in ids {
+                if !parameter_ids.contains(&id) {
+                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "a parameter declared in the structure header",
+                    });
+                }
+                projection_overrides
+                    .entry(user_name.clone())
+                    .or_default()
+                    .insert(id, info);
+            }
+            binders = rest;
+        }
+        let remaining;
+        let arguments = if projection_overrides.contains_key(user_name) {
+            remaining = Syntax::node(Name::from_components(["null"]), binders.to_vec());
+            &remaining
+        } else {
+            &sig[0]
+        };
         let saved = context.txn.lctx.clone();
         // A field's own signature auto-binds as a declaration's header does: `l : x → foo x`
         // is `l : {x : Prop} → x → foo x` (`withAutoBoundImplicit` around the field).
         let (autos, (arguments, domain)) = context.with_auto_bound_implicits(&own, |context| {
-            let arguments = context.bind_parameters(&sig[0])?;
+            let arguments = context.bind_parameters(arguments)?;
             let annotation = optional_type_syntax(&sig[1])?
                 .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
             let domain = context.type_term(annotation)?;
@@ -992,6 +1022,7 @@ fn elaborate_record_in_world(
         &constructor_spec,
         &constructor_name,
         &projection_names,
+        &projection_overrides,
         budget,
     )
     .map_err(|e| failure(SourceInferenceError::Record(e)))?;

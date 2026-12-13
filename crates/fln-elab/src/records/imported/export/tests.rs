@@ -31,6 +31,7 @@ fn descriptor_record(
         spec,
         constructor,
         projections,
+        &Default::default(),
         RecordBudget::default(),
     )
     .unwrap()
@@ -602,6 +603,7 @@ fn admitted_receiver_style_changes_do_not_gain_projection_metadata() {
             &spec,
             &n("Altered.mk"),
             &[n("Altered.value")],
+            &Default::default(),
             RecordBudget::default(),
         )
         .unwrap();

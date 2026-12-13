@@ -30,7 +30,11 @@ use fln_env::constants::{
     RecursorVal, ReducibilityHints, TheoremVal,
 };
 use fln_kernel::{Declaration, InductiveBlock};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// Written field label to parameter updates. Closing a section preserves
+/// local identity even when it shifts binder positions.
+pub(crate) type ProjectionBinderOverrides = HashMap<Name, HashMap<FVarId, BinderInfo>>;
 
 /// Field domains refer to parameters and earlier fields by their local IDs.
 /// Universe parameters belong to the record, not to its eliminator.
@@ -396,6 +400,7 @@ pub fn record_declarations_with_constructor(
         spec,
         &spec.name.append_core(constructor_name),
         &projections,
+        &ProjectionBinderOverrides::new(),
         budget,
     )
 }
@@ -407,6 +412,7 @@ pub(crate) fn record_declarations_with_member_names(
     spec: &RecordSpec,
     constructor_name: &Name,
     projection_names: &[Name],
+    overrides: &ProjectionBinderOverrides,
     budget: RecordBudget,
 ) -> Result<Vec<Declaration>, RecordError> {
     let ctor = constructor_name.clone();
@@ -633,7 +639,31 @@ pub(crate) fn record_declarations_with_member_names(
         }
         let type_ = builder.close(std::slice::from_ref(&receiver), domain, false, false)?;
         let type_ = builder.close(&projection_parameters, type_, false, false)?;
-        let type_ = builder.infer_projection_type(type_, projection_parameters.len())?;
+        let mut type_ = builder.infer_projection_type(type_, projection_parameters.len())?;
+        if let Some(updates) = overrides.get(&field.user_name) {
+            // mkProjections applies these only to the inferred type. Applying
+            // them earlier would change inference for other parameters.
+            let mut telescope = Vec::with_capacity(projection_parameters.len());
+            for parameter in &projection_parameters {
+                builder.tick()?;
+                let ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    binder_info,
+                    body,
+                } = type_.node()
+                else {
+                    return Err(RecordError::InvalidTelescope);
+                };
+                let info = updates.get(&parameter.id).copied().unwrap_or(*binder_info);
+                telescope.push((binder_name.clone(), binder_type.clone(), info));
+                type_ = body.clone();
+            }
+            for (name, domain, info) in telescope.into_iter().rev() {
+                builder.tick()?;
+                type_ = Expr::forall_e(name, domain, type_, info);
+            }
+        }
         let value = Expr::proj(spec.name.clone(), index as u64, fv(&receiver));
         let value = builder.close(std::slice::from_ref(&receiver), value, true, false)?;
         // mkProjections' lambda uses the reset local telescope; inferImplicit

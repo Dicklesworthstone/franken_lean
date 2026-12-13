@@ -449,11 +449,29 @@ impl Context {
         let Some(binder) = binders.first() else {
             return Ok(());
         };
+        if self
+            .field_parameter_binder(binder, |id| !fields.contains(id))?
+            .is_some()
+        {
+            return Err(NatDefinitionElabError::UnexpectedSyntax {
+                expected: "inherited default binders without parameter binder-kind updates",
+            });
+        }
+        Ok(())
+    }
+
+    /// A whole typeless group must resolve to existing non-field locals.
+    /// The first ordinary argument ends this prefix (elabParamInfoUpdates).
+    pub(super) fn field_parameter_binder(
+        &mut self,
+        binder: &Syntax,
+        may_be_parameter: impl Fn(&FVarId) -> bool,
+    ) -> Result<Option<(BinderInfo, Vec<FVarId>)>, NatDefinitionElabError> {
         self.tick()?;
         let Some(kind) = binder.kind() else {
-            return Ok(());
+            return Ok(None);
         };
-        let names = if kind == &parser_kind(&["Term", "explicitBinder"])
+        let (style, names) = if kind == &parser_kind(&["Term", "explicitBinder"])
             || kind == &parser_kind(&["Term", "implicitBinder"])
             || kind == &parser_kind(&["Term", "strictImplicitBinder"])
         {
@@ -462,45 +480,49 @@ impl Context {
                 binder,
                 kind,
                 if explicit { 5 } else { 4 },
-                "inherited field binder",
+                "record field binder",
             )?;
-            if !expect_null_args(&parts[2], "inherited binder type")?.is_empty()
-                || (explicit
-                    && !expect_null_args(&parts[3], "inherited binder default")?.is_empty())
+            if !expect_null_args(&parts[2], "field binder type")?.is_empty()
+                || (explicit && !expect_null_args(&parts[3], "field binder default")?.is_empty())
             {
-                return Ok(());
+                return Ok(None);
             }
-            expect_null_args(&parts[1], "inherited binder names")?
+            let style = if explicit {
+                BinderInfo::Default
+            } else if kind == &parser_kind(&["Term", "implicitBinder"]) {
+                BinderInfo::Implicit
+            } else {
+                BinderInfo::StrictImplicit
+            };
+            (style, expect_null_args(&parts[1], "field binder names")?)
         } else if kind == &parser_kind(&["Term", "instBinder"]) {
-            let parts = expect_node(binder, kind, 4, "inherited instance binder")?;
-            if !expect_null_args(&parts[1], "inherited instance name")?.is_empty() {
-                return Ok(());
+            let parts = expect_node(binder, kind, 4, "field instance binder")?;
+            if !expect_null_args(&parts[1], "field instance name")?.is_empty() {
+                return Ok(None);
             }
-            std::slice::from_ref(&parts[2])
+            (BinderInfo::InstImplicit, std::slice::from_ref(&parts[2]))
         } else {
             // Bare identifiers and typed groups introduce ordinary lambda binders.
-            return Ok(());
+            return Ok(None);
         };
         if names.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
+        let mut ids = Vec::new();
         for name in names {
             self.tick()?;
             let Syntax::Ident { val, .. } = name else {
-                return Ok(());
+                return Ok(None);
             };
             let Some(local) = self.txn.lctx.find_by_user_name(val) else {
-                return Ok(());
+                return Ok(None);
             };
-            if fields.contains(&local.id) {
-                return Ok(());
+            if !may_be_parameter(&local.id) {
+                return Ok(None);
             }
+            ids.push(local.id.clone());
         }
-        // Section locals also refuse: only written header parameters could be
-        // updated at the pin, and inherited defaults allow no updates at all.
-        Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "inherited default binders without parameter binder-kind updates",
-        })
+        Ok(Some((style, ids)))
     }
 
     fn close_record_flat_default(

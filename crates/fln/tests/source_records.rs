@@ -191,7 +191,11 @@ fn projection_parameter_binders_follow_the_pinned_signatures() {
          structure SI (A : Type) [d : Dep A] where\n  val : Nat\n\
          class Chain (n : Nat) where\n  ty : Type\n  val : ty\n\
          class Methods (A : Type) where\n  hidden : {x : A} -> Nat\n  visible : (x : A) -> Nat\n\
-         class Semi (A : semiOutParam Type) where\n  val : Nat",
+         class Semi (A : semiOutParam Type) where\n  val : Nat\n\
+         structure Toggle (A : Type) where\n  ordinary : A\n  written (A) : A\n  hidden {A} : A\n  strictValue ⦃A⦄ : A\n  method (A) (x : A) : A\n  shadow (A : Nat) : Nat\n\
+         def entry : Toggle Nat := Toggle.mk 1 2 3 4 (fun x => x) (fun n => n)\n\
+         theorem entry_ok : Toggle.written Nat entry = 2 := rfl\n\
+         theorem method_ok : Toggle.method Nat entry 5 = 5 := rfl",
     );
     for (name, expected) in [
         ("C.val", vec![E, C]),
@@ -205,6 +209,13 @@ fn projection_parameter_binders_follow_the_pinned_signatures() {
         ("Methods.hidden", vec![E, C, I]),
         ("Methods.visible", vec![I, C, E]),
         ("Semi.val", vec![E, C]),
+        ("Toggle.mk", vec![I, E, E, E, E, E, E]),
+        ("Toggle.ordinary", vec![I, E]),
+        ("Toggle.written", vec![E, E]),
+        ("Toggle.hidden", vec![I, E]),
+        ("Toggle.strictValue", vec![BinderInfo::StrictImplicit, E]),
+        ("Toggle.method", vec![E, E, E]),
+        ("Toggle.shadow", vec![I, E, E]),
     ] {
         let info = result.engine.environment().find(&n(name)).unwrap();
         let mut ty = &info.constant_val().type_;
@@ -231,6 +242,29 @@ fn projection_parameter_binders_follow_the_pinned_signatures() {
             ..
         }
     ));
+}
+
+#[test]
+fn field_binder_overrides_require_header_parameters_and_leave_other_fields_unchanged() {
+    let base = engine();
+    let result = check(
+        &base,
+        "class Evidence (p : Prop) where\n  intro ::\n  holds (p) : p\n\
+         def witnessed {p : Prop} (h : p) : Evidence p := ⟨h⟩\n\
+         theorem useEvidence {p : Prop} [Evidence p] : p := Evidence.holds p",
+    );
+    assert!(result.engine.environment().contains(&n("witnessed")));
+    assert!(result.engine.environment().contains(&n("useEvidence")));
+    let bad = "section\nvariable (A : Type)\nstructure Wrong where\n  x (A) : A\nend";
+    assert!(
+        base.check_source_files(
+            &[bad.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .is_err()
+    );
+    assert!(!base.environment().contains(&n("Wrong")));
 }
 
 #[test]
