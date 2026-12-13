@@ -38,6 +38,12 @@ const MAX_DISCHARGER_FRAMES: usize = 8;
 
 type NamedSimpSelection = (Vec<scope::simp::SimpEntry>, BTreeSet<Name>);
 
+struct SimpaCompletion {
+    evidence: Typed,
+    holes: Vec<MVarId>,
+    prior_holes: HashSet<MVarId>,
+}
+
 /// Registered names are resolved once by the attribute command. They must not
 /// be reparsed or captured by a same-named local or a later namespace scope.
 #[derive(Clone)]
@@ -2188,7 +2194,7 @@ impl Context {
         mut goal: ProofGoal,
         rules: &[SimpRule<'_>],
         mut steps: usize,
-        completion: Option<&Typed>,
+        completion: Option<&SimpaCompletion>,
     ) -> Result<(), NatDefinitionElabError> {
         let mut history = vec![self.instantiate(&goal.target)?];
         let permute = self.simp_rules_permute(rules)?;
@@ -2266,12 +2272,37 @@ impl Context {
                 continue;
             }
             if let Some(completion) = completion {
+                // Re-elaborate the simplified `using` local against the
+                // simplified goal (`Lean/Elab/Tactic/Simpa.lean:116-127`),
+                // inserting leading implicit/instance binders before unifying.
+                let instantiated = self.insert_implicits(
+                    completion.evidence.clone(),
+                    ImplicitInsertion::Expected(Some(&goal.target)),
+                )?;
+                let inserted_holes = self.txn.mvars.collect_mvars(&instantiated.value);
                 let mut budget = UnificationBudget::new(self.kernel);
                 budget.zeta_delta = false;
-                if !self.proof_types_match_with_budget(&completion.type_, &goal.target, budget)? {
+                if !self.proof_types_match_with_budget(&instantiated.type_, &goal.target, budget)? {
                     return Err(error(TacticError::NoMatchingAssumption));
                 }
-                self.close_proof_goal(goal, completion.value.clone())?;
+                self.resolve_instances_with_defaults()?;
+                self.flush(false)?;
+                let mut unresolved = std::collections::HashSet::new();
+                for hole in completion.holes.iter().chain(&inserted_holes) {
+                    let expanded = self.instantiate(&Expr::mvar(hole.clone()))?;
+                    for mvar in self.txn.mvars.collect_mvars(&expanded) {
+                        if !completion.prior_holes.contains(&mvar) {
+                            unresolved.insert(mvar);
+                        }
+                    }
+                }
+                if !unresolved.is_empty() {
+                    return Err(failure(SourceInferenceError::UnresolvedHoles {
+                        count: unresolved.len(),
+                    }));
+                }
+                let value = self.instantiate(&instantiated.value)?;
+                self.close_proof_goal(goal, value)?;
             } else if let Some(value) = self.simp_selected_proof(&goal.target, rules)? {
                 self.close_proof_goal(goal, value)?;
             } else if let Some(value) = self.simp_reflexivity(&goal, rules)? {

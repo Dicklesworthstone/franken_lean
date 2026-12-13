@@ -985,6 +985,11 @@ impl Context {
         } else {
             None
         };
+        let target_mvars = if inside_out && target.has_expr_mvar() {
+            self.txn.mvars.collect_mvars(target)
+        } else {
+            HashSet::new()
+        };
         let mut pending = vec![(target, false, false)];
         let mut visited = HashSet::new();
         // The phase's ordinal is shared by every rule and its conditional pre-step.
@@ -1113,6 +1118,13 @@ impl Context {
                     trial.match_rewrite_occurrence(&pattern, &alpha, term, true)?
                 };
                 if !matched {
+                    return Ok(None);
+                }
+                if !target_mvars.is_empty()
+                    && target_mvars
+                        .iter()
+                        .any(|id| trial.txn.mvars.is_assigned(id))
+                {
                     return Ok(None);
                 }
                 // The unconditional profile uses every parameter in its pattern.

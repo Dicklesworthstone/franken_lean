@@ -163,3 +163,57 @@ fn simpa_composes_with_true_false_and_keeps_supplied_proofs_out_of_the_simp_set(
         "theorem falseGoal (P : Prop) (np : ¬ P) : P := by simpa only [np]",
     );
 }
+
+#[test]
+fn simpa_using_instantiates_implicit_binders_and_resolves_deferred_evidence_mvars() {
+    let base = engine();
+    check(
+        &base,
+        r#"
+      theorem implicitBare {P : Nat → Prop} {n : Nat} : (∀ k, P k) → P n :=
+        fun h => h n
+      theorem implicitOnly {α : Type} {x : α} (P : α → Prop) (h : ∀ y, P y) : P x :=
+        h x
+      theorem bareUsingWithImplicit (f : Nat → Nat) (hf : ∀ n, f n = n)
+          (P : Nat → Prop) (h : ∀ k, P k) (n : Nat) : P (f n) := by
+        simpa [hf] using implicitOnly P h
+      axiom Reflects (b : Bool) (p : Prop) : Prop
+      axiom toBool {p : Prop} (d : Nat) : Bool
+      axiom reflects_toBool {p : Prop} {d : Nat} : Reflects (toBool (p := p) d) p
+      theorem bareIdentWithLeadingImplicits (g : Nat → Bool) (hg : ∀ d, g d = toBool (p := True) d)
+          (d : Nat) : Reflects (g d) True := by
+        simpa [hg] using reflects_toBool
+      class Tag (n : Nat) where
+        proof : True
+      instance : Tag 0 where
+        proof := True.intro
+      theorem withInst {n : Nat} [t : Tag n] (P : Nat → Prop) (h : ∀ k, P k) : P n :=
+        h n
+      theorem usingWithInstImplicit (f : Nat → Nat) (hf : ∀ n, f n = n)
+          (P : Nat → Prop) (h : ∀ k, P k) : P (f 0) := by
+        simpa [hf] using withInst P h
+    "#,
+    );
+    // An unused implicit hole that neither unification nor instance synthesis
+    // resolves must still be refused cleanly.
+    refuse(
+        &base,
+        r#"
+      theorem unusedImplicit {α : Type} {unused : α} (P : Prop) (h : P) : P := h
+      theorem badUnresolved (P : Prop) (h : P) : P := by
+        simpa only [] using unusedImplicit (α := Nat) P h
+    "#,
+    );
+    // Recoverable inside `first | ... | ...` when an alternative fails with
+    // unresolved implicit holes.
+    check(
+        &base,
+        r#"
+      theorem unusedImplicit {α : Type} {unused : α} (P : Prop) (h : P) : P := h
+      theorem fallbackAfterUnresolved (P : Prop) (h : P) : P := by
+        first
+        | simpa only [] using unusedImplicit (α := Nat) P h
+        | exact h
+    "#,
+    );
+}

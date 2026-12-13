@@ -116,21 +116,30 @@ impl Context {
             value: self.instantiate(&term.value)?,
         };
         self.validate_simpa_evidence(&term)?;
+        let mut prior_holes = std::collections::HashSet::new();
+        prior_holes.extend(self.txn.mvars.collect_mvars(&goal.target));
+        for decl in goal.lctx.decls() {
+            prior_holes.extend(self.txn.mvars.collect_mvars(&decl.type_));
+            if let Some(val) = &decl.value {
+                prior_holes.extend(self.txn.mvars.collect_mvars(val));
+            }
+        }
+        let mut evidence_holes = Vec::new();
+        for hole in self
+            .txn
+            .mvars
+            .collect_mvars(&term.value)
+            .into_iter()
+            .chain(self.txn.mvars.collect_mvars(&term.type_))
+        {
+            if !prior_holes.contains(&hole) && !evidence_holes.contains(&hole) {
+                evidence_holes.push(hole);
+            }
+        }
         let name = self.fresh_name()?;
-        self.bind_proof_value(
-            proof,
-            goal,
-            LocalBinding {
-                name: name.clone(),
-                opaque: true,
-                replaces: None,
-            },
-            term,
-        )?;
-        let Some(Work::Goal(bound)) = proof.work.pop() else {
-            return Err(failure(SourceInferenceError::Scope));
-        };
-        goal = bound;
+        self.txn.lctx = goal.lctx.clone();
+        self.add_proof_local(&mut goal, name.clone(), term, true, None)?;
+        goal.no_implicit_lambda = true;
         let mut history = Vec::new();
         let mut steps = 0;
         loop {
@@ -174,9 +183,13 @@ impl Context {
                 break;
             }
             if !changed {
-                let completion = Typed {
-                    value: Expr::fvar(local.id),
-                    type_: local.type_,
+                let completion = SimpaCompletion {
+                    evidence: Typed {
+                        value: Expr::fvar(local.id),
+                        type_: local.type_,
+                    },
+                    holes: evidence_holes,
+                    prior_holes,
                 };
                 return self.simplify_goal_with_rules(proof, goal, rules, steps, Some(&completion));
             }
