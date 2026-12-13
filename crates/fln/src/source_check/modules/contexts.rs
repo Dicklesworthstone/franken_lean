@@ -1100,17 +1100,21 @@ impl ImportContexts {
     /// The pin can export an unsafe implementation body while keeping its
     /// compiler-generated dependencies in the private companion. It can also
     /// export a theorem whose proof needed to unfold a definition that the
-    /// primary artifact presents only as a header. And it can export a `_private`
-    /// definition with its body while an auxiliary that body cites stays in the
-    /// private companion: v4.32.0's `Init.Omega.Constraint` exports
-    /// `_private.Init.Omega.Constraint.0.Lean.Omega.Constraint.isImpossible.match_1.splitter`,
-    /// whose body cites `….splitter._sparseCasesOn_2`, which `mkSparseCasesOn` declared
-    /// while not exporting, so only the private part has it. Those exact bodies
-    /// already passed admission with their complete dependency closure. Project
-    /// their checked entries without publishing the hidden definitions or helpers.
-    /// Their types must still be closed in the selected public world (a `_private`
-    /// declaration's may cite this module's checked private entries). Theorem
-    /// proof references must also stay visible, preserving dependency tracing.
+    /// primary artifact presents only as a header, a `_private` definition or
+    /// inductive whose body or constructor cites checked private helpers, or a
+    /// public structure with private fields (such as `IO.Promise`) whose
+    /// private constructor, recursor, and unexposed `recOn`/`casesOn` headers
+    /// cite checked private non-axiom declarations of the same module.
+    ///
+    /// Those exact entries already passed admission with their complete
+    /// dependency closure. Project their checked entries (and council-checked
+    /// `Axiom` headers for unexposed safe `Defn`s) without publishing the
+    /// hidden definitions or helpers. Their types must still be closed in the
+    /// selected public world unless the entry is `_private`, an inductive with
+    /// private constructors, or an unexposed safe-definition header whose
+    /// private references stay within this module's checked non-axiom entries.
+    /// Theorem proof references must also stay visible, preserving dependency
+    /// tracing.
     ///
     /// The caller subsequently checks the unmodified primary artifact. Its
     /// ordinary already-present path verifies the independent primary reading;
@@ -1120,11 +1124,17 @@ impl ImportContexts {
         &self,
         name: &Name,
         module: &ExternalModule,
-        public: &PublicModule,
         engine: &mut Engine,
+        options: &KVMap,
         limits: OleanCheckLimits,
         meter: &mut Meter,
-    ) -> Result<(), SourceModuleCheckError> {
+    ) -> Result<Outcome<()>, SourceModuleCheckError> {
+        let Some(public) = module.public.as_ref() else {
+            return Err(unavailable(
+                name,
+                "the retained import has no checked exported-file provenance",
+            ));
+        };
         fn has_prefix(prefix: &Name, candidate: &Name) -> bool {
             let mut current = candidate.parent();
             while !current.is_anonymous() {
@@ -1162,6 +1172,12 @@ impl ImportContexts {
             .iter()
             .map(ConstantInfo::name)
             .collect();
+        let by_name: BTreeMap<&Name, &ConstantInfo> = public
+            .decoded
+            .constants
+            .iter()
+            .map(|constant| (constant.name(), constant))
+            .collect();
         let mut foreign = None;
         let mut presentations = 0;
         let collect = |expression: &fln_core::expr::Expr,
@@ -1189,10 +1205,340 @@ impl ImportContexts {
                 }
             })
         };
+
+        // 1. Project exported `_private` inductive families (e.g. private
+        //    structures emitted into the primary `.olean`) and public
+        //    structures with `_private` constructors (e.g. `IO.Promise`) as
+        //    whole inductive families when any member's type cites a checked
+        //    private non-axiom entry of this module.
+        let mut projected_induct_families: BTreeSet<Vec<Name>> = BTreeSet::new();
+        for constant in &public.decoded.constants {
+            let ConstantInfo::Induct(induct) = constant else {
+                continue;
+            };
+            if !projected_induct_families.insert(induct.all.clone()) {
+                continue;
+            }
+            let mut family: Vec<&ConstantInfo> = Vec::new();
+            let mut all_private_induct = true;
+            let mut has_private_ctor = false;
+            let mut complete_family = true;
+            for induct_name in &induct.all {
+                let Some(member @ ConstantInfo::Induct(ind_val)) =
+                    by_name.get(induct_name).copied()
+                else {
+                    complete_family = false;
+                    break;
+                };
+                let induct_is_private = has_prefix(&private_prefix, induct_name)
+                    || (has_prefix(&private_root, induct_name)
+                        && self.is_foreign_private_name(name, &mut foreign, induct_name));
+                all_private_induct &= induct_is_private;
+                family.push(member);
+                for ctor_name in &ind_val.ctors {
+                    let Some(ctor) = by_name.get(ctor_name).copied() else {
+                        complete_family = false;
+                        break;
+                    };
+                    if has_prefix(&private_prefix, ctor_name)
+                        || (has_prefix(&private_root, ctor_name)
+                            && self.is_foreign_private_name(name, &mut foreign, ctor_name))
+                    {
+                        has_private_ctor = true;
+                    }
+                    family.push(ctor);
+                }
+                if !complete_family {
+                    break;
+                }
+            }
+            if !complete_family || (!all_private_induct && !has_private_ctor) {
+                continue;
+            }
+            for candidate in &public.decoded.constants {
+                if let ConstantInfo::Rec(rec) = candidate
+                    && rec.all == induct.all
+                {
+                    family.push(candidate);
+                }
+            }
+            let before = presentations;
+            let mut family_refs = BTreeSet::new();
+            for member in &family {
+                collect(
+                    &member.constant_val().type_,
+                    &mut family_refs,
+                    &mut presentations,
+                )?;
+            }
+            let mut worklist = Vec::new();
+            for dependency in family_refs {
+                if !names.contains(&dependency) && !engine.environment().contains(&dependency) {
+                    worklist.push(dependency);
+                }
+            }
+            if worklist.is_empty() {
+                meter.work(presentations - before)?;
+                continue;
+            }
+            let mut exact_entries = Vec::with_capacity(family.len());
+            for member in &family {
+                let entry = self
+                    .declarations
+                    .environment()
+                    .entry(member.name())
+                    .filter(|entry| entry.declaration() == *member)
+                    .ok_or_else(|| {
+                        unavailable(name, "exported implementation has no exact checked entry")
+                    })?;
+                exact_entries.push(entry);
+            }
+            let mut missing = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            while let Some(dependency) = worklist.pop() {
+                if !visited.insert(dependency.clone()) {
+                    continue;
+                }
+                let Some(info) = module_entries.get(&dependency).copied().or_else(|| {
+                    if all_private_induct {
+                        self.foreign_private_entry(name, &mut foreign, &dependency)
+                    } else {
+                        None
+                    }
+                }) else {
+                    missing.insert(dependency);
+                    continue;
+                };
+                let mut inner = BTreeSet::new();
+                match info {
+                    ConstantInfo::Axiom(_) => {
+                        missing.insert(dependency);
+                        continue;
+                    }
+                    ConstantInfo::Thm(_) if !all_private_induct => {
+                        missing.insert(dependency);
+                        continue;
+                    }
+                    ConstantInfo::Thm(thm) => {
+                        collect(&thm.base.type_, &mut inner, &mut presentations)?;
+                        collect(&thm.value, &mut inner, &mut presentations)?;
+                    }
+                    ConstantInfo::Defn(defn) => {
+                        collect(&defn.base.type_, &mut inner, &mut presentations)?;
+                        collect(&defn.value, &mut inner, &mut presentations)?;
+                    }
+                    ConstantInfo::Opaque(opaque) => {
+                        collect(&opaque.base.type_, &mut inner, &mut presentations)?;
+                        collect(&opaque.value, &mut inner, &mut presentations)?;
+                    }
+                    ConstantInfo::Induct(ind) => {
+                        collect(&ind.base.type_, &mut inner, &mut presentations)?;
+                        inner.extend(ind.ctors.iter().cloned());
+                    }
+                    ConstantInfo::Ctor(ctor) => {
+                        collect(&ctor.base.type_, &mut inner, &mut presentations)?;
+                    }
+                    ConstantInfo::Rec(rec) => {
+                        collect(&rec.base.type_, &mut inner, &mut presentations)?;
+                    }
+                    ConstantInfo::Quot(quot) => {
+                        collect(&quot.base.type_, &mut inner, &mut presentations)?;
+                    }
+                }
+                for next in inner {
+                    if !names.contains(&next) && !engine.environment().contains(&next) {
+                        worklist.push(next);
+                    }
+                }
+            }
+            meter.work(presentations - before)?;
+            if !missing.is_empty() {
+                return Err(SourceModuleCheckError::ImportDeclarations {
+                    module: name.clone(),
+                    error: Box::new(OleanCheckError::MissingConstants {
+                        declaration: induct.base.name.clone(),
+                        names: missing.into_iter().collect(),
+                    }),
+                });
+            }
+            for entry in exact_entries {
+                engine.environment =
+                    crate::merge_frontier_entry(engine.environment.clone(), &entry).map_err(
+                        |error| SourceModuleCheckError::ImportDeclarations {
+                            module: name.clone(),
+                            error: Box::new(error),
+                        },
+                    )?;
+            }
+            engine.checker_environment = None;
+        }
+
+        // 2. Project exported unsafe/private definitions, theorems, and
+        //    unexposed safe-definition `Axiom` headers whose types cite checked
+        //    same-module private non-axiom entries (e.g. `IO.Promise.recOn`).
         for constant in &public.decoded.constants {
             let is_private_decl = has_prefix(&private_prefix, constant.name())
                 || (has_prefix(&private_root, constant.name())
                     && self.is_foreign_private_name(name, &mut foreign, constant.name()));
+            if let ConstantInfo::Axiom(axiom) = constant {
+                if axiom.is_unsafe {
+                    continue;
+                }
+                let Some(ConstantInfo::Defn(defn)) = module_entries.get(&axiom.base.name).copied()
+                else {
+                    continue;
+                };
+                if defn.safety != DefinitionSafety::Safe
+                    || defn.base.level_params != axiom.base.level_params
+                    || defn.base.type_ != axiom.base.type_
+                {
+                    continue;
+                }
+                let before = presentations;
+                let mut type_references = BTreeSet::new();
+                collect(&axiom.base.type_, &mut type_references, &mut presentations)?;
+                let mut worklist = Vec::new();
+                for dependency in type_references {
+                    if !names.contains(&dependency) && !engine.environment().contains(&dependency) {
+                        worklist.push(dependency);
+                    }
+                }
+                if worklist.is_empty() {
+                    meter.work(presentations - before)?;
+                    continue;
+                }
+                let mut missing = BTreeSet::new();
+                let mut visited = BTreeSet::new();
+                while let Some(dependency) = worklist.pop() {
+                    if !visited.insert(dependency.clone()) {
+                        continue;
+                    }
+                    let Some(info) = module_entries.get(&dependency).copied() else {
+                        missing.insert(dependency);
+                        continue;
+                    };
+                    let mut inner = BTreeSet::new();
+                    match info {
+                        ConstantInfo::Axiom(_) => {
+                            missing.insert(dependency);
+                            continue;
+                        }
+                        ConstantInfo::Thm(_) if !is_private_decl => {
+                            missing.insert(dependency);
+                            continue;
+                        }
+                        ConstantInfo::Thm(thm) => {
+                            collect(&thm.base.type_, &mut inner, &mut presentations)?;
+                            collect(&thm.value, &mut inner, &mut presentations)?;
+                        }
+                        ConstantInfo::Defn(inner_defn) => {
+                            collect(&inner_defn.base.type_, &mut inner, &mut presentations)?;
+                            collect(&inner_defn.value, &mut inner, &mut presentations)?;
+                        }
+                        ConstantInfo::Opaque(opaque) => {
+                            collect(&opaque.base.type_, &mut inner, &mut presentations)?;
+                            collect(&opaque.value, &mut inner, &mut presentations)?;
+                        }
+                        ConstantInfo::Induct(ind) => {
+                            collect(&ind.base.type_, &mut inner, &mut presentations)?;
+                            inner.extend(ind.ctors.iter().cloned());
+                        }
+                        ConstantInfo::Ctor(ctor) => {
+                            collect(&ctor.base.type_, &mut inner, &mut presentations)?;
+                        }
+                        ConstantInfo::Rec(rec) => {
+                            collect(&rec.base.type_, &mut inner, &mut presentations)?;
+                        }
+                        ConstantInfo::Quot(quot) => {
+                            collect(&quot.base.type_, &mut inner, &mut presentations)?;
+                        }
+                    }
+                    for next in inner {
+                        if !names.contains(&next) && !engine.environment().contains(&next) {
+                            worklist.push(next);
+                        }
+                    }
+                }
+                meter.work(presentations - before)?;
+                if !missing.is_empty() {
+                    return Err(SourceModuleCheckError::ImportDeclarations {
+                        module: name.clone(),
+                        error: Box::new(OleanCheckError::MissingConstants {
+                            declaration: axiom.base.name.clone(),
+                            names: missing.into_iter().collect(),
+                        }),
+                    });
+                }
+                // Check the unmodified `Axiom` header through the full council
+                // in this module's checked private context so it remains opaque
+                // in the public environment without exposing private helpers.
+                let mut check_env = engine.environment.clone();
+                for entry in &module.entries {
+                    let entry_name = entry.declaration().name();
+                    if entry_name == &axiom.base.name || check_env.contains(entry_name) {
+                        continue;
+                    }
+                    check_env = crate::merge_frontier_entry(check_env, entry).map_err(|error| {
+                        SourceModuleCheckError::ImportDeclarations {
+                            module: name.clone(),
+                            error: Box::new(error),
+                        }
+                    })?;
+                }
+                let mut probe = engine.clone();
+                probe.environment = check_env;
+                probe.checker_environment = None;
+                let admitted = match probe.admit_declaration_unrooted(
+                    crate::Declaration::Axiom(axiom.clone()),
+                    options,
+                    limits.admission,
+                    fln_admission::ReadingCheck::Unread,
+                ) {
+                    Ok(Outcome::Complete(admitted)) => admitted,
+                    Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+                    Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+                    Err(error) => {
+                        match fln_admission::frontier_error_verdict(OleanCheckError::Admission(
+                            error,
+                        )) {
+                            fln_admission::OleanModuleVerdict::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            fln_admission::OleanModuleVerdict::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                            fln_admission::OleanModuleVerdict::Failed(error) => {
+                                return Err(SourceModuleCheckError::ImportDeclarations {
+                                    module: name.clone(),
+                                    error: Box::new(error),
+                                });
+                            }
+                            _ => {
+                                return Err(unavailable(
+                                    name,
+                                    "exported axiom header check returned no verdict",
+                                ));
+                            }
+                        }
+                    }
+                };
+                let entry = admitted
+                    .engine
+                    .environment
+                    .entry(&axiom.base.name)
+                    .ok_or_else(|| {
+                        unavailable(name, "checked exported axiom header was not admitted")
+                    })?;
+                engine.environment =
+                    crate::merge_frontier_entry(engine.environment.clone(), &entry).map_err(
+                        |error| SourceModuleCheckError::ImportDeclarations {
+                            module: name.clone(),
+                            error: Box::new(error),
+                        },
+                    )?;
+                engine.checker_environment = None;
+                continue;
+            }
             let (type_, proof) = match constant {
                 ConstantInfo::Defn(definition) if definition.safety != DefinitionSafety::Safe => {
                     (&definition.base.type_, None)
@@ -1362,7 +1708,7 @@ impl ImportContexts {
                 })?;
             engine.checker_environment = None;
         }
-        Ok(())
+        Ok(Outcome::Complete(()))
     }
 
     /// Reuse the already-admitted complete world when a module's external
@@ -1460,14 +1806,18 @@ impl ImportContexts {
                     )
                 })?;
                 limits.admission = meter.limits.source.admission;
-                self.project_checked_implementations(
+                match self.project_checked_implementations(
                     name,
                     module,
-                    public,
                     &mut engine,
+                    options,
                     limits,
                     meter,
-                )?;
+                )? {
+                    Outcome::Complete(()) => {}
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                }
                 engine =
                     match engine.check_decoded_olean((*public.decoded).clone(), options, limits) {
                         Ok(Outcome::Complete(checked)) => checked.engine,

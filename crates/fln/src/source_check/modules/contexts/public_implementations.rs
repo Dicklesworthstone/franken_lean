@@ -4,9 +4,12 @@ use super::*;
 use crate::source_check::modules::imported::{
     SourceOleanImport, SourceOleanImportError, SourceOleanImportLimits,
 };
-use fln_core::expr::{Expr, Literal, NatLit};
+use fln_core::expr::{BinderInfo, Expr, Literal, NatLit};
 use fln_core::level::Level;
-use fln_env::constants::{AxiomVal, ConstantVal, DefinitionVal, ReducibilityHints, TheoremVal};
+use fln_env::constants::{
+    AxiomVal, ConstantVal, ConstructorVal, DefinitionVal, InductiveVal, OpaqueVal, RecursorRule,
+    RecursorVal, ReducibilityHints, TheoremVal,
+};
 use fln_olean::format;
 use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, encode_module};
 
@@ -910,5 +913,488 @@ fn exported_fun_induction_theorems_project_checked_unary_helpers_but_not_axioms(
         project(&invalid).unwrap_err(),
         &name("Work.go.induct_unfolding"),
         &private("secret"),
+    );
+}
+
+#[test]
+fn exported_private_ctor_inductive_and_unexposed_header_project_without_leaking_private_opaque() {
+    let secret_name = private("Secret");
+    let secret_opaque = ConstantInfo::Opaque(OpaqueVal {
+        base: ConstantVal {
+            name: secret_name.clone(),
+            level_params: Vec::new(),
+            type_: Expr::sort(Level::succ(Level::zero()).unwrap()),
+        },
+        value: constant(name("Nat")),
+        is_unsafe: false,
+        all: vec![secret_name.clone()],
+    });
+    let box_name = name("Box");
+    let mk_name = Name::str(private("Box"), "mk");
+    let rec_name = name("Box.rec");
+    let recon_name = name("Box.recOn");
+    let u = name("u");
+    let u_level = Level::param(u.clone());
+
+    let box_ind = ConstantInfo::Induct(InductiveVal {
+        base: ConstantVal {
+            name: box_name.clone(),
+            level_params: Vec::new(),
+            type_: Expr::sort(Level::succ(Level::zero()).unwrap()),
+        },
+        num_params: 0,
+        num_indices: 0,
+        all: vec![box_name.clone()],
+        ctors: vec![mk_name.clone()],
+        num_nested: 0,
+        is_rec: false,
+        is_unsafe: false,
+        is_reflexive: false,
+    });
+    let box_mk = ConstantInfo::Ctor(ConstructorVal {
+        base: ConstantVal {
+            name: mk_name.clone(),
+            level_params: Vec::new(),
+            type_: Expr::forall_e(
+                name("val"),
+                constant(secret_name.clone()),
+                constant(box_name.clone()),
+                BinderInfo::Default,
+            ),
+        },
+        induct: box_name.clone(),
+        cidx: 0,
+        num_params: 0,
+        num_fields: 1,
+        is_unsafe: false,
+    });
+    let motive_ty = Expr::forall_e(
+        name("t"),
+        constant(box_name.clone()),
+        Expr::sort(u_level.clone()),
+        BinderInfo::Default,
+    );
+    let minor_ty = Expr::forall_e(
+        name("val"),
+        constant(secret_name.clone()),
+        Expr::app(
+            Expr::bvar(1).unwrap(),
+            Expr::app(constant(mk_name.clone()), Expr::bvar(0).unwrap()),
+        ),
+        BinderInfo::Default,
+    );
+    let rec_ty = Expr::forall_e(
+        name("motive"),
+        motive_ty.clone(),
+        Expr::forall_e(
+            mk_name.clone(),
+            minor_ty.clone(),
+            Expr::forall_e(
+                name("t"),
+                constant(box_name.clone()),
+                Expr::app(Expr::bvar(2).unwrap(), Expr::bvar(0).unwrap()),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Implicit,
+    );
+    let rec_rhs = Expr::lam(
+        name("motive"),
+        motive_ty.clone(),
+        Expr::lam(
+            mk_name.clone(),
+            minor_ty.clone(),
+            Expr::lam(
+                name("val"),
+                constant(secret_name.clone()),
+                Expr::app(Expr::bvar(1).unwrap(), Expr::bvar(0).unwrap()),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let box_rec = ConstantInfo::Rec(RecursorVal {
+        base: ConstantVal {
+            name: rec_name.clone(),
+            level_params: vec![u.clone()],
+            type_: rec_ty,
+        },
+        all: vec![box_name.clone()],
+        num_params: 0,
+        num_indices: 0,
+        num_motives: 1,
+        num_minors: 1,
+        rules: vec![RecursorRule {
+            ctor: mk_name.clone(),
+            nfields: 1,
+            rhs: rec_rhs,
+        }],
+        k: false,
+        is_unsafe: false,
+    });
+    // `Box.recOn` takes `t` before `mk`; its type also cites private `Secret`.
+    let recon_minor_ty = Expr::forall_e(
+        name("val"),
+        constant(secret_name.clone()),
+        Expr::app(
+            Expr::bvar(2).unwrap(),
+            Expr::app(constant(mk_name.clone()), Expr::bvar(0).unwrap()),
+        ),
+        BinderInfo::Default,
+    );
+    let recon_ty = Expr::forall_e(
+        name("motive"),
+        motive_ty.clone(),
+        Expr::forall_e(
+            name("t"),
+            constant(box_name.clone()),
+            Expr::forall_e(
+                name("mk"),
+                recon_minor_ty.clone(),
+                Expr::app(Expr::bvar(2).unwrap(), Expr::bvar(1).unwrap()),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Implicit,
+    );
+    let recon_val = Expr::lam(
+        name("motive"),
+        motive_ty,
+        Expr::lam(
+            name("t"),
+            constant(box_name.clone()),
+            Expr::lam(
+                name("mk"),
+                recon_minor_ty,
+                Expr::app(
+                    Expr::app(
+                        Expr::app(
+                            Expr::const_(rec_name.clone(), vec![u_level]),
+                            Expr::bvar(2).unwrap(),
+                        ),
+                        Expr::bvar(0).unwrap(),
+                    ),
+                    Expr::bvar(1).unwrap(),
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Implicit,
+    );
+    let recon_header = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: recon_name.clone(),
+            level_params: vec![u.clone()],
+            type_: recon_ty.clone(),
+        },
+        is_unsafe: false,
+    });
+    let recon_defn = ConstantInfo::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: recon_name.clone(),
+            level_params: vec![u],
+            type_: recon_ty,
+        },
+        value: recon_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![recon_name.clone()],
+    });
+
+    let valid = receipt(
+        &[
+            box_ind.clone(),
+            box_mk.clone(),
+            box_rec.clone(),
+            recon_header.clone(),
+        ],
+        &[
+            secret_opaque.clone(),
+            box_ind.clone(),
+            box_mk.clone(),
+            box_rec.clone(),
+            recon_defn.clone(),
+        ],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    let projected = project(&valid).unwrap().into_complete().unwrap();
+    let env = projected.checked.engine.environment();
+    assert!(env.contains(&box_name));
+    assert!(env.contains(&mk_name));
+    assert!(env.contains(&rec_name));
+    assert!(matches!(
+        env.find(&recon_name),
+        Some(ConstantInfo::Axiom(_))
+    ));
+    assert!(!env.contains(&secret_name));
+
+    // A private axiom cannot back the private constructor's field type.
+    let secret_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: secret_name.clone(),
+            level_params: Vec::new(),
+            type_: Expr::sort(Level::succ(Level::zero()).unwrap()),
+        },
+        is_unsafe: false,
+    });
+    let with_axiom = receipt(
+        &[box_ind.clone(), box_mk.clone(), box_rec.clone()],
+        &[
+            secret_axiom,
+            box_ind.clone(),
+            box_mk.clone(),
+            box_rec.clone(),
+        ],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    missing(project(&with_axiom).unwrap_err(), &box_name, &secret_name);
+
+    // A raw exported axiom (not backed by a safe checked `Defn`) stays refused.
+    let raw_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: name("rawLeak"),
+            level_params: Vec::new(),
+            type_: constant(secret_name.clone()),
+        },
+        is_unsafe: false,
+    });
+    let with_raw_axiom = receipt(
+        &[
+            box_ind.clone(),
+            box_mk.clone(),
+            box_rec.clone(),
+            raw_axiom.clone(),
+        ],
+        &[secret_opaque, box_ind, box_mk, box_rec, raw_axiom],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    missing(
+        project(&with_raw_axiom).unwrap_err(),
+        &name("rawLeak"),
+        &secret_name,
+    );
+}
+
+#[test]
+fn exported_private_inductive_projects_checked_private_helpers_but_not_axioms() {
+    let table_name = private("Table");
+    let mk_name = Name::str(table_name.clone(), "mk");
+    let rec_name = Name::str(table_name.clone(), "rec");
+    let pred_name = private("pred");
+    let witness_name = Name::str(table_name.clone(), "_proof_1");
+
+    let pred_def = definition(
+        pred_name.clone(),
+        Expr::sort(Level::zero()),
+        constant(name("True")),
+        DefinitionSafety::Safe,
+    );
+    let eq_witness = Expr::app(
+        Expr::app(
+            Expr::app(
+                Expr::const_(name("Eq"), vec![Level::succ(Level::zero()).unwrap()]),
+                Expr::sort(Level::zero()),
+            ),
+            constant(pred_name.clone()),
+        ),
+        constant(pred_name.clone()),
+    );
+    let witness_thm = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: witness_name.clone(),
+            level_params: Vec::new(),
+            type_: eq_witness.clone(),
+        },
+        value: Expr::app(
+            Expr::app(
+                Expr::const_(name("Eq.refl"), vec![Level::succ(Level::zero()).unwrap()]),
+                Expr::sort(Level::zero()),
+            ),
+            constant(pred_name.clone()),
+        ),
+        all: vec![witness_name.clone()],
+    });
+    let field_ty = Expr::app(
+        Expr::app(
+            Expr::app(Expr::const_(name("Eq"), vec![Level::zero()]), eq_witness),
+            constant(witness_name.clone()),
+        ),
+        constant(witness_name.clone()),
+    );
+
+    let table_ind = ConstantInfo::Induct(InductiveVal {
+        base: ConstantVal {
+            name: table_name.clone(),
+            level_params: Vec::new(),
+            type_: Expr::sort(Level::zero()),
+        },
+        num_params: 0,
+        num_indices: 0,
+        all: vec![table_name.clone()],
+        ctors: vec![mk_name.clone()],
+        num_nested: 0,
+        is_rec: false,
+        is_unsafe: false,
+        is_reflexive: false,
+    });
+    let table_mk = ConstantInfo::Ctor(ConstructorVal {
+        base: ConstantVal {
+            name: mk_name.clone(),
+            level_params: Vec::new(),
+            type_: Expr::forall_e(
+                name("h"),
+                field_ty.clone(),
+                constant(table_name.clone()),
+                BinderInfo::Default,
+            ),
+        },
+        induct: table_name.clone(),
+        cidx: 0,
+        num_params: 0,
+        num_fields: 1,
+        is_unsafe: false,
+    });
+    let u = name("u");
+    let motive_ty = Expr::forall_e(
+        name("t"),
+        constant(table_name.clone()),
+        Expr::sort(Level::param(u.clone())),
+        BinderInfo::Default,
+    );
+    let minor_ty = Expr::forall_e(
+        name("h"),
+        field_ty.clone(),
+        Expr::app(
+            Expr::bvar(1).unwrap(),
+            Expr::app(constant(mk_name.clone()), Expr::bvar(0).unwrap()),
+        ),
+        BinderInfo::Default,
+    );
+    let table_rec = ConstantInfo::Rec(RecursorVal {
+        base: ConstantVal {
+            name: rec_name.clone(),
+            level_params: vec![u],
+            type_: Expr::forall_e(
+                name("motive"),
+                motive_ty.clone(),
+                Expr::forall_e(
+                    name("mk"),
+                    minor_ty.clone(),
+                    Expr::forall_e(
+                        name("t"),
+                        constant(table_name.clone()),
+                        Expr::app(Expr::bvar(2).unwrap(), Expr::bvar(0).unwrap()),
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Implicit,
+            ),
+        },
+        all: vec![table_name.clone()],
+        num_params: 0,
+        num_indices: 0,
+        num_motives: 1,
+        num_minors: 1,
+        rules: vec![RecursorRule {
+            ctor: mk_name.clone(),
+            nfields: 1,
+            rhs: Expr::lam(
+                name("motive"),
+                motive_ty,
+                Expr::lam(
+                    name("mk"),
+                    minor_ty,
+                    Expr::lam(
+                        name("h"),
+                        field_ty,
+                        Expr::app(Expr::bvar(1).unwrap(), Expr::bvar(0).unwrap()),
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            ),
+        }],
+        k: false,
+        is_unsafe: false,
+    });
+
+    let valid = receipt(
+        &[table_ind.clone(), table_mk.clone(), table_rec.clone()],
+        &[
+            pred_def.clone(),
+            witness_thm,
+            table_ind.clone(),
+            table_mk.clone(),
+            table_rec.clone(),
+        ],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    let projected = project(&valid).unwrap().into_complete().unwrap();
+    let env = projected.checked.engine.environment();
+    assert!(env.contains(&table_name));
+    assert!(env.contains(&mk_name));
+    assert!(env.contains(&rec_name));
+    assert!(!env.contains(&pred_name));
+    assert!(!env.contains(&witness_name));
+
+    // A private axiom in the witness proof stays refused.
+    let bad_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: private("secretAxiom"),
+            level_params: Vec::new(),
+            type_: Expr::app(
+                Expr::app(
+                    Expr::app(
+                        Expr::const_(name("Eq"), vec![Level::succ(Level::zero()).unwrap()]),
+                        Expr::sort(Level::zero()),
+                    ),
+                    constant(pred_name.clone()),
+                ),
+                constant(pred_name),
+            ),
+        },
+        is_unsafe: false,
+    });
+    let bad_witness = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: witness_name.clone(),
+            level_params: Vec::new(),
+            type_: bad_axiom.constant_val().type_.clone(),
+        },
+        value: constant(private("secretAxiom")),
+        all: vec![witness_name],
+    });
+    let invalid = receipt(
+        &[table_ind.clone(), table_mk.clone(), table_rec.clone()],
+        &[
+            pred_def,
+            bad_axiom,
+            bad_witness,
+            table_ind,
+            table_mk,
+            table_rec,
+        ],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    missing(
+        project(&invalid).unwrap_err(),
+        &table_name,
+        &private("secretAxiom"),
     );
 }
