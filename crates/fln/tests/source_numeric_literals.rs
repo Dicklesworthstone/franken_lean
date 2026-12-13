@@ -68,18 +68,6 @@ fn raw_nat(term: &Expr, expected: u64) {
     );
 }
 
-fn ascribed_value(term: &Expr, carrier: &str) -> Expr {
-    let ExprNode::LetE {
-        type_, value, body, ..
-    } = term.node()
-    else {
-        panic!("expected the retained type ascription, got {term:?}");
-    };
-    constant(type_, carrier);
-    assert_eq!(body, &Expr::bvar(0).unwrap());
-    value.clone()
-}
-
 fn generated_numeral(source: &str, spelling: &str) -> Syntax {
     fn replace(syntax: &mut Syntax, spelling: &str) -> usize {
         let Syntax::Node { kind, args, .. } = syntax else {
@@ -389,19 +377,19 @@ fn numeric_aliases_preserve_explicit_types_and_matching_custom_instances() {
             "theorem custom_ok : fromCustom = (8 : Nat) := by rfl\n",
         ),
     );
-    let (explicit_head, explicit_args) = application(ascribed_value(
-        &value(&checked.engine, "fromExplicit"),
-        "Nat",
-    ));
+    // The pin stores verified ascriptions directly. Require the application
+    // at the root and inspect its carrier and dictionary without reducing it.
+    let (explicit_head, explicit_args) = application(value(&checked.engine, "fromExplicit"));
     constant(&explicit_head, "OfNat.ofNat");
     assert_eq!(explicit_args.len(), 3);
     constant(&explicit_args[0], "Nat");
     raw_nat(&explicit_args[1], 7);
-    constant(&application(explicit_args[2].clone()).0, "instOfNatNat");
-    let (scientific_head, scientific_args) = application(ascribed_value(
-        &value(&checked.engine, "scientificExplicit"),
-        "Float",
-    ));
+    let (dictionary, indices) = application(explicit_args[2].clone());
+    constant(&dictionary, "instOfNatNat");
+    assert_eq!(indices.len(), 1);
+    raw_nat(&indices[0], 7);
+    let (scientific_head, scientific_args) =
+        application(value(&checked.engine, "scientificExplicit"));
     constant(&scientific_head, "OfScientific.ofScientific");
     assert_eq!(scientific_args.len(), 5);
     constant(&scientific_args[0], "Float");
@@ -409,7 +397,14 @@ fn numeric_aliases_preserve_explicit_types_and_matching_custom_instances() {
     raw_nat(&scientific_args[2], 125);
     constant(&scientific_args[3], "Bool.true");
     raw_nat(&scientific_args[4], 2);
-    let (_, custom_args) = application(value(&checked.engine, "fromCustom"));
+    let (custom_head, custom_args) = application(value(&checked.engine, "fromCustom"));
+    constant(&custom_head, "OfNat.ofNat");
+    assert_eq!(custom_args.len(), 3);
+    let (alias, parameters) = application(custom_args[0].clone());
+    constant(&alias, "NumericAlias");
+    assert_eq!(parameters.len(), 1);
+    constant(&parameters[0], "Nat");
+    raw_nat(&custom_args[1], 7);
     constant(&custom_args[2], "customLiteral");
 }
 
