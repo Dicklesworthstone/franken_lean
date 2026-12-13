@@ -670,7 +670,7 @@ fn pinned_io_println_uses_string_push_and_writes_one_newline_per_execution() {
         assert_eq!(bytes.matches("fln-println-do-marker-☃\n").count(), 1);
         return;
     }
-    let raw = crate::runtime::stdout::tests::activate_io_instances(raw_pin_environment().unwrap());
+    let raw = crate::runtime::stdout::activate_io_instances(raw_pin_environment().unwrap());
     let environment = register(&register(&raw, "String.push", false), "IO.getStdout", false);
     let engine = Engine::from_environment(environment);
     let deferred = run(

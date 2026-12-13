@@ -467,4 +467,6 @@ impl Preparation<'_> {
 }
 
 #[cfg(test)]
-pub(in crate::runtime) mod tests;
+mod tests;
+#[cfg(test)]
+pub(super) use tests::activate_io_instances;
