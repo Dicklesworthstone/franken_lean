@@ -5282,6 +5282,16 @@ impl Engine {
                     let mut traces = Vec::new();
                     let mut native_capture = None;
                     let mut guarded_body_error = None;
+                    let mut continuation_body_error = None;
+                    let continuation_body_recovery = continue_on_command_error
+                        && !guarded_error
+                        && !scope.exports_declaration()
+                        && engine
+                            .environment()
+                            .contains(&Name::from_components(["sorryAx"]))
+                        && engine
+                            .environment()
+                            .contains(&Name::from_components(["Lean", "Name"]));
                     let is_async_theorem = fln_elab::source::is_theorem(parsed.syntax())
                         && scope.options.get_bool(
                             &Name::from_components(["Elab", "async"]),
@@ -5383,6 +5393,23 @@ impl Engine {
                                     guarded_body_error = error;
                                     declaration
                                 })
+                            } else if continuation_body_recovery {
+                                fln_elab::source::elaborate_definition_with_body_recovery(
+                                    parsed.syntax(),
+                                    engine.environment(),
+                                    limits.kernel,
+                                    &scope,
+                                    |error| {
+                                        source_check::classify(&EngineExecutionError::Frontend(
+                                            DefinitionFrontendError::Elaborate(error.clone()),
+                                        ))
+                                        .2 == 1
+                                    },
+                                )
+                                .map(|(declaration, error)| {
+                                    continuation_body_error = error;
+                                    declaration
+                                })
                             } else {
                                 fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
                                     parsed.syntax(),
@@ -5482,6 +5509,47 @@ impl Engine {
                             *warn_sorry = false;
                         }
                     }
+                    let mut pending_continuation_error = if let Some(error) =
+                        continuation_body_error
+                    {
+                        let mut diagnostic_scope = scope.clone();
+                        if let Some(name) = source_records::declared_name(&elaborated.declaration) {
+                            diagnostic_scope.namespace =
+                                scope.user_name(name).erase_macro_scopes().parent();
+                        }
+                        let wrapped = batch_command_error(
+                            command_index,
+                            original_offset,
+                            EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                                error,
+                            )),
+                            engine.environment(),
+                            &diagnostic_scope,
+                            Some(&grammar.notations()),
+                        );
+                        let Some((at, tag, message)) = wrapped
+                            .lean_command_diagnostic(source_files[source_file].0, original_offset)
+                        else {
+                            return Err(wrapped);
+                        };
+                        // Suppress the synthetic `declaration uses 'sorry'` warning after
+                        // logging the real body diagnostic, matching pinned Lean v4.36.0.
+                        if let Some((_, _, warn_sorry)) = warning_sites.get_mut(&command_index) {
+                            *warn_sorry = false;
+                        }
+                        Some((
+                            SourceWarning {
+                                command_index,
+                                at,
+                                message,
+                                severity: SourceSeverity::CommandError(tag),
+                                follows_output: false,
+                            },
+                            wrapped,
+                        ))
+                    } else {
+                        None
+                    };
                     flush_native_capture(
                         native_capture.as_ref(),
                         &mut evaluation_output_bytes,
@@ -5758,10 +5826,16 @@ impl Engine {
                             .map_or(after_matchers, |batch| &batch.engine);
                         let mut admission = match base
                             .admit_declarations(&[declaration], options, limits.admission())
-                            .map_err(|error| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(error.into()),
-                                at: Some(original_offset),
+                            .map_err(|error| {
+                                if let Some((_, original)) = pending_continuation_error.take() {
+                                    original
+                                } else {
+                                    EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error.into()),
+                                        at: Some(original_offset),
+                                    }
+                                }
                             })? {
                             Outcome::Complete(admission) => admission,
                             Outcome::Inconclusive(reason) => {
@@ -5893,6 +5967,9 @@ impl Engine {
                                 admission,
                             },
                         );
+                        if let Some((warning, _)) = pending_continuation_error {
+                            command_errors.push(warning);
+                        }
                         return Ok(Outcome::Complete(()));
                     }
                     if is_evaluation && !auxiliary_declarations.is_empty() {
@@ -11640,6 +11717,13 @@ impl EngineExecutionError {
                 source,
                 fln_parse::BytePos(cmd_start),
                 message,
+            ));
+        }
+        if matches!(unwrapped, Self::EvaluationDependsOnSorry) {
+            return Some((
+                fln_parse::BytePos(cmd_start),
+                "error",
+                unwrapped.to_string(),
             ));
         }
         if class == "elaboration"

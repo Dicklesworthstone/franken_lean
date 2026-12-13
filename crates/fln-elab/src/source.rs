@@ -288,6 +288,7 @@ pub enum SourceInferenceError {
     InvalidInstanceBinder,
     InstanceRegistry(crate::instances::InstanceRegistryError),
     Symm(crate::symm::SymmRegistryError),
+    Ext(crate::ext::ExtRegistryError),
     CustomEliminator(crate::custom_eliminators::CustomEliminatorError),
     GrindPattern(crate::grind_patterns::GrindPatternError),
     Option(scope::options::OptionRefusal),
@@ -670,6 +671,7 @@ impl std::fmt::Display for SourceInferenceError {
             ),
             Self::InstanceRegistry(error) => write!(f, "{error}"),
             Self::Symm(error) => write!(f, "{error}"),
+            Self::Ext(error) => write!(f, "{error}"),
             Self::CustomEliminator(error) => write!(f, "{error}"),
             Self::GrindPattern(error) => write!(f, "{error}"),
             Self::SimpSet(error) => write!(f, "{error}"),
@@ -8325,10 +8327,27 @@ pub fn is_instance(syntax: &Syntax) -> bool {
             && args[1].kind() == Some(&parser_kind(&["Command", "instance"])))
 }
 
-enum GuardedRecoverySite {
+enum GuardedRecoverySite<'a> {
     DecisionBody,
     DecisionBinding(BytePos),
     StructureBody,
+    AnyBody(&'a dyn Fn(&NatDefinitionElabError) -> bool),
+}
+
+struct BodyRecovery<'a> {
+    error: &'a mut Option<NatDefinitionElabError>,
+    can_recover: &'a dyn Fn(&NatDefinitionElabError) -> bool,
+}
+
+fn is_guarded_decision_error(problem: &NatDefinitionElabError) -> bool {
+    matches!(
+        problem,
+        NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+            TacticError::NativeDecideFalse { .. }
+                | TacticError::NativeDecideNoncomputable { .. }
+                | TacticError::KernelDecideFalse { .. },
+        ))
+    )
 }
 
 /// Whether the guard supports recovery inside this declaration's body.
@@ -8336,7 +8355,7 @@ pub fn is_guarded_recovery_definition(syntax: &Syntax) -> bool {
     guarded_recovery_site(syntax).is_some()
 }
 
-fn guarded_recovery_site(syntax: &Syntax) -> Option<GuardedRecoverySite> {
+fn guarded_recovery_site(syntax: &Syntax) -> Option<GuardedRecoverySite<'static>> {
     if let Ok([modifiers, definition]) = expect_node(
         syntax,
         &parser_kind(&["Command", "declaration"]),
@@ -8363,7 +8382,7 @@ fn guarded_recovery_site(syntax: &Syntax) -> Option<GuardedRecoverySite> {
     guarded_decision_site(syntax)
 }
 
-fn guarded_decision_site(syntax: &Syntax) -> Option<GuardedRecoverySite> {
+fn guarded_decision_site(syntax: &Syntax) -> Option<GuardedRecoverySite<'static>> {
     fn theorem_body(syntax: &Syntax) -> Result<&Syntax, NatDefinitionElabError> {
         let command = expect_node(
             syntax,
@@ -8850,13 +8869,40 @@ pub fn elaborate_guarded_recovery_definition(
     Ok((elaborated, recovered))
 }
 
+/// Elaborate a declaration with Lean-door `sorryAx` body recovery (bead
+/// `fln-dqu8`): when the header type checks cleanly and the body fails with an
+/// error admitted by `can_recover`, substitute a synthetic `sorryAx` placeholder
+/// so subsequent declarations and queries referencing this constant can still
+/// elaborate. If recovery or post-body finalization fails, the original body
+/// error is returned unchanged so nonanswers and diagnostics are never masked.
+pub fn elaborate_definition_with_body_recovery(
+    syntax: &Syntax,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+    can_recover: impl Fn(&NatDefinitionElabError) -> bool,
+) -> Result<(ElaboratedDeclaration, Option<NatDefinitionElabError>), NatDefinitionElabError> {
+    let mut recovered = None;
+    match definition_scoped_elaboration(
+        syntax,
+        environment,
+        kernel,
+        scope,
+        true,
+        Some((GuardedRecoverySite::AnyBody(&can_recover), &mut recovered)),
+    ) {
+        Ok(elaborated) => Ok((elaborated, recovered)),
+        Err(error) => Err(recovered.unwrap_or(error)),
+    }
+}
+
 fn definition_scoped_elaboration(
     syntax: &Syntax,
     environment: &Environment,
     kernel: Budget,
     scope: &SourceScope,
     native: bool,
-    recovery: Option<(GuardedRecoverySite, &mut Option<NatDefinitionElabError>)>,
+    recovery: Option<(GuardedRecoverySite<'_>, &mut Option<NatDefinitionElabError>)>,
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
@@ -8868,8 +8914,25 @@ fn definition_scoped_elaboration(
         context.native = scope.native.clone();
     }
     let declaration = match recovery {
-        Some((GuardedRecoverySite::DecisionBody, recovered)) => {
-            definition_in_context_named(syntax, &mut context, None, Some(recovered))?
+        Some((GuardedRecoverySite::DecisionBody, recovered)) => definition_in_context_named(
+            syntax,
+            &mut context,
+            None,
+            Some(BodyRecovery {
+                error: recovered,
+                can_recover: &is_guarded_decision_error,
+            }),
+        )?,
+        Some((GuardedRecoverySite::AnyBody(can_recover), recovered)) => {
+            definition_in_context_named(
+                syntax,
+                &mut context,
+                None,
+                Some(BodyRecovery {
+                    error: recovered,
+                    can_recover,
+                }),
+            )?
         }
         Some((GuardedRecoverySite::DecisionBinding(at), recovered)) => {
             context.guarded_binding_decision = Some(GuardedBindingDecision::Pending(at));
@@ -9516,7 +9579,7 @@ fn definition_in_context_named(
     syntax: &Syntax,
     context: &mut Context,
     generated_name: Option<Name>,
-    recovered: Option<&mut Option<NatDefinitionElabError>>,
+    recovered: Option<BodyRecovery<'_>>,
 ) -> Result<Declaration, NatDefinitionElabError> {
     if deprecated::deprecated_registration(syntax)?.is_some() {
         context.check_deprecated = false;
@@ -9538,7 +9601,7 @@ fn definition_elaboration(
     syntax: &Syntax,
     context: &mut Context,
     generated_name: Option<Name>,
-    recovered: Option<&mut Option<NatDefinitionElabError>>,
+    recovered: Option<BodyRecovery<'_>>,
 ) -> Result<Declaration, NatDefinitionElabError> {
     context.check_preresolved_syntax(syntax)?;
     let expanded = context.expand_match_alternatives(syntax)?;
@@ -10146,26 +10209,22 @@ fn definition_elaboration(
         result => result,
     };
     let mut term = match body_result {
-        Err(problem)
-            if matches!(
-                &problem,
-                NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
-                    TacticError::NativeDecideFalse { .. }
-                        | TacticError::NativeDecideNoncomputable { .. }
-                        | TacticError::KernelDecideFalse { .. },
-                ))
-            ) =>
-        {
-            let (Some(recovered), Some(expected)) = (recovered, &expected) else {
+        Err(problem) => {
+            let Some(recovery) = recovered.filter(|recovery| {
+                !is_example && expected.is_some() && (recovery.can_recover)(&problem)
+            }) else {
                 return Err(problem);
             };
+            let expected = expected.as_ref().expect("checked above");
             // definition_body has restored the checked header state and
             // preserved the work spent by the failed body.
-            let proof = context.labeled_sorry(body, expected.clone(), true)?;
-            *recovered = Some(problem);
+            let Ok(proof) = context.labeled_sorry(body, expected.clone(), true) else {
+                return Err(problem);
+            };
+            *recovery.error = Some(problem);
             proof
         }
-        result => result?,
+        Ok(term) => term,
     };
     // `shouldGenCodeFor` does not emit recursive executable companions for
     // explicitly noncomputable declarations.

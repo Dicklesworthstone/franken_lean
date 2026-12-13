@@ -4041,3 +4041,145 @@ fn parser_stops_classify_as_capability_exit_5_while_pin_rules_stay_exit_1() {
         String::from_utf8_lossy(&lean_syntax.stdout)
     );
 }
+
+#[test]
+fn lean_door_init_world_recovers_failed_declaration_bodies_with_sorry_ax() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let records = root.join("records");
+
+    for (label, source) in [
+        (
+            "typed-def-dep",
+            "prelude\nimport Init.Core\ndef a : Nat := missing1\ndef b : Nat := a\n#check b\n",
+        ),
+        (
+            "param-def-dep",
+            "prelude\nimport Init.Core\ndef a (x : Nat) : Nat := missing1\ndef b : Nat := a 5\n#check b\n",
+        ),
+        (
+            "theorem-body-dep",
+            "prelude\nimport Init.Core\ntheorem t : 1 = 1 := missing1\n#check t\n",
+        ),
+        (
+            "theorem-tactic-dep",
+            "prelude\nimport Init.Tactics\ntheorem t : 1 = 1 := by exact missing1\n#check t\n",
+        ),
+        (
+            "abbrev-dep",
+            "prelude\nimport Init.Core\nabbrev a : Nat := missing1\ndef b : Nat := a\n#check b\n",
+        ),
+        (
+            "untyped-def-cascades",
+            "prelude\nimport Init.Core\ndef a := missing1\ndef b := a\n#check b\n",
+        ),
+        (
+            "eval-depends-on-recovered-sorry",
+            "prelude\nimport Init.Data.Repr\ndef a : Nat := missing1\ndef b : Nat := a\n#eval b\n#check b\n",
+        ),
+    ] {
+        let path = root.join(format!("InitRecover_{label}.lean"));
+        std::fs::write(&path, source).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&path)
+            .env("LEAN_PATH", &lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&path)
+            .env("LEAN_PATH", &lib)
+            .env("FLN_IMPORT_REUSE_DIR", &records)
+            .output()
+            .unwrap();
+        assert_eq!(pin.status.code(), Some(1), "{label} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(1), "{label} ours: {ours:?}");
+        assert!(pin.stderr.is_empty(), "{label} pin stderr: {pin:?}");
+        assert!(ours.stderr.is_empty(), "{label} ours stderr: {ours:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&pin.stdout),
+            "{label}: stdout diverged from pin"
+        );
+    }
+
+    // Type-mismatch body recovery: `a : Nat` still recovers via `sorryAx` so
+    // `def b : Nat := a` and `#check b` succeed without cascading errors.
+    let mismatch_path = root.join("InitRecover_type_mismatch.lean");
+    std::fs::write(
+        &mismatch_path,
+        "prelude\nimport Init.Core\ndef a : Nat := true\ndef b : Nat := a\n#check b\n",
+    )
+    .unwrap();
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&mismatch_path)
+        .env("LEAN_PATH", &lib)
+        .env("FLN_IMPORT_REUSE_DIR", &records)
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(1), "mismatch: {mismatch:?}");
+    assert!(mismatch.stderr.is_empty(), "mismatch: {mismatch:?}");
+    let mismatch_stdout = String::from_utf8_lossy(&mismatch.stdout);
+    assert!(
+        mismatch_stdout.contains(": error: Type mismatch")
+            && mismatch_stdout.ends_with("\nb : Nat\n"),
+        "mismatch stdout: {mismatch_stdout}"
+    );
+
+    // Negative control 1 (FL-INV-07): a capability stop (UnexpectedSyntax, exit 5)
+    // inside a typed def body must NEVER be masked by sorryAx recovery.
+    let cap_path = root.join("InitRecover_capability_not_masked.lean");
+    std::fs::write(
+        &cap_path,
+        "prelude\nimport Init.Core\ndef a : Nat := letI g (x : Nat) : Nat := x; g 1\ndef b : Nat := a\n#check b\n",
+    )
+    .unwrap();
+    let cap = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&cap_path)
+        .env("LEAN_PATH", &lib)
+        .env("FLN_IMPORT_REUSE_DIR", &records)
+        .output()
+        .unwrap();
+    assert_eq!(cap.status.code(), Some(5), "cap: {cap:?}");
+    assert!(
+        String::from_utf8_lossy(&cap.stderr).starts_with("lean: capability:"),
+        "cap stderr: {}",
+        String::from_utf8_lossy(&cap.stderr)
+    );
+
+    // Negative control 2: recovery never publishes an `.olean` artifact.
+    let olean_out = root.join("InitRecover_no_artifact.olean");
+    let src_path = root.join("InitRecover_no_artifact.lean");
+    std::fs::write(
+        &src_path,
+        "prelude\nimport Init.Core\ndef a : Nat := missing1\ndef b : Nat := a\n",
+    )
+    .unwrap();
+    let artifact_run = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg("-o")
+        .arg(&olean_out)
+        .arg(&src_path)
+        .env("LEAN_PATH", &lib)
+        .env("FLN_IMPORT_REUSE_DIR", &records)
+        .output()
+        .unwrap();
+    assert_eq!(artifact_run.status.code(), Some(1), "{artifact_run:?}");
+    assert!(
+        !olean_out.exists(),
+        "recovered declaration error must not publish .olean artifact"
+    );
+}
