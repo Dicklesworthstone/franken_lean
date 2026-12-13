@@ -2279,3 +2279,191 @@ fn class_projection_aligns_with_kernel_proj_at_instances_transparency() {
         Err(UnificationError::Deferred(_))
     ));
 }
+
+/// A non-pattern flexible application `?f ?a` against a definition application
+/// `Alias m α` (where `abbrev Alias := Transformer` and `def Transformer m α := m (Wrap α)`)
+/// must keep the rigid side folded for fixed-point `first_order_postponed` instead of
+/// eagerly unfolding it in `pattern_whnf` or `lazy_delta`, while still unfolding on
+/// demand when a sibling constraint requires `m (Wrap α)` or when a definition unfolds
+/// to a bare metavariable that `first_order_postponed` cannot match as an application.
+#[test]
+fn first_order_preserves_folded_definition_application_before_unfolding() {
+    let mut base = transaction();
+    let type0 = Expr::sort(Level::one());
+    let type_arrow_type =
+        Expr::forall_e(name("α"), type0.clone(), type0.clone(), BinderInfo::Default);
+    publish_in(
+        &mut base,
+        fln_kernel::Declaration::Axiom(fln_env::constants::AxiomVal {
+            base: fln_env::constants::ConstantVal {
+                name: name("Wrap"),
+                level_params: Vec::new(),
+                type_: type_arrow_type.clone(),
+            },
+            is_unsafe: false,
+        }),
+    );
+    let wrap = Expr::const_(name("Wrap"), Vec::new());
+    let transformer_type = Expr::forall_e(
+        name("m"),
+        type_arrow_type.clone(),
+        type_arrow_type.clone(),
+        BinderInfo::Default,
+    );
+    let transformer_value = Expr::lam(
+        name("m"),
+        type_arrow_type.clone(),
+        Expr::lam(
+            name("α"),
+            type0.clone(),
+            Expr::app(bvar(1), Expr::app(wrap.clone(), bvar(0))),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    publish_in(
+        &mut base,
+        fln_kernel::Declaration::Defn(fln_env::constants::DefinitionVal {
+            base: fln_env::constants::ConstantVal {
+                name: name("Transformer"),
+                level_params: Vec::new(),
+                type_: transformer_type.clone(),
+            },
+            value: transformer_value,
+            hints: fln_env::constants::ReducibilityHints::Regular(1),
+            safety: fln_env::constants::DefinitionSafety::Safe,
+            all: vec![name("Transformer")],
+        }),
+    );
+    let transformer = Expr::const_(name("Transformer"), Vec::new());
+    publish_in(
+        &mut base,
+        fln_kernel::Declaration::Defn(fln_env::constants::DefinitionVal {
+            base: fln_env::constants::ConstantVal {
+                name: name("Alias"),
+                level_params: Vec::new(),
+                type_: transformer_type,
+            },
+            value: transformer.clone(),
+            hints: fln_env::constants::ReducibilityHints::Abbrev,
+            safety: fln_env::constants::DefinitionSafety::Safe,
+            all: vec![name("Alias")],
+        }),
+    );
+    let alias = Expr::const_(name("Alias"), Vec::new());
+    let drop_arg_type = Expr::forall_e(
+        name("x"),
+        nat(),
+        Expr::forall_e(name("y"), nat(), nat(), BinderInfo::Default),
+        BinderInfo::Default,
+    );
+    publish_in(
+        &mut base,
+        fln_kernel::Declaration::Defn(fln_env::constants::DefinitionVal {
+            base: fln_env::constants::ConstantVal {
+                name: name("DropArg"),
+                level_params: Vec::new(),
+                type_: drop_arg_type,
+            },
+            value: Expr::lam(
+                name("x"),
+                nat(),
+                Expr::lam(name("y"), nat(), bvar(1), BinderInfo::Default),
+                BinderInfo::Default,
+            ),
+            hints: fln_env::constants::ReducibilityHints::Regular(1),
+            safety: fln_env::constants::DefinitionSafety::Safe,
+            all: vec![name("DropArg")],
+        }),
+    );
+    let drop_arg = Expr::const_(name("DropArg"), Vec::new());
+
+    let m = local(&mut base, "m", type_arrow_type.clone());
+    let alpha = local(&mut base, "α", type0.clone());
+
+    // 1. Folded carrier wins in both orientations for both `Transformer` and `Alias`.
+    for head in [&transformer, &alias] {
+        let folded_carrier = Expr::app(head.clone(), m.clone());
+        let target = Expr::app(folded_carrier.clone(), alpha.clone());
+        for flip in [false, true] {
+            let mut txn = base.clone();
+            let f_id = natural(&mut txn, "f", type_arrow_type.clone());
+            let a_id = natural(&mut txn, "a", type0.clone());
+            let applied = Expr::app(Expr::mvar(f_id.clone()), Expr::mvar(a_id.clone()));
+            let (lhs, rhs) = if flip {
+                (&applied, &target)
+            } else {
+                (&target, &applied)
+            };
+            txn.unify(lhs, rhs, default_budget())
+                .expect("folded first-order match must succeed");
+            assert_eq!(
+                txn.mvars.get_assigned_expr(&f_id),
+                Some(&folded_carrier),
+                "carrier must stay folded (flip={flip})"
+            );
+            assert_eq!(
+                txn.mvars.get_assigned_expr(&a_id),
+                Some(&alpha),
+                "argument must match outer α (flip={flip})"
+            );
+        }
+    }
+
+    // 2. Sibling constraint fixing `?a := Wrap α` forces `first_order_postponed` to unfold
+    //    `Alias m α -> Transformer m α -> m (Wrap α)` and solve `?f := m`.
+    {
+        let mut txn = base.clone();
+        let f_id = natural(&mut txn, "f", type_arrow_type.clone());
+        let a_id = natural(&mut txn, "a", type0.clone());
+        let applied = Expr::app(Expr::mvar(f_id.clone()), Expr::mvar(a_id.clone()));
+        let target = Expr::app(Expr::app(alias.clone(), m.clone()), alpha.clone());
+        let wrapped = Expr::app(wrap.clone(), alpha.clone());
+        txn.unify_many_with(
+            &[
+                (target, applied),
+                (Expr::mvar(a_id.clone()), wrapped.clone()),
+            ],
+            default_budget(),
+            &|| false,
+        )
+        .expect("unfolding fallback must solve when sibling fixes Wrap α");
+        assert_eq!(txn.mvars.get_assigned_expr(&f_id), Some(&m));
+        assert_eq!(txn.mvars.get_assigned_expr(&a_id), Some(&wrapped));
+    }
+
+    // 3. When `first_order_postponed` cannot match either folded or unfolded as an App
+    //    (`DropArg ?h 3` unfolds to bare `?h`), the fixed-point `lazy_delta` fallback
+    //    still unfolds `DropArg` and solves `?h := ?g 1 2`.
+    {
+        let mut txn = base.clone();
+        let g_type = Expr::forall_e(
+            name("x"),
+            nat(),
+            Expr::forall_e(name("y"), nat(), nat(), BinderInfo::Default),
+            BinderInfo::Default,
+        );
+        let g_id = natural(&mut txn, "g", g_type);
+        let h_id = natural(&mut txn, "h", nat());
+        let flex_app = Expr::app(Expr::app(Expr::mvar(g_id), numeral(1)), numeral(2));
+        let dropped = Expr::app(Expr::app(drop_arg, Expr::mvar(h_id.clone())), numeral(3));
+        txn.unify(&flex_app, &dropped, default_budget())
+            .expect("fixed-point lazy_delta fallback must solve DropArg ?h 3");
+        assert_eq!(txn.mvars.get_assigned_expr(&h_id), Some(&flex_app));
+    }
+
+    // 4. Negative control: mismatched argument domain refuses cleanly without mutating state.
+    {
+        let mut txn = base.clone();
+        let f_id = natural(&mut txn, "f", type_arrow_type);
+        let applied = Expr::app(Expr::mvar(f_id), nat());
+        let target = Expr::app(Expr::app(alias, m), alpha);
+        let before = txn.clone();
+        let result = txn.unify(&target, &applied, default_budget());
+        assert!(
+            matches!(result, Err(UnificationError::Deferred(_))),
+            "mismatched Nat vs α must defer: {result:?}"
+        );
+        assert_semantics_unchanged(&txn, &before);
+    }
+}

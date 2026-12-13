@@ -679,6 +679,10 @@ impl Engine<'_> {
         Ok(head)
     }
 
+    pub(super) fn has_delta_candidate(&mut self, expr: &Expr) -> Result<bool, UnificationError> {
+        Ok(self.delta_candidate(expr)?.is_some())
+    }
+
     fn delta_candidate(&mut self, expr: &Expr) -> Result<Option<DeltaCandidate>, UnificationError> {
         let mut head = expr;
         let mut arguments = Vec::new();

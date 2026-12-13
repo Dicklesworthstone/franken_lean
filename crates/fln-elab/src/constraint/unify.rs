@@ -1038,6 +1038,35 @@ impl Engine<'_> {
 
     /// The pin's first-order approximation of a postponed equation, either side flexible: at
     /// the batch's fixed point, the step the pin takes at once.
+    /// Whether `lazy_delta` should postpone unfolding a definition application
+    /// against an assignable non-pattern flexible application so fixed-point
+    /// `first_order_postponed` can try matching the folded term first, mirroring
+    /// the pin's `processAssignmentFOApprox` (`Lean/Meta/ExprDefEq.lean:1375-1389`),
+    /// which only unfolds via `unfoldDefinition?` when matching the folded
+    /// application fails.
+    fn preserve_first_order_delta(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        if self.budget.transparency != UnificationTransparency::Default
+            || (!left.has_expr_mvar() && !right.has_expr_mvar())
+        {
+            return Ok(false);
+        }
+        for (flexible, value) in [(left, right), (right, left)] {
+            if flexible.has_expr_mvar()
+                && matches!(value.node(), ExprNode::App { .. })
+                && self.first_order_at_once(flexible, locals)?
+                && self.has_delta_candidate(value)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn first_order_postponed(
         &mut self,
         (left, right, locals): &Equation,
@@ -1620,10 +1649,23 @@ impl Engine<'_> {
         // Preserve successful existing pattern orientations. Eagerly unfolding
         // local lets could collapse two distinct arguments and turn a formerly
         // solvable pattern into a non-pattern. Only retry conversion after both
-        // ordinary orientations have refused, without publishing an assignment.
-        if self.is_flexible_application(&left)? || self.is_flexible_application(&right)? {
-            let normalized_left = self.pattern_whnf(&left, locals)?;
-            let normalized_right = self.pattern_whnf(&right, locals)?;
+        // ordinary orientations have refused, without publishing an assignment,
+        // and only normalize sides that are actually flexible applications so
+        // the rigid side keeps its folded outer definition for `lazy_delta` and
+        // `first_order_postponed`.
+        let left_flex_app = self.is_flexible_application(&left)?;
+        let right_flex_app = self.is_flexible_application(&right)?;
+        if left_flex_app || right_flex_app {
+            let normalized_left = if left_flex_app {
+                self.pattern_whnf(&left, locals)?
+            } else {
+                left.clone()
+            };
+            let normalized_right = if right_flex_app {
+                self.pattern_whnf(&right, locals)?
+            } else {
+                right.clone()
+            };
             if !same_terms(&left, &normalized_left, &mut self.meter)?
                 || !same_terms(&right, &normalized_right, &mut self.meter)?
             {
@@ -1654,6 +1696,9 @@ impl Engine<'_> {
             return Err(UnificationError::Deferred(
                 UnificationDeferred::OpaqueMetavariable(id),
             ));
+        }
+        if self.preserve_first_order_delta(&left, &right, locals)? {
+            return Err(UnificationError::Deferred(reason));
         }
         if let Some((left, right)) = self.lazy_delta(&left, &right, locals)? {
             pending.push_front((left, right, locals.clone()));
@@ -2179,6 +2224,25 @@ impl Engine<'_> {
                     // those residuals to the common prefix and replay the equation.
                     for equation in &postponed {
                         if self.restrict_pattern_residuals(equation)? {
+                            progress = true;
+                            break;
+                        }
+                    }
+                }
+                if !progress {
+                    // If `preserve_first_order_delta` held back unfolding a
+                    // definition application so `first_order_postponed` could
+                    // try the folded term first, and no fixed-point rule could
+                    // make progress, resume that deferred `lazy_delta` step so
+                    // definitions unfolding to bare holes or non-applications
+                    // still reduce.
+                    for (left, right, locals) in &mut postponed {
+                        if self.preserve_first_order_delta(left, right, locals)?
+                            && let Some((unfolded_left, unfolded_right)) =
+                                self.lazy_delta(left, right, locals)?
+                        {
+                            *left = unfolded_left;
+                            *right = unfolded_right;
                             progress = true;
                             break;
                         }
