@@ -201,6 +201,13 @@ fn pinned_init_prelude_reaches_two_checker_council_frontier() {
 }
 
 fn check_decl_closure(target: &[&str]) -> Option<Outcome<fln::CheckedOlean>> {
+    inspect_decl_closure(target, false)
+}
+
+fn inspect_decl_closure(
+    target: &[&str],
+    check_omission: bool,
+) -> Option<Outcome<fln::CheckedOlean>> {
     let lib = reference_lib()?;
     let base = lib.join("Init/Prelude.olean");
     let exported = std::fs::read(&base).expect("read exported Prelude");
@@ -217,10 +224,14 @@ fn check_decl_closure(target: &[&str]) -> Option<Outcome<fln::CheckedOlean>> {
         .enumerate()
         .map(|(i, c)| (c.name().clone(), i))
         .collect();
+    let target = fln_core::name::Name::from_components(target.iter().copied());
+    assert_eq!(owners.len(), infos.len(), "duplicate primary constant");
+    assert!(
+        owners.contains_key(&target),
+        "absent inspection target {target:?}"
+    );
     let mut needed = std::collections::BTreeSet::new();
-    let mut queue = vec![fln_core::name::Name::from_components(
-        target.iter().copied(),
-    )];
+    let mut queue = vec![target.clone()];
     loop {
         let mut added = false;
         while let Some(name) = queue.pop() {
@@ -234,7 +245,10 @@ fn check_decl_closure(target: &[&str]) -> Option<Outcome<fln::CheckedOlean>> {
                 match info {
                     ConstantInfo::Thm(t) => exprs.push(t.value.clone()),
                     ConstantInfo::Defn(d) => exprs.push(d.value.clone()),
-                    ConstantInfo::Ctor(c) => exprs.push(c.base.type_.clone()),
+                    ConstantInfo::Opaque(o) => exprs.push(o.value.clone()),
+                    ConstantInfo::Rec(r) => {
+                        exprs.extend(r.rules.iter().map(|rule| rule.rhs.clone()));
+                    }
                     _ => {}
                 }
                 for e in exprs {
@@ -266,7 +280,8 @@ fn check_decl_closure(target: &[&str]) -> Option<Outcome<fln::CheckedOlean>> {
                                 stack.push(value.clone());
                                 stack.push(body.clone());
                             }
-                            fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            fln_core::expr::ExprNode::MData { expr, .. }
+                            | fln_core::expr::ExprNode::Proj { expr, .. } => {
                                 stack.push(expr.clone());
                             }
                             _ => {}
@@ -343,22 +358,70 @@ fn check_decl_closure(target: &[&str]) -> Option<Outcome<fln::CheckedOlean>> {
             break;
         }
     }
-    let subset: Vec<ConstantInfo> = infos
-        .into_iter()
-        .filter(|c| needed.contains(c.name()))
-        .collect();
-
+    // A slice is a query about a checked artifact. Replacing the primary
+    // table with that slice before checking fabricates a disagreement with
+    // the independent decoder, which necessarily sees the entire module.
     let engine = Engine::from_environment(Environment::new());
     let limits = OleanCheckLimits::new(64 * 1024 * 1024, Budget::for_stack_bytes(2 * 1024 * 1024));
-    let mut decoded =
-        fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
-            .expect("decode");
-    decoded.constants = subset;
-    Some(
-        engine
-            .check_decoded_olean(decoded, &KVMap::new(), limits)
-            .expect("check_decoded_olean failed"),
-    )
+    let decoded = fln::decode_olean_module_artifacts(&exported, &server, &private, limits.decode)
+        .expect("decode");
+    if check_omission {
+        // Replay the old failure exactly. Removing one referenced constant
+        // would stop in dependency planning before either reader is compared.
+        let mut incomplete = decoded.clone();
+        incomplete
+            .constants
+            .retain(|row| needed.contains(row.name()));
+        assert!(incomplete.constants.len() < decoded.constants.len());
+        let missing = fln_core::name::Name::from_components(["AndOp"]);
+        assert!(owners.contains_key(&missing) && !needed.contains(&missing));
+        let error = engine
+            .check_decoded_olean(incomplete, &KVMap::new(), limits)
+            .expect_err("the independent reader must catch a primary-only slice");
+        assert!(
+            matches!(
+                &error,
+                fln::OleanCheckError::IndependentReadingDiffers { name, detail }
+                    if name == &missing && detail == "declaration is absent from the primary reader's table"
+            ),
+            "{error:?}"
+        );
+    }
+    let outcome = engine
+        .check_decoded_olean(decoded, &KVMap::new(), limits)
+        .expect("check the intact Prelude against the independent reading");
+    if let Outcome::Complete(checked) = &outcome {
+        let reviewed: std::collections::BTreeSet<_> = checked
+            .declarations
+            .iter()
+            .filter(|row| row.is_checker_reviewed())
+            .map(|row| &row.name)
+            .collect();
+        assert!(needed.contains(&target) && needed.len() > 1);
+        for name in &needed {
+            assert!(reviewed.contains(name), "unreviewed dependency {name:?}");
+            let expected = &infos[*owners.get(name).expect("dependency in Prelude")];
+            assert_eq!(
+                checked.engine.environment().find(name),
+                Some(expected),
+                "checked declaration differs for {name:?}"
+            );
+        }
+        eprintln!(
+            "{} has {} checked declarations in its dependency closure",
+            target.to_display_string(),
+            needed.len()
+        );
+    }
+    Some(outcome)
+}
+
+#[test]
+fn primary_only_omission_still_halts_the_council() {
+    let Some(outcome) = inspect_decl_closure(&["Char", "ofNat", "_proof_2"], true) else {
+        return;
+    };
+    assert!(matches!(outcome, Outcome::Complete(_)));
 }
 
 #[test]
