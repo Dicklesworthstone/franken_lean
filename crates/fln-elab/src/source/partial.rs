@@ -356,12 +356,6 @@ fn validate(syntax: &Syntax) -> Result<(), NatDefinitionElabError> {
         2,
         "partial definition",
     )?;
-    expect_node(
-        &declaration[1],
-        &parser_kind(&["Command", "definition"]),
-        5,
-        "partial def",
-    )?;
     let modifiers = expect_node(
         &declaration[0],
         &parser_kind(&["Command", "declModifiers"]),
@@ -369,6 +363,17 @@ fn validate(syntax: &Syntax) -> Result<(), NatDefinitionElabError> {
         "declaration modifiers",
     )?;
     validate_modifier(&modifiers[6])?;
+    if validate_unsafe_modifier(&modifiers[5]).is_ok() {
+        return Err(NatDefinitionElabError::InvalidModifier {
+            reason: "'unsafe' subsumes 'partial'",
+        });
+    }
+    expect_node(
+        &declaration[1],
+        &parser_kind(&["Command", "definition"]),
+        5,
+        "partial def",
+    )?;
     // Attribute effects need a separate checked registration path. Do not
     // silently discard them or publish a noncomputable body as executable.
     for &index in &[1_usize, PROTECTED_SLOT, NONCOMPUTABLE_SLOT, 5] {

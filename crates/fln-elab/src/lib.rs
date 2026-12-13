@@ -101,7 +101,15 @@ use fln_syntax::tree::Syntax;
 /// Why the first elaboration subset refused an otherwise parsed tree.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NatDefinitionElabError {
-    UnexpectedSyntax { expected: &'static str },
+    UnexpectedSyntax {
+        expected: &'static str,
+    },
+    /// Recognized syntax with a prohibited declaration modifier or attribute.
+    /// Unsupported syntax still reports a capability gap.
+    InvalidModifier {
+        reason: &'static str,
+    },
+    UnknownAttribute(Name),
     AnonymousDeclarationName,
     InvalidGeneratedEvaluationName,
     InvalidGeneratedCheckName,
@@ -118,6 +126,14 @@ impl std::fmt::Display for NatDefinitionElabError {
         match self {
             Self::UnexpectedSyntax { expected } => {
                 write!(formatter, "unexpected syntax; expected {expected}")
+            }
+            Self::InvalidModifier { reason } => formatter.write_str(reason),
+            Self::UnknownAttribute(name) => {
+                write!(
+                    formatter,
+                    "Unknown attribute [{}]",
+                    name.to_display_string()
+                )
             }
             Self::AnonymousDeclarationName => write!(formatter, "declaration name is anonymous"),
             Self::InvalidGeneratedEvaluationName => write!(

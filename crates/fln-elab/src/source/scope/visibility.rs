@@ -140,6 +140,11 @@ pub(in crate::source) fn data_modifiers(syntax: &Syntax) -> Result<bool, NatDefi
         if exposure_attribute(attribute)? != Some(true)
             && !executable::attribute(attribute)?.is_some_and(|attribute| attribute.is_tag())
         {
+            if simp::method_specs_simp_attribute(attribute)? {
+                return Err(NatDefinitionElabError::InvalidModifier {
+                    reason: "method_specs_simp requires a proposition or a definition to unfold",
+                });
+            }
             return Err(refused(
                 "only expose, unbox or pp_using_anonymous_constructor attributes on data declarations",
             ));

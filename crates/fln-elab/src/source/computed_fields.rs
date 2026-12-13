@@ -103,7 +103,7 @@ fn atom(text: &str) -> Syntax {
 /// Only diagnose a missing simple attribute in the closed part of the
 /// registry. Imported parser categories add names ending in `_parser`.
 /// Qualified names and syntax outside this seed stay capability stops.
-fn unknown_attribute(name: &Name) -> bool {
+pub(super) fn unknown_attribute(name: &Name) -> bool {
     use fln_core::name::LeafView;
     use std::sync::OnceLock;
 

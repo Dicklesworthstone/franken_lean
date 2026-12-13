@@ -374,6 +374,10 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
             NatDefinitionElabError::UnexpectedSyntax { .. },
         )) => ("capability", false, 5),
         EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::InvalidModifier { .. }
+            | NatDefinitionElabError::UnknownAttribute(_),
+        )) => ("elaboration", false, 1),
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
             NatDefinitionElabError::InvalidGeneratedEvaluationName
             | NatDefinitionElabError::InvalidGeneratedCheckName,
         )) => ("internal-fault", false, 4),
@@ -524,7 +528,7 @@ pub(crate) fn apply_control_command(
                 reducibility::apply(engine.environment(), file_base, scope, attribute, position)?;
         }
         ScopeCommand::Executable(syntax) => {
-            let (rows, names) = fln_elab::source::scope::executable::command(&syntax)
+            let (rows, names) = fln_elab::source::scope::executable::command(&syntax, file_base)
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)
                 .map_err(|error| command_error(file, command, fln_parse::BytePos(offset), error))?;
@@ -1030,7 +1034,7 @@ pub(crate) fn apply_module_control_command(
                 EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error)),
             )
         };
-        let (rows, names) = executable::command(syntax).map_err(frontend)?;
+        let (rows, names) = executable::command(syntax, file_base).map_err(frontend)?;
         if rows
             .iter()
             .all(|row| row.is_tag() || matches!(row, Attribute::Extern(_)))
@@ -2304,6 +2308,12 @@ mod classify_tests {
                 expected: "an inlined local without parameters",
             })),
             ("capability", false, 5),
+        );
+        assert_eq!(
+            classify(&wrap_elab(NatDefinitionElabError::InvalidModifier {
+                reason: "'unsafe' subsumes 'partial'",
+            })),
+            ("elaboration", false, 1),
         );
         for fault in [
             NatDefinitionElabError::InvalidGeneratedEvaluationName,

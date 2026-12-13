@@ -103,7 +103,7 @@ fn priority_value_bounded(
 /// `Init/MethodSpecsSimp.lean`), the parser emits `Attr.simple("method_specs_simp", [])`;
 /// once `Init.Tactics` is in scope, it emits `Attr.method_specs_simp`. Entries belong to
 /// the separate `method_specs_simp` simp set and must never enter the default `simp` set.
-fn method_specs_simp_attribute(
+pub(super) fn method_specs_simp_attribute(
     attribute: &fln_syntax::tree::Syntax,
 ) -> Result<bool, crate::NatDefinitionElabError> {
     use super::super::*;
@@ -628,13 +628,15 @@ pub fn registration(
             });
         }
     }
+    // An opaque declaration can carry a proof. The checked owner decides
+    // whether this is a data error or an unsupported opaque proof.
     if method_specs_simp
-        && !["definition", "abbrev", "theorem", "instance"]
+        && !["definition", "abbrev", "theorem", "instance", "opaque"]
             .iter()
             .any(|kind| declaration[1].kind() == Some(&parser_kind(&["Command", kind])))
     {
         return Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "method_specs_simp definition, abbreviation, theorem or instance",
+            expected: "method_specs_simp definition, abbreviation, theorem, instance or opaque",
         });
     }
     // The pin's `checkIsDefinition`: a definition (`def`, `abbrev`, `instance`) or an opaque

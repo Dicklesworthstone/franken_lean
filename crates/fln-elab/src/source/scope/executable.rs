@@ -102,6 +102,17 @@ fn refused(expected: &'static str) -> NatDefinitionElabError {
     NatDefinitionElabError::UnexpectedSyntax { expected }
 }
 
+fn invalid(reason: &'static str) -> NatDefinitionElabError {
+    NatDefinitionElabError::InvalidModifier { reason }
+}
+
+fn require_no_arguments(argument: &Syntax) -> Result<(), NatDefinitionElabError> {
+    if !expect_null_args(argument, "attribute arguments")?.is_empty() {
+        return Err(invalid("This attribute takes no arguments"));
+    }
+    Ok(())
+}
+
 fn tagged_return_error(error: crate::externs::tagged_return::Error) -> NatDefinitionElabError {
     match error {
         crate::externs::tagged_return::Error::Limit => failure(SourceInferenceError::ResourceLimit),
@@ -161,10 +172,10 @@ pub(in crate::source) fn attribute(
                 )));
             }
             if val == &Name::from_components(["unbox"]) {
-                expect_empty_null(argument, "unbox without arguments")?;
+                require_no_arguments(argument)?;
                 Attribute::Unbox
             } else if val == &Name::from_components(["tagged_return"]) {
-                expect_empty_null(argument, "tagged_return without arguments")?;
+                require_no_arguments(argument)?;
                 Attribute::TaggedReturn
             } else if val == &Name::from_components(["never_extract"]) {
                 expect_empty_null(argument, "never_extract without arguments")?;
@@ -181,7 +192,7 @@ pub(in crate::source) fn attribute(
                 expect_empty_null(argument, "coe_decl without arguments")?;
                 Attribute::CoeDecl
             } else if val == &Name::from_components(["pp_using_anonymous_constructor"]) {
-                expect_empty_null(argument, "pp_using_anonymous_constructor without arguments")?;
+                require_no_arguments(argument)?;
                 Attribute::AnonymousConstructor
             } else if val == &Name::from_components(["csimp"]) {
                 expect_empty_null(argument, "csimp without arguments")?;
@@ -341,6 +352,20 @@ pub(in crate::source) fn attribute(
         1,
         "attribute scope",
     )?;
+    if matches!(
+        value,
+        Attribute::Unbox
+            | Attribute::TaggedReturn
+            | Attribute::AnonymousConstructor
+            | Attribute::ImplementedBy(_)
+            | Attribute::Extern(_)
+    ) && let [kind] = expect_null_args(&scope[0], "attribute scope")?
+        && ["local", "scoped"]
+            .iter()
+            .any(|key| kind.kind() == Some(&parser_kind(&["Term", key])))
+    {
+        return Err(invalid("This attribute must be global"));
+    }
     expect_empty_null(&scope[0], "a global executable attribute")?;
     Ok(Some(value))
 }
@@ -435,7 +460,10 @@ pub fn data_registration(
 }
 
 /// Parse standalone command attributes without weakening unknown-attribute refusal.
-pub fn command(syntax: &Syntax) -> Result<(Vec<Attribute>, Vec<Name>), NatDefinitionElabError> {
+pub fn command(
+    syntax: &Syntax,
+    file_base: &Environment,
+) -> Result<(Vec<Attribute>, Vec<Name>), NatDefinitionElabError> {
     let parts = expect_node(
         syntax,
         &parser_kind(&["Command", "attribute"]),
@@ -455,7 +483,37 @@ pub fn command(syntax: &Syntax) -> Result<(Vec<Attribute>, Vec<Name>), NatDefini
     let mut rows = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if index % 2 == 0 {
-            rows.push(attribute(entry)?.ok_or_else(|| refused("an executable attribute"))?);
+            // Erasure has a separate parser node. Only a known persistent
+            // tag can be rejected here. Other erasers may be implemented by
+            // an extension and must stay outside this handler's capability.
+            if let Syntax::Node { kind, args, .. } = entry
+                && kind == &parser_kind(&["Command", "eraseAttr"])
+                && let [minus, Syntax::Ident { val, .. }] = args.as_slice()
+                && ["unbox", "pp_using_anonymous_constructor"]
+                    .iter()
+                    .any(|tag| val == &Name::from_components([*tag]))
+            {
+                expect_atom(minus, "-", "erase attribute")?;
+                return Err(invalid("This attribute cannot be erased"));
+            }
+            let Some(row) = attribute(entry)? else {
+                // Imported plugins can extend the registry. Only an empty
+                // file base and a simple, argument-free name put a miss
+                // within the seed census. A recognized but unsupported
+                // attribute in the same list remains a capability stop.
+                if file_base.is_empty()
+                    && let Syntax::Node { args, .. } = entry
+                    && let [_, Syntax::Node { kind, args, .. }] = args.as_slice()
+                    && kind == &parser_kind(&["Attr", "simple"])
+                    && let [Syntax::Ident { val, .. }, argument] = args.as_slice()
+                    && expect_null_args(argument, "attribute arguments")?.is_empty()
+                    && super::super::computed_fields::unknown_attribute(val)
+                {
+                    return Err(NatDefinitionElabError::UnknownAttribute(val.clone()));
+                }
+                return Err(refused("an executable attribute"));
+            };
+            rows.push(row);
         } else {
             expect_atom(entry, ",", "attribute separator")?;
         }
@@ -662,7 +720,7 @@ fn apply_inner(
                         .contains(declaration)
                         && is_scalar_return_type(&registered, declaration)?
                     {
-                        return Err(refused("tagged_return on a non-scalar return type"));
+                        return Err(invalid("tagged_return requires a non-scalar return type"));
                     }
                     crate::externs::tagged_return::record_compilation(&registered, declaration)
                         .map_err(tagged_return_error)?
@@ -674,10 +732,10 @@ fn apply_inner(
                 crate::unbox::register(&result, declaration).map_err(|error| match error {
                     crate::unbox::UnboxError::Limit => failure(SourceInferenceError::ResourceLimit),
                     crate::unbox::UnboxError::NotInductive(_) => {
-                        refused("unbox on an inductive type")
+                        invalid("unbox can only be added to inductive types")
                     }
                     crate::unbox::UnboxError::RecursiveInductive(_) => {
-                        refused("unbox on a nonrecursive inductive type")
+                        invalid("unbox does not support recursive inductive types")
                     }
                     crate::unbox::UnboxError::UnknownDeclaration(_) => {
                         refused("unbox on an admitted declaration")
@@ -791,10 +849,12 @@ fn apply_inner(
             // `@[tagged_return]` requires `@[extern]` and a non-scalar lowered
             // return type.
             if externs.get(declaration).is_none() {
-                return Err(refused("tagged_return on an extern declaration"));
+                return Err(invalid(
+                    "tagged_return is only valid for extern declarations",
+                ));
             }
             if is_scalar_return_type(&result, declaration)? {
-                return Err(refused("tagged_return on a non-scalar return type"));
+                return Err(invalid("tagged_return requires a non-scalar return type"));
             }
         }
     }

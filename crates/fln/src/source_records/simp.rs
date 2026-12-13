@@ -472,14 +472,41 @@ impl Engine {
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         if !registrations.is_empty() {
-            let name = batch
+            let primary = batch
                 .admissions
                 .first()
-                .and_then(|admitted| declared_name(&admitted.declaration))
-                .cloned()
+                .map(|admitted| &admitted.declaration)
                 .ok_or(EngineExecutionError::UnexpectedPublication {
                     detail: "named simp registration requires a checked owner",
                 })?;
+            // The pin accepts opaque proofs, but the persistent theorem
+            // exporter cannot represent an opaque proof owner yet. Do not
+            // report that limitation as a rejection of the declaration.
+            if let Declaration::Opaque(owner) = primary {
+                let error = match declaration_is_proposition(
+                    batch.engine.environment(),
+                    &owner.base,
+                    owner.is_unsafe,
+                    limits.kernel,
+                )? {
+                    Outcome::Complete(true) => fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "named simp registration on a supported proof owner",
+                    },
+                    Outcome::Complete(false) => fln_elab::NatDefinitionElabError::InvalidModifier {
+                        reason: "method_specs_simp requires a proposition or a definition to unfold",
+                    },
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                return Err(EngineExecutionError::Frontend(
+                    DefinitionFrontendError::Elaborate(error),
+                ));
+            }
+            let name = declared_name(primary).cloned().ok_or(
+                EngineExecutionError::UnexpectedPublication {
+                    detail: "named simp registration requires a named owner",
+                },
+            )?;
             for registration in registrations {
                 let checked = match batch.engine.apply_checked_source_named_simp(
                     &name,
