@@ -55,6 +55,7 @@ POINTER = {
     "LitVal", "CtorInfo", "Expr", "FnBody", "Alt", "DeclInfo", "ExternAttrData",
     "Option Name", "Array IRType", "Array Arg", "Array Param", "Array Alt",
     "List ExternEntry", "FVarId", "List Name", "Array (Param pu)", "Array CtorFieldInfo",
+    "Code pu", "Signature pu", "DeclValue pu", "Option InlineAttributeKind",
 }
 # Field types stored as one scalar byte after the pointers.
 SCALAR = {"Bool"}
@@ -74,6 +75,7 @@ INDUCTIVES = [
     (EXTERN, "ExternEntry", "EXTERN_ENTRY", ["adhoc", "inline", "standard", "opaque"]),
     (LCNF_TO_IMPURE_TYPE, "CtorFieldInfo", "LCNF_CTOR_FIELD",
      ["erased", "object", "usize", "scalar", "void", "spilled"]),
+    (LCNF_BASIC, "DeclValue (pu : Purity)", "LCNF_DECL_VALUE", ["code", "extern"]),
 ]
 STRUCTURES = [
     (BASIC, "CtorInfo", "CTOR_INFO"),
@@ -83,6 +85,7 @@ STRUCTURES = [
     # header also refuses a drift to a relevant field or a different index.
     (LCNF_BASIC, "Param (pu : Purity)", "LCNF_PARAM"),
     (LCNF_BASIC, "Signature (pu : Purity)", "LCNF_SIGNATURE"),
+    (LCNF_BASIC, "Decl (pu : Purity) extends Signature pu", "LCNF_DECL"),
     (LCNF_TO_IMPURE_TYPE, "CtorLayout", "LCNF_CTOR_LAYOUT"),
     (LCNF_IRRELEVANT, "TrivialStructureInfo", "LCNF_TRIVIAL_STRUCTURE_INFO"),
 ]
@@ -214,8 +217,16 @@ def render():
 
     for path, name, prefix in STRUCTURES:
         body = declaration(text[path], "structure", name + " where")
-        fields = [(f, " ".join(t.split())) for f, t in
-                  re.findall(r"^\s+([\w?]+)\s*:\s*(.+?)(?:\s*:=.*)?$", body, re.M)]
+        fields = []
+        extends = re.search(r"\bextends\s+(.+)$", name)
+        if extends is not None:
+            parent = " ".join(extends.group(1).split())
+            parent_head = parent.split()[0]
+            fields.append((f"to{parent_head}", parent))
+        fields.extend(
+            (f, " ".join(t.split()))
+            for f, t in re.findall(r"^\s+([\w?]+)\s*:\s*(.+?)(?:\s*:=.*)?$", body, re.M)
+        )
         if len(fields) < 2:
             raise ValueError(f"{name} would be a one-field structure; its layout rule differs")
         pointers, scalars = layout(name, fields)
@@ -239,6 +250,17 @@ def render():
     namespace = re.search(r"^namespace (Lean\.Compiler\.LCNF)\s*$", phase_ext, re.M)
     if namespace is None:
         raise ValueError("namespace moved: Lean.Compiler.LCNF")
+    for ext_name, const_name, phase in [
+        ("baseExt", "LCNF_BASE_EXTENSION", "base"),
+        ("monoExt", "LCNF_MONO_EXTENSION", "mono"),
+    ]:
+        decl_extension = re.search(
+            rf"^builtin_initialize ({ext_name}) : DeclExt \.pure\s*←\s*mkDeclExt \.{phase}\s*$",
+            phase_ext, re.M)
+        if decl_extension is None:
+            raise ValueError(f"extension schema moved: {ext_name}")
+        full_name = namespace.group(1) + "." + decl_extension.group(1)
+        lines.append(f'pub const {const_name}: &str = "{full_name}";')
     signature_extension = re.search(
         r"^builtin_initialize (impureSigExt) : SigExt \.impure\s*←\s*mkSigDeclExt \.impure\s*$",
         phase_ext, re.M)

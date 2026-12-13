@@ -280,6 +280,17 @@ pub const LCNF_CTOR_FIELD_SPILLED_POINTERS: usize = 3;
 pub const LCNF_CTOR_FIELD_SPILLED_SCALAR_BYTES: usize = 0;
 pub const LCNF_CTOR_FIELD_CONSTRUCTORS: u8 = 6;
 
+// DeclValue (pu : Purity): a constructor without fields is the boxed tag.
+pub const LCNF_DECL_VALUE_CODE: u8 = 0;
+pub const LCNF_DECL_VALUE_CODE_CODE: usize = 0;
+pub const LCNF_DECL_VALUE_CODE_POINTERS: usize = 1;
+pub const LCNF_DECL_VALUE_CODE_SCALAR_BYTES: usize = 0;
+pub const LCNF_DECL_VALUE_EXTERN: u8 = 1;
+pub const LCNF_DECL_VALUE_EXTERN_EXTERN_ATTR_DATA: usize = 0;
+pub const LCNF_DECL_VALUE_EXTERN_POINTERS: usize = 1;
+pub const LCNF_DECL_VALUE_EXTERN_SCALAR_BYTES: usize = 0;
+pub const LCNF_DECL_VALUE_CONSTRUCTORS: u8 = 2;
+
 pub const CTOR_INFO_NAME: usize = 0;
 pub const CTOR_INFO_CIDX: usize = 1;
 pub const CTOR_INFO_SIZE: usize = 2;
@@ -315,6 +326,13 @@ pub const LCNF_SIGNATURE_SAFE_SCALAR: usize = 0;
 pub const LCNF_SIGNATURE_POINTERS: usize = 4;
 pub const LCNF_SIGNATURE_SCALAR_BYTES: usize = 1;
 
+pub const LCNF_DECL_TO_SIGNATURE: usize = 0;
+pub const LCNF_DECL_VALUE: usize = 1;
+pub const LCNF_DECL_INLINE_ATTR_OPTION: usize = 2;
+pub const LCNF_DECL_RECURSIVE_SCALAR: usize = 0;
+pub const LCNF_DECL_POINTERS: usize = 3;
+pub const LCNF_DECL_SCALAR_BYTES: usize = 1;
+
 pub const LCNF_CTOR_LAYOUT_CTOR_INFO: usize = 0;
 pub const LCNF_CTOR_LAYOUT_FIELD_INFO: usize = 1;
 pub const LCNF_CTOR_LAYOUT_POINTERS: usize = 2;
@@ -327,4 +345,6 @@ pub const LCNF_TRIVIAL_STRUCTURE_INFO_POINTERS: usize = 3;
 pub const LCNF_TRIVIAL_STRUCTURE_INFO_SCALAR_BYTES: usize = 0;
 
 pub const DECL_MAP_EXTENSION: &str = "Lean.IR.declMapExt";
+pub const LCNF_BASE_EXTENSION: &str = "Lean.Compiler.LCNF.baseExt";
+pub const LCNF_MONO_EXTENSION: &str = "Lean.Compiler.LCNF.monoExt";
 pub const LCNF_IMPURE_SIGNATURE_EXTENSION: &str = "Lean.Compiler.LCNF.impureSigExt";

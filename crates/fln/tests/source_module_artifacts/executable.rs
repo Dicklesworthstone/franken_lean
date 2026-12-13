@@ -147,11 +147,11 @@ import Lean
 import Main
 run_cmd do
   for decl in [`Coercion.custom, `Coercion.toFunction, `Coercion.later] do
-    let some info ← Lean.Meta.getCoeFnInfo? decl
+    let some info ← Lean.Elab.Command.liftCoreM (Lean.Meta.getCoeFnInfo? decl)
       | throwError "missing coercion registration: {decl}"
     unless info.numArgs == 1 && info.coercee == 0 && info.type == .coe do
       throwError "incorrect coercion registration: {decl}"
-  let some info ← Lean.Meta.getCoeFnInfo? `Coercion.generic
+  let some info ← Lean.Elab.Command.liftCoreM (Lean.Meta.getCoeFnInfo? `Coercion.generic)
     | throwError "missing generic coercion registration"
   unless info.numArgs == 2 && info.coercee == 1 && info.type == .coe do
     throwError "incorrect generic coercion registration"
@@ -1260,6 +1260,14 @@ fn decode_executable_ir(bytes: &[u8]) -> fln_olean::ir::IrModule {
     fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap()
 }
 
+fn decode_executable_ir_file(path: &std::path::Path) -> fln_olean::ir::IrModule {
+    let ir_bytes = std::fs::read(path).unwrap();
+    let sig_path = path.with_extension("ir.sig");
+    let sig_bytes = sig_path.is_file().then(|| std::fs::read(sig_path).unwrap());
+    fln::imported_ir::decode_ir_artifact_with_sig(&ir_bytes, sig_bytes.as_deref(), 16 << 20)
+        .unwrap()
+}
+
 fn executable_companions(
     artifact: &fln::source_check::modules::SourceModuleArtifact,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -2199,8 +2207,13 @@ fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
         "module\nprelude\n",
         "public inductive Value where | left | right\n",
         "private unsafe def runtime (_ignored actual : Value) : Value := actual\n",
-        "@[extern \"fln_foreign_value\", implemented_by runtime] ",
+        "@[extern \"fln_foreign_value\"] ",
         "public def logical (x y : Value) : Value := x\n",
+        // Combining `@[extern]` and `@[implemented_by]` still records an
+        // `IrDecl::Extern` in `Main.ir`, while Lean's LCNF `SimpValue` rewrites
+        // consumer calls to `implemented_by` first. Test both forms explicitly.
+        "@[extern \"fln_foreign_value\", implemented_by runtime] ",
+        "public def logicalWithImpl (x y : Value) : Value := x\n",
     );
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2226,7 +2239,7 @@ fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
     std::fs::create_dir_all(&reference).unwrap();
     std::fs::write(reference.join("Main.lean"), source).unwrap();
     compile(&reference, "Main.lean", false);
-    let reference_ir = decode_executable_ir(&std::fs::read(reference.join("Main.ir")).unwrap());
+    let reference_ir = decode_executable_ir_file(&reference.join("Main.ir"));
 
     let mut built = compiled(&[("Main", source)]);
     let mut compile_only = executable_ir_limits();
@@ -2237,7 +2250,7 @@ fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
         .into_complete()
         .unwrap();
     let native_ir = decode_executable_ir(&encoded.bytes);
-    let extern_shape = |module: &fln_olean::ir::IrModule| {
+    let extern_shape = |module: &fln_olean::ir::IrModule, target: &str| {
         let IrDecl::Extern {
             params,
             result,
@@ -2246,7 +2259,7 @@ fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
         } = module
             .decls
             .iter()
-            .find(|declaration| declaration.name() == &name("logical"))
+            .find(|declaration| declaration.name() == &name(target))
             .unwrap()
         else {
             panic!("the external entry must take precedence over its logical replacement");
@@ -2260,7 +2273,14 @@ fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
             entries.clone(),
         )
     };
-    assert_eq!(extern_shape(&native_ir), extern_shape(&reference_ir));
+    assert_eq!(
+        extern_shape(&native_ir, "logical"),
+        extern_shape(&reference_ir, "logical")
+    );
+    assert_eq!(
+        extern_shape(&native_ir, "logicalWithImpl"),
+        extern_shape(&reference_ir, "logicalWithImpl")
+    );
     let native = directory.join("native");
     std::fs::create_dir_all(&native).unwrap();
     let artifact = &built.artifacts[0];
@@ -2268,6 +2288,8 @@ fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
     std::fs::write(native.join("Main.olean"), &artifact.bytes).unwrap();
     std::fs::write(native.join("Main.olean.server"), &companions.server).unwrap();
     std::fs::write(native.join("Main.olean.private"), &companions.private).unwrap();
+    let ir_sig = fln::source_check::modules::empty_ir_sig_bytes(&artifact.name, 1 << 20).unwrap();
+    std::fs::write(native.join("Main.ir.sig"), ir_sig).unwrap();
     std::fs::write(native.join("Main.ir"), &encoded.bytes).unwrap();
 
     // No provider source exists in the native directory. The consumer must
@@ -2283,8 +2305,7 @@ fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
     for directory in [&reference, &native] {
         std::fs::write(directory.join("Consumer.lean"), consumer).unwrap();
         compile(directory, "Consumer.lean", true);
-        let consumer_ir =
-            decode_executable_ir(&std::fs::read(directory.join("Consumer.ir")).unwrap());
+        let consumer_ir = decode_executable_ir_file(&directory.join("Consumer.ir"));
         let IrDecl::Function { body, .. } = consumer_ir
             .decls
             .iter()
@@ -2405,6 +2426,8 @@ fn the_pin_compiles_consumers_of_private_native_replacement_ir() {
     std::fs::write(native.join("Main.olean"), &artifact.bytes).unwrap();
     std::fs::write(native.join("Main.olean.server"), &companions.server).unwrap();
     std::fs::write(native.join("Main.olean.private"), &companions.private).unwrap();
+    let ir_sig = fln::source_check::modules::empty_ir_sig_bytes(&artifact.name, 1 << 20).unwrap();
+    std::fs::write(native.join("Main.ir.sig"), ir_sig).unwrap();
     std::fs::write(native.join("Main.ir"), &encoded.bytes).unwrap();
 
     // Compile a genuinely new downstream module. Its full and partial calls
@@ -2529,7 +2552,7 @@ fn imported_private_replacements_require_visible_chains_and_compiler_signatures(
         ),
     ] {
         let main = format!(
-            "module\nprelude\npublic import all Base\n\
+            "module\nprelude\npublic import Base\nimport all Base\n\
              @[implemented_by {target}] public def logical (x y : Value) : Value := x\n"
         );
         let mut built = compiled(&[

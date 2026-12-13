@@ -32,6 +32,7 @@ pub struct CompilerData {
     name: Name,
     carrier: IrType,
     recursive: bool,
+    mono_unboxed: Option<Expr>,
     constructors: Vec<DataConstructor>,
 }
 
@@ -45,6 +46,11 @@ struct DataConstructor {
 #[derive(Clone, Copy)]
 enum DataProfile<'a> {
     Runtime,
+    /// Metadata-only projection for `.olean` compiler caches (`ctorLayoutExt`,
+    /// `impureTypeExt`, `monoTypeExt`, `trivialStructureInfoExt`). Extends
+    /// `Runtime` with fields whose types are other closed monomorphic inductives
+    /// (such as nested structures and enums), without widening FIR lowering.
+    Metadata,
     Computed {
         logical: &'a Name,
         carrier: Option<&'a IrType>,
@@ -150,7 +156,33 @@ impl CompilerData {
         mut find: impl FnMut(&Name) -> Option<&'a ConstantInfo>,
         mut charge: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Option<Self>, E> {
-        Self::project(inductive, &mut find, &mut charge, DataProfile::Runtime)
+        let mut visited = std::collections::BTreeSet::new();
+        Self::project(
+            inductive,
+            &mut find,
+            &mut charge,
+            DataProfile::Runtime,
+            &mut visited,
+        )
+    }
+
+    /// Project `.olean` compiler caches (`ctorLayoutExt`, `impureTypeExt`,
+    /// `monoTypeExt`, `trivialStructureInfoExt`) for a checked inductive,
+    /// including structures and sums whose fields are other closed monomorphic
+    /// inductives. Does not widen FIR lowering (`from_inductive`).
+    pub fn from_inductive_metadata<'a, E>(
+        inductive: &InductiveVal,
+        mut find: impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Option<Self>, E> {
+        let mut visited = std::collections::BTreeSet::new();
+        Self::project(
+            inductive,
+            &mut find,
+            &mut charge,
+            DataProfile::Metadata,
+            &mut visited,
+        )
     }
 
     /// Project compiler metadata for a checked computed-field family or its
@@ -172,6 +204,7 @@ impl CompilerData {
         if logical.ctors.len() < 2 {
             return Ok(None);
         }
+        let mut visited = std::collections::BTreeSet::new();
         let Some(logical_data) = Self::project(
             logical,
             &mut find,
@@ -180,6 +213,7 @@ impl CompilerData {
                 logical: &logical.base.name,
                 carrier: None,
             },
+            &mut visited,
         )?
         else {
             return Ok(None);
@@ -199,6 +233,7 @@ impl CompilerData {
                 return Ok(None);
             }
         }
+        visited.clear();
         Self::project(
             inductive,
             &mut find,
@@ -207,6 +242,7 @@ impl CompilerData {
                 logical: &logical.base.name,
                 carrier: Some(&logical_data.carrier),
             },
+            &mut visited,
         )
     }
 
@@ -254,8 +290,26 @@ impl CompilerData {
         find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
         charge: &mut impl FnMut(usize) -> Result<(), E>,
         profile: DataProfile<'_>,
+        visited: &mut std::collections::BTreeSet<Name>,
     ) -> Result<Option<Self>, E> {
+        const MAX_NESTED_INDUCTIVE_DEPTH: usize = 64;
         charge(1)?;
+        let name = &inductive.base.name;
+        if visited.len() >= MAX_NESTED_INDUCTIVE_DEPTH || !visited.insert(name.clone()) {
+            return Ok(None);
+        }
+        let result = Self::project_inner(inductive, find, charge, profile, visited);
+        visited.remove(name);
+        result
+    }
+
+    fn project_inner<'a, E>(
+        inductive: &InductiveVal,
+        find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+        charge: &mut impl FnMut(usize) -> Result<(), E>,
+        profile: DataProfile<'_>,
+        visited: &mut std::collections::BTreeSet<Name>,
+    ) -> Result<Option<Self>, E> {
         let name = &inductive.base.name;
         let computed_name = matches!(profile, DataProfile::Computed { logical, .. }
             if name == logical && name == &Name::from_components(["Lean", "Name"]));
@@ -317,7 +371,7 @@ impl CompilerData {
                 // Its mono type is not the plain constant inferred by stripping
                 // metadata. Keep annotated domains outside this exact profile.
                 let field_type = binder_type;
-                let field = match field_type.node() {
+                let (field, mono_field_type) = match field_type.node() {
                     ExprNode::Const {
                         name: field_name,
                         levels,
@@ -327,28 +381,51 @@ impl CompilerData {
                         // all constructors have established whether nullary tags
                         // coexist with heap objects.
                         recursive_fields.push((index, fields.len()));
-                        IrType::Object
+                        (IrType::Object, field_type.clone())
                     }
                     ExprNode::Const { name, levels }
                         if levels.is_empty() && name == &Name::from_components(["Nat"]) =>
                     {
-                        IrType::TObject
+                        (IrType::TObject, field_type.clone())
                     }
                     ExprNode::Const { name, levels }
                         if levels.is_empty() && name == &Name::from_components(["String"]) =>
                     {
-                        IrType::Object
+                        (IrType::Object, field_type.clone())
                     }
                     ExprNode::Const { name, levels }
                         if levels.is_empty() && name == &Name::from_components(["Bool"]) =>
                     {
-                        IrType::UInt8
+                        (IrType::UInt8, field_type.clone())
+                    }
+                    ExprNode::Const {
+                        name: field_name,
+                        levels,
+                    } if levels.is_empty() && matches!(profile, DataProfile::Metadata) => {
+                        let Some(ConstantInfo::Induct(field_inductive)) = find(field_name) else {
+                            return Ok(None);
+                        };
+                        let Some(field_data) =
+                            Self::project(field_inductive, find, charge, profile, visited)?
+                        else {
+                            return Ok(None);
+                        };
+                        if !matches!(
+                            field_data.carrier,
+                            IrType::Object | IrType::TObject | IrType::UInt8
+                        ) {
+                            return Ok(None);
+                        }
+                        let mono_ty = field_data
+                            .mono_unboxed
+                            .unwrap_or_else(|| field_type.clone());
+                        (field_data.carrier, mono_ty)
                     }
                     ExprNode::Const {
                         name: field_name,
                         levels,
                     } if levels.is_empty() && matches!(profile, DataProfile::Computed { .. }) => {
-                        match field_name {
+                        let carrier = match field_name {
                             name if name == &Name::from_components(["UInt8"]) => IrType::UInt8,
                             name if name == &Name::from_components(["UInt16"]) => IrType::UInt16,
                             name if name == &Name::from_components(["UInt32"]) => IrType::UInt32,
@@ -366,7 +443,8 @@ impl CompilerData {
                                 }
                                 carrier.clone()
                             }
-                        }
+                        };
+                        (carrier, field_type.clone())
                     }
                     _ => return Ok(None),
                 };
@@ -374,7 +452,7 @@ impl CompilerData {
                     return Ok(None);
                 }
                 fields.push(field);
-                binders.push((binder_name.clone(), field_type.clone(), *binder_info));
+                binders.push((binder_name.clone(), mono_field_type, *binder_info));
                 ty = body;
             }
             if fields.len() != ctor.num_fields as usize
@@ -425,6 +503,15 @@ impl CompilerData {
             } else {
                 IrType::TObject
             };
+        let mono_unboxed =
+            if !inductive.is_rec && constructors.len() == 1 && constructors[0].fields.len() == 1 {
+                match constructors[0].mono_type.node() {
+                    ExprNode::ForallE { binder_type, .. } => Some(binder_type.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
         for (constructor, field) in recursive_fields {
             charge(1)?;
             constructors[constructor].fields[field] = carrier.clone();
@@ -433,6 +520,7 @@ impl CompilerData {
             name: name.clone(),
             carrier,
             recursive: inductive.is_rec,
+            mono_unboxed,
             constructors,
         }))
     }

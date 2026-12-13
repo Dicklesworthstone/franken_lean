@@ -12,6 +12,15 @@ use crate::ir_format as ir;
 mod data;
 pub use data::CompilerData;
 
+/// Pure LCNF declaration signature (`baseExt`/`monoExt`) for an exported
+/// opaque compiler target (such as a private `implemented_by` target absent
+/// from the public constant table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PureCompilerSignature {
+    pub type_: Expr,
+    pub param_types: Vec<Expr>,
+}
+
 /// A compiled, monomorphic interface. The caller owns its relationship to the
 /// checked source and executable IR. `safe = false` conservatively withholds the
 /// compiler's termination assumption; setting it requires separate provenance.
@@ -24,6 +33,10 @@ pub struct CompilerSignature {
     /// Exact extern interface or its generated boxed adapter. Ordinary source
     /// functions keep `None`, which emits an opaque header without their body.
     pub declaration: Option<IrDecl>,
+    /// Optional pure LCNF signature emitted as an opaque `Decl .pure` into
+    /// `Lean.Compiler.LCNF.baseExt` and `monoExt` when downstream Lean LCNF
+    /// compilation must resolve a private target's signature.
+    pub pure_signature: Option<PureCompilerSignature>,
 }
 
 impl CompilerSignature {
@@ -50,6 +63,7 @@ impl CompilerSignature {
             result: result.clone(),
             safe,
             declaration: matches!(declaration, IrDecl::Extern { .. }).then(|| declaration.clone()),
+            pure_signature: None,
         }
     }
 
@@ -329,6 +343,7 @@ impl Encoder {
             ordered.into_iter().zip(encoded.declarations).collect();
         let mut signatures = Vec::with_capacity(sorted.len());
         let mut headers = Vec::with_capacity(sorted.len());
+        let mut pure_decls = Vec::new();
         for row in sorted {
             self.source_array_bound(row.params.len())?;
             let mut ids = HashSet::new();
@@ -367,6 +382,66 @@ impl Encoder {
                 }
             }
             let name = self.name(&row.name)?;
+            if let Some(pure) = &row.pure_signature {
+                if pure.param_types.len() != row.params.len() {
+                    return Err(WriteError::Contract {
+                        what: "pure LCNF parameter count differs from compiler signature",
+                    });
+                }
+                let is_closed = |expr: &Expr| {
+                    !expr.has_fvar()
+                        && !expr.has_loose_bvars()
+                        && !expr.has_expr_mvar()
+                        && !expr.has_level_mvar()
+                        && !expr.has_level_param()
+                };
+                if !is_closed(&pure.type_) || pure.param_types.iter().any(|ty| !is_closed(ty)) {
+                    return Err(WriteError::Contract {
+                        what: "pure LCNF compiler signature must be closed monomorphic",
+                    });
+                }
+                let mut pure_params = Vec::with_capacity(pure.param_types.len());
+                for (param, param_type) in row.params.iter().zip(&pure.param_types) {
+                    let id = self.name(&Name::num(Name::anonymous(), param.x))?;
+                    let binder = self.name(&Name::from_components(["x"]))?;
+                    let type_ = self.expression(param_type)?;
+                    let mut fields = (0..ir::LCNF_PARAM_POINTERS)
+                        .map(|_| Obj::mk_nat(0))
+                        .collect::<Vec<_>>();
+                    fields[ir::LCNF_PARAM_FVAR_ID] = id;
+                    fields[ir::LCNF_PARAM_BINDER_NAME] = binder;
+                    fields[ir::LCNF_PARAM_TYPE] = type_;
+                    let scalars = [0; ir::LCNF_PARAM_SCALAR_BYTES];
+                    pure_params.push(self.ctor(0, fields, &scalars)?);
+                }
+                let pure_type = self.expression(&pure.type_)?;
+                let pure_params = self.array(pure_params)?;
+                let mut sig_fields = (0..ir::LCNF_SIGNATURE_POINTERS)
+                    .map(|_| Obj::mk_nat(0))
+                    .collect::<Vec<_>>();
+                sig_fields[ir::LCNF_SIGNATURE_NAME] = name.clone_ref();
+                sig_fields[ir::LCNF_SIGNATURE_LEVEL_PARAMS] = Obj::mk_nat(0);
+                sig_fields[ir::LCNF_SIGNATURE_TYPE] = pure_type;
+                sig_fields[ir::LCNF_SIGNATURE_PARAMS] = pure_params;
+                let mut sig_scalars = [0; ir::LCNF_SIGNATURE_SCALAR_BYTES];
+                sig_scalars[ir::LCNF_SIGNATURE_SAFE_SCALAR] = u8::from(row.safe);
+                let pure_sig = self.ctor(0, sig_fields, &sig_scalars)?;
+                let opaque_entries =
+                    self.list(vec![Obj::mk_nat(usize::from(ir::EXTERN_ENTRY_OPAQUE))])?;
+                let mut val_fields = (0..ir::LCNF_DECL_VALUE_EXTERN_POINTERS)
+                    .map(|_| Obj::mk_nat(0))
+                    .collect::<Vec<_>>();
+                val_fields[ir::LCNF_DECL_VALUE_EXTERN_EXTERN_ATTR_DATA] = opaque_entries;
+                let decl_value = self.ctor(ir::LCNF_DECL_VALUE_EXTERN, val_fields, &[])?;
+                let mut decl_fields = (0..ir::LCNF_DECL_POINTERS)
+                    .map(|_| Obj::mk_nat(0))
+                    .collect::<Vec<_>>();
+                decl_fields[ir::LCNF_DECL_TO_SIGNATURE] = pure_sig;
+                decl_fields[ir::LCNF_DECL_VALUE] = decl_value;
+                decl_fields[ir::LCNF_DECL_INLINE_ATTR_OPTION] = Obj::mk_nat(0);
+                let decl_scalars = [0; ir::LCNF_DECL_SCALAR_BYTES];
+                pure_decls.push(self.ctor(0, decl_fields, &decl_scalars)?);
+            }
             let type_ = self.compiler_type(&row.result)?;
             let params = self.array(params)?;
             // Signature: name, empty monomorphic level list, return type,
@@ -398,10 +473,15 @@ impl Encoder {
                 self.list(vec![Obj::mk_nat(usize::from(ir::EXTERN_ENTRY_OPAQUE))])?;
             headers.push(self.ctor(ir::DECL_EXTERN, fields, &[])?);
         }
-        Ok(vec![
-            self.compiler_extension(ir::LCNF_IMPURE_SIGNATURE_EXTENSION, signatures)?,
-            self.compiler_extension(ir::DECL_MAP_EXTENSION, headers)?,
-        ])
+        let mut extensions = Vec::with_capacity(if pure_decls.is_empty() { 2 } else { 4 });
+        if !pure_decls.is_empty() {
+            let base_entries = pure_decls.iter().map(Obj::clone_ref).collect();
+            extensions.push(self.compiler_extension(ir::LCNF_BASE_EXTENSION, base_entries)?);
+            extensions.push(self.compiler_extension(ir::LCNF_MONO_EXTENSION, pure_decls)?);
+        }
+        extensions.push(self.compiler_extension(ir::LCNF_IMPURE_SIGNATURE_EXTENSION, signatures)?);
+        extensions.push(self.compiler_extension(ir::DECL_MAP_EXTENSION, headers)?);
+        Ok(extensions)
     }
 }
 

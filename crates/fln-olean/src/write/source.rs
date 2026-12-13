@@ -36,7 +36,7 @@ mod simp;
 mod structures;
 mod symm;
 
-pub use compiler::{CompilerData, CompilerSignature};
+pub use compiler::{CompilerData, CompilerSignature, PureCompilerSignature};
 
 #[derive(Debug, Clone, Default)]
 pub struct SourceMetadata {

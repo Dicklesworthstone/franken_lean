@@ -701,12 +701,13 @@ impl SourceModuleArtifact {
                 ));
             }
         }
-        let mut public_names: BTreeSet<_> = input
+        let declared_public: BTreeSet<_> = input
             .public
             .constants
             .iter()
             .map(ConstantInfo::name)
             .collect();
+        let mut public_names = declared_public.clone();
         let local_names: BTreeSet<_> = input.constants.iter().map(ConstantInfo::name).collect();
         charge_metadata(input.constants.len())?;
         // The pin promotes local implementation signatures even for a private
@@ -958,12 +959,23 @@ impl SourceModuleArtifact {
                 }
                 // Export the source-facing ABI and its generated adapters.
                 // A replacement target's compiler signatures are public even
-                // when its source declaration remains private.
-                let signature = if is_extern {
+                // when its source declaration remains private. When the target
+                // itself is absent from the public constant table, also publish
+                // its opaque pure LCNF declaration so downstream Lean consumers
+                // can resolve `implemented_by` without looking up a private constant.
+                let mut signature = if is_extern {
                     CompilerSignature::from_extern_ir(&declaration, false)
                 } else {
                     CompilerSignature::from_ir(&declaration, false)
                 };
+                if !is_extern
+                    && declaration.name() == constant.name()
+                    && public_names.contains(constant.name())
+                    && !declared_public.contains(constant.name())
+                {
+                    signature.pure_signature =
+                        pure_compiler_signature(constant, signature.params.len());
+                }
                 if public_names.contains(constant.name()) {
                     public_signatures.push(signature.clone());
                 }
@@ -1022,6 +1034,48 @@ impl SourceModuleArtifact {
         *self = rebuilt;
         Ok(Outcome::Complete(encoded))
     }
+}
+
+/// Construct an opaque pure LCNF signature for a monomorphic private
+/// `implemented_by` target whose full logical type and parameter domains are
+/// closed expressions.
+fn pure_compiler_signature(
+    constant: &ConstantInfo,
+    arity: usize,
+) -> Option<fln_olean::write::source::PureCompilerSignature> {
+    let val = constant.constant_val();
+    if !val.level_params.is_empty() {
+        return None;
+    }
+    let is_closed = |expr: &fln_core::expr::Expr| {
+        !expr.has_fvar()
+            && !expr.has_loose_bvars()
+            && !expr.has_expr_mvar()
+            && !expr.has_level_mvar()
+            && !expr.has_level_param()
+    };
+    if !is_closed(&val.type_) {
+        return None;
+    }
+    let mut param_types = Vec::with_capacity(arity);
+    let mut current = &val.type_;
+    for _ in 0..arity {
+        let fln_core::expr::ExprNode::ForallE {
+            binder_type, body, ..
+        } = current.node()
+        else {
+            return None;
+        };
+        if !is_closed(binder_type) {
+            return None;
+        }
+        param_types.push(binder_type.clone());
+        current = body;
+    }
+    Some(fln_olean::write::source::PureCompilerSignature {
+        type_: val.type_.clone(),
+        param_types,
+    })
 }
 
 /// Emit the empty `default : ModuleData` `.ir.sig` companion required by Lean

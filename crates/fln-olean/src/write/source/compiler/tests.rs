@@ -69,6 +69,7 @@ fn signatures() -> Vec<CompilerSignature> {
         result: IrType::Object,
         safe: false,
         declaration: None,
+        pure_signature: None,
     });
     rows
 }
@@ -182,6 +183,7 @@ fn compiler_metadata_without_namespaces_survives_and_empty_metadata_preserves_ba
             result: IrType::Object,
             safe: false,
             declaration: None,
+            pure_signature: None,
         }],
         ..SourceMetadata::default()
     };
@@ -522,5 +524,173 @@ fn ambiguous_compiler_interfaces_and_unrepresentable_carriers_are_refused() {
                 Err(WriteError::Unsupported { .. })
             ));
         }
+    }
+}
+
+#[test]
+fn pure_compiler_signatures_emit_opaque_base_and_mono_lcnf_decls_and_reject_mismatches() {
+    use fln_core::expr::BinderInfo;
+    use fln_core::level::Level;
+
+    let value_ty = Expr::const_(n("Bridge.Value"), Vec::new());
+    let full_ty = Expr::forall_e(
+        n("_ignored"),
+        value_ty.clone(),
+        Expr::forall_e(
+            n("actual"),
+            value_ty.clone(),
+            value_ty.clone(),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let mut row = CompilerSignature {
+        name: n("_private.Main.0.Bridge.runtime"),
+        params: vec![
+            IrParam {
+                x: 1,
+                borrow: false,
+                ty: IrType::UInt8,
+            },
+            IrParam {
+                x: 2,
+                borrow: false,
+                ty: IrType::UInt8,
+            },
+        ],
+        result: IrType::UInt8,
+        safe: false,
+        declaration: None,
+        pure_signature: Some(PureCompilerSignature {
+            type_: full_ty.clone(),
+            param_types: vec![value_ty.clone(), value_ty.clone()],
+        }),
+    };
+    let metadata = SourceMetadata {
+        compiler_signatures: vec![row.clone()],
+        ..SourceMetadata::default()
+    };
+    let encoded = encode(&metadata, WriteBudget::default()).unwrap();
+    let view = OleanView::parse(&encoded.bytes).unwrap();
+    let blocks = view
+        .extension_payloads(WalkBudget::default(), 1024 * 1024)
+        .unwrap();
+    assert_eq!(blocks.len(), 4);
+    let mut conversion = Conversion::new();
+    let mut heap = NativeHeap::new();
+    for ext in [ir::LCNF_BASE_EXTENSION, ir::LCNF_MONO_EXTENSION] {
+        let block = blocks
+            .iter()
+            .find(|block| block.name == n(ext))
+            .unwrap_or_else(|| panic!("missing {ext}"));
+        assert_eq!(block.entries.len(), 1);
+        let decl = fln_rt::region::materialize(&block.entries[0], 0).unwrap();
+        assert_eq!(decl.obj_tag(), 0);
+        assert_eq!(decl.header().other, ir::LCNF_DECL_POINTERS as u8);
+        assert_eq!(
+            decl.try_ctor_scalar_u64(ir::LCNF_DECL_POINTERS * 8)
+                .unwrap()
+                .to_le_bytes()[ir::LCNF_DECL_RECURSIVE_SCALAR],
+            0
+        );
+        let sig = decl.ctor_child(ir::LCNF_DECL_TO_SIGNATURE);
+        assert_eq!(sig.obj_tag(), 0);
+        assert_eq!(sig.header().other, ir::LCNF_SIGNATURE_POINTERS as u8);
+        assert_eq!(
+            conversion
+                .project_name(&sig.ctor_child(ir::LCNF_SIGNATURE_NAME))
+                .unwrap(),
+            row.name
+        );
+        assert_eq!(sig.ctor_child(ir::LCNF_SIGNATURE_LEVEL_PARAMS).unbox(), 0);
+        let projected_type = conversion
+            .project_expr(&mut heap, &sig.ctor_child(ir::LCNF_SIGNATURE_TYPE))
+            .unwrap();
+        assert_eq!(heap.get(projected_type).unwrap(), &full_ty);
+        let params = sig.ctor_child(ir::LCNF_SIGNATURE_PARAMS);
+        assert_eq!(params.array_view().0, 2);
+        for index in 0..2 {
+            let param = params.array_child(index);
+            assert_eq!(param.obj_tag(), 0);
+            assert_eq!(param.header().other, ir::LCNF_PARAM_POINTERS as u8);
+            assert_eq!(
+                conversion
+                    .project_name(&param.ctor_child(ir::LCNF_PARAM_FVAR_ID))
+                    .unwrap(),
+                Name::num(Name::anonymous(), (index + 1) as u64)
+            );
+            let projected_param = conversion
+                .project_expr(&mut heap, &param.ctor_child(ir::LCNF_PARAM_TYPE))
+                .unwrap();
+            assert_eq!(heap.get(projected_param).unwrap(), &value_ty);
+        }
+        assert_eq!(
+            sig.try_ctor_scalar_u64(ir::LCNF_SIGNATURE_POINTERS * 8)
+                .unwrap()
+                .to_le_bytes()[ir::LCNF_SIGNATURE_SAFE_SCALAR],
+            0
+        );
+        let value = decl.ctor_child(ir::LCNF_DECL_VALUE);
+        assert_eq!(value.obj_tag(), usize::from(ir::LCNF_DECL_VALUE_EXTERN));
+        assert_eq!(
+            value.header().other,
+            ir::LCNF_DECL_VALUE_EXTERN_POINTERS as u8
+        );
+        let entries = value.ctor_child(ir::LCNF_DECL_VALUE_EXTERN_EXTERN_ATTR_DATA);
+        assert_eq!(entries.obj_tag(), 1, "List.cons");
+        assert_eq!(
+            entries.ctor_child(0).unbox(),
+            usize::from(ir::EXTERN_ENTRY_OPAQUE)
+        );
+        assert_eq!(entries.ctor_child(1).unbox(), 0, "List.nil");
+        assert_eq!(
+            decl.ctor_child(ir::LCNF_DECL_INLINE_ATTR_OPTION).unbox(),
+            0,
+            "Option.none"
+        );
+    }
+
+    let exact = WriteBudget {
+        max_bytes: encoded.report.file_bytes,
+        max_objects: encoded.report.runtime_objects,
+    };
+    assert_eq!(encode(&metadata, exact).unwrap().bytes, encoded.bytes);
+    for budget in [
+        WriteBudget {
+            max_bytes: exact.max_bytes - 1,
+            ..exact
+        },
+        WriteBudget {
+            max_objects: exact.max_objects - 1,
+            ..exact
+        },
+    ] {
+        assert!(matches!(
+            encode(&metadata, budget),
+            Err(WriteError::Budget { .. })
+        ));
+    }
+
+    // Mismatched arity, loose bvars, and polymorphic level params are refused.
+    let mut wrong_arity = row.clone();
+    wrong_arity
+        .pure_signature
+        .as_mut()
+        .unwrap()
+        .param_types
+        .pop();
+    let mut open_type = row.clone();
+    open_type.pure_signature.as_mut().unwrap().type_ = Expr::bvar(0).unwrap();
+    row.pure_signature.as_mut().unwrap().param_types[0] =
+        Expr::const_(n("Bridge.Value"), vec![Level::param(n("u"))]);
+    for bad in [wrong_arity, open_type, row] {
+        let metadata = SourceMetadata {
+            compiler_signatures: vec![bad],
+            ..SourceMetadata::default()
+        };
+        assert!(matches!(
+            encode(&metadata, WriteBudget::default()),
+            Err(WriteError::Contract { .. })
+        ));
     }
 }

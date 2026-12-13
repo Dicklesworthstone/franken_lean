@@ -154,6 +154,37 @@ pub(super) fn reference_import_stdout(
         if let Some(parts) = &artifact.companions {
             std::fs::write(path.with_extension("olean.server"), &parts.server).unwrap();
             std::fs::write(path.with_extension("olean.private"), &parts.private).unwrap();
+            // Lean v4.36.0's legacy (`run_cmd`) importer requires `.ir.sig` + `.ir`
+            // beside every imported `module` `.olean`. These logical-metadata probes
+            // do not run executable code, so emit an empty valid IR companion pair.
+            let ir_sig =
+                fln::source_check::modules::empty_ir_sig_bytes(&artifact.name, 1 << 20).unwrap();
+            let empty_ir = fln_olean::ir::write::encode_ir(
+                fln_olean::ir::write::IrWriteInput {
+                    module: fln::OleanModuleWriteInput {
+                        is_module: true,
+                        imports: &[],
+                        constants: &[],
+                        extra_const_names: &[],
+                    },
+                    declarations: &[],
+                    initializers: &[],
+                    additional_extensions: &[],
+                },
+                fln::OleanWriteHeader {
+                    version: fln::OLEAN_ACCEPTED_VERSIONS[0],
+                    flags: 1,
+                    lean_version: fln::OLEAN_PIN_TAG
+                        .strip_prefix('v')
+                        .unwrap_or(fln::OLEAN_PIN_TAG),
+                    githash: fln::OLEAN_PIN_COMMIT,
+                    base_addr: (fln::OLEAN_REGION_ALIGN as u64) * 2,
+                },
+                Default::default(),
+            )
+            .unwrap();
+            std::fs::write(path.with_extension("ir.sig"), ir_sig).unwrap();
+            std::fs::write(path.with_extension("ir"), empty_ir.bytes).unwrap();
         }
         assert!(
             !path.with_extension("lean").exists(),

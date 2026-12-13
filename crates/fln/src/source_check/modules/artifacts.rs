@@ -1307,7 +1307,7 @@ impl ArtifactData {
             if layouts.contains(&inductive.base.name) {
                 continue;
             }
-            let data = CompilerData::from_inductive(
+            let data = CompilerData::from_inductive_metadata(
                 inductive,
                 |name| checked.find(name),
                 |work| meter.work(work),

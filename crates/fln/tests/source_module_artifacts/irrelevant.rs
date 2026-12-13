@@ -64,6 +64,14 @@ fn decode_ir(bytes: &[u8]) -> IrModule {
     fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap()
 }
 
+fn decode_ir_file(path: &Path) -> IrModule {
+    let ir_bytes = std::fs::read(path).unwrap();
+    let sig_path = path.with_extension("ir.sig");
+    let sig_bytes = sig_path.is_file().then(|| std::fs::read(sig_path).unwrap());
+    fln::imported_ir::decode_ir_artifact_with_sig(&ir_bytes, sig_bytes.as_deref(), 16 << 20)
+        .unwrap()
+}
+
 fn artifacts(artifact: &SourceModuleArtifact) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let companions = artifact.companions.as_ref().unwrap();
     (
@@ -236,6 +244,8 @@ fn write_native(directory: &Path, artifact: &SourceModuleArtifact, ir: &[u8]) {
     let companions = artifact.companions.as_ref().unwrap();
     std::fs::write(directory.join("Main.olean.server"), &companions.server).unwrap();
     std::fs::write(directory.join("Main.olean.private"), &companions.private).unwrap();
+    let ir_sig = fln::source_check::modules::empty_ir_sig_bytes(&artifact.name, 1 << 20).unwrap();
+    std::fs::write(directory.join("Main.ir.sig"), ir_sig).unwrap();
     std::fs::write(directory.join("Main.ir"), ir).unwrap();
 }
 
@@ -272,9 +282,7 @@ fn the_pin_consumes_logical_declarations_and_executes_the_remaining_native_entri
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
-    assert_schedule(&decode_ir(
-        &std::fs::read(reference.join("Main.ir")).unwrap(),
-    ));
+    assert_schedule(&decode_ir_file(&reference.join("Main.ir")));
 
     let mut built = produce(LIVE);
     let artifact = &mut built.artifacts[0];

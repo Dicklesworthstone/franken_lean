@@ -300,6 +300,9 @@ fn check_recursive_module_consumers(lib: PathBuf) {
         let companions = artifact.companions.as_ref().unwrap();
         std::fs::write(path.with_extension("olean.server"), &companions.server).unwrap();
         std::fs::write(path.with_extension("olean.private"), &companions.private).unwrap();
+        let ir_sig =
+            fln::source_check::modules::empty_ir_sig_bytes(&artifact.name, 1 << 20).unwrap();
+        std::fs::write(path.with_extension("ir.sig"), ir_sig).unwrap();
         std::fs::write(path.with_extension("ir"), ir).unwrap();
     }
     // A fresh pin compiler consumes the native caches, then evalConst loads
