@@ -695,3 +695,139 @@ fn private_exported_equation_theorems_project_checked_private_definitions_of_imp
         "{error:?}"
     );
 }
+
+/// The pin's `Init.Data.List.SplitOn.Lemmas` realizes and exports
+/// `_private.Init.Data.List.SplitOn.Basic.0.List.splitOnPPrepend.match_1.congr_eq_2`,
+/// carrying the imported module's `_private` prefix and citing `Lower`'s private
+/// matcher in both its type and proof. Project it against `Lower`'s checked
+/// private definition without exposing the matcher or admitting private axioms
+/// or public types citing private helpers.
+#[test]
+fn exported_foreign_private_congruence_theorems_project_checked_imported_matchers() {
+    let matcher = definition(
+        private_of("Lower", "match_1"),
+        constant(name("Nat")),
+        natural(0),
+        DefinitionSafety::Safe,
+    );
+    let eq_type = Expr::app(
+        Expr::app(
+            Expr::app(
+                Expr::const_(name("Eq"), vec![Level::succ(Level::zero()).unwrap()]),
+                constant(name("Nat")),
+            ),
+            constant(private_of("Lower", "match_1")),
+        ),
+        constant(private_of("Lower", "match_1")),
+    );
+    let eq_proof = Expr::app(
+        Expr::app(
+            Expr::const_(name("Eq.refl"), vec![Level::succ(Level::zero()).unwrap()]),
+            constant(name("Nat")),
+        ),
+        constant(private_of("Lower", "match_1")),
+    );
+    let congr_name = private_of("Lower", "match_1.congr_eq_2");
+    let congr = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: congr_name.clone(),
+            level_params: Vec::new(),
+            type_: eq_type.clone(),
+        },
+        value: eq_proof.clone(),
+        all: vec![congr_name.clone()],
+    });
+    let receipt = upper_over_lower(
+        std::slice::from_ref(&matcher),
+        std::slice::from_ref(&congr),
+        std::slice::from_ref(&congr),
+    );
+    let projected = project_upper(&receipt).unwrap().into_complete().unwrap();
+    let environment = projected.checked.engine.environment();
+    assert!(environment.contains(&congr_name));
+    assert!(!environment.contains(&private_of("Lower", "match_1")));
+    assert!(environment.contains(&name("answer")));
+
+    // A public theorem whose type cites an imported private definition must
+    // still be refused: only `_private.<imported>.0.*` declarations get the
+    // foreign-private type walk.
+    let public_leak = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("leaked_congr"),
+            level_params: Vec::new(),
+            type_: eq_type,
+        },
+        value: eq_proof,
+        all: vec![name("leaked_congr")],
+    });
+    let receipt = upper_over_lower(
+        &[matcher],
+        std::slice::from_ref(&public_leak),
+        std::slice::from_ref(&public_leak),
+    );
+    let error = project_upper(&receipt).unwrap_err();
+    let SourceModuleCheckError::ImportDeclarations { module, error } = error else {
+        panic!("expected exported dependency refusal: {error:?}")
+    };
+    assert_eq!(module, name("Upper"));
+    assert!(
+        matches!(error.as_ref(), OleanCheckError::MissingConstants { declaration, names }
+            if *declaration == name("leaked_congr")
+                && names == &[private_of("Lower", "match_1")]),
+        "{error:?}"
+    );
+
+    // An imported private axiom cited in a foreign-private theorem's type must
+    // still be refused.
+    let private_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: private_of("Lower", "secret_val"),
+            level_params: Vec::new(),
+            type_: constant(name("Nat")),
+        },
+        is_unsafe: false,
+    });
+    let bad_type = Expr::app(
+        Expr::app(
+            Expr::app(
+                Expr::const_(name("Eq"), vec![Level::succ(Level::zero()).unwrap()]),
+                constant(name("Nat")),
+            ),
+            constant(private_of("Lower", "secret_val")),
+        ),
+        constant(private_of("Lower", "secret_val")),
+    );
+    let bad_proof = Expr::app(
+        Expr::app(
+            Expr::const_(name("Eq.refl"), vec![Level::succ(Level::zero()).unwrap()]),
+            constant(name("Nat")),
+        ),
+        constant(private_of("Lower", "secret_val")),
+    );
+    let bad_congr_name = private_of("Lower", "secret_val.congr_eq_1");
+    let bad_congr = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: bad_congr_name.clone(),
+            level_params: Vec::new(),
+            type_: bad_type,
+        },
+        value: bad_proof,
+        all: vec![bad_congr_name.clone()],
+    });
+    let receipt = upper_over_lower(
+        &[private_axiom],
+        std::slice::from_ref(&bad_congr),
+        std::slice::from_ref(&bad_congr),
+    );
+    let error = project_upper(&receipt).unwrap_err();
+    let SourceModuleCheckError::ImportDeclarations { module, error } = error else {
+        panic!("expected exported dependency refusal: {error:?}")
+    };
+    assert_eq!(module, name("Upper"));
+    assert!(
+        matches!(error.as_ref(), OleanCheckError::MissingConstants { declaration, names }
+            if *declaration == bad_congr_name
+                && names == &[private_of("Lower", "secret_val")]),
+        "{error:?}"
+    );
+}

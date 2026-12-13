@@ -1016,13 +1016,12 @@ impl ImportContexts {
     /// its own module's complete world, so the caller resolves it there under the same rules as
     /// `name`'s own private entries. Only modules `name` transitively imports are consulted; the
     /// prefix table is built on the first such reference and each module's entries on demand.
-    fn foreign_private_entry<'s>(
+    fn foreign_private_cache<'s, 'c>(
         &'s self,
         name: &Name,
-        cache: &mut Option<ForeignPrivate<'s>>,
-        dependency: &Name,
-    ) -> Option<&'s ConstantInfo> {
-        let cache = cache.get_or_insert_with(|| {
+        cache: &'c mut Option<ForeignPrivate<'s>>,
+    ) -> &'c mut ForeignPrivate<'s> {
+        cache.get_or_insert_with(|| {
             let mut closure = BTreeSet::new();
             let mut pending: Vec<&Name> = self
                 .modules
@@ -1047,7 +1046,36 @@ impl ImportContexts {
                     .collect(),
                 entries: BTreeMap::new(),
             }
-        });
+        })
+    }
+
+    /// Whether `candidate` carries the `_private.<imported>.0` namespace of a
+    /// module `name` transitively imports (for example, a congruence equation
+    /// theorem realized in `name` for a private matcher defined in an import).
+    fn is_foreign_private_name<'s>(
+        &'s self,
+        name: &Name,
+        cache: &mut Option<ForeignPrivate<'s>>,
+        candidate: &Name,
+    ) -> bool {
+        let cache = self.foreign_private_cache(name, cache);
+        let mut current = candidate.parent();
+        while !current.is_anonymous() {
+            if cache.prefixes.contains_key(&current) {
+                return true;
+            }
+            current = current.parent();
+        }
+        false
+    }
+
+    fn foreign_private_entry<'s>(
+        &'s self,
+        name: &Name,
+        cache: &mut Option<ForeignPrivate<'s>>,
+        dependency: &Name,
+    ) -> Option<&'s ConstantInfo> {
+        let cache = self.foreign_private_cache(name, cache);
         let mut current = dependency.parent();
         while !current.is_anonymous() {
             if let Some(&owner) = cache.prefixes.get(&current) {
@@ -1107,7 +1135,8 @@ impl ImportContexts {
             }
             false
         }
-        let private_prefix = Name::num(Name::from_components(["_private"]).append_core(name), 0);
+        let private_root = Name::from_components(["_private"]);
+        let private_prefix = Name::num(private_root.append_core(name), 0);
         let module_entries: BTreeMap<&Name, &ConstantInfo> = module
             .entries
             .iter()
@@ -1147,7 +1176,9 @@ impl ImportContexts {
             })
         };
         for constant in &public.decoded.constants {
-            let is_private_decl = has_prefix(&private_prefix, constant.name());
+            let is_private_decl = has_prefix(&private_prefix, constant.name())
+                || (has_prefix(&private_root, constant.name())
+                    && self.is_foreign_private_name(name, &mut foreign, constant.name()));
             let (type_, proof) = match constant {
                 ConstantInfo::Defn(definition) if definition.safety != DefinitionSafety::Safe => {
                     (&definition.base.type_, None)
