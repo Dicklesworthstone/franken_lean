@@ -320,6 +320,10 @@ pub struct HandlerOutput<T> {
     /// Must be `Some(digest)` for the dispatcher to stamp `DataGrade::Verified`.
     pub receipt_digest: Option<[u8; 32]>,
     pub resulting_snapshot_id: Option<u64>,
+    /// When a tool (such as `fln_check_source`) admits a new environment root,
+    /// the dispatcher verifies capability scope for this root and stamps it as
+    /// `provenance.env_root` instead of leaving the pre-call root.
+    pub resulting_env_root: Option<[u8; 32]>,
 }
 
 /// Provenance-stamped robot response envelope returned by [`EnvoyDispatcher`].
@@ -447,6 +451,18 @@ impl EnvoyDispatcher {
         let output = handler(&resolved)?;
         check_resources_within_budget(output.resources, request.budget)?;
 
+        let effective_env_root = match output.resulting_env_root {
+            Some(next_root) => {
+                if !resolved.permits_env_root(&next_root) {
+                    return Err(McpError::Unauthorized(
+                        "resulting environment root outside capability scope".to_owned(),
+                    ));
+                }
+                next_root
+            }
+            None => env_root,
+        };
+
         // Anti-laundering law: `DataGrade::Verified` is stamped ONLY when a
         // kernel/checker receipt digest is present.
         let grade = if output.receipt_digest.is_some() {
@@ -471,7 +487,7 @@ impl EnvoyDispatcher {
             profile_id: self.profile_id.clone(),
             request_id,
             token_id: resolved.token_id,
-            env_root,
+            env_root: effective_env_root,
             consensus_policy: effective_consensus,
             receipt_digest: output.receipt_digest,
             replayed_from_idempotency: false,
@@ -569,6 +585,18 @@ impl EnvoyDispatcher {
         let output = handler(&resolved)?;
         check_resources_within_budget(output.resources, request.budget)?;
 
+        let effective_env_root = match output.resulting_env_root {
+            Some(next_root) => {
+                if !resolved.permits_env_root(&next_root) {
+                    return Err(McpError::Unauthorized(
+                        "resulting environment root outside capability scope".to_owned(),
+                    ));
+                }
+                next_root
+            }
+            None => current_env_root,
+        };
+
         let grade = if output.receipt_digest.is_some() {
             DataGrade::Verified
         } else {
@@ -589,7 +617,7 @@ impl EnvoyDispatcher {
             profile_id: self.profile_id.clone(),
             request_id,
             token_id: resolved.token_id,
-            env_root: current_env_root,
+            env_root: effective_env_root,
             consensus_policy: resolved.scope.min_consensus,
             receipt_digest: output.receipt_digest,
             replayed_from_idempotency: false,

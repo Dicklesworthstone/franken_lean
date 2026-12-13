@@ -195,7 +195,11 @@ impl Loaded {
         let oleans = self.oleans()?;
         if oleans.is_empty() {
             if matches!(&self.inputs, Inputs::Modules { sources, .. }
-                if sources.iter().any(|source| parse_source_header(source).is_ok_and(|header| header.module_system)))
+                if sources.iter().any(|source| parse_source_header(source).is_ok_and(|header| header.module_system))
+                    || (!sources.is_empty()
+                        && sources
+                            .iter()
+                            .all(|source| parse_source_header(source).is_ok_and(|header| header.prelude))))
             {
                 return Ok((fln::Engine::builder().build_empty(), None));
             }

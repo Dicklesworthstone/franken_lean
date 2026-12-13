@@ -720,12 +720,14 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                 let removed_imp_json: Vec<String> =
                     removed_imports.iter().map(|s| json_string(s)).collect();
                 let out = format!(
-                    "{{\"schema\":{},\"outcome\":\"diffed\",\"left\":{},\"right\":{},\"leftModule\":{},\"rightModule\":{},\"importPosture\":{},\"logicalRootsComparable\":{logical_roots_comparable},\"leftLogicalRoot\":{},\"rightLogicalRoot\":{},\"leftImportedLogicalRoot\":{},\"rightImportedLogicalRoot\":{},\"importsChanged\":{imports_changed},\"importedRootChanged\":{imported_root_changed},\"addedImports\":[{}],\"removedImports\":[{}],\"unchanged\":{unchanged},\"allChangesProofOnly\":{all_changes_proof_only},\"added\":[{}],\"removed\":[{}],\"modified\":[{}]}}\n",
+                    "{{\"schema\":{},\"outcome\":\"diffed\",\"left\":{},\"right\":{},\"leftModule\":{},\"rightModule\":{},\"leftSeed\":{},\"rightSeed\":{},\"importPosture\":{},\"logicalRootsComparable\":{logical_roots_comparable},\"leftLogicalRoot\":{},\"rightLogicalRoot\":{},\"leftImportedLogicalRoot\":{},\"rightImportedLogicalRoot\":{},\"importsChanged\":{imports_changed},\"importedRootChanged\":{imported_root_changed},\"addedImports\":[{}],\"removedImports\":[{}],\"unchanged\":{unchanged},\"allChangesProofOnly\":{all_changes_proof_only},\"added\":[{}],\"removed\":[{}],\"modified\":[{}]}}\n",
                     json_string(SEMANTIC_DIFF_SCHEMA),
                     json_string(&left.display().to_string()),
                     json_string(&right.display().to_string()),
                     json_string(&before.view.identity.module_name.to_display_string()),
                     json_string(&after.view.identity.module_name.to_display_string()),
+                    json_string(before.view.seed_label()),
+                    json_string(after.view.seed_label()),
                     json_string(posture_label(import_posture)),
                     json_string(&before.root_hex),
                     json_string(&after.root_hex),

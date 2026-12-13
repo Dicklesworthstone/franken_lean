@@ -45,12 +45,46 @@ pub(crate) struct CheckedModuleOptions<'a> {
     pub(crate) cancellation: Option<&'a dyn CancellationProbe>,
 }
 
+/// Initial environment seed on which a checked module is elaborated.
+///
+/// Checked modules always start from [`BaseSeed::Empty`] (plus their explicit
+/// declared imports); legacy headerless `check-source` runs may use
+/// [`BaseSeed::CoercionSeed`]. Roots across differing seeds are never comparable
+/// or reusable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BaseSeed {
+    Empty,
+    #[allow(dead_code)] // Constructed in cross-context root-reuse tests and legacy comparisons.
+    CoercionSeed,
+}
+
+impl BaseSeed {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::CoercionSeed => "coercion-seed",
+        }
+    }
+}
+
 /// Canonical identity of a checked module view. Logical roots across two views
-/// are comparable ONLY when both `module_name` and `posture` match.
+/// are comparable and reusable ONLY when `seed`, `module_name`, and `posture`
+/// all match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModuleIdentity {
+    pub(crate) seed: BaseSeed,
     pub(crate) module_name: Name,
     pub(crate) posture: ImportPosture,
+}
+
+impl ModuleIdentity {
+    /// Returns `true` iff a logical root computed under `other` is eligible for
+    /// comparison or reuse under `self` (identical seed, module name, and posture).
+    pub(crate) fn can_reuse_root_from(&self, other: &Self) -> bool {
+        self.seed == other.seed
+            && self.module_name == other.module_name
+            && self.posture == other.posture
+    }
 }
 
 /// Authored UTF-8 source extent and identifier span of an admitted declaration.
@@ -119,9 +153,13 @@ pub(crate) struct CheckedModuleView {
 }
 
 impl CheckedModuleView {
-    /// Logical roots may only be compared when module identity and posture match.
+    /// Logical roots may only be compared when seed, module identity, and posture match.
     pub(crate) fn can_compare_logical_root_with(&self, other: &Self) -> bool {
-        self.identity == other.identity
+        self.identity.can_reuse_root_from(&other.identity)
+    }
+
+    pub(crate) fn seed_label(&self) -> &'static str {
+        self.identity.seed.label()
     }
 
     pub(crate) fn posture_label(&self) -> &'static str {
@@ -799,6 +837,7 @@ fn check_loaded_closure(
 
     Ok(CheckedModuleView {
         identity: ModuleIdentity {
+            seed: BaseSeed::Empty,
             module_name: loaded.entry_name,
             posture: options.posture,
         },
@@ -1190,7 +1229,7 @@ mod tests {
         assert!(cancelled.is_cancelled());
         assert_eq!(cancelled.exit_code, 3);
 
-        // Posture mismatch prevents logical root comparison even for identical module names.
+        // Posture, module name, and seed mismatches all refuse logical root comparison/reuse.
         let recheck_view = check_inline(
             src,
             Name::from_components(["DocMod"]),
@@ -1210,5 +1249,28 @@ mod tests {
         )
         .expect("reuse-verified");
         assert!(!recheck_view.can_compare_logical_root_with(&reuse_view));
+        assert!(reuse_view.identity.can_reuse_root_from(&ModuleIdentity {
+            seed: BaseSeed::Empty,
+            module_name: Name::from_components(["DocMod"]),
+            posture: ImportPosture::ReuseVerified,
+        }));
+        // Seed mismatch (empty vs coercion-seed) is refused.
+        assert!(!reuse_view.identity.can_reuse_root_from(&ModuleIdentity {
+            seed: BaseSeed::CoercionSeed,
+            module_name: Name::from_components(["DocMod"]),
+            posture: ImportPosture::ReuseVerified,
+        }));
+        // Module identity mismatch (e.g. Proofs.Base vs __mcp) is refused.
+        assert!(!reuse_view.identity.can_reuse_root_from(&ModuleIdentity {
+            seed: BaseSeed::Empty,
+            module_name: Name::from_components(["__mcp"]),
+            posture: ImportPosture::ReuseVerified,
+        }));
+        // Posture mismatch is refused.
+        assert!(!reuse_view.identity.can_reuse_root_from(&ModuleIdentity {
+            seed: BaseSeed::Empty,
+            module_name: Name::from_components(["DocMod"]),
+            posture: ImportPosture::Recheck,
+        }));
     }
 }

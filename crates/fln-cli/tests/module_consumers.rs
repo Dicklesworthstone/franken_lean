@@ -185,7 +185,10 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         );
     }
 
-    // 4. `fln check-source` succeeds on Base, Proofs, and downstream Use.lean via LEAN_PATH.
+    // 4. `fln check-source` succeeds on Base, Proofs, and downstream Use.lean via LEAN_PATH,
+    //    starting from an empty base environment (never leaking coercion seed into `prelude`).
+    let mut check_source_base_root = String::new();
+    let mut check_source_base_initial_root = String::new();
     for (label, file, with_lean_path) in [
         ("check-source Base", &base_path, false),
         ("check-source Proofs", &proofs_path, false),
@@ -208,7 +211,30 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         );
         let json = parse_json_stdout(&out, label);
         assert_eq!(json["outcome"], "complete", "{label}: {json}");
+        if label == "check-source Base" {
+            check_source_base_initial_root = json["baseLogicalRoot"]
+                .as_str()
+                .expect("baseLogicalRoot")
+                .to_owned();
+            check_source_base_root = json["resultLogicalRoot"]
+                .as_str()
+                .expect("resultLogicalRoot")
+                .to_owned();
+        }
     }
+    // Negative control: `prelude` with no imports must NOT leak `Nat` from the synthetic coercion seed.
+    let prelude_leak = scratch.path().join("PreludeLeak.lean");
+    fs::write(&prelude_leak, "prelude\ndef leak : Nat := 1\n").expect("write PreludeLeak.lean");
+    let leak_out = Command::new(fln_bin())
+        .args(["check-source", "--json"])
+        .arg(&prelude_leak)
+        .output()
+        .expect("check-source prelude leak");
+    assert_ne!(
+        leak_out.status.code(),
+        Some(0),
+        "prelude module must not silently receive coercion-seed Nat: {leak_out:?}"
+    );
 
     // 5. `fln docs --format both` on `Proofs/Base.lean`: real HTML + PDF, both names, exact spans.
     let base_docs_dir = scratch.path().join("docs_base");
@@ -240,10 +266,19 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         base_mod_detail["module"], "Proofs.Base",
         "{base_mod_detail}"
     );
+    assert_eq!(base_mod_detail["seed"], "empty", "{base_mod_detail}");
     let base_docs_root = base_mod_detail["logicalRoot"]
         .as_str()
         .expect("logicalRoot")
         .to_owned();
+    assert_eq!(
+        base_mod_detail["importedLogicalRoot"], check_source_base_initial_root,
+        "docs and check-source must start from the same empty initial root on prelude Base.lean"
+    );
+    assert_eq!(
+        base_docs_root, check_source_base_root,
+        "docs and check-source must produce the same logical root on prelude Base.lean"
+    );
     let decls = base_mod_detail["declarations"].as_array().expect("decls");
     assert_eq!(decls.len(), 2, "{decls:?}");
     assert_eq!(decls[0]["name"], "Proofs.identity");
@@ -606,6 +641,28 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         .strip_prefix("prelude\n")
         .expect("prelude prefix");
     fs::write(&no_header, no_header_src).expect("write HeaderFree.lean");
+    let hf_check_source = Command::new(fln_bin())
+        .args(["check-source", "--json"])
+        .arg(&no_header)
+        .output()
+        .expect("check-source header-free");
+    assert_eq!(
+        hf_check_source.status.code(),
+        Some(0),
+        "{hf_check_source:?}"
+    );
+    let hf_cs_json = parse_json_stdout(&hf_check_source, "check-source header-free");
+    // Legacy headerless `check-source` uses the synthetic coercion seed, so its base and result
+    // roots intentionally differ from the empty-seed `prelude` check — proving clients must
+    // compare seed/baseLogicalRoot before reusing roots across contexts.
+    assert_ne!(
+        hf_cs_json["baseLogicalRoot"], check_source_base_initial_root,
+        "headerless check-source uses coercion seed, distinct from empty prelude root"
+    );
+    assert_ne!(
+        hf_cs_json["resultLogicalRoot"], check_source_base_root,
+        "cross-seed logical roots must remain distinct"
+    );
     let hf_docs = Command::new(fln_bin())
         .args(["docs", "--format", "both", "--out"])
         .arg(scratch.path().join("hf_docs"))
@@ -614,6 +671,13 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         .output()
         .expect("docs header-free");
     assert_eq!(hf_docs.status.code(), Some(0), "{hf_docs:?}");
+    let hf_docs_json = parse_json_stdout(&hf_docs, "docs header-free");
+    assert_eq!(hf_docs_json["moduleDetails"][0]["seed"], "empty");
+    assert_eq!(hf_docs_json["moduleDetails"][0]["prelude"], false);
+    assert_eq!(
+        hf_docs_json["moduleDetails"][0]["logicalRoot"],
+        base_docs_root
+    );
     let hf_search = Command::new(fln_bin())
         .args(["search", "--text", "--json", "identity"])
         .arg(&no_header)
@@ -631,6 +695,17 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         parse_json_stdout(&hf_diff, "diff header-free")["unchanged"],
         true
     );
+    // Cross-context diff (`Proofs/Base.lean` vs `HeaderFree.lean`) MUST refuse root comparison
+    // (`logicalRootsComparable: false`) because their module identities differ (`Proofs.Base` vs `HeaderFree`).
+    let cross_diff = Command::new(fln_bin())
+        .args(["diff", "--source", "--json"])
+        .arg(&base_path)
+        .arg(&no_header)
+        .output()
+        .expect("diff Base vs HeaderFree");
+    assert_eq!(cross_diff.status.code(), Some(0), "{cross_diff:?}");
+    let cross_json = parse_json_stdout(&cross_diff, "diff Base vs HeaderFree");
+    assert_eq!(cross_json["logicalRootsComparable"], false, "{cross_json}");
 }
 
 #[test]
@@ -1225,6 +1300,15 @@ fn mcp_check_source_accepts_unmodified_prelude_fixture_and_refuses_eval_sentinel
     assert_eq!(robot["grade"], "verified", "{robot}");
     assert_eq!(robot["data"]["accepted"], true, "{robot}");
     assert_eq!(robot["data"]["declarationsIndexed"], 2, "{robot}");
+    assert_eq!(robot["data"]["seed"], "empty", "{robot}");
+    assert_eq!(robot["data"]["module"], "__mcp", "{robot}");
+    let mcp_root = robot["data"]["resultLogicalRoot"]
+        .as_str()
+        .expect("resultLogicalRoot")
+        .to_owned();
+    assert_ne!(mcp_root, "0".repeat(64), "{robot}");
+    assert_eq!(robot["provenance"]["envRoot"], mcp_root, "{robot}");
+    assert_eq!(robot["provenance"]["receiptDigest"], mcp_root, "{robot}");
 
     // 2. Both names are searchable in Envoy Bloodhound.
     let search_req = serde_json::json!({
@@ -1275,6 +1359,14 @@ fn mcp_check_source_accepts_unmodified_prelude_fixture_and_refuses_eval_sentinel
     .expect("eval robot");
     assert_eq!(eval_robot["grade"], "provisional", "{eval_robot}");
     assert_eq!(eval_robot["data"]["accepted"], false, "{eval_robot}");
+    assert_eq!(
+        eval_robot["provenance"]["envRoot"], mcp_root,
+        "failed eval check must preserve last verified session envRoot: {eval_robot}"
+    );
+    assert!(
+        eval_robot["provenance"]["receiptDigest"].is_null(),
+        "{eval_robot}"
+    );
 
     drop(stdin);
     let started = Instant::now();

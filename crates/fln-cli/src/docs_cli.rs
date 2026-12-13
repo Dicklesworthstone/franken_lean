@@ -708,10 +708,11 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
                         format!(",{}", crate::source_check::posture_json(report))
                     });
                 format!(
-                    "{{\"module\":{},\"pageName\":{},\"source\":{},\"prelude\":{},\"posture\":{},\"logicalRoot\":{},\"importedLogicalRoot\":{},\"importClosureDigest\":{},\"sourceBytes\":{},\"imports\":[{}],\"localDependencies\":[{}],\"externalImports\":[{}]{posture_report_json},\"declarations\":[{}]}}",
+                    "{{\"module\":{},\"pageName\":{},\"source\":{},\"seed\":{},\"prelude\":{},\"posture\":{},\"logicalRoot\":{},\"importedLogicalRoot\":{},\"importClosureDigest\":{},\"sourceBytes\":{},\"imports\":[{}],\"localDependencies\":[{}],\"externalImports\":[{}]{posture_report_json},\"declarations\":[{}]}}",
                     json_string(&m.view.identity.module_name.to_display_string()),
                     json_string(&m.page_name.to_display_string()),
                     json_string(&m.view.origin_label),
+                    json_string(m.view.seed_label()),
                     m.view.prelude,
                     json_string(m.view.posture_label()),
                     json_string(&m.view.logical_root.0.to_hex()),

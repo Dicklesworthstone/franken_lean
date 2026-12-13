@@ -1073,6 +1073,409 @@ fn fln_serve_mcp_refuses_stdin_that_is_not_a_pipe() {
     assert!(output.stdout.is_empty(), "{output:?}");
 }
 
+/// Real-pipe MCP module-source controls (`fln-module-consumers-test-wkop`), with a fresh stdio
+/// session per variant across both 2024-11-05 and the negotiated modern revision:
+/// 1. Unmodified `docs/NATIVE_LAKE.md` `Proofs/Base.lean` (with `prelude`) returns `verified`,
+///    `accepted=true`, `declarationsIndexed=2`, non-zero `provenance.envRoot == resultLogicalRoot`.
+/// 2. Fresh header-free control dynamically matches the resulting logical root while distinguishing
+///    `prelude: false` vs `prelude: true`.
+/// 3. Invalid, budget/capability-limited (`--max-bytes`), and cancelled checks leave the last
+///    verified index, snapshot, and session root untouched.
+#[test]
+fn fln_serve_mcp_module_source_controls_both_protocol_revisions() {
+    let proofs_base = concat!(
+        "prelude\n",
+        "def Proofs.identity (A : Type) (a : A) : A := a\n",
+        "theorem Proofs.keep (P : Prop) (h : P) : P := h\n",
+    );
+    let header_free = proofs_base
+        .strip_prefix("prelude\n")
+        .expect("prelude header");
+    let invalid_src = "prelude\ntheorem broken (P : Prop) (Q : Prop) (h : P) : Q := h\n";
+
+    // --- Variant 1: Fresh 2024-11-05 stdio session with unchanged `Proofs/Base.lean` ---
+    let mut legacy_base = McpChild::spawn(&[]);
+    let init = legacy_base.request(
+        1,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fln-module-e2e","version":"0"}}}"#,
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05", "{init}");
+    legacy_base.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let list = legacy_base.request(
+        2,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    );
+    assert_eq!(tool_names(&list), ENVOY_TOOLS, "{list}");
+
+    let check_base_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "fln_check_source",
+            "arguments": { "source": proofs_base }
+        }
+    });
+    let base_resp = legacy_base.request(3, &check_base_req.to_string());
+    let (is_error, base_robot) = tool_payload(&base_resp);
+    assert!(!is_error, "{base_resp}");
+    assert_eq!(base_robot["grade"], "verified", "{base_robot}");
+    assert_eq!(base_robot["data"]["accepted"], true, "{base_robot}");
+    assert_eq!(base_robot["data"]["declarationsIndexed"], 2, "{base_robot}");
+    assert_eq!(base_robot["data"]["seed"], "empty", "{base_robot}");
+    assert_eq!(base_robot["data"]["module"], "__mcp", "{base_robot}");
+    assert_eq!(
+        base_robot["data"]["importPosture"], "reuse-verified",
+        "{base_robot}"
+    );
+    assert_eq!(base_robot["data"]["prelude"], true, "{base_robot}");
+    let verified_root = base_robot["data"]["resultLogicalRoot"]
+        .as_str()
+        .expect("resultLogicalRoot")
+        .to_owned();
+    assert_ne!(verified_root, "0".repeat(64), "{base_robot}");
+    assert_eq!(
+        base_robot["provenance"]["envRoot"], verified_root,
+        "provenance.envRoot must reflect admitted root: {base_robot}"
+    );
+    assert_eq!(
+        base_robot["provenance"]["receiptDigest"], verified_root,
+        "{base_robot}"
+    );
+
+    // Establish snapshot 1 under the verified root.
+    let goal_resp = legacy_base.request(
+        4,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fln_goal_state","arguments":{"source":"theorem g (P : Prop) (h : P) : P := by exact h\n"}}}"#,
+    );
+    let (is_error, goal_robot) = tool_payload(&goal_resp);
+    assert!(!is_error, "{goal_resp}");
+    assert_eq!(goal_robot["data"]["snapshotId"], 1, "{goal_robot}");
+    assert_eq!(
+        goal_robot["provenance"]["envRoot"], verified_root,
+        "{goal_robot}"
+    );
+
+    // Negative control: invalid proof stays provisional and preserves last verified index, snapshot, and root.
+    let invalid_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "fln_check_source",
+            "arguments": { "source": invalid_src }
+        }
+    });
+    let invalid_resp = legacy_base.request(5, &invalid_req.to_string());
+    let (is_error, invalid_robot) = tool_payload(&invalid_resp);
+    assert!(!is_error, "{invalid_resp}");
+    assert_eq!(invalid_robot["grade"], "provisional", "{invalid_robot}");
+    assert_eq!(invalid_robot["data"]["accepted"], false, "{invalid_robot}");
+    assert_eq!(
+        invalid_robot["provenance"]["envRoot"], verified_root,
+        "{invalid_robot}"
+    );
+    assert!(
+        invalid_robot["provenance"]["receiptDigest"].is_null(),
+        "{invalid_robot}"
+    );
+
+    let search_after_invalid = legacy_base.request(
+        6,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fln_search_lemmas","arguments":{"query":"identity"}}}"#,
+    );
+    let (is_error, search_robot) = tool_payload(&search_after_invalid);
+    assert!(!is_error, "{search_after_invalid}");
+    assert_eq!(search_robot["data"]["staleIndex"], false, "{search_robot}");
+    assert_eq!(
+        search_robot["provenance"]["envRoot"], verified_root,
+        "{search_robot}"
+    );
+    assert!(
+        search_robot["data"]["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .any(|c| c["name"] == "Proofs.identity"),
+        "{search_robot}"
+    );
+    let fork_after_invalid = legacy_base.request(
+        7,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fln_fork_snapshot","arguments":{"snapshot_id":1,"tag":"intact"}}}"#,
+    );
+    let (is_error, fork_robot) = tool_payload(&fork_after_invalid);
+    assert!(!is_error, "{fork_after_invalid}");
+    assert_eq!(fork_robot["data"]["parentSnapshotId"], 1, "{fork_robot}");
+    assert_eq!(fork_robot["data"]["snapshotId"], 2, "{fork_robot}");
+    assert_eq!(
+        fork_robot["provenance"]["envRoot"], verified_root,
+        "{fork_robot}"
+    );
+    let (code, stderr, unclaimed) = legacy_base.finish();
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(unclaimed.is_empty(), "{unclaimed:?}");
+
+    // --- Variant 2: Fresh 2024-11-05 stdio session with header-free positive control ---
+    let mut legacy_hf = McpChild::spawn(&[]);
+    let init_hf = legacy_hf.request(
+        1,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fln-module-e2e-hf","version":"0"}}}"#,
+    );
+    assert_eq!(
+        init_hf["result"]["protocolVersion"], "2024-11-05",
+        "{init_hf}"
+    );
+    legacy_hf.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let hf_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "fln_check_source",
+            "arguments": { "source": header_free }
+        }
+    });
+    let hf_resp = legacy_hf.request(2, &hf_req.to_string());
+    let (is_error, hf_robot) = tool_payload(&hf_resp);
+    assert!(!is_error, "{hf_resp}");
+    assert_eq!(hf_robot["grade"], "verified", "{hf_robot}");
+    assert_eq!(hf_robot["data"]["accepted"], true, "{hf_robot}");
+    assert_eq!(hf_robot["data"]["declarationsIndexed"], 2, "{hf_robot}");
+    assert_eq!(hf_robot["data"]["prelude"], false, "{hf_robot}");
+    assert_eq!(
+        hf_robot["data"]["resultLogicalRoot"], verified_root,
+        "dynamic root parity between prelude and header-free controls under equal empty seed"
+    );
+    assert_eq!(
+        hf_robot["provenance"]["envRoot"], verified_root,
+        "{hf_robot}"
+    );
+    let (code, stderr, unclaimed) = legacy_hf.finish();
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(unclaimed.is_empty(), "{unclaimed:?}");
+
+    // --- Variant 3: Fresh budget/capability-limited stdio session (`--max-bytes 120`) ---
+    let mut limited = McpChild::spawn(&["--max-bytes".as_ref(), "120".as_ref()]);
+    let init_lim = limited.request(
+        1,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fln-module-e2e-lim","version":"0"}}}"#,
+    );
+    assert_eq!(
+        init_lim["result"]["protocolVersion"], "2024-11-05",
+        "{init_lim}"
+    );
+    limited.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let lim_ok = limited.request(
+        2,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "fln_check_source", "arguments": { "source": proofs_base } }
+        })
+        .to_string(),
+    );
+    let (is_error, lim_ok_robot) = tool_payload(&lim_ok);
+    assert!(!is_error, "{lim_ok}");
+    assert_eq!(lim_ok_robot["provenance"]["envRoot"], verified_root);
+
+    let lim_goal = limited.request(
+        3,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fln_goal_state","arguments":{"source":"theorem g (P : Prop) (h : P) : P := by exact h\n"}}}"#,
+    );
+    let (is_error, lim_goal_robot) = tool_payload(&lim_goal);
+    assert!(!is_error, "{lim_goal}");
+    assert_eq!(lim_goal_robot["data"]["snapshotId"], 1);
+
+    // Negative control: source exceeding `--max-bytes` returns -32003 and preserves verified index, snapshot, and root.
+    let over_budget_src = format!(
+        "prelude\n-- {}\ndef overLimit (P : Prop) (h : P) : P := h\n",
+        "z".repeat(200)
+    );
+    let lim_over = limited.request(
+        4,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "fln_check_source", "arguments": { "source": over_budget_src } }
+        })
+        .to_string(),
+    );
+    let (is_error, lim_over_payload) = tool_payload(&lim_over);
+    assert!(is_error, "{lim_over}");
+    assert_eq!(
+        lim_over_payload["error"]["code"], -32003,
+        "{lim_over_payload}"
+    );
+
+    let lim_search = limited.request(
+        5,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fln_search_lemmas","arguments":{"query":"identity"}}}"#,
+    );
+    let (is_error, lim_search_robot) = tool_payload(&lim_search);
+    assert!(!is_error, "{lim_search}");
+    assert_eq!(lim_search_robot["provenance"]["envRoot"], verified_root);
+    assert_eq!(lim_search_robot["data"]["staleIndex"], false);
+    assert!(
+        lim_search_robot["data"]["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .any(|c| c["name"] == "Proofs.identity"),
+        "{lim_search_robot}"
+    );
+    let lim_fork = limited.request(
+        6,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fln_fork_snapshot","arguments":{"snapshot_id":1}}}"#,
+    );
+    let (is_error, lim_fork_robot) = tool_payload(&lim_fork);
+    assert!(!is_error, "{lim_fork}");
+    assert_eq!(lim_fork_robot["data"]["snapshotId"], 2);
+    let (code, stderr, unclaimed) = limited.finish();
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(unclaimed.is_empty(), "{unclaimed:?}");
+
+    // --- Variant 4: Fresh negotiated modern revision (2026-07-28) stdio session ---
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+    let mut modern = McpChild::spawn(&[]);
+    let discover = modern.request(
+        1,
+        &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{meta}}}}}"#),
+    );
+    assert_eq!(discover["result"]["resultType"], "complete", "{discover}");
+    let mod_list = modern.request(
+        2,
+        &format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{meta}}}}}"#),
+    );
+    assert_eq!(tool_names(&mod_list), ENVOY_TOOLS, "{mod_list}");
+
+    let mod_base_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "fln_check_source",
+            "arguments": { "source": proofs_base },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let mod_base = modern.request(3, &mod_base_req.to_string());
+    assert_eq!(mod_base["result"]["resultType"], "complete", "{mod_base}");
+    let (is_error, mod_robot) = tool_payload(&mod_base);
+    assert!(!is_error, "{mod_base}");
+    assert_eq!(mod_base["result"]["structuredContent"], mod_robot);
+    assert_eq!(mod_robot["grade"], "verified", "{mod_robot}");
+    assert_eq!(mod_robot["data"]["accepted"], true, "{mod_robot}");
+    assert_eq!(mod_robot["data"]["declarationsIndexed"], 2, "{mod_robot}");
+    assert_eq!(
+        mod_robot["data"]["resultLogicalRoot"], verified_root,
+        "{mod_robot}"
+    );
+    assert_eq!(
+        mod_robot["provenance"]["envRoot"], verified_root,
+        "{mod_robot}"
+    );
+
+    // Store snapshot 1 under the modern session's verified root.
+    let mod_goal = modern.request(
+        4,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"fln_goal_state","arguments":{{"source":"theorem g (P : Prop) (h : P) : P := by exact h\n"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, mod_goal_robot) = tool_payload(&mod_goal);
+    assert!(!is_error, "{mod_goal}");
+    assert_eq!(mod_goal_robot["data"]["snapshotId"], 1, "{mod_goal_robot}");
+
+    // Hold the blocking pool with a slow check that ends in a rejected theorem (so it commits
+    // nothing), queue a valid check behind it, and cancel the queued check before it runs.
+    let mut slow_reject = String::from("prelude\\n");
+    for i in 0..250 {
+        slow_reject.push_str(&format!("theorem hold{i} (P : Prop) (h : P) : P := h\\n"));
+    }
+    slow_reject.push_str("theorem holdBad (P : Prop) (Q : Prop) (h : P) : Q := h\\n");
+    modern.send(&format!(
+        // Negative control: slow rejected check holds the pool and commits nothing.
+        r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"fln_check_source","arguments":{{"source":"{slow_reject}"}},{meta}}}}}"#
+    ));
+    modern.send(&format!(
+        // Negative control: queued valid check is cancelled before execution and commits nothing.
+        r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"fln_check_source","arguments":{{"source":"prelude\ndef cancelledModern (P : Prop) (h : P) : P := h\n"}},{meta}}}}}"#
+    ));
+    modern.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6}}"#);
+
+    let slow_resp = modern.response(5);
+    let (is_error, slow_payload) = tool_payload(&slow_resp);
+    if is_error {
+        assert_eq!(slow_payload["error"]["code"], -32003, "{slow_resp}");
+    } else {
+        assert_eq!(slow_payload["grade"], "provisional", "{slow_resp}");
+        assert_eq!(slow_payload["data"]["accepted"], false, "{slow_resp}");
+        assert_eq!(
+            slow_payload["provenance"]["envRoot"], verified_root,
+            "{slow_resp}"
+        );
+    }
+
+    // Verified index, snapshot 1, and session envRoot remain untouched after both controls.
+    let mod_search_ok = modern.request(
+        7,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"fln_search_lemmas","arguments":{{"query":"identity"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, mod_search_robot) = tool_payload(&mod_search_ok);
+    assert!(!is_error, "{mod_search_ok}");
+    assert_eq!(mod_search_robot["provenance"]["envRoot"], verified_root);
+    assert_eq!(mod_search_robot["data"]["staleIndex"], false);
+    assert!(
+        mod_search_robot["data"]["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .any(|c| c["name"] == "Proofs.identity"),
+        "{mod_search_robot}"
+    );
+    let mod_search_cancelled = modern.request(
+        8,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"fln_search_lemmas","arguments":{{"query":"cancelledModern"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, mod_cancel_robot) = tool_payload(&mod_search_cancelled);
+    assert!(!is_error, "{mod_search_cancelled}");
+    assert!(
+        mod_cancel_robot["data"]["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .all(|c| c["name"] != "cancelledModern"),
+        "{mod_cancel_robot}"
+    );
+    let mod_fork = modern.request(
+        9,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":1,"tag":"modern-intact"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, mod_fork_robot) = tool_payload(&mod_fork);
+    assert!(!is_error, "{mod_fork}");
+    assert_eq!(mod_fork_robot["data"]["snapshotId"], 2, "{mod_fork_robot}");
+    assert_eq!(mod_fork_robot["provenance"]["envRoot"], verified_root);
+
+    let (code, stderr, unclaimed) = modern.finish();
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(
+        unclaimed.iter().all(|m| m["id"] != 6),
+        "cancelled call produced a response: {unclaimed:?}"
+    );
+    assert!(unclaimed.is_empty(), "{unclaimed:?}");
+}
+
 fn extract_json_str(haystack: &str, needle: &str) -> String {
     let start = haystack
         .find(needle)

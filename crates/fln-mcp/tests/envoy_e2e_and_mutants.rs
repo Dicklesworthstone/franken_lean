@@ -349,6 +349,7 @@ fn macaroon_capability_attenuation_default_off_writes_idempotency_and_anti_laund
                     },
                     receipt_digest: None,
                     resulting_snapshot_id: Some(2),
+                    resulting_env_root: None,
                 })
             },
         )
@@ -379,15 +380,42 @@ fn macaroon_capability_attenuation_default_off_writes_idempotency_and_anti_laund
                     },
                     receipt_digest: Some([0xEE; 32]),
                     resulting_snapshot_id: Some(3),
+                    resulting_env_root: Some(root_env_a),
                 })
             },
         )
         .unwrap();
     assert_eq!(verified.response.grade, DataGrade::Verified);
+    assert_eq!(verified.provenance.env_root, root_env_a);
     assert_eq!(
         verified.provenance.consensus_policy,
         ConsensusPolicy::Release
     );
+
+    // Handler attempting to advance to a root outside `delegated`'s allowed_env_roots is refused.
+    assert!(matches!(
+        disp.dispatch_tool(
+            &delegated,
+            &ToolRequest {
+                idempotency_key: None,
+                ..req_ok.clone()
+            },
+            root_env_a,
+            ConsensusPolicy::Strict,
+            |_| Ok(HandlerOutput {
+                payload: "forbidden-advance",
+                resources: ResourceFacts {
+                    wall_ms: 1,
+                    memory_bytes: 0,
+                    heartbeats: 1,
+                },
+                receipt_digest: Some(root_env_c),
+                resulting_snapshot_id: None,
+                resulting_env_root: Some(root_env_c),
+            }),
+        ),
+        Err(McpError::Unauthorized(_))
+    ));
 
     // Budget exceeded during handler execution -> typed Inconclusive(BudgetExceeded).
     assert_eq!(
@@ -408,6 +436,7 @@ fn macaroon_capability_attenuation_default_off_writes_idempotency_and_anti_laund
                 },
                 receipt_digest: Some([0x11; 32]),
                 resulting_snapshot_id: None,
+                resulting_env_root: None,
             })
         )
         .unwrap_err(),
@@ -461,6 +490,7 @@ fn macaroon_capability_attenuation_default_off_writes_idempotency_and_anti_laund
                 },
                 receipt_digest: Some([0x88; 32]),
                 resulting_snapshot_id: Some(10),
+                resulting_env_root: None,
             })
         })
         .unwrap();

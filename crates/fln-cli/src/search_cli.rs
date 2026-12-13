@@ -299,7 +299,9 @@ struct IndexedSource {
     module_name: String,
     source_path: String,
     source_kind: &'static str,
+    seed: &'static str,
     posture: &'static str,
+    base_logical_root: Option<String>,
     logical_root: [u8; 32],
     index: BloodhoundIndex,
     decl_meta: BTreeMap<Name, DeclMeta>,
@@ -415,7 +417,9 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
                 module_name,
                 source_path: path_display,
                 source_kind: "olean",
+                seed: "olean",
                 posture: "artifact",
+                base_logical_root: None,
                 logical_root: file_root,
                 index,
                 decl_meta,
@@ -463,7 +467,9 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
                 module_name: view.identity.module_name.to_display_string(),
                 source_path: path_display,
                 source_kind: "lean",
+                seed: view.seed_label(),
                 posture: view.posture_label(),
+                base_logical_root: Some(view.imported_logical_root.0.to_hex()),
                 logical_root: file_root,
                 index,
                 decl_meta,
@@ -590,11 +596,16 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
         let sources_json: Vec<String> = sources
             .iter()
             .map(|s| {
+                let base_root_json = s
+                    .base_logical_root
+                    .as_deref()
+                    .map_or_else(|| "null".to_owned(), json_string);
                 format!(
-                    "{{\"path\":{},\"module\":{},\"sourceKind\":{},\"posture\":{},\"logicalRoot\":{},\"declarations\":{}}}",
+                    "{{\"path\":{},\"module\":{},\"sourceKind\":{},\"seed\":{},\"posture\":{},\"baseLogicalRoot\":{base_root_json},\"logicalRoot\":{},\"declarations\":{}}}",
                     json_string(&s.source_path),
                     json_string(&s.module_name),
                     json_string(s.source_kind),
+                    json_string(s.seed),
                     json_string(s.posture),
                     json_string(&hex_32(&s.logical_root)),
                     s.index.len(),

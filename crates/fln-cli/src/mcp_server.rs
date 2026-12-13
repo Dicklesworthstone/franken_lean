@@ -322,7 +322,7 @@ impl McpSession {
                         &req,
                         *current_root,
                         ConsensusPolicy::Standard,
-                        |_cap| {
+                        |cap| {
                             if source.len() > max_bytes {
                                 return Err(fln_mcp::McpInconclusive::BudgetExceeded.into());
                             }
@@ -346,10 +346,17 @@ impl McpSession {
                             };
                             match check_result {
                                 Ok(view) => {
-                                    // The admitted root and its declarations become searchable
-                                    // only when this answer will be delivered as accepted.
-                                    commit_gate(budget, resources, still_wanted)?;
                                     let root = view.logical_root_bytes();
+                                    // Capability and commit gates run BEFORE mutating session
+                                    // state so a capability-limited, over-budget, or cancelled
+                                    // check leaves the last verified root and index untouched.
+                                    if !cap.permits_env_root(&root) {
+                                        return Err(McpError::Unauthorized(
+                                            "checked environment root outside capability scope"
+                                                .to_owned(),
+                                        ));
+                                    }
+                                    commit_gate(budget, resources, still_wanted)?;
                                     *current_root = root;
                                     bloodhound.set_index_logical_root(root);
                                     let mut indexed = 0usize;
@@ -372,7 +379,12 @@ impl McpSession {
                                         }
                                     }
                                     let payload = format!(
-                                        "{{\"accepted\":true,\"resultLogicalRoot\":{},\"declarationsIndexed\":{indexed}}}",
+                                        "{{\"accepted\":true,\"module\":{},\"seed\":{},\"importPosture\":{},\"prelude\":{},\"baseLogicalRoot\":{},\"resultLogicalRoot\":{},\"declarationsIndexed\":{indexed}}}",
+                                        json_string(&view.identity.module_name.to_display_string()),
+                                        json_string(view.seed_label()),
+                                        json_string(view.posture_label()),
+                                        view.prelude,
+                                        json_string(&view.imported_logical_root.0.to_hex()),
                                         json_string(&view.logical_root.0.to_hex()),
                                     );
                                     Ok(HandlerOutput {
@@ -380,6 +392,7 @@ impl McpSession {
                                         resources,
                                         receipt_digest: Some(root),
                                         resulting_snapshot_id: None,
+                                        resulting_env_root: Some(root),
                                     })
                                 }
                                 Err(err) if err.is_cancelled() || !still_wanted() => {
@@ -398,6 +411,7 @@ impl McpSession {
                                         resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
+                                        resulting_env_root: None,
                                     })
                                 }
                                 Err(err) if err.diagnostic_class == "internal-fault" => {
@@ -410,6 +424,7 @@ impl McpSession {
                                         resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
+                                        resulting_env_root: None,
                                     })
                                 }
                                 Err(err) => {
@@ -423,6 +438,7 @@ impl McpSession {
                                         resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
+                                        resulting_env_root: None,
                                     })
                                 }
                             }
@@ -532,6 +548,7 @@ impl McpSession {
                                 resources,
                                 receipt_digest: None,
                                 resulting_snapshot_id: Some(snap_id),
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -609,6 +626,7 @@ impl McpSession {
                                 resources,
                                 receipt_digest: None,
                                 resulting_snapshot_id: Some(child_id),
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -724,6 +742,7 @@ impl McpSession {
                                 },
                                 receipt_digest: None,
                                 resulting_snapshot_id: None,
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -795,6 +814,7 @@ impl McpSession {
                                 },
                                 receipt_digest: None,
                                 resulting_snapshot_id: None,
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -864,6 +884,7 @@ impl McpSession {
                                 },
                                 receipt_digest: None,
                                 resulting_snapshot_id: None,
+                                resulting_env_root: None,
                             })
                         },
                     )
@@ -1653,5 +1674,144 @@ mod tests {
             matches!(&refused, Err((-32003, msg)) if msg.contains("byte limit")),
             "{refused:?}"
         );
+    }
+
+    /// `fln_check_source` on a real `prelude` module populates `provenance.envRoot` with the
+    /// admitted root (matching `data.resultLogicalRoot` and `provenance.receiptDigest`, never
+    /// zero), and a subsequent invalid, cancelled, over-budget, or capability-limited check leaves
+    /// the last verified index, snapshot, and session root untouched.
+    #[test]
+    fn check_source_updates_provenance_env_root_and_failed_controls_preserve_verified_state() {
+        let base_src = concat!(
+            "prelude\n",
+            "def Proofs.identity (A : Type) (a : A) : A := a\n",
+            "theorem Proofs.keep (P : Prop) (h : P) : P := h\n",
+        );
+        let mut session = McpSession::new(McpServerConfig {
+            max_bytes: 256,
+            ..McpServerConfig::default()
+        });
+
+        // 1. Accepted check populates provenance.envRoot == data.resultLogicalRoot == receiptDigest.
+        let mut ok_args = Map::new();
+        ok_args.insert("source".to_owned(), json!(base_src));
+        let ok_raw = session
+            .handle_tool_call("fln_check_source", &ok_args, &|| true)
+            .expect("accept prelude fixture");
+        let ok: Value = serde_json::from_str(&ok_raw).expect("valid json");
+        let expected_root = ok["data"]["resultLogicalRoot"]
+            .as_str()
+            .expect("resultLogicalRoot")
+            .to_owned();
+        assert_eq!(ok["grade"], "verified", "{ok}");
+        assert_eq!(ok["data"]["accepted"], true, "{ok}");
+        assert_eq!(ok["data"]["module"], "__mcp", "{ok}");
+        assert_eq!(ok["data"]["seed"], "empty", "{ok}");
+        assert_eq!(ok["data"]["importPosture"], "reuse-verified", "{ok}");
+        assert_eq!(ok["data"]["prelude"], true, "{ok}");
+        assert_eq!(ok["data"]["declarationsIndexed"], 2, "{ok}");
+        assert_ne!(expected_root, "0".repeat(64), "{ok}");
+        assert_eq!(ok["provenance"]["envRoot"], expected_root, "{ok}");
+        assert_eq!(ok["provenance"]["receiptDigest"], expected_root, "{ok}");
+        let verified_root_bytes = session.current_env_root;
+        assert_eq!(hex32(&verified_root_bytes), expected_root);
+
+        // Store a verified-root snapshot so we can prove failed checks leave snapshots untouched.
+        let mut goal_args = Map::new();
+        goal_args.insert(
+            "source".to_owned(),
+            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+        );
+        let goal_raw = session
+            .handle_tool_call("fln_goal_state", &goal_args, &|| true)
+            .expect("goal state");
+        let goal: Value = serde_json::from_str(&goal_raw).expect("goal json");
+        assert_eq!(goal["data"]["snapshotId"], 1);
+        assert_eq!(goal["provenance"]["envRoot"], expected_root);
+        let snap_count_before = session.snapshots.len();
+        let snap_hash_before = session.snapshots.get(1).expect("snapshot 1").content_hash;
+
+        // 2. Invalid proof: provisional, accepted=false, provenance.envRoot stays verified_root.
+        let mut invalid_args = Map::new();
+        invalid_args.insert(
+            "source".to_owned(),
+            json!("prelude\ntheorem bad (P : Prop) (Q : Prop) (h : P) : Q := h\n"),
+        );
+        let invalid_raw = session
+            .handle_tool_call("fln_check_source", &invalid_args, &|| true)
+            .expect("invalid proof returns provisional robot result");
+        let invalid: Value = serde_json::from_str(&invalid_raw).expect("invalid json");
+        assert_eq!(invalid["grade"], "provisional", "{invalid}");
+        assert_eq!(invalid["data"]["accepted"], false, "{invalid}");
+        assert_eq!(invalid["provenance"]["envRoot"], expected_root, "{invalid}");
+        assert!(
+            invalid["provenance"]["receiptDigest"].is_null(),
+            "{invalid}"
+        );
+        assert_eq!(session.current_env_root, verified_root_bytes);
+
+        // 3. Cancelled check: -32003, leaves index/snapshot/root untouched.
+        let mut cancelled_args = Map::new();
+        cancelled_args.insert(
+            "source".to_owned(),
+            json!("prelude\ndef cancelledDecl (P : Prop) (h : P) : P := h\n"),
+        );
+        assert_eq!(
+            session.handle_tool_call("fln_check_source", &cancelled_args, &|| false),
+            Err((-32003, "envoy operation inconclusive: cancelled".to_owned()))
+        );
+        assert_eq!(session.current_env_root, verified_root_bytes);
+
+        // 4. Budget-limited check (> max_bytes): -32003, leaves index/snapshot/root untouched.
+        let mut big_args = Map::new();
+        big_args.insert(
+            "source".to_owned(),
+            json!(format!(
+                "prelude\n-- {}\ndef overBudget (P : Prop) (h : P) : P := h\n",
+                "x".repeat(300)
+            )),
+        );
+        assert_eq!(
+            session.handle_tool_call("fln_check_source", &big_args, &|| true),
+            Err((
+                -32003,
+                "envoy operation inconclusive: tool budget exceeded".to_owned()
+            ))
+        );
+        assert_eq!(session.current_env_root, verified_root_bytes);
+
+        // 5. Capability-limited check: attenuate session token to allow ONLY `verified_root_bytes`,
+        //    so advancing to a different valid module's root is refused (-32001) BEFORE mutating
+        //    session state.
+        let secret = MacaroonSecret::from_bytes(*b"fln-envoy-session-macaroon-key01");
+        let mut restricted_scope = CapabilityScope::default();
+        restricted_scope.allowed_env_roots =
+            Some(std::collections::BTreeSet::from([verified_root_bytes]));
+        session.session_token =
+            CapabilityToken::mint(&secret, "restricted-session", restricted_scope);
+        let mut cap_args = Map::new();
+        cap_args.insert(
+            "source".to_owned(),
+            json!("prelude\ndef forbiddenNewRoot (P : Prop) (h : P) : P := h\n"),
+        );
+        let cap_refused = session.handle_tool_call("fln_check_source", &cap_args, &|| true);
+        assert!(
+            matches!(&cap_refused, Err((-32001, msg)) if msg.contains("capability scope")),
+            "{cap_refused:?}"
+        );
+
+        // Final verification: index, snapshot, and session root are all intact.
+        assert_eq!(session.current_env_root, verified_root_bytes);
+        assert_eq!(session.snapshots.len(), snap_count_before);
+        assert_eq!(
+            session.snapshots.get(1).expect("snapshot 1").content_hash,
+            snap_hash_before
+        );
+        assert_eq!(
+            indexed_names(&mut session, "identity"),
+            vec!["Proofs.identity"]
+        );
+        assert!(indexed_names(&mut session, "forbiddenNewRoot").is_empty());
+        assert!(indexed_names(&mut session, "cancelledDecl").is_empty());
     }
 }
