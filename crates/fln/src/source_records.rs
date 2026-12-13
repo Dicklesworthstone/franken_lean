@@ -2294,6 +2294,8 @@ pub(crate) fn tag_deprecated(
 ) -> Result<Option<Environment>, EngineExecutionError> {
     let frontend =
         |error| EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error));
+    fln_elab::source::validate_deprecated_args(syntax, declared, engine.environment(), kernel)
+        .map_err(frontend)?;
     let Some(entry) =
         fln_elab::source::deprecation_entry(syntax, declared, engine.environment(), kernel, scope)
             .map_err(frontend)?

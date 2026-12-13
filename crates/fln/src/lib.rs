@@ -10647,6 +10647,16 @@ fn declaration_reducibility_warnings(
                     .map(|message| (deprecated.at, message.to_owned())),
             );
         }
+        if let Ok(deprecated_args) = fln_elab::source::deprecated_arg_registrations(syntax) {
+            for entry in deprecated_args {
+                attributes.extend(
+                    entry
+                        .warnings()
+                        .into_iter()
+                        .map(|message| (entry.at, message.to_owned())),
+                );
+            }
+        }
         // Stable: one attribute's own warnings keep their order.
         attributes.sort_by_key(|(at, _)| *at);
         for (at, message) in attributes {

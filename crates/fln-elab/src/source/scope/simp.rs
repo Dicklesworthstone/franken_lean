@@ -616,8 +616,10 @@ pub fn registration(
         if reducibility_attribute(attribute)?.is_some() {
             continue;
         }
-        // Recorded once the declaration is admitted (`deprecated_registration`).
-        if super::super::deprecated::deprecated_attribute(attribute)?.is_some() {
+        // Recorded once the declaration is admitted (`deprecated_registration` / `validate_deprecated_args`).
+        if super::super::deprecated::deprecated_attribute(attribute)?.is_some()
+            || super::super::deprecated::deprecated_arg_attribute(attribute)?.is_some()
+        {
             continue;
         }
         if simp.replace(attribute).is_some() {

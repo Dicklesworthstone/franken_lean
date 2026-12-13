@@ -18,7 +18,8 @@ mod collections;
 pub mod computed_fields;
 mod deprecated;
 pub use deprecated::{
-    DeprecatedAttribute, deprecated_registration, deprecation_entry, reducibly_same_type,
+    DeprecatedArgAttribute, DeprecatedAttribute, deprecated_arg_registrations,
+    deprecated_registration, deprecation_entry, reducibly_same_type, validate_deprecated_args,
 };
 pub mod deriving;
 mod diagnostics;
@@ -295,6 +296,7 @@ pub enum SourceInferenceError {
     ProtectedJournal(crate::protected_names::ProtectedError),
     /// The deprecation journal refused an entry.
     DeprecationJournal(crate::deprecations::DeprecationError),
+    DeprecatedArg(String),
     AuxiliaryJournal(crate::aux_recursors::AuxRecursorError),
     EliminatorTags(crate::eliminator_tags::EliminatorTagError),
     ResourceLimit,
@@ -673,6 +675,7 @@ impl std::fmt::Display for SourceInferenceError {
             Self::SimpSet(error) => write!(f, "{error}"),
             Self::ProtectedJournal(error) => write!(f, "{error}"),
             Self::DeprecationJournal(error) => write!(f, "{error}"),
+            Self::DeprecatedArg(message) => write!(f, "{message}"),
             Self::AuxiliaryJournal(error) => write!(f, "{error}"),
             Self::EliminatorTags(error) => write!(f, "{error}"),
             Self::ObservationComplete => {

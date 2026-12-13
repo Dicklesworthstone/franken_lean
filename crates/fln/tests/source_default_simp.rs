@@ -1128,6 +1128,24 @@ fn attributes_the_elaborator_does_not_implement_are_refused_after_parsing() {
         .expect("the declaration is deprecated");
     assert_eq!(entry.since.as_deref(), Some("2026-01-01"));
     assert!(entry.new_name.is_none() && entry.text.is_none());
+    // `@[deprecated ... +typeChanged]` / `(typeChanged := true)` and `@[deprecated_arg ...]`
+    // (`Lean/Linter/Deprecated.lean`, `Lean/Elab/DeprecatedArg.lean`).
+    checked(
+        &base,
+        &["def replacement (n : Nat) : Nat := n\n\
+             @[deprecated replacement +typeChanged (since := \"2026-03-13\")] def old1 : Nat := 0\n\
+             @[deprecated replacement (typeChanged := true) (since := \"2026-03-13\")] def old2 : Nat := 0\n\
+             @[deprecated_arg s (since := \"2026-07-16\")] def kept1 (x : Nat) : Nat := x\n\
+             @[deprecated_arg old new \"use new\" (since := \"2026-07-16\")] def kept2 (new : Nat) : Nat := new\n\
+             @[deprecated_arg a1 b1 (since := \"2026-03-18\"), deprecated_arg a2 b2 (since := \"2026-03-18\")] def kept3 (b1 b2 : Nat) : Nat := b1"],
+    );
+    for invalid in [
+        "@[deprecated_arg old new (since := \"2026-03-18\")] def bad (x : Nat) : Nat := x",
+        "@[deprecated_arg old new (since := \"2026-03-18\")] def bad (old new : Nat) : Nat := old",
+        "@[deprecated_arg old (since := \"2026-03-18\")] def bad (old : Nat) : Nat := old",
+    ] {
+        refused(&base, invalid);
+    }
 }
 
 /// `default`, `low`, `mid` and `high` are the pin's priorities 1000, 100, 500 and 10000

@@ -28,8 +28,33 @@ const MAX_USES: usize = 4096;
 pub struct DeprecatedAttribute {
     pub replacement: Option<Name>,
     pub text: Option<String>,
+    pub type_changed: bool,
     pub since: Option<String>,
     pub at: usize,
+}
+
+/// A `@[deprecated_arg old [new] [text] [(since := "...")]]` attribute
+/// (`src/Init/Notation.lean:659`, `src/Lean/Elab/DeprecatedArg.lean`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeprecatedArgAttribute {
+    pub old_arg: Name,
+    pub new_arg: Option<Name>,
+    pub text: Option<String>,
+    pub since: Option<String>,
+    pub at: usize,
+}
+
+impl DeprecatedArgAttribute {
+    /// The warning `Lean/Elab/DeprecatedArg.lean:90-92` logs when `(since := ...)` is omitted.
+    pub fn warnings(&self) -> Vec<&'static str> {
+        let mut warnings = Vec::new();
+        if self.since.is_none() {
+            warnings.push(
+                "`[deprecated_arg]` attribute should specify the date or library version at which the deprecation was introduced, using `(since := \"...\")`",
+            );
+        }
+        warnings
+    }
 }
 
 impl DeprecatedAttribute {
@@ -107,7 +132,35 @@ pub(in crate::source) fn deprecated_attribute(
         [literal] => Some(string_literal(literal)?),
         _ => return Err(refused("deprecated message")),
     };
-    expect_empty_null(&parts[3], "unsupported deprecated typeChanged")?;
+    let type_changed = match expect_null_args(&parts[3], "deprecated typeChanged")? {
+        [] => false,
+        [node] => {
+            let tc = expect_node(
+                node,
+                &Name::from_components(["Lean", "deprecatedTypeChanged"]),
+                1,
+                "deprecated typeChanged",
+            )?;
+            let group_kind = Name::from_components(["group"]);
+            match &tc[0] {
+                Syntax::Node { kind, args, .. } if kind == &group_kind && args.len() == 2 => {
+                    expect_atom(&args[0], "+", "deprecated typeChanged")?;
+                    expect_atom(&args[1], "typeChanged", "deprecated typeChanged")?;
+                    true
+                }
+                Syntax::Node { kind, args, .. } if kind == &group_kind && args.len() == 5 => {
+                    expect_atom(&args[0], "(", "deprecated typeChanged")?;
+                    expect_atom(&args[1], "typeChanged", "deprecated typeChanged")?;
+                    expect_atom(&args[2], ":=", "deprecated typeChanged")?;
+                    expect_atom(&args[3], "true", "deprecated typeChanged")?;
+                    expect_atom(&args[4], ")", "deprecated typeChanged")?;
+                    true
+                }
+                _ => return Err(refused("deprecated typeChanged")),
+            }
+        }
+        _ => return Err(refused("deprecated typeChanged")),
+    };
     let since = match expect_null_args(&parts[4], "deprecated since")? {
         [] => None,
         [open, keyword, assign, literal, close] => {
@@ -122,9 +175,181 @@ pub(in crate::source) fn deprecated_attribute(
     Ok(Some(DeprecatedAttribute {
         replacement,
         text,
+        type_changed,
         since,
         at,
     }))
+}
+
+/// One attribute instance read as `@[deprecated_arg …]`, or `None` for another attribute.
+pub(in crate::source) fn deprecated_arg_attribute(
+    attribute: &Syntax,
+) -> Result<Option<DeprecatedArgAttribute>, NatDefinitionElabError> {
+    let instance = expect_node(
+        attribute,
+        &parser_kind(&["Term", "attrInstance"]),
+        2,
+        "attribute instance",
+    )?;
+    let kind = Name::from_components(["Lean", "deprecated_arg"]);
+    if instance[1].kind() != Some(&kind) {
+        return Ok(None);
+    }
+    let scope = expect_node(
+        &instance[0],
+        &parser_kind(&["Term", "attrKind"]),
+        1,
+        "attribute scope",
+    )?;
+    expect_empty_null(&scope[0], "global deprecated_arg attribute")?;
+    let parts = expect_node(&instance[1], &kind, 5, "deprecated_arg attribute")?;
+    expect_atom(
+        &parts[0],
+        "deprecated_arg",
+        "deprecated_arg attribute keyword",
+    )?;
+    let at = parts[0]
+        .info()
+        .pos(false)
+        .ok_or_else(|| refused("a positioned deprecated_arg attribute"))?
+        .0;
+    let Syntax::Ident { val: old_arg, .. } = &parts[1] else {
+        return Err(refused("deprecated_arg parameter identifier"));
+    };
+    if old_arg.is_anonymous() {
+        return Err(refused("deprecated_arg parameter identifier"));
+    }
+    let new_arg = match expect_null_args(&parts[2], "deprecated_arg replacement")? {
+        [] => None,
+        [Syntax::Ident { val, .. }] if !val.is_anonymous() => Some(val.clone()),
+        _ => return Err(refused("deprecated_arg replacement identifier")),
+    };
+    let text = match expect_null_args(&parts[3], "deprecated_arg message")? {
+        [] => None,
+        [literal] => {
+            let decoded = string_literal(literal)?;
+            (!decoded.is_empty()).then_some(decoded)
+        }
+        _ => return Err(refused("deprecated_arg message")),
+    };
+    let since = match expect_null_args(&parts[4], "deprecated_arg since")? {
+        [] => None,
+        [open, keyword, assign, literal, close] => {
+            expect_atom(open, "(", "deprecated_arg since")?;
+            expect_atom(keyword, "since", "deprecated_arg since")?;
+            expect_atom(assign, ":=", "deprecated_arg since")?;
+            expect_atom(close, ")", "deprecated_arg since")?;
+            Some(string_literal(literal)?)
+        }
+        _ => return Err(refused("deprecated_arg since")),
+    };
+    Ok(Some(DeprecatedArgAttribute {
+        old_arg: old_arg.clone(),
+        new_arg,
+        text,
+        since,
+        at,
+    }))
+}
+
+/// Every `@[deprecated_arg …]` attribute on a declaration command.
+pub fn deprecated_arg_registrations(
+    syntax: &Syntax,
+) -> Result<Vec<DeprecatedArgAttribute>, NatDefinitionElabError> {
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return Ok(Vec::new());
+    };
+    if kind != &parser_kind(&["Command", "declaration"]) || args.len() != 2 {
+        return Ok(Vec::new());
+    }
+    let Some(modifiers) = args[0]
+        .kind()
+        .filter(|kind| **kind == parser_kind(&["Command", "declModifiers"]))
+        .and(Some(&args[0]))
+    else {
+        return Ok(Vec::new());
+    };
+    let modifiers = expect_node(
+        modifiers,
+        &parser_kind(&["Command", "declModifiers"]),
+        7,
+        "declaration modifiers",
+    )?;
+    let mut found = Vec::new();
+    for attribute in scope::visibility::attributes(&modifiers[1])? {
+        if let Some(entry) = deprecated_arg_attribute(attribute)? {
+            found.push(entry);
+        }
+    }
+    Ok(found)
+}
+
+/// Validate every `@[deprecated_arg …]` attribute against `declared`'s reduced parameter telescope
+/// (`Lean/Elab/DeprecatedArg.lean:74-89`).
+pub fn validate_deprecated_args(
+    syntax: &Syntax,
+    declared: &Name,
+    environment: &Environment,
+    kernel: Budget,
+) -> Result<(), NatDefinitionElabError> {
+    let entries = deprecated_arg_registrations(syntax)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let Some(info) = environment.find(declared) else {
+        return Err(failure(SourceInferenceError::UnknownConstant(
+            declared.clone(),
+        )));
+    };
+    let mut context = Context::new(environment, kernel);
+    let mut current = info.constant_val().type_.clone();
+    let mut param_names = Vec::new();
+    loop {
+        context.tick()?;
+        current = context.whnf(&current)?;
+        let ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } = current.node()
+        else {
+            break;
+        };
+        param_names.push(binder_name.clone());
+        let id = FVarId(context.fresh_name()?);
+        context.txn.lctx.add_param(
+            id.clone(),
+            binder_name.clone(),
+            binder_type.clone(),
+            *binder_info,
+        );
+        current = context.substitute(body, &Expr::fvar(id))?;
+    }
+    let display_decl = declared.to_display_string();
+    for entry in entries {
+        if let Some(new_arg) = &entry.new_arg {
+            if !param_names.contains(new_arg) {
+                return Err(failure(SourceInferenceError::DeprecatedArg(format!(
+                    "`{}` is not a parameter of `{display_decl}`",
+                    new_arg.to_display_string()
+                ))));
+            }
+            if param_names.contains(&entry.old_arg) {
+                return Err(failure(SourceInferenceError::DeprecatedArg(format!(
+                    "`{}` is still a parameter of `{display_decl}`; rename it to `{}` before adding `@[deprecated_arg]`",
+                    entry.old_arg.to_display_string(),
+                    new_arg.to_display_string()
+                ))));
+            }
+        } else if param_names.contains(&entry.old_arg) {
+            return Err(failure(SourceInferenceError::DeprecatedArg(format!(
+                "`{}` is still a parameter of `{display_decl}`; remove it before adding `@[deprecated_arg]`",
+                entry.old_arg.to_display_string()
+            ))));
+        }
+    }
+    Ok(())
 }
 
 /// A declaration command's `@[deprecated …]`, or `None`. Two are refused: the pin's `setParam`

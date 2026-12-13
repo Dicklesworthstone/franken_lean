@@ -49,13 +49,14 @@ enum Shape {
 
 /// Attributes the census declares by `syntax … : attr` and this reader reads by hand, with the
 /// pin's trees: where the file has the declaration, these keep this reader's.
-const READ_BY_HAND: [&str; 11] = [
+const READ_BY_HAND: [&str; 12] = [
     "simp",
     "wf_preprocess",
     "method_specs_simp",
     "grind",
     "grind!",
     "deprecated",
+    "deprecated_arg",
     "coe",
     "suggest_for",
     "cbv_eval",
@@ -82,16 +83,22 @@ impl AttributeReader<'_> {
         matches!(self.kind(self.at), Some(TokenKind::Symbol(symbol)) if symbol == text)
     }
 
-    /// The pin's symbol `text` at the cursor: the lexer's own symbol for it, or an unescaped
+    /// The pin's symbol `text` at `index`: the lexer's own symbol for it, or an unescaped
     /// identifier spelling it.
-    fn word(&self, text: &str) -> bool {
-        match self.kind(self.at) {
+    fn word_at(&self, index: usize, text: &str) -> bool {
+        match self.kind(index) {
             Some(TokenKind::Symbol(symbol)) => symbol == text,
             Some(TokenKind::Ident(_)) => {
-                self.view.normalized().span_str(self.tokens[self.at].extent) == Some(text)
+                self.view.normalized().span_str(self.tokens[index].extent) == Some(text)
             }
             _ => false,
         }
+    }
+
+    /// The pin's symbol `text` at the cursor: the lexer's own symbol for it, or an unescaped
+    /// identifier spelling it.
+    fn word(&self, text: &str) -> bool {
+        self.word_at(self.at, text)
     }
 
     fn ident(&self) -> bool {
@@ -368,7 +375,43 @@ impl AttributeReader<'_> {
         } else {
             Vec::new()
         });
-        let type_changed = Shape::Null(Vec::new());
+        let type_changed = Shape::Null(
+            if self.symbol("+")
+                && self.touching(self.at, self.at + 1)
+                && self.word_at(self.at + 1, "typeChanged")
+            {
+                let plus = Shape::Leaf(self.take());
+                let flag = self.atom("typeChanged")?;
+                vec![Shape::Node(
+                    Name::from_components(["Lean", "deprecatedTypeChanged"]),
+                    vec![Shape::Node(
+                        Name::from_components(["group"]),
+                        vec![plus, flag],
+                    )],
+                )]
+            } else if self.symbol("(") && self.word_at(self.at + 1, "typeChanged") {
+                let open = Shape::Leaf(self.take());
+                let flag = self.atom("typeChanged")?;
+                if !self.symbol(":=") {
+                    return Err(self.bad());
+                }
+                let assign = Shape::Leaf(self.take());
+                let value = self.atom("true")?;
+                if !self.symbol(")") {
+                    return Err(self.bad());
+                }
+                let close = Shape::Leaf(self.take());
+                vec![Shape::Node(
+                    Name::from_components(["Lean", "deprecatedTypeChanged"]),
+                    vec![Shape::Node(
+                        Name::from_components(["group"]),
+                        vec![open, flag, assign, value, close],
+                    )],
+                )]
+            } else {
+                Vec::new()
+            },
+        );
         let since = Shape::Null(if self.symbol("(") {
             vec![
                 Shape::Leaf(self.take()),
@@ -393,6 +436,48 @@ impl AttributeReader<'_> {
         Ok(Shape::Node(
             Name::from_components(["Lean", "deprecated"]),
             vec![head, replacement, message, type_changed, since],
+        ))
+    }
+
+    /// `"deprecated_arg" ppSpace ident (ppSpace ident)? (ppSpace str)? (" (" &"since" " := " str ")")?`
+    /// (vendored `src/Init/Notation.lean:659`), whose kind is `Lean.deprecated_arg`.
+    fn deprecated_arg(&mut self) -> Result<Shape, NatDefinitionParseError> {
+        let head = self.atom("deprecated_arg")?;
+        let old_arg = self.take_ident()?;
+        let new_arg = Shape::Null(if self.ident() {
+            vec![Shape::Leaf(self.take())]
+        } else {
+            Vec::new()
+        });
+        let message = Shape::Null(if self.literal(LiteralKind::Str) {
+            vec![self.take_literal(LiteralKind::Str)?]
+        } else {
+            Vec::new()
+        });
+        let since = Shape::Null(if self.symbol("(") {
+            vec![
+                Shape::Leaf(self.take()),
+                self.atom("since")?,
+                {
+                    if !self.symbol(":=") {
+                        return Err(self.bad());
+                    }
+                    Shape::Leaf(self.take())
+                },
+                self.take_literal(LiteralKind::Str)?,
+                {
+                    if !self.symbol(")") {
+                        return Err(self.bad());
+                    }
+                    Shape::Leaf(self.take())
+                },
+            ]
+        } else {
+            Vec::new()
+        });
+        Ok(Shape::Node(
+            Name::from_components(["Lean", "deprecated_arg"]),
+            vec![head, old_arg, new_arg, message, since],
         ))
     }
 
@@ -455,6 +540,9 @@ impl AttributeReader<'_> {
         }
         if self.word("deprecated") {
             return self.deprecated();
+        }
+        if self.word("deprecated_arg") {
+            return self.deprecated_arg();
         }
         if self.word("extern") {
             return self.extern_attribute();

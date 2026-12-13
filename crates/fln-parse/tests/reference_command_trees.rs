@@ -86,6 +86,22 @@ const ATTRIBUTES: &[Accepted] = &[
         tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated "deprecated" [] [(str "\"use wrap\"")] [] []))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3b []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" `n (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
+        source: r#"@[deprecated foo +typeChanged (since := "2026-03-13")] def f3c : Nat := 0"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated "deprecated" [`foo] [] [(Lean.deprecatedTypeChanged (group "+" "typeChanged"))] ["(" "since" ":=" (str "\"2026-03-13\"") ")"]))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3c []) (Command.optDeclSig [] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (num "0") (Termination.suffix [] []) []) []))"#,
+    },
+    Accepted {
+        source: r#"@[deprecated foo (typeChanged := true) (since := "2026-03-13")] def f3d : Nat := 0"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated "deprecated" [`foo] [] [(Lean.deprecatedTypeChanged (group "(" "typeChanged" ":=" "true" ")"))] ["(" "since" ":=" (str "\"2026-03-13\"") ")"]))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3d []) (Command.optDeclSig [] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (num "0") (Termination.suffix [] []) []) []))"#,
+    },
+    Accepted {
+        source: r#"@[deprecated_arg s (since := "2026-07-16")] def f3e (x : Nat) : Nat := x"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated_arg "deprecated_arg" `s [] [] ["(" "since" ":=" (str "\"2026-07-16\"") ")"]))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3e []) (Command.optDeclSig [(Term.explicitBinder "(" [`x] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" `x (Termination.suffix [] []) []) []))"#,
+    },
+    Accepted {
+        source: r#"@[deprecated_arg s x "use x" (since := "2026-07-16")] def f3f (x : Nat) : Nat := x"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated_arg "deprecated_arg" `s [`x] [(str "\"use x\"")] ["(" "since" ":=" (str "\"2026-07-16\"") ")"]))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3f []) (Command.optDeclSig [(Term.explicitBinder "(" [`x] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" `x (Termination.suffix [] []) []) []))"#,
+    },
+    Accepted {
         source: "@[inherit_doc wrap] def f4 (n : Nat) : Nat := n",
         tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Attr.simple `inherit_doc [`wrap]))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f4 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" `n (Termination.suffix [] []) []) []))"#,
     },
