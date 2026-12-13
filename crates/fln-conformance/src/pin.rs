@@ -53,6 +53,10 @@ pub enum PinRig {
     PinOptionDefaults,
     PresentOleanCorpusInventory,
     PresentOleanImportContexts,
+    CorpusCheckpointReplay,
+    InitCoeKernelDifferential,
+    PrivateModuleParts,
+    SingleModuleImports,
     PresentOleanCorpusThreadMatrix,
     PreludeKernelReplay,
     AdmissionFaultMatrix,
@@ -72,6 +76,10 @@ impl PinRig {
         Self::PinOptionDefaults,
         Self::PresentOleanCorpusInventory,
         Self::PresentOleanImportContexts,
+        Self::CorpusCheckpointReplay,
+        Self::InitCoeKernelDifferential,
+        Self::PrivateModuleParts,
+        Self::SingleModuleImports,
         Self::PresentOleanCorpusThreadMatrix,
         Self::PreludeKernelReplay,
         Self::AdmissionFaultMatrix,
@@ -101,6 +109,18 @@ impl PinRig {
             }
             Self::PresentOleanImportContexts => {
                 "test:fln-conformance::kernel_replay::present_olean_import_contexts_accept_reference_extended_duplicates"
+            }
+            Self::CorpusCheckpointReplay => {
+                "test:fln-conformance::kernel_replay::corpus_checkpoints_require_the_same_inventory_and_search_path"
+            }
+            Self::InitCoeKernelDifferential => {
+                "test:fln-conformance::kernel_replay::pinned_init_coe_kernel_differential"
+            }
+            Self::PrivateModuleParts => {
+                "test:fln-conformance::kernel_replay::module_system_private_part_restores_bodies_and_private_auxiliaries"
+            }
+            Self::SingleModuleImports => {
+                "test:fln-conformance::kernel_replay::a_one_module_set_reports_unresolved_imports_and_never_a_conflict"
             }
             Self::PresentOleanCorpusThreadMatrix => {
                 "test:fln-conformance::kernel_replay::present_olean_corpus_thread_matrix_compares_stream_digests"
@@ -141,6 +161,10 @@ impl PinRig {
             Self::PinOptionDefaults => "PinOptionDefaults",
             Self::PresentOleanCorpusInventory => "PresentOleanCorpusInventory",
             Self::PresentOleanImportContexts => "PresentOleanImportContexts",
+            Self::CorpusCheckpointReplay => "CorpusCheckpointReplay",
+            Self::InitCoeKernelDifferential => "InitCoeKernelDifferential",
+            Self::PrivateModuleParts => "PrivateModuleParts",
+            Self::SingleModuleImports => "SingleModuleImports",
             Self::PresentOleanCorpusThreadMatrix => "PresentOleanCorpusThreadMatrix",
             Self::PreludeKernelReplay => "PreludeKernelReplay",
             Self::AdmissionFaultMatrix => "AdmissionFaultMatrix",
@@ -161,6 +185,10 @@ impl PinRig {
             Self::PinOptionDefaults => "pin_option_defaults",
             Self::PresentOleanCorpusInventory => "present_olean_corpus_inventory",
             Self::PresentOleanImportContexts => "present_olean_import_contexts",
+            Self::CorpusCheckpointReplay => "corpus_checkpoint_replay",
+            Self::InitCoeKernelDifferential => "init_coe_kernel_differential",
+            Self::PrivateModuleParts => "private_module_parts",
+            Self::SingleModuleImports => "single_module_imports",
             Self::PresentOleanCorpusThreadMatrix => "present_olean_corpus_thread_matrix",
             Self::PreludeKernelReplay => "kernel_replay",
             Self::AdmissionFaultMatrix => "admission_fault_matrix",

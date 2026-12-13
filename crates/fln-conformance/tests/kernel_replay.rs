@@ -2288,7 +2288,15 @@ fn decode_corpus_module_with<T>(
     name: &str,
     read: impl FnOnce(&[&[u8]]) -> Result<T, String>,
 ) -> Result<(DecodedCorpusModule, T), String> {
-    let public = read_corpus_module_part(path)?;
+    // OleanView parses the envelope without enforcing the epoch. Check
+    // the same bounded buffers we decode, including both companions.
+    let read_pinned_part = |part: &Path| -> Result<Vec<u8>, String> {
+        let bytes = read_corpus_module_part(part)?;
+        fln_olean::pin::check_pinned_header(&bytes)
+            .map_err(|error| format!("unpinned corpus part {}: {error}", part.display()))?;
+        Ok(bytes)
+    };
+    let public = read_pinned_part(path)?;
     let public_view =
         OleanView::parse(&public).map_err(|error| format!("parse {}: {error}", path.display()))?;
     let module_data = public_view
@@ -2317,8 +2325,8 @@ fn decode_corpus_module_with<T>(
 
     let server_path = path.with_extension("olean.server");
     let private_path = path.with_extension("olean.private");
-    let server = read_corpus_module_part(&server_path)?;
-    let private = read_corpus_module_part(&private_path)?;
+    let server = read_pinned_part(&server_path)?;
+    let private = read_pinned_part(&private_path)?;
     let total_bytes = public
         .len()
         .checked_add(server.len())
@@ -3538,6 +3546,41 @@ struct ReferenceOracleHashes {
 }
 
 impl ReferenceOracleHashes {
+    // The oracle checks a module in its imported environment. Its own
+    // bytes can stay identical while an imported proof, a companion part
+    // or the resolution of a module name changes. Scope both drivers to
+    // the complete inventory, including modules with no declarations.
+    fn for_run(
+        reference_lib: &Path,
+        search_roots: &[&Path],
+        inventory: &CorpusInventory,
+    ) -> Result<Self, String> {
+        let roots = search_roots
+            .iter()
+            .map(|root| {
+                root.canonicalize()
+                    .map_err(|error| format!("resolve oracle root {}: {error}", root.display()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut fields = vec![
+            format::PIN_TAG.as_bytes(),
+            format::PIN_COMMIT.as_bytes(),
+            inventory.fixture_hash.as_bytes(),
+        ];
+        fields.extend(roots.iter().map(|root| root.as_os_str().as_encoded_bytes()));
+        let context = tagged_fixture_hash(b"fln.kernel-reference-corpus.context/1", &fields);
+        let bind = |oracle: String| {
+            tagged_fixture_hash(
+                b"fln.kernel-reference-corpus.replay/1",
+                &[context.as_bytes(), oracle.as_bytes()],
+            )
+        };
+        Ok(Self {
+            prefix: bind(prefix_oracle_hash(reference_lib)?),
+            exact: bind(exact_oracle_hash(reference_lib)?),
+        })
+    }
+
     fn for_batch(&self, mode: LeancheckerBatchMode) -> &str {
         match mode {
             LeancheckerBatchMode::Prefix => &self.prefix,
@@ -3548,10 +3591,10 @@ impl ReferenceOracleHashes {
 
 fn checkpoint_content(module: &CorpusModule, oracle_hash: &str) -> String {
     format!(
-        "schema=fln.kernel-reference-corpus.checkpoint/1\n\
+        "schema=fln.kernel-reference-corpus.checkpoint/2\n\
          module={}\n\
          olean_hash={}\n\
-         oracle_hash={oracle_hash}\n\
+         replay_hash={oracle_hash}\n\
          verdict=accepted\n\
          complete=true\n",
         module.name, module.olean_hash
@@ -3560,7 +3603,7 @@ fn checkpoint_content(module: &CorpusModule, oracle_hash: &str) -> String {
 
 fn checkpoint_path(dir: &Path, module: &CorpusModule, oracle_hash: &str) -> PathBuf {
     let key = tagged_fixture_hash(
-        b"fln.kernel-reference-corpus.checkpoint-key/1",
+        b"fln.kernel-reference-corpus.checkpoint-key/2",
         &[
             module.name.as_bytes(),
             module.olean_hash.as_bytes(),
@@ -3598,10 +3641,11 @@ fn checkpoint_is_complete_under_either_oracle(
     module: &CorpusModule,
     hashes: &ReferenceOracleHashes,
 ) -> Result<bool, String> {
-    if checkpoint_is_complete(dir, module, &hashes.prefix)? {
-        return Ok(true);
-    }
-    checkpoint_is_complete(dir, module, &hashes.exact)
+    // Either driver can establish acceptance. Validate every existing
+    // record so lookup order cannot hide a torn or inconsistent sibling.
+    let prefix = checkpoint_is_complete(dir, module, &hashes.prefix)?;
+    let exact = checkpoint_is_complete(dir, module, &hashes.exact)?;
+    Ok(prefix || exact)
 }
 
 fn persist_checkpoint(dir: &Path, module: &CorpusModule, oracle_hash: &str) -> Result<(), String> {
@@ -3633,21 +3677,68 @@ fn persist_checkpoint(dir: &Path, module: &CorpusModule, oracle_hash: &str) -> R
     }
 }
 
+fn verify_reference_epoch(
+    reference_lib: &Path,
+    search_roots: &[&Path],
+    timeout: Duration,
+) -> Result<(), String> {
+    if pin::pinned_tag().as_deref() != Some(format::PIN_TAG)
+        || pin::pinned_commit().as_deref() != Some(format::PIN_COMMIT)
+    {
+        return Err("the olean contract and SUITE.lock name different Reference epochs".into());
+    }
+    let lean = reference_lean_path(reference_lib)?;
+    let mut command = configured_reference_command(&lean, search_roots)?;
+    command.arg("--githash");
+    match run_reference_replay_command(command, &lean, "lean --githash", timeout)? {
+        ReferenceCorpusVerdict::Accepted { stdout, .. } if stdout.trim() == format::PIN_COMMIT => {
+            Ok(())
+        }
+        ReferenceCorpusVerdict::Accepted { stdout, .. } => Err(format!(
+            "Reference at {} reported commit {:?}, expected {}",
+            lean.display(),
+            stdout.trim(),
+            format::PIN_COMMIT
+        )),
+        other => Err(format!(
+            "cannot establish Reference commit {} at {}: {other:?}",
+            format::PIN_COMMIT,
+            lean.display()
+        )),
+    }
+}
+
 fn reference_verdict_with_resume(
     reference_lib: &Path,
     search_roots: &[&Path],
     inventory: &CorpusInventory,
+    checkpoint_dir: Option<&Path>,
     total_timeout: Duration,
     process_timeout: Duration,
     max_modules_per_process: usize,
 ) -> Result<(ReferenceCorpusVerdict, &'static str), String> {
-    let oracle_hashes = ReferenceOracleHashes {
-        prefix: prefix_oracle_hash(reference_lib)?,
-        exact: exact_oracle_hash(reference_lib)?,
+    let started = Instant::now();
+    let no_answer = |reason, source| {
+        Ok((
+            ReferenceCorpusVerdict::NoAnswer {
+                reason,
+                duration: started.elapsed(),
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            source,
+        ))
     };
-    let checkpoint_dir = std::env::var_os("FLN_CORPUS_CHECKPOINT_DIR").map(PathBuf::from);
+    let epoch_budget = total_timeout.min(process_timeout);
+    if epoch_budget.is_zero() {
+        return no_answer("Reference replay has no time budget".into(), "epoch-check");
+    }
+    if let Err(reason) = verify_reference_epoch(reference_lib, search_roots, epoch_budget) {
+        return no_answer(reason, "epoch-check");
+    }
+    let oracle_hashes = ReferenceOracleHashes::for_run(reference_lib, search_roots, inventory)?;
     let mut completed_modules = BTreeSet::new();
-    if let Some(dir) = &checkpoint_dir {
+    if let Some(dir) = checkpoint_dir {
         let mut expected = 0_u64;
         for module in inventory
             .modules
@@ -3659,10 +3750,13 @@ fn reference_verdict_with_resume(
                 completed_modules.insert(module.name.clone());
             }
         }
+        if started.elapsed() >= total_timeout {
+            return no_answer("Reference checkpoint lookup timed out".into(), "checkpoint");
+        }
         if expected != 0 && completed_modules.len() as u64 == expected {
             return Ok((
                 ReferenceCorpusVerdict::Accepted {
-                    duration: Duration::ZERO,
+                    duration: started.elapsed(),
                     stdout: format!(
                         "resumed {} immutable per-module oracle records from {}",
                         completed_modules.len(),
@@ -3687,10 +3781,10 @@ fn reference_verdict_with_resume(
         reference_lib,
         search_roots,
         batches,
-        total_timeout,
+        total_timeout.saturating_sub(started.elapsed()),
         process_timeout,
         |batch| {
-            let Some(dir) = &checkpoint_dir else {
+            let Some(dir) = checkpoint_dir else {
                 return Ok(());
             };
             let oracle_hash = oracle_hashes.for_batch(batch.mode);
@@ -3705,7 +3799,7 @@ fn reference_verdict_with_resume(
         },
     )?;
     if matches!(verdict, ReferenceCorpusVerdict::Accepted { .. })
-        && let Some(dir) = &checkpoint_dir
+        && let Some(dir) = checkpoint_dir
     {
         for module in inventory
             .modules
@@ -3721,6 +3815,123 @@ fn reference_verdict_with_resume(
         }
     }
     Ok((verdict, if resumed { "live+checkpoint" } else { "live" }))
+}
+
+fn fresh_corpus_test_dir() -> PathBuf {
+    let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(parent).expect("create the test scratch directory");
+    let dir = parent.join(format!(
+        "corpus-replay-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).expect("fresh corpus test directory");
+    dir
+}
+
+#[test]
+fn corpus_checkpoints_require_the_same_inventory_and_search_path() {
+    let rig = pin::RigRun::new(pin::PinRig::CorpusCheckpointReplay);
+    let Some(lib) = reference_lib() else {
+        eprintln!(
+            "{}",
+            rig.typed_skip().expect("record the checkpoint replay skip")
+        );
+        return;
+    };
+    let roots = [("Init".to_string(), lib.clone())];
+    let inventory = closure_inventory(&roots, "Init.Coe").expect("decode Init.Coe and its imports");
+    assert!(
+        inventory.modules["Init.Coe"]
+            .imports
+            .contains("Init.Prelude")
+    );
+    let dir = fresh_corpus_test_dir();
+    let replay = |inventory: &CorpusInventory, search: &[&Path]| {
+        reference_verdict_with_resume(
+            &lib,
+            search,
+            inventory,
+            Some(&dir),
+            DEFAULT_LEANCHECKER_TIMEOUT,
+            DEFAULT_LEANCHECKER_TIMEOUT,
+            8,
+        )
+    };
+    let search = [lib.as_path(), dir.as_path()];
+    let (cold, source) = replay(&inventory, &search).unwrap();
+    assert!(
+        matches!(cold, ReferenceCorpusVerdict::Accepted { .. }),
+        "{cold:?}"
+    );
+    assert_eq!(source, "live");
+    let (warm, source) = replay(&inventory, &search).unwrap();
+    assert!(matches!(warm, ReferenceCorpusVerdict::Accepted { .. }));
+    assert_eq!(source, "checkpoint");
+    let (expired, _) = reference_verdict_with_resume(
+        &lib,
+        &search,
+        &inventory,
+        Some(&dir),
+        Duration::ZERO,
+        DEFAULT_LEANCHECKER_TIMEOUT,
+        8,
+    )
+    .unwrap();
+    assert!(matches!(expired, ReferenceCorpusVerdict::NoAnswer { .. }));
+
+    let reversed = [dir.as_path(), lib.as_path()];
+    let (rerun, reordered_source) = replay(&inventory, &reversed).unwrap();
+    assert!(
+        matches!(rerun, ReferenceCorpusVerdict::Accepted { .. }),
+        "{rerun:?}"
+    );
+
+    let subset = closure_inventory(&roots, "Init.Prelude").expect("decode just Init.Prelude");
+    assert_ne!(inventory.fixture_hash, subset.fixture_hash);
+    let (rerun, subset_source) = replay(&subset, &search).unwrap();
+    assert!(
+        matches!(rerun, ReferenceCorpusVerdict::Accepted { .. }),
+        "{rerun:?}"
+    );
+    assert_eq!(
+        (reordered_source, subset_source),
+        ("live", "live"),
+        "a changed search path or inventory reused a previous verdict"
+    );
+
+    // Populate the other driver's slot with a torn record. A valid exact
+    // result must not conceal the incomplete prefix evidence.
+    let hashes = ReferenceOracleHashes::for_run(&lib, &search, &inventory).unwrap();
+    let module = &inventory.modules["Init.Coe"];
+    assert!(checkpoint_is_complete(&dir, module, &hashes.exact).unwrap());
+    let path = checkpoint_path(&dir, module, &hashes.prefix);
+    let record = checkpoint_content(module, &hashes.prefix);
+    let mut partial = fs::File::create_new(&path).unwrap();
+    std::io::Write::write_all(
+        &mut partial,
+        record.strip_suffix("complete=true\n").unwrap().as_bytes(),
+    )
+    .unwrap();
+    drop(partial);
+    let error = replay(&inventory, &search).unwrap_err();
+    assert!(
+        error.contains("not the exact complete record for Init.Coe"),
+        "{error}"
+    );
+    // The same two files must fail in either lookup order.
+    let swapped = ReferenceOracleHashes {
+        prefix: hashes.exact,
+        exact: hashes.prefix,
+    };
+    assert_eq!(
+        checkpoint_is_complete_under_either_oracle(&dir, module, &swapped),
+        Err(error)
+    );
+    rig.executed().expect("record the checkpoint replay");
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4667,12 +4878,12 @@ fn reference_import_adapter_preserves_one_name_authority_and_rejects_conflicts()
 
 #[test]
 fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
+    let rig = pin::RigRun::new(pin::PinRig::PrivateModuleParts);
     let Some(reference_lib) = reference_lib() else {
         eprintln!(
-            "SKIP module_system_private_part_restores_bodies_and_private_auxiliaries: \
-             pinned Reference stdlib ({}) absent (set FLN_REFERENCE_LIB or install leanprover/lean4:{})",
-            fln_olean::format::PIN_TAG,
-            fln_olean::format::PIN_TAG
+            "{}",
+            rig.typed_skip()
+                .expect("record the private module parts skip")
         );
         return;
     };
@@ -4711,11 +4922,13 @@ fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
             limit
         }) if bytes == total_bytes && limit == total_bytes - 1
     ));
-    // Byte 40 is the first `githash` byte. Since the header pin (26a58548, bead
-    // fln-fur.1) the server part is refused there, before the identity comparison
-    // that used to answer CompanionHeaderMismatch: by its own name, naming the field.
+    let githash = format::OLEAN_HEADER_FIELDS
+        .iter()
+        .find(|field| field.name == "githash")
+        .expect("generated githash field")
+        .offset;
     let mut wrong_server = server.clone();
-    wrong_server[40] ^= 1;
+    wrong_server[githash] ^= 1;
     assert!(matches!(
         fln::decode_olean_module_artifacts(
             &public,
@@ -4728,6 +4941,51 @@ fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
             mismatch,
         }) if mismatch.field == "githash"
     ));
+    // The Tribunal reads these parts independently of the product facade.
+    // Change one part at a time and exercise its actual inventory decoder.
+    let dir = fresh_corpus_test_dir();
+    let decode = |case: &str, parts: [&[u8]; 3]| {
+        let path = dir.join(case).with_extension("olean");
+        for (extension, bytes) in ["olean", "olean.server", "olean.private"]
+            .into_iter()
+            .zip(parts)
+        {
+            fln::publish_file_atomic_new(bytes, &path.with_extension(extension)).unwrap();
+        }
+        decode_corpus_module(&path, "Init.Data.List.ToArrayImpl")
+    };
+    let valid = [&public[..], &server[..], &private[..]];
+    assert_eq!(
+        decode("valid", valid).unwrap().infos.len(),
+        private_infos.len()
+    );
+    let mut malformed = public.clone();
+    malformed[0] ^= 1;
+    assert!(decode("bad-magic", [&malformed, &server, &private]).is_err());
+    assert!(
+        decode(
+            "truncated",
+            [&public, &server, &private[..format::OLEAN_HEADER_SIZE - 1]]
+        )
+        .is_err()
+    );
+    for (index, extension) in ["olean", "olean.server", "olean.private"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut foreign = valid[index].to_vec();
+        foreign[githash] ^= 1;
+        let mut parts = valid;
+        parts[index] = &foreign;
+        let case = format!("foreign-{index}");
+        let error = decode(&case, parts)
+            .err()
+            .unwrap_or_else(|| panic!("accepted foreign {extension}"));
+        assert!(
+            error.contains(&format!("{case}.{extension}")) && error.contains("githash"),
+            "{error}"
+        );
+    }
     assert!(
         private_infos.len() > public_infos.len(),
         "private level must restore declarations absent from the exported part"
@@ -4810,6 +5068,8 @@ fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
     // companion pairing: a directory collection that failed to associate a
     // module with its parts would complain about a missing `.olean`.
     assert!(!directory_cli.stderr.contains("missing .olean"));
+    rig.executed()
+        .expect("record the private module parts check");
 }
 
 #[test]
@@ -11544,42 +11804,18 @@ fn an_empty_library_walks_to_nothing_and_a_missing_one_does_not_walk() {
     );
 }
 
-/// A ONE-MODULE set cannot have a cross-module conflict, so the two check-olean
-/// paths must diverge -- and the divergence is a property of SET SIZE, not of the
-/// module.
-///
-/// **What is actually new here.** After `134defc3` the directory case expected
-/// `declaration-closure` with the set-wide conflict; since `e120d98d` applies the
-/// Reference's `subsumesInfo` to cross-module repeats, it reaches
-/// `unresolved-imports` for a different module, and the single-module case
-/// twenty lines up expects `unresolved-imports` for its own. Both are asserted positively and
-/// separately, and nothing states the thing that makes them consistent: the
-/// conflict scan compares declarations across DISTINCT modules, so a set of one
-/// has nothing to conflict with. That is not a style preference, it is the only
-/// reason the two paths are allowed to differ.
-///
-/// **The negative is the load-bearing half.** If a single-module invocation ever
-/// reported `ConflictingModuleDeclaration`, the module would have been counted as
-/// more than one member of the set -- which is exactly the companion parts being
-/// treated as separate modules, the regression this whole test family exists to
-/// catch. That failure would otherwise be invisible: the run would still exit 1,
-/// still refuse the input, and still look like a healthy rejection. So the
-/// conflict's own rendering is asserted ABSENT here, against the same string the
-/// directory case asserts PRESENT.
-///
-/// **Evidence status, stated because it differs from the previous commit's.** The
-/// positive half is backed by an observation rather than a reading: w4 ran this
-/// pinned module through the single-module path and the `unresolved-imports`
-/// assertion passed, while only the directory assertion failed. The negative half
-/// is not observed and is a genuine prediction -- if it is wrong, this test fails
-/// and names a companion-association defect rather than passing quietly.
+/// Counting companion parts as separate modules would let a single module
+/// conflict with itself. Both inputs have unresolved imports at this pin,
+/// so the exit status alone cannot detect a companion-association error.
 #[test]
 fn a_one_module_set_reports_unresolved_imports_and_never_a_conflict() {
+    let rig = pin::RigRun::new(pin::PinRig::SingleModuleImports);
     let Some(reference_lib) = reference_lib() else {
-        // A TYPED skip, unlike the bare `return` the neighbouring test uses. A
-        // silent early return is a green that asserted nothing, and nothing in
-        // its output distinguishes "the pin is missing" from "the property
-        // holds".
+        eprintln!(
+            "{}",
+            rig.typed_skip()
+                .expect("record the single module import skip")
+        );
         println!(
             "{{\"schema\":\"fln-t6r7-check-olean-paths/1\",\"status\":\"skipped_absent_host_input\",\
              \"required_path\":{},\"override_env\":\"FLN_REFERENCE_LIB\",\
@@ -11624,8 +11860,7 @@ fn a_one_module_set_reports_unresolved_imports_and_never_a_conflict() {
         single.stderr
     );
 
-    // THE SAME MODULE, in a set large enough to conflict. The input did not
-    // change; only how many modules are being planned together did.
+    // The directory includes the same module and its siblings.
     let directory = module
         .parent()
         .expect("the pinned module has a library directory")
@@ -11636,12 +11871,17 @@ fn a_one_module_set_reports_unresolved_imports_and_never_a_conflict() {
         directory.into_os_string(),
     ]);
     assert_eq!(many.exit_code, 1, "{}", many.stderr);
+    assert!(
+        many.stderr.contains("\"class\":\"unresolved-imports\""),
+        "the directory must reach import planning: {}",
+        many.stderr
+    );
     assert_ne!(
         single.stderr, many.stderr,
-        "the one-module and many-module paths produced identical output. They are refused for \
-         different reasons at different stages, and if they ever agree then either the set-wide \
-         scan stopped running or the single-module path started being treated as a set"
+        "the pinned single module and its directory should report distinct unresolved imports"
     );
+    rig.executed()
+        .expect("record the single module import check");
 }
 
 /// Namespace qualification is a UNIFORM prefix, at every depth.
@@ -16273,6 +16513,50 @@ fn whole_mathlib_kernel_differential() {
     );
 }
 
+/// Exercise the same scorer and reconstructed imports as the two large
+/// sweeps on an actual dependency edge, with no undeclared context skips.
+#[test]
+fn pinned_init_coe_kernel_differential() {
+    let rig = pin::RigRun::new(pin::PinRig::InitCoeKernelDifferential);
+    let Some(lib) = reference_lib() else {
+        eprintln!(
+            "{}",
+            rig.typed_skip()
+                .expect("record the Init.Coe differential skip")
+        );
+        return;
+    };
+    let inventory = closure_inventory(&[("Init".to_string(), lib.clone())], "Init.Coe")
+        .expect("decode the complete Init.Coe import closure");
+    let order = corpus_module_order(&inventory).expect("order Init.Coe and its imports");
+    assert!(inventory.missing_imports.is_empty());
+    for module in ["Init.Prelude", "Init.Coe"] {
+        let row = &inventory.modules[module];
+        assert!(
+            row.decoded > row.oracle_skipped,
+            "no comparable rows in {module}"
+        );
+    }
+    run_accepted_corpus_kernel_differential(
+        &lib,
+        &[&lib],
+        inventory,
+        order,
+        CorpusDifferentialScope {
+            module_floor: 2,
+            decoded_floor: 2_510,
+            compared_floor: 2_445,
+            oracle_total_timeout: DEFAULT_LEANCHECKER_TIMEOUT,
+            oracle_process_timeout: DEFAULT_LEANCHECKER_TIMEOUT,
+            oracle_modules_per_process: 8,
+            label: "pinned-init-coe",
+            receipt: None,
+            expected_context_skips: Some(&[]),
+        },
+    );
+    rig.executed().expect("record the Init.Coe differential");
+}
+
 /// The executable corpus obligation. Oracle-skipped unsafe/partial rows are a
 /// 7odd-classified bound on the Reference replay filter, not a harness
 /// failure; they are named per declaration and excluded from the compared
@@ -16380,10 +16664,12 @@ fn run_accepted_corpus_kernel_differential(
         "{corpus_label} decoded-declaration coverage floor: {} < {decoded_floor}",
         inventory.decoded
     );
+    let checkpoint_dir = std::env::var_os("FLN_CORPUS_CHECKPOINT_DIR").map(PathBuf::from);
     let (oracle, oracle_source) = reference_verdict_with_resume(
         reference_lib,
         oracle_search_roots,
         &inventory,
+        checkpoint_dir.as_deref(),
         oracle_total_timeout,
         oracle_process_timeout,
         oracle_modules_per_process,
@@ -16461,6 +16747,7 @@ fn run_accepted_corpus_kernel_differential(
         .collect::<HashMap<_, _>>();
     let mut states = BTreeMap::<String, CorpusFixtureState>::new();
     let mut total = CorpusCounts::default();
+    let mut decoded_kinds = BTreeMap::<&str, u64>::new();
     let mut oracle_context_skips = Vec::new();
     for (index, module_name) in order.iter().enumerate() {
         let module = &inventory.modules[module_name];
@@ -16468,6 +16755,9 @@ fn run_accepted_corpus_kernel_differential(
             .expect("decode governed corpus module");
         let current_hash = decoded_module.olean_hash;
         let infos = decoded_module.infos;
+        for info in &infos {
+            *decoded_kinds.entry(info.kind_name()).or_default() += 1;
+        }
         assert_eq!(
             current_hash, module.olean_hash,
             "{} changed between inventory and replay",
@@ -16720,6 +17010,25 @@ fn run_accepted_corpus_kernel_differential(
         }
     }
 
+    // Keep this a decoded-artifact census. Only the scorer may count a
+    // declaration as compared, after accounting for oracle skips.
+    eprintln!("kernel_reference_corpus decoded_kinds: {decoded_kinds:?}");
+    assert_eq!(decoded_kinds.values().sum::<u64>(), total.decoded);
+    for kind in [
+        "axiom",
+        "definition",
+        "theorem",
+        "opaque",
+        "quotient",
+        "inductive",
+        "constructor",
+        "recursor",
+    ] {
+        assert!(
+            decoded_kinds.contains_key(kind),
+            "{corpus_label}: no decoded {kind} rows"
+        );
+    }
     if let Some(expected) = expected_context_skips {
         let applicable = inventory.decoded - inventory.oracle_skipped;
         if let Err(finding) =
