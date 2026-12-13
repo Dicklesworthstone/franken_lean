@@ -750,6 +750,13 @@ pub(in crate::source) struct MatcherState {
     compiled_sunfold: Option<DefinitionVal>,
 }
 
+#[derive(Clone, Default)]
+struct MatrixOwnership {
+    next_id: u64,
+    column_owner: std::collections::HashMap<Name, u64>,
+    input_columns: std::collections::HashSet<Name>,
+}
+
 #[derive(Clone)]
 struct Context {
     inspection: Option<inspect::Probe>,
@@ -804,7 +811,7 @@ struct Context {
     // Completion may observe only a resolved declaration header. The value is
     // returned at that boundary; no body or declaration is constructed.
     declaration_header_probe: Option<bool>,
-    source_scope: SourceScope,
+    source_scope: Box<SourceScope>,
     /// The pin's `getDeclName?`, independent of recursion's temporary owner.
     diagnostic_declaration: Option<Name>,
     guarded_binding_decision: Option<GuardedBindingDecision>,
@@ -882,6 +889,9 @@ struct Context {
     // index by a checked outer elimination. Key by binder identity: a sibling
     // branch can use the same private column name at a different index.
     matrix_refined_indices: std::collections::HashSet<FVarId>,
+    // Lazily allocated pattern-matrix ownership and root input-column metadata.
+    // Boxed so `Context` stays small on 128 KiB debug test stacks.
+    matrix_ownership: Option<Box<MatrixOwnership>>,
     // A written match the pattern-matrix compiler lowered, by its last input's binder: the
     // inputs in order and the alternatives' patterns, typed as the pin types them once that
     // binder is in scope (`pattern_typing`).
@@ -1117,7 +1127,7 @@ impl Context {
             public_instance_signature: None,
             private_instance_body: false,
             declaration_header_probe: None,
-            source_scope: SourceScope::default(),
+            source_scope: Box::default(),
             diagnostic_declaration: None,
             guarded_binding_decision: None,
             guarded_instance: None,
@@ -1154,6 +1164,7 @@ impl Context {
             matrix_record_projections: std::collections::HashMap::new(),
             matrix_shared_columns: std::collections::HashSet::new(),
             matrix_refined_indices: std::collections::HashSet::new(),
+            matrix_ownership: None,
             pattern_typing_checks: std::collections::HashMap::new(),
             registry_cache,
             alias_cache: crate::aliases::AliasCache::default(),
@@ -1251,6 +1262,36 @@ impl Context {
             .budget
             .check_heartbeat()
             .map_err(|_| failure(SourceInferenceError::ResourceLimit))
+    }
+
+    fn alloc_matrix_id(&mut self) -> Result<u64, NatDefinitionElabError> {
+        let state = self.matrix_ownership.get_or_insert_with(Box::default);
+        let id = state.next_id;
+        state.next_id = state
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+        Ok(id)
+    }
+
+    fn record_matrix_column_owner(&mut self, name: Name, owner: u64, is_input: bool) {
+        let state = self.matrix_ownership.get_or_insert_with(Box::default);
+        state.column_owner.insert(name.clone(), owner);
+        if is_input {
+            state.input_columns.insert(name);
+        }
+    }
+
+    fn matrix_column_owner_of(&self, name: &Name) -> Option<u64> {
+        self.matrix_ownership
+            .as_ref()
+            .and_then(|state| state.column_owner.get(name).copied())
+    }
+
+    fn is_matrix_input_column(&self, name: &Name) -> bool {
+        self.matrix_ownership
+            .as_ref()
+            .is_some_and(|state| state.input_columns.contains(name))
     }
 
     fn fresh_name(&mut self) -> Result<Name, NatDefinitionElabError> {

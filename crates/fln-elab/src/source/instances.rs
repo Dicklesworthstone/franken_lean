@@ -1345,6 +1345,7 @@ impl Context {
             if !ambient.contains(&local.id)
                 || self.is_matrix_hypothesis(local)
                 || self.excluded_local_instances.contains(&local.id)
+                || (local.value.is_some() && self.is_matrix_input_column(&local.user_name))
             {
                 continue;
             }

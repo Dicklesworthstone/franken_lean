@@ -283,7 +283,7 @@ fn elaborate_in_context(
     // A public header has now entered its private body world. Inhabitant
     // synthesis must use that world's instance and reducibility history while
     // retaining the declaration's already fixed public name and signature.
-    let scope = context.source_scope.clone();
+    let scope = context.source_scope.as_ref().clone();
     if context.has_partial_local_closures() {
         return local::finish(context, candidate, inhabitant_environment, kernel, &scope);
     }

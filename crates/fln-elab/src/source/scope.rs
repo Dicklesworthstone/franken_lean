@@ -841,7 +841,7 @@ impl Context {
             )))
         })?;
         let mut context = Self::new(&environment, kernel);
-        context.source_scope = scope.clone();
+        *context.source_scope = scope.clone();
         // The evaluator is the entry point's to enable (`Context::native`): a route that does
         // not carry the axioms on to admission must not run `native_decide`.
         context.source_scope.native = None;

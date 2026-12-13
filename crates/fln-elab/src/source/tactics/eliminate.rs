@@ -526,6 +526,9 @@ impl Context {
             {
                 self.matrix_refined_indices.insert(id.clone());
             }
+            if self.excluded_local_instances.contains(&old.id) {
+                self.excluded_local_instances.insert(id.clone());
+            }
             let local = LocalDecl {
                 id: id.clone(),
                 user_name: name,
@@ -570,6 +573,9 @@ impl Context {
                         display: None,
                     },
                 );
+            }
+            if self.matrix_column_owner_of(&major.user_name).is_some() {
+                self.excluded_local_instances.insert(local.id.clone());
             }
             add_local(&mut self.txn.lctx, &local);
             branch.introduced.push(local);
@@ -654,6 +660,89 @@ impl Context {
     /// Source matches use the same checked branch-equation backend as `cases`,
     /// but return their original term syntax to the outer iterative elaborator.
     /// Bind every discriminant, even an ignored expression, in the final term.
+    /// Replace every closed subterm of `expr` definitionally equal to `pattern`
+    /// with `replacement`, using the pin's `kabstract` matching rule.
+    fn replace_defeq_with(
+        &mut self,
+        expr: &Expr,
+        pattern: &Expr,
+        replacement: &Expr,
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        let abstracted = self.kabstract_defeq(expr, pattern)?;
+        if !abstracted.has_loose_bvars() {
+            return Ok((expr.clone(), false));
+        }
+        Ok((self.substitute(&abstracted, replacement)?, true))
+    }
+
+    /// Whether `decl` belongs to the current non-generalizing match rather than
+    /// an outer user context or an enclosing pattern matrix.
+    fn owned_by_non_generalizing_match(
+        &self,
+        decl: &LocalDecl,
+        major_id: &FVarId,
+        matrix_owner: Option<u64>,
+        after_major: bool,
+    ) -> bool {
+        if &decl.id == major_id {
+            return true;
+        }
+        if let Some(owner) = matrix_owner {
+            self.matrix_column_owner_of(&decl.user_name) == Some(owner)
+        } else {
+            after_major
+        }
+    }
+
+    /// Before running `eliminate_constrained_indices` for `(generalizing := false)`,
+    /// ensure index-equation substitution cannot rewrite an outer user local that
+    /// another outer user local depends on.
+    fn ensure_non_generalizing_constrained_indices_safe(
+        &mut self,
+        goal: &ProofGoal,
+        major_id: &FVarId,
+        matrix_owner: Option<u64>,
+        index_values: &[Expr],
+    ) -> Result<(), NatDefinitionElabError> {
+        let mut index_unowned = HashSet::new();
+        let mut seen_major = false;
+        let mut owned_ids = HashSet::from([major_id.clone()]);
+        for decl in goal.lctx.decls() {
+            if &decl.id == major_id {
+                seen_major = true;
+                continue;
+            }
+            if self.owned_by_non_generalizing_match(decl, major_id, matrix_owner, seen_major) {
+                owned_ids.insert(decl.id.clone());
+            }
+        }
+        for value in index_values {
+            for id in self.elimination_reads(value)? {
+                if !owned_ids.contains(&id) {
+                    index_unowned.insert(id);
+                }
+            }
+        }
+        if index_unowned.is_empty() {
+            return Ok(());
+        }
+        for decl in goal.lctx.decls() {
+            if owned_ids.contains(&decl.id) {
+                continue;
+            }
+            let mut reads = self.elimination_reads(&decl.type_)?;
+            if let Some(value) = &decl.value {
+                reads.extend(self.elimination_reads(value)?);
+            }
+            if !reads.is_disjoint(&index_unowned) {
+                return Err(failure(SourceInferenceError::Match(
+                    matching::MatchError::UnsupportedGeneralization,
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::source) fn start_refined_match<'a>(
         &mut self,
         parts: matching::MatchParts<'a>,
@@ -721,6 +810,34 @@ impl Context {
                 self.recursive_match(&major.value);
             }
             local
+        } else if !parts.generalizing
+            && !parts.generated
+            && !parts.is_conditional()
+            && !self.instantiate(&proof.target)?.has_expr_mvar()
+            && !self.instantiate(&major.value)?.has_expr_mvar()
+            && !self.instantiate(&major.type_)?.has_expr_mvar()
+            && self
+                .kabstract_defeq(&proof.target, &major.value)?
+                .has_loose_bvars()
+        {
+            let name = self.fresh_name()?;
+            let (child, id) = self.generalized_proof_goal_with(
+                &mut proof,
+                goal,
+                name,
+                None,
+                major,
+                |context, target, expression, marker| {
+                    let abstracted = context.kabstract_defeq(target, expression)?;
+                    context.substitute(&abstracted, marker)
+                },
+            )?;
+            goal = child;
+            self.txn
+                .lctx
+                .find(&id)
+                .cloned()
+                .ok_or_else(|| error(TacticError::EliminationLocal))?
         } else {
             let local = LocalDecl {
                 id: FVarId(self.fresh_name()?),
@@ -776,6 +893,12 @@ impl Context {
             .find(id)
             .cloned()
             .ok_or_else(|| error(TacticError::EliminationLocal))?;
+        if parts.generated && !recursive && !parts.generalizing {
+            // Preserve outer user locals and enclosing matrices untouched:
+            // eliminate this matrix's own generated column directly instead of
+            // following its alias back to an outer user FVar.
+            return Ok(Some(local));
+        }
         if parts.generated && !recursive {
             // Matrix columns are checked single-evaluation lets. Follow
             // exact aliases, not arbitrary reduction, so abstraction also
@@ -839,11 +962,34 @@ impl Context {
             .elimination_reads(target)?
             .iter()
             .any(|id| dependents.contains(id));
+        // A compound discriminant bound as a matrix input (`let #k := f a`) may
+        // occur in the expected type or in a later matrix column's type even
+        // though `#k` itself does not.
+        let mut compound_motive = false;
+        if parts.generated
+            && self.is_matrix_input_column(&local.user_name)
+            && let Some(value) = &local.value
+        {
+            let value = self.instantiate(value)?;
+            if self.kabstract_defeq(target, &value)?.has_loose_bvars() {
+                compound_motive = true;
+            } else if let Some(owner) = self.matrix_column_owner_of(&local.user_name) {
+                for decl in decls.iter().skip_while(|decl| decl.id != local.id).skip(1) {
+                    self.tick()?;
+                    if self.matrix_column_owner_of(&decl.user_name) == Some(owner)
+                        && self.kabstract_defeq(&decl.type_, &value)?.has_loose_bvars()
+                    {
+                        compound_motive = true;
+                        break;
+                    }
+                }
+            }
+        }
         // A private field column reused by another named/positional layout needs this
         // constructor fact in later generated splits. These names are made by the matrix
         // compiler; ordinary source locals still follow the pin's motive/dependency rule.
         let shared = parts.generated && self.matrix_shared_columns.contains(&local.user_name);
-        Ok((generalized || motive || shared).then_some(local))
+        Ok((generalized || motive || shared || compound_motive).then_some(local))
     }
 
     /// Whether `target` certainly lives outside `Prop`: its sort is a successor level.
@@ -1046,6 +1192,24 @@ impl Context {
                 return Err(error(TacticError::InductionMotiveMismatch));
             }
         }
+        let non_generalizing_match = matches!(
+            input,
+            EliminationSyntax::Match(parts, _) if !parts.generalizing
+        );
+        let matrix_owner = match input {
+            EliminationSyntax::Match(parts, _) if parts.generated => {
+                self.matrix_column_owner_of(&major.user_name)
+            }
+            _ => None,
+        };
+        let is_matrix_input_let = match input {
+            EliminationSyntax::Match(parts, _) if parts.generated => {
+                equations.is_none()
+                    && major.value.is_some()
+                    && self.is_matrix_input_column(&major.user_name)
+            }
+            _ => false,
+        };
         let recursive_source = matches!(input, EliminationSyntax::RecursiveMatch(_));
         if recursive_source && equations.is_none() {
             return self.eliminate_constrained_indices(
@@ -1065,6 +1229,14 @@ impl Context {
             Err(NatDefinitionElabError::Inference(SourceInferenceError::Match(
                 matching::MatchError::UnrefinedIndices,
             ))) if equations.is_none() => {
+                if non_generalizing_match {
+                    self.ensure_non_generalizing_constrained_indices_safe(
+                        &goal,
+                        &major.id,
+                        matrix_owner,
+                        &index_values,
+                    )?;
+                }
                 return self.eliminate_constrained_indices(
                     proof,
                     goal,
@@ -1086,6 +1258,14 @@ impl Context {
                 EliminationSyntax::Match(..) | EliminationSyntax::EmptyMatrix(_)
             ) && self.match_has_field_indices(&family)?
             {
+                if non_generalizing_match {
+                    self.ensure_non_generalizing_constrained_indices_safe(
+                        &goal,
+                        &major.id,
+                        matrix_owner,
+                        &index_values,
+                    )?;
+                }
                 return self.eliminate_constrained_indices(
                     proof,
                     goal,
@@ -1100,6 +1280,14 @@ impl Context {
             }
             for parameter in &parameters {
                 if !self.elimination_reads(parameter)?.is_disjoint(&index_ids) {
+                    if non_generalizing_match {
+                        self.ensure_non_generalizing_constrained_indices_safe(
+                            &goal,
+                            &major.id,
+                            matrix_owner,
+                            &index_values,
+                        )?;
+                    }
                     return self.eliminate_constrained_indices(
                         proof,
                         goal,
@@ -1118,7 +1306,19 @@ impl Context {
         if recursive_source {
             removed.extend(self.constrained_recursive_parameters(&parameters)?);
         }
-        removed.extend(index_ids.iter().cloned());
+        if non_generalizing_match {
+            // Keep unowned outer index locals in `retained` so outer hypotheses
+            // depending on them remain untouched, while still abstracting those
+            // indices in the motive and generalizing intra-matrix columns that
+            // depend on them.
+            for index in &indices {
+                if self.owned_by_non_generalizing_match(index, &major.id, matrix_owner, false) {
+                    removed.insert(index.id.clone());
+                }
+            }
+        } else {
+            removed.extend(index_ids.iter().cloned());
+        }
         let generalized_major = equations.and_then(|equations| equations.induction_major.as_ref());
         if let Some(original) = generalized_major {
             removed.insert(original.clone());
@@ -1142,16 +1342,78 @@ impl Context {
                 }
             }
         }
+        let mut dependency_seeds = removed.clone();
+        dependency_seeds.extend(index_ids.iter().cloned());
+        let mut abstracted_exprs: Vec<(Expr, FVarId)> = Vec::new();
+        if is_matrix_input_let && let Some(value) = &major.value {
+            abstracted_exprs.push((self.instantiate(value)?, major.id.clone()));
+        }
+        let mut rewritten_types: HashMap<FVarId, Expr> = HashMap::new();
+        let mut promoted_to_param: HashSet<FVarId> = HashSet::new();
         // Local contexts are ordered telescopes: one forward pass computes the
         // transitive dependency cone once explicitly generalized locals are known.
+        let mut seen_major = false;
         for local in goal.lctx.decls() {
-            let mut reads = self.elimination_reads(&local.type_)?;
-            if let Some(value) = &local.value {
+            if local.id == major.id {
+                seen_major = true;
+                continue;
+            }
+            if non_generalizing_match
+                && !self.owned_by_non_generalizing_match(local, &major.id, matrix_owner, seen_major)
+            {
+                continue;
+            }
+            let owned_matrix_column = matrix_owner
+                .is_some_and(|owner| self.matrix_column_owner_of(&local.user_name) == Some(owner));
+            let mut effective_type = self.instantiate(&local.type_)?;
+            let mut type_rewritten = false;
+            if !abstracted_exprs.is_empty() && owned_matrix_column {
+                for (expr, replacement_id) in abstracted_exprs.iter().rev() {
+                    let (rewritten, changed) = self.replace_defeq_with(
+                        &effective_type,
+                        expr,
+                        &Expr::fvar(replacement_id.clone()),
+                    )?;
+                    if changed {
+                        effective_type = rewritten;
+                        type_rewritten = true;
+                    }
+                }
+            }
+            let mut reads = self.elimination_reads(&effective_type)?;
+            let type_reads_seed = reads.iter().any(|id| dependency_seeds.contains(id));
+            let promoted = local.value.is_some()
+                && (type_rewritten
+                    || (type_reads_seed && self.is_matrix_input_column(&local.user_name))
+                    || (non_generalizing_match
+                        && reads
+                            .iter()
+                            .any(|id| index_ids.contains(id) && !removed.contains(id))));
+            if !promoted && let Some(value) = &local.value {
                 reads.extend(self.elimination_reads(value)?);
             }
-            if reads.iter().any(|id| removed.contains(id)) {
+            if type_rewritten || reads.iter().any(|id| dependency_seeds.contains(id)) {
                 removed.insert(local.id.clone());
+                dependency_seeds.insert(local.id.clone());
+                if type_rewritten {
+                    rewritten_types.insert(local.id.clone(), effective_type);
+                }
+                if promoted {
+                    promoted_to_param.insert(local.id.clone());
+                    if let Some(value) = &local.value {
+                        abstracted_exprs.push((self.instantiate(value)?, local.id.clone()));
+                    }
+                }
             }
+        }
+        let mut effective_target = self.instantiate(&goal.target)?;
+        for (expr, replacement_id) in abstracted_exprs.iter().rev() {
+            let (rewritten, _) = self.replace_defeq_with(
+                &effective_target,
+                expr,
+                &Expr::fvar(replacement_id.clone()),
+            )?;
+            effective_target = rewritten;
         }
         if self
             .elimination_reads(&major.type_)?
@@ -1164,7 +1426,7 @@ impl Context {
             if self
                 .elimination_reads(parameter)?
                 .iter()
-                .any(|id| removed.contains(id))
+                .any(|id| dependency_seeds.contains(id))
             {
                 return Err(error(TacticError::InvalidGeneralization));
             }
@@ -1174,7 +1436,7 @@ impl Context {
             if self
                 .elimination_reads(&index.type_)?
                 .iter()
-                .any(|id| removed.contains(id) && !preceding_indices.contains(id))
+                .any(|id| dependency_seeds.contains(id) && !preceding_indices.contains(id))
             {
                 return Err(error(TacticError::InvalidGeneralization));
             }
@@ -1191,9 +1453,14 @@ impl Context {
             })
             .map(|local| {
                 let mut local = local.clone();
-                if Some(&local.id) == generalized_major {
-                    // The selected input may itself be a let. The induction
-                    // motive quantifies a new value, not that fixed definition.
+                if let Some(type_) = rewritten_types.get(&local.id) {
+                    local.type_ = type_.clone();
+                }
+                if Some(&local.id) == generalized_major || promoted_to_param.contains(&local.id) {
+                    // The selected input (or a matrix column whose type was
+                    // abstracted over an earlier discriminant) may itself be a
+                    // let. The motive quantifies a new value, not that fixed
+                    // definition.
                     local.value = None;
                 }
                 local
@@ -1231,7 +1498,7 @@ impl Context {
                 add_local(&mut retained, &hidden);
             }
         }
-        let mut generalized = self.instantiate(&goal.target)?;
+        let mut generalized = effective_target.clone();
         for local in reverted.iter().rev() {
             self.tick()?;
             generalized = generalized
@@ -1575,7 +1842,7 @@ impl Context {
                     levels,
                     major: &major,
                     indices: &indices,
-                    original_target: &goal.target,
+                    original_target: &effective_target,
                     reverted: &reverted,
                     induction,
                     equations,
@@ -1755,7 +2022,11 @@ impl Context {
         )?;
         for local in &reverted {
             if local.value.is_none() {
-                let type_ = self.instantiate(&local.type_)?;
+                let original_type = goal
+                    .lctx
+                    .find(&local.id)
+                    .map_or(&local.type_, |orig| &orig.type_);
+                let type_ = self.instantiate(original_type)?;
                 recursor = self.match_apply(
                     recursor,
                     Typed {

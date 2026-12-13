@@ -474,7 +474,7 @@ impl Context {
             locals,
             lctx: self.txn.lctx.clone(),
             options: self.txn.options.clone(),
-            scope: self.source_scope.clone(),
+            scope: self.source_scope.as_ref().clone(),
             local_parent: self.local_function_lifting.parent.clone(),
             matrix_row: self.local_function_lifting.active_matrix_row.clone(),
             local_self,
@@ -500,7 +500,7 @@ impl Context {
             self.tick()?;
             let saved = std::mem::replace(&mut self.txn.lctx, record.lctx.clone());
             let options = std::mem::replace(&mut self.txn.options, record.options.clone());
-            let scope = std::mem::replace(&mut self.source_scope, record.scope.clone());
+            let scope = std::mem::replace(&mut *self.source_scope, record.scope.clone());
             let local_parent = std::mem::replace(
                 &mut self.local_function_lifting.parent,
                 record.local_parent.clone(),
@@ -695,7 +695,7 @@ impl Context {
             })();
             self.txn.lctx = saved;
             self.txn.options = options;
-            self.source_scope = scope;
+            *self.source_scope = scope;
             self.local_function_lifting.parent = local_parent;
             self.local_function_lifting.active_matrix_row = matrix_row;
             self.local_function_lifting.active_local_self = local_self;

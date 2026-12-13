@@ -902,9 +902,6 @@ impl Context {
                 parts.alternatives,
             )?;
         }
-        if !parts.generalizing && (parts.generated || parts.equation.is_some()) {
-            return Err(error(MatchError::UnsupportedGeneralization));
-        }
         if let Some(state) = self.known_matrix_constructor(parts, &major, expected.as_ref())? {
             return Ok(MatchStart::Regular(Box::new(state)));
         }
@@ -1000,9 +997,6 @@ impl Context {
         }
         if explicit_motive.is_some() && family.num_indices != 0 {
             return Err(error(MatchError::UnsupportedExplicitMotive));
-        }
-        if !parts.generalizing && family.num_indices != 0 {
-            return Err(error(MatchError::UnsupportedGeneralization));
         }
         let recursor_name = Name::str(name.clone(), "rec");
         let Some(ConstantInfo::Rec(rec)) = self.txn.env.find(&recursor_name).cloned() else {
@@ -1126,13 +1120,7 @@ impl Context {
         let mut generalized = Vec::new();
         if recursive {
             self.recursive_indices(name, &parameters, &indices)?;
-        } else if parts.generalizing {
-            // An ordinary, unindexed discriminant can also occur in a local's
-            // type (Token n, Nat.below motive n). Generalize that dependent
-            // telescope before specializing it to each constructor.
-            // Well-founded matches specialize the private continuation and
-            // dependent hypotheses too. Genuine source lets remain captured,
-            // retaining their original values in recursive call arguments.
+        } else {
             let mut dependencies: HashSet<_> =
                 indices.iter().map(|index| index.id.clone()).collect();
             // Parameters stay fixed. Index domains, however, form a telescope:
@@ -1155,23 +1143,31 @@ impl Context {
                 }
                 preceding.insert(index.id.clone());
             }
-            let major_id = if let ExprNode::FVar { id } = major.value.node() {
-                dependencies.insert(id.clone());
-                Some(id)
-            } else {
-                None
-            };
-            for local in self.txn.lctx.clone().decls() {
-                if local.value.is_none()
-                    && local.binder_info != BinderInfo::InstImplicit
-                    && major_id != Some(&local.id)
-                    && !indices.iter().any(|index| index.id == local.id)
-                    && !self
-                        .elimination_reads(&local.type_)?
-                        .is_disjoint(&dependencies)
-                {
-                    dependencies.insert(local.id.clone());
-                    generalized.push(local.clone());
+            if parts.generalizing {
+                // An ordinary, unindexed discriminant can also occur in a local's
+                // type (Token n, Nat.below motive n). Generalize that dependent
+                // telescope before specializing it to each constructor.
+                // Well-founded matches specialize the private continuation and
+                // dependent hypotheses too. Genuine source lets remain captured,
+                // retaining their original values in recursive call arguments.
+                let major_id = if let ExprNode::FVar { id } = major.value.node() {
+                    dependencies.insert(id.clone());
+                    Some(id)
+                } else {
+                    None
+                };
+                for local in self.txn.lctx.clone().decls() {
+                    if local.value.is_none()
+                        && local.binder_info != BinderInfo::InstImplicit
+                        && major_id != Some(&local.id)
+                        && !indices.iter().any(|index| index.id == local.id)
+                        && !self
+                            .elimination_reads(&local.type_)?
+                            .is_disjoint(&dependencies)
+                    {
+                        dependencies.insert(local.id.clone());
+                        generalized.push(local.clone());
+                    }
                 }
             }
         }

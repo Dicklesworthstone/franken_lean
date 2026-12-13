@@ -489,7 +489,11 @@ impl Context {
                     let root = if path.len() == 1 {
                         column.clone()
                     } else {
-                        self.matrix_name()?
+                        let root = self.matrix_name()?;
+                        if let Some(owner) = self.matrix_column_owner_of(&column) {
+                            self.record_matrix_column_owner(root.clone(), owner, false);
+                        }
+                        root
                     };
                     fields[index] = Some(root.clone());
                     root

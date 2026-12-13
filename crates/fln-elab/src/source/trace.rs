@@ -414,7 +414,7 @@ impl Context {
         self.infos.push(SourceTrace {
             at,
             content: TraceContent::Info(message),
-            scope: self.source_scope.clone(),
+            scope: self.source_scope.as_ref().clone(),
         });
         Ok(())
     }
@@ -505,7 +505,7 @@ impl Context {
         self.traces.append(SourceTrace {
             at: args[0].info().pos(true).map_or(0, |p| p.0),
             content: TraceContent::Message(message),
-            scope: self.source_scope.clone(),
+            scope: self.source_scope.as_ref().clone(),
         })
     }
 
@@ -693,7 +693,7 @@ impl Context {
         }
         // The goals print under the options in force at the trace, a `set_option … in` around
         // the tactic included: they decide how the pin's `ppGoal` prints them.
-        let mut scope = self.source_scope.clone();
+        let mut scope = self.source_scope.as_ref().clone();
         scope.options = self.txn.options.clone();
         self.traces.append(SourceTrace {
             at: args[0].info().pos(true).map_or(0, |p| p.0),
@@ -735,7 +735,7 @@ impl Context {
             }
         }
         block.locals = locals;
-        let mut scope = self.source_scope.clone();
+        let mut scope = self.source_scope.as_ref().clone();
         scope.options = self.txn.options.clone();
         self.traces.append(SourceTrace {
             at,

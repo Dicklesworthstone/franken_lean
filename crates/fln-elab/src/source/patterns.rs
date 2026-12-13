@@ -1180,14 +1180,13 @@ impl Context {
             6,
             "pattern matrix",
         )?;
-        if !matching::generalizing_annotation(&parts[1])? {
-            // Matrix lowering needs the relationships between its generated
-            // columns. Until it can retain those with captured source locals,
-            // never discard an explicit request to disable generalization.
+        let generalizing = matching::generalizing_annotation(&parts[1])?;
+        if !generalizing && recursive_root {
             return Err(failure(SourceInferenceError::Match(
                 matching::MatchError::UnsupportedGeneralization,
             )));
         }
+        let matrix_id = self.alloc_matrix_id()?;
         expect_empty_null(&parts[2], "explicit motive")?;
         let discriminants = sequence(&parts[3])?;
         let alts = expect_node(
@@ -1332,6 +1331,7 @@ impl Context {
             )?;
             expect_empty_null(&parts[0], "discriminant equality annotation")?;
             let fresh = self.matrix_name()?;
+            self.record_matrix_column_owner(fresh.clone(), matrix_id, true);
             if self.traces.enabled() {
                 self.trace_pattern_inputs.insert(fresh.clone());
             }
@@ -1430,11 +1430,16 @@ impl Context {
                             )
                         })
                         .collect();
+                    let generalizing_arg = if generalizing {
+                        null(vec![])
+                    } else {
+                        self.copy_pattern_syntax(&parts[1])?
+                    };
                     built.push(Syntax::node(
                         parser_kind(&["Term", "matchMatrix"]),
                         vec![
                             atom("match"),
-                            null(vec![]),
+                            generalizing_arg,
                             null(vec![]),
                             null(vec![Syntax::node(
                                 parser_kind(&["Term", "matchDiscr"]),
@@ -1479,11 +1484,16 @@ impl Context {
                     } else {
                         identifier(subject)
                     };
+                    let generalizing_arg = if generalizing {
+                        null(vec![])
+                    } else {
+                        self.copy_pattern_syntax(&parts[1])?
+                    };
                     built.push(Syntax::node(
                         parser_kind(&["Term", "matchMatrix"]),
                         vec![
                             atom("match"),
-                            null(vec![]),
+                            generalizing_arg,
                             null(vec![]),
                             null(vec![Syntax::node(
                                 parser_kind(&["Term", "matchDiscr"]),
@@ -1666,9 +1676,12 @@ impl Context {
                         if slots.len() > 256 {
                             return Err(failure(SourceInferenceError::ResourceLimit));
                         }
-                        let fields: Vec<_> = (0..slots.len())
-                            .map(|_| self.matrix_name())
-                            .collect::<Result<_, _>>()?;
+                        let mut fields = Vec::with_capacity(slots.len());
+                        for _ in 0..slots.len() {
+                            let field = self.matrix_name()?;
+                            self.record_matrix_column_owner(field.clone(), matrix_id, false);
+                            fields.push(field);
+                        }
                         let mut rows = Vec::new();
                         for row in &matrix.rows {
                             self.tick()?;
