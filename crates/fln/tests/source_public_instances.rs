@@ -416,3 +416,85 @@ fn no_expose_overrides_explicit_and_inherited_data_instance_exposure() {
         }
     }
 }
+
+#[test]
+fn public_match_instances_admit_matchers_when_exposed_and_compile_when_hidden() {
+    let base = r#"
+module
+prelude
+public section
+inductive PUnit : Type where
+  | unit : PUnit
+abbrev Unit : Type := PUnit
+abbrev Unit.unit : Unit := PUnit.unit
+inductive Token where
+  | left
+  | right
+class Cell (t : Token) where
+  val : Token
+abbrev FlipClass := (t : Token) → Cell t
+end
+"#;
+    let exposed_api = r#"
+module
+prelude
+public import Base
+public section
+instance flipToken : FlipClass := fun t =>
+  match t with
+  | Token.left => Cell.mk Token.right
+  | Token.right => Cell.mk Token.left
+end
+"#;
+    let exposed_main = r#"
+module
+prelude
+public import Api
+public section
+def flip_left : Token := Cell.val (t := Token.left)
+def flip_right : Token := Cell.val (t := Token.right)
+def check_left (P : Token → Prop) (h : P Token.right) : P flip_left := h
+def check_right (P : Token → Prop) (h : P Token.left) : P flip_right := h
+end
+"#;
+    for result in check_both(&[("Main", exposed_main), ("Api", exposed_api), ("Base", base)]) {
+        let checked = result.unwrap().into_complete().unwrap();
+        let env = checked.checked.engine.environment();
+        assert!(matches!(
+            env.find(&n("flipToken")),
+            Some(fln_env::constants::ConstantInfo::Defn(_))
+        ));
+        assert!(
+            matches!(
+                env.find(&n("flipToken.match_1")),
+                Some(fln_env::constants::ConstantInfo::Defn(_))
+            ),
+            "exposed public match instance must admit its declared matcher in both worlds"
+        );
+    }
+
+    let hidden_api = r#"
+module
+prelude
+public import Base
+public section
+@[no_expose] instance flipTokenHidden : FlipClass := fun t =>
+  match t with
+  | Token.left => Cell.mk Token.right
+  | Token.right => Cell.mk Token.left
+end
+"#;
+    for result in check_both(&[
+        ("Main", "module\nprelude\npublic import Api"),
+        ("Api", hidden_api),
+        ("Base", base),
+    ]) {
+        let checked = result.unwrap().into_complete().unwrap();
+        let env = checked.checked.engine.environment();
+        assert!(matches!(
+            env.find(&n("flipTokenHidden")),
+            Some(fln_env::constants::ConstantInfo::Axiom(sig)) if !sig.is_unsafe
+        ));
+        assert!(!env.contains(&n("flipTokenHidden.match_1")));
+    }
+}

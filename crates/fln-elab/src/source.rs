@@ -7716,10 +7716,19 @@ pub struct PublicInstance {
     /// Checked predecessors of the instance, retained in its selected body world.
     pub auxiliary_declarations: Vec<Declaration>,
     pub auxiliary_visibility: AuxiliaryVisibility,
+    /// Equation metadata for exposed match/recursive instances.
+    pub equation_info: Option<equation_theorems::journal::Record>,
+    /// Declared matchers applied by `declaration` (or its `_sunfold` helper).
+    pub matchers: Vec<matcher::Matcher>,
+    /// Pre-matcher compiled body, restored by `without_matchers` for hidden instances.
+    pub compiled_value: Option<Expr>,
+    /// Pre-matcher compiled `_sunfold` helper, restored by `without_matchers`.
+    pub compiled_sunfold: Option<Box<DefinitionVal>>,
     /// Independently checked local helpers, kept in the selected body world.
     pub local_functions: Vec<Declaration>,
     pub proof_valued: bool,
     pub hidden_body: bool,
+    pub irreducible: bool,
     pub noncomputable: bool,
 }
 
@@ -7738,12 +7747,18 @@ pub fn elaborate_public_instance(
     context.native = worlds.public_scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
+    let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(PublicInstance {
         auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
         auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
+        equation_info: context.equation_info.take(),
+        matchers,
+        compiled_value,
+        compiled_sunfold,
         local_functions,
         proof_valued: matches!(&declaration, Declaration::Thm(_)),
         hidden_body: context.private_instance_body,
+        irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
         declaration,
     })
