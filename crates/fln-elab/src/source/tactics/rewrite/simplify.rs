@@ -71,10 +71,13 @@ pub(in crate::source) enum SimpRule<'a> {
     /// pin's `simpUsingDecide` ends `preDefault` (`Rewrite.lean:536-540`), which runs at a node
     /// before its post rewrites.
     Decide,
-    /// The default `reduceIte`/`reduceDIte` pre-simprocs. The depth travels with
-    /// recursive condition simplification, never in shared or ambient state.
+    /// The `reduceIte`/`reduceDIte` pre-simprocs (default on `simp`, selectable via
+    /// `↓reduceIte`/`↓reduceDIte` in `simp only`, erasable via `-reduceIte`/`-reduceDIte`).
+    /// The depth travels with recursive condition simplification, never in shared state.
     Conditional {
         depth: usize,
+        ite: bool,
+        dite: bool,
     },
     /// The default numeral simplification procedures the call runs (`simproc.rs`), after every
     /// theorem and before `+arith`'s normalization: the pin's `userPostSimprocs` follows
@@ -82,6 +85,13 @@ pub(in crate::source) enum SimpRule<'a> {
     Simprocs(NatSimprocs),
     /// `autoUnfold`'s branch-selecting reduction, including structural smart unfolding.
     AutoUnfold(Arc<AutoUnfold>),
+}
+
+struct SimpRuleSelection<'a> {
+    rules: Vec<SimpRule<'a>>,
+    erased: HashSet<Name>,
+    cond_ite: bool,
+    cond_dite: bool,
 }
 impl SimpRule<'_> {
     fn post(&self) -> bool {
@@ -1074,7 +1084,12 @@ impl Context {
             let location = location.ok_or_else(|| error(TacticError::MalformedScript))?;
             self.rewrite_locations(location)?;
         }
-        let (mut rules, mut erased) = self.simp_rule_selection(dsimp, only, arguments)?;
+        let SimpRuleSelection {
+            mut rules,
+            mut erased,
+            cond_ite,
+            cond_dite,
+        } = self.simp_rule_selection(dsimp, only, arguments)?;
         if config.auto_unfold {
             // Attribute re-registration does not un-erase its origin in the pin. Retain
             // default tombstones, including the validated equation origins erased with a
@@ -1118,25 +1133,34 @@ impl Context {
         if config.decide {
             rules.insert(0, SimpRule::Decide);
         }
-        // `mkSimpContext` starts `simp only` with an empty simproc set. The
-        // conditional pre-step is therefore a default-simp operation, even
-        // when an explicit fact in `simp only [h]` proves the condition.
+        // `mkSimpContext` starts `simp only` with an empty simproc set; `simp`
+        // starts with both `reduceIte` and `reduceDIte`, which explicit
+        // `↓reduceIte`/`↓reduceDIte` or `-reduceIte`/`-reduceDIte` arguments edit.
+        let allow_ite = cond_ite
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["ite_cond_eq_true"]));
+        let allow_dite = cond_dite
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["dite_cond_eq_true"]));
         if !dsimp
-            && expect_null_args(only, "optional explicit simp set")?.is_empty()
+            && (allow_ite || allow_dite)
             && self
                 .txn
                 .options
                 .get_bool(&Name::from_components(["simprocs"]), true)
-            && self
-                .txn
-                .env
-                .contains(&Name::from_components(["ite_cond_eq_true"]))
-            && self
-                .txn
-                .env
-                .contains(&Name::from_components(["dite_cond_eq_true"]))
         {
-            rules.insert(0, SimpRule::Conditional { depth: 0 });
+            rules.insert(
+                0,
+                SimpRule::Conditional {
+                    depth: 0,
+                    ite: allow_ite,
+                    dite: allow_dite,
+                },
+            );
         }
         // `arith` is honoured as the pin's `updateArith` does: off while the environment lacks
         // `Nat.Internal.Linear.ExprCnstr.eq_of_toNormPoly_eq`.
@@ -1212,7 +1236,7 @@ impl Context {
         dsimp: bool,
         only: &'a Syntax,
         arguments: &'a Syntax,
-    ) -> Result<(Vec<SimpRule<'a>>, HashSet<Name>), NatDefinitionElabError> {
+    ) -> Result<SimpRuleSelection<'a>, NatDefinitionElabError> {
         let use_default = match expect_null_args(only, "optional explicit simp set")? {
             [] => true,
             [only] => {
@@ -1295,6 +1319,8 @@ impl Context {
         } else {
             NatSimprocs::default()
         };
+        let mut cond_ite = use_default && !dsimp;
+        let mut cond_dite = use_default && !dsimp;
         let mut arguments = expect_null_args(arguments, "optional simp rule list")?;
         // `simpa`'s rule list is its own `simpArgs` node (`simpaArgsRest`); `simp`'s is inline.
         if let [Syntax::Node { kind, args, .. }] = arguments
@@ -1303,10 +1329,12 @@ impl Context {
             arguments = args.as_slice();
         }
         if arguments.is_empty() {
-            return Ok((
-                self.simp_rules_with_procedures(defaults, procedures),
+            return Ok(SimpRuleSelection {
+                rules: self.simp_rules_with_procedures(defaults, procedures),
                 erased,
-            ));
+                cond_ite,
+                cond_dite,
+            });
         }
         let [open, rows, close] = arguments else {
             return Err(error(TacticError::MalformedScript));
@@ -1378,6 +1406,15 @@ impl Context {
                     procedures.remove(procedure);
                     continue;
                 }
+                if let Some((is_ite, is_dite)) = self.simp_conditional_procedure_argument(val)? {
+                    if is_ite {
+                        cond_ite = false;
+                    }
+                    if is_dite {
+                        cond_dite = false;
+                    }
+                    continue;
+                }
                 let name = self.simp_erasure_name(val)?;
                 // The pin keeps declaration erasures for auto-unfolding even when a later
                 // explicit argument re-adds an equation theorem for the same declaration.
@@ -1439,6 +1476,24 @@ impl Context {
                     )));
                 }
                 procedures.insert(procedure);
+                continue;
+            }
+            if let Syntax::Ident { val, .. } = &parts[2]
+                && let Some((is_ite, is_dite)) = self.simp_conditional_procedure_argument(val)?
+            {
+                let explicit_post = matches!(
+                    expect_null_args(&parts[0], "conditional simproc phase")?,
+                    [phase] if phase.kind() == Some(&parser_kind(&["Tactic", "simpPost"]))
+                );
+                if explicit_post {
+                    return Err(error(TacticError::SimpSetUnsupported(
+                        "post-order conditional simproc selection",
+                    )));
+                }
+                if !dsimp {
+                    cond_ite |= is_ite;
+                    cond_dite |= is_dite;
+                }
                 continue;
             }
             // `term` below runs the normal heap-driven elaborator on the native
@@ -1515,6 +1570,7 @@ impl Context {
                     reverse,
                     post,
                     global: origin,
+                    occs: RewriteOccs::All,
                 }),
             ));
         }
@@ -1526,7 +1582,12 @@ impl Context {
             .chain(defaults)
             .chain(extensions)
             .collect();
-        Ok((self.simp_rules_with_procedures(rules, procedures), erased))
+        Ok(SimpRuleSelection {
+            rules: self.simp_rules_with_procedures(rules, procedures),
+            erased,
+            cond_ite,
+            cond_dite,
+        })
     }
 
     /// `rules` followed by the call's procedures, where there are any and this environment

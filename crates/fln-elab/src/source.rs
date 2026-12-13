@@ -3444,6 +3444,7 @@ impl Context {
                 tactics::ProofState<'a>,
                 tactics::ProofGoal,
                 bool,
+                tactics::RewriteOccs,
                 std::collections::VecDeque<tactics::RewriteRule<'a>>,
                 bool,
             ),
@@ -5869,6 +5870,7 @@ impl Context {
                                             &declaration,
                                             &equations,
                                             rule.reverse,
+                                            &rule.occs,
                                             remaining,
                                             close,
                                         )?;
@@ -5878,6 +5880,7 @@ impl Context {
                                             proof,
                                             goal,
                                             rule.reverse,
+                                            rule.occs,
                                             remaining,
                                             close,
                                         ));
@@ -6035,10 +6038,10 @@ impl Context {
                                 self.specialize_proof_term(&mut proof, goal, term)?;
                                 tasks.push(Task::Proof(proof));
                             }
-                            Task::RewriteTerm(mut proof, goal, reverse, remaining, close) => {
+                            Task::RewriteTerm(mut proof, goal, reverse, occs, remaining, close) => {
                                 let term = values.pop().expect("rewrite rule visit");
                                 self.rewrite_proof_term(
-                                    &mut proof, goal, term, reverse, remaining, close,
+                                    &mut proof, goal, term, reverse, &occs, remaining, close,
                                 )?;
                                 tasks.push(Task::Proof(proof));
                             }

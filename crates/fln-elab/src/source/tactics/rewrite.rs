@@ -18,6 +18,9 @@ pub(in crate::source) struct RewriteMatch {
     position: usize,
     /// Simplification's rule pattern before matching, its holes open.
     pattern: Option<Expr>,
+    /// Pre-abstracted `(marker, template)` produced in one `kabstract`-order pass when
+    /// `rw (occs := ...)` restricts which occurrences are rewritten.
+    pre_abstracted: Option<(FVarId, Expr)>,
 }
 
 use super::*;
@@ -39,13 +42,97 @@ impl Context {
             if close { "rw" } else { "rewrite" },
             "rewrite keyword",
         )?;
-        expect_default_config(config, "default rewrite configuration")?;
-        self.rewrite_rule_sequence(sequence)
+        let occs = self.rewrite_config(config)?;
+        self.rewrite_rule_sequence_with_occs(sequence, occs)
+    }
+
+    pub(super) fn rewrite_config(
+        &mut self,
+        config: &Syntax,
+    ) -> Result<RewriteOccs, NatDefinitionElabError> {
+        let items = match config {
+            Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Tactic", "optConfig"]) => {
+                let [items] = args.as_slice() else {
+                    return Err(rewrite_config_unsupported());
+                };
+                expect_null_args(items, "default rewrite configuration")?
+            }
+            _ => {
+                expect_empty_null(config, "default rewrite configuration")?;
+                return Ok(RewriteOccs::All);
+            }
+        };
+        let mut occs = RewriteOccs::All;
+        for item in items {
+            self.tick()?;
+            let [item] = expect_node(
+                item,
+                &parser_kind(&["Tactic", "configItem"]),
+                1,
+                "default rewrite configuration",
+            )?
+            else {
+                return Err(rewrite_config_unsupported());
+            };
+            let Syntax::Node { kind, args, .. } = item else {
+                return Err(rewrite_config_unsupported());
+            };
+            if kind == &parser_kind(&["Tactic", "posConfigItem"])
+                || kind == &parser_kind(&["Tactic", "negConfigItem"])
+            {
+                let [
+                    Syntax::Atom { val: sign, .. },
+                    Syntax::Ident { val: field, .. },
+                ] = args.as_slice()
+                else {
+                    return Err(rewrite_config_unsupported());
+                };
+                if !(sign == "+" && field == &Name::from_components(["offsetCnstrs"])) {
+                    return Err(rewrite_config_unsupported());
+                }
+            } else if kind == &parser_kind(&["Tactic", "valConfigItem"]) {
+                let [
+                    Syntax::Atom { val: open, .. },
+                    Syntax::Ident { val: field, .. },
+                    Syntax::Atom { val: assign, .. },
+                    value,
+                    Syntax::Atom { val: close, .. },
+                ] = args.as_slice()
+                else {
+                    return Err(rewrite_config_unsupported());
+                };
+                if open != "(" || assign != ":=" || close != ")" {
+                    return Err(rewrite_config_unsupported());
+                }
+                if field == &Name::from_components(["config"]) {
+                    occs = RewriteOccs::All;
+                    for (name, field_value) in rewrite_config_struct_fields(value)
+                        .ok_or_else(rewrite_config_unsupported)?
+                    {
+                        self.tick()?;
+                        apply_rewrite_config_field(&mut occs, name, field_value)?;
+                    }
+                } else {
+                    apply_rewrite_config_field(&mut occs, field, value)?;
+                }
+            } else {
+                return Err(rewrite_config_unsupported());
+            }
+        }
+        Ok(occs)
     }
 
     fn rewrite_rule_sequence<'a>(
         &mut self,
         sequence: &'a Syntax,
+    ) -> Result<VecDeque<RewriteRule<'a>>, NatDefinitionElabError> {
+        self.rewrite_rule_sequence_with_occs(sequence, RewriteOccs::All)
+    }
+
+    fn rewrite_rule_sequence_with_occs<'a>(
+        &mut self,
+        sequence: &'a Syntax,
+        occs: RewriteOccs,
     ) -> Result<VecDeque<RewriteRule<'a>>, NatDefinitionElabError> {
         let parts = expect_node(
             sequence,
@@ -78,6 +165,7 @@ impl Context {
                 reverse,
                 post: true,
                 global: None,
+                occs: occs.clone(),
             });
         }
         Ok(rules)
@@ -375,12 +463,14 @@ impl Context {
                 || crate::seed::has_nat_add_seed_dependencies(&self.txn.env))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::source) fn rewrite_proof_term<'a>(
         &mut self,
         proof: &mut ProofState<'a>,
         goal: ProofGoal,
         rule: Typed,
         reverse: bool,
+        occs: &RewriteOccs,
         remaining: VecDeque<RewriteRule<'a>>,
         close: bool,
     ) -> Result<(), NatDefinitionElabError> {
@@ -391,11 +481,19 @@ impl Context {
             rule,
             occurrence,
             premises,
+            pre_abstracted,
             ..
         } = self
-            .instantiate_rewrite_rule(rule, &original_target, reverse, false, &[])?
+            .instantiate_rewrite_rule_occs(rule, &original_target, reverse, false, &[], occs)?
             .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
-        let (next_goal, value) = self.rewrite_transport(&goal, rule, &occurrence, reverse, true)?;
+        let (next_goal, value) = self.rewrite_transport_with_template(
+            &goal,
+            rule,
+            &occurrence,
+            reverse,
+            true,
+            pre_abstracted,
+        )?;
         proof.work.push(Work::Close(goal, value));
         // LIFO: the rewritten goal comes first, then this rule's premises in
         // telescope order. A later rule's premises precede earlier ones.
@@ -408,13 +506,14 @@ impl Context {
 
     /// Conversion mode's rewrite of an expression by one rule (`MVarId.rewrite`, vendored
     /// src/Lean/Meta/Tactic/Rewrite.lean, as `Conv.evalRewrite` calls it on `lhs`): `lhs` with
-    /// every occurrence of the rule's instantiated side replaced, the equation
+    /// selected occurrences of the rule's instantiated side replaced, the equation
     /// `congrArg (fun _a => …) h` between them, and the rule's hypotheses left as goals.
     pub(in crate::source) fn conv_rewrite_expression(
         &mut self,
         lhs: &Expr,
         rule: Typed,
         reverse: bool,
+        occs: &RewriteOccs,
     ) -> Result<(Expr, Expr, Vec<ProofGoal>), NatDefinitionElabError> {
         self.flush(false)?;
         let target = self.instantiate(lhs)?;
@@ -422,11 +521,19 @@ impl Context {
             rule,
             occurrence,
             premises,
+            pre_abstracted,
             ..
         } = self
-            .instantiate_rewrite_rule(rule, &target, reverse, false, &[])?
+            .instantiate_rewrite_rule_occs(rule, &target, reverse, false, &[], occs)?
             .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
-        let (next, proof) = self.conv_congr_arg_step(&target, rule, &occurrence, reverse, true)?;
+        let (next, proof) = self.conv_congr_arg_step_with_template(
+            &target,
+            rule,
+            &occurrence,
+            reverse,
+            true,
+            pre_abstracted,
+        )?;
         Ok((next, proof, premises))
     }
 
@@ -446,6 +553,20 @@ impl Context {
         occurrence: &Expr,
         reverse: bool,
         kabstract: bool,
+    ) -> Result<(Expr, Expr), NatDefinitionElabError> {
+        self.conv_congr_arg_step_with_template(
+            target, evidence, occurrence, reverse, kabstract, None,
+        )
+    }
+
+    fn conv_congr_arg_step_with_template(
+        &mut self,
+        target: &Expr,
+        evidence: Typed,
+        occurrence: &Expr,
+        reverse: bool,
+        kabstract: bool,
+        pre_abstracted: Option<(FVarId, Expr)>,
     ) -> Result<(Expr, Expr), NatDefinitionElabError> {
         let evidence_type = self.whnf(&evidence.type_)?;
         let (u, alpha, from, to) =
@@ -469,11 +590,17 @@ impl Context {
         } else {
             (to, value)
         };
-        let marker = FVarId(self.fresh_name()?);
-        let (template, matched) = if kabstract {
-            self.rewrite_kabstract(target, &pattern, &Expr::fvar(marker.clone()))?
-        } else {
-            self.rewrite_template(target, &pattern, &Expr::fvar(marker.clone()))?
+        let (marker, template, matched) = match pre_abstracted {
+            Some((marker, template)) => (marker, template, true),
+            None => {
+                let marker = FVarId(self.fresh_name()?);
+                let (template, matched) = if kabstract {
+                    self.rewrite_kabstract(target, &pattern, &Expr::fvar(marker.clone()))?
+                } else {
+                    self.rewrite_template(target, &pattern, &Expr::fvar(marker.clone()))?
+                };
+                (marker, template, matched)
+            }
         };
         if !matched {
             return Err(error(TacticError::RewriteNoMatch));
@@ -523,6 +650,7 @@ impl Context {
         declaration: &Name,
         equations: &[Name],
         reverse: bool,
+        occs: &RewriteOccs,
         remaining: VecDeque<RewriteRule<'a>>,
         close: bool,
     ) -> Result<(), NatDefinitionElabError> {
@@ -536,6 +664,7 @@ impl Context {
                     goal.clone(),
                     rule,
                     reverse,
+                    occs,
                     remaining.clone(),
                     close,
                 )
@@ -572,6 +701,18 @@ impl Context {
         reverse: bool,
         kabstract: bool,
     ) -> Result<(ProofGoal, Expr), NatDefinitionElabError> {
+        self.rewrite_transport_with_template(goal, rule, occurrence, reverse, kabstract, None)
+    }
+
+    fn rewrite_transport_with_template(
+        &mut self,
+        goal: &ProofGoal,
+        rule: Typed,
+        occurrence: &Expr,
+        reverse: bool,
+        kabstract: bool,
+        pre_abstracted: Option<(FVarId, Expr)>,
+    ) -> Result<(ProofGoal, Expr), NatDefinitionElabError> {
         let rule_type = self.whnf(&rule.type_)?;
         let (u, alpha, from, to) =
             equality_target(&rule_type).ok_or_else(|| error(TacticError::ExpectedEquality))?;
@@ -588,11 +729,17 @@ impl Context {
         {
             return Err(error(TacticError::ExpectedEquality));
         }
-        let marker = FVarId(self.fresh_name()?);
-        let (template, matched) = if kabstract {
-            self.rewrite_kabstract(&target, pattern, &Expr::fvar(marker.clone()))?
-        } else {
-            self.rewrite_template(&target, pattern, &Expr::fvar(marker.clone()))?
+        let (marker, template, matched) = match pre_abstracted {
+            Some((marker, template)) => (marker, template, true),
+            None => {
+                let marker = FVarId(self.fresh_name()?);
+                let (template, matched) = if kabstract {
+                    self.rewrite_kabstract(&target, pattern, &Expr::fvar(marker.clone()))?
+                } else {
+                    self.rewrite_template(&target, pattern, &Expr::fvar(marker.clone()))?
+                };
+                (marker, template, matched)
+            }
         };
         if !matched {
             return Err(error(TacticError::RewriteNoMatch));
@@ -967,6 +1114,422 @@ impl Context {
 }
 fn app<const N: usize>(head: Expr, args: [Expr; N]) -> Expr {
     args.into_iter().fold(head, Expr::app)
+}
+
+fn rewrite_config_unsupported() -> NatDefinitionElabError {
+    NatDefinitionElabError::UnexpectedSyntax {
+        expected: "default rewrite configuration",
+    }
+}
+
+fn unwrap_config_parens(mut syntax: &Syntax) -> &Syntax {
+    for _ in 0..32 {
+        let Syntax::Node { kind, args, .. } = syntax else {
+            break;
+        };
+        if kind != &parser_kind(&["Term", "paren"]) {
+            break;
+        }
+        let [
+            Syntax::Atom { val: open, .. },
+            Syntax::Node {
+                kind: inner_kind,
+                args: inner,
+                ..
+            },
+            Syntax::Atom { val: close, .. },
+        ] = args.as_slice()
+        else {
+            break;
+        };
+        if open != "(" || close != ")" || inner_kind != &Name::str(Name::anonymous(), "null") {
+            break;
+        }
+        let [only] = inner.as_slice() else {
+            break;
+        };
+        syntax = only;
+    }
+    syntax
+}
+
+fn dot_or_qualified_ident(syntax: &Syntax, short: &str, qualified: &[&[&str]]) -> bool {
+    match unwrap_config_parens(syntax) {
+        Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Term", "dotIdent"]) => {
+            matches!(
+                args.as_slice(),
+                [Syntax::Atom { val: dot, .. }, Syntax::Ident { val, .. }]
+                    if dot == "." && val == &Name::from_components([short])
+            )
+        }
+        Syntax::Ident { val, .. } => qualified
+            .iter()
+            .any(|path| val == &Name::from_components(path.iter().copied())),
+        _ => false,
+    }
+}
+
+fn parse_nat_atom(syntax: &Syntax) -> Option<usize> {
+    let Syntax::Node { kind, args, .. } = unwrap_config_parens(syntax) else {
+        return None;
+    };
+    if kind != &Name::from_components(["num"]) {
+        return None;
+    }
+    let [Syntax::Atom { val, .. }] = args.as_slice() else {
+        return None;
+    };
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    val.parse::<usize>().ok()
+}
+
+fn is_list_nil_syntax(syntax: &Syntax) -> bool {
+    let syntax = unwrap_config_parens(syntax);
+    if dot_or_qualified_ident(
+        syntax,
+        "nil",
+        &[&["List", "nil"], &["_root_", "List", "nil"]],
+    ) {
+        return true;
+    }
+    // `collections.rs` expands `[]` into `@_root_.List.nil _`.
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return false;
+    };
+    if kind != &parser_kind(&["Term", "app"]) {
+        return false;
+    }
+    let [
+        Syntax::Node {
+            kind: explicit_kind,
+            args: explicit_args,
+            ..
+        },
+        Syntax::Node {
+            kind: args_kind,
+            args: app_args,
+            ..
+        },
+    ] = args.as_slice()
+    else {
+        return false;
+    };
+    if explicit_kind != &parser_kind(&["Term", "explicit"])
+        || args_kind != &Name::str(Name::anonymous(), "null")
+        || app_args.len() != 1
+    {
+        return false;
+    }
+    matches!(
+        explicit_args.as_slice(),
+        [Syntax::Atom { val: at, .. }, head]
+            if at == "@"
+                && dot_or_qualified_ident(
+                    head,
+                    "nil",
+                    &[&["List", "nil"], &["_root_", "List", "nil"]],
+                )
+    )
+}
+
+fn parse_nat_list_literal(syntax: &Syntax) -> Option<Vec<usize>> {
+    let mut indices = Vec::new();
+    let mut current = syntax;
+    for _ in 0..4096 {
+        let node = unwrap_config_parens(current);
+        if is_list_nil_syntax(node) {
+            return Some(indices);
+        }
+        let Syntax::Node { kind, args, .. } = node else {
+            return None;
+        };
+        if kind == &Name::from_components(["term[_]"]) {
+            let [
+                Syntax::Atom { val: open, .. },
+                Syntax::Node {
+                    kind: seq_kind,
+                    args: elements,
+                    ..
+                },
+                Syntax::Atom { val: close, .. },
+            ] = args.as_slice()
+            else {
+                return None;
+            };
+            if open != "[" || close != "]" || seq_kind != &Name::str(Name::anonymous(), "null") {
+                return None;
+            }
+            for (index, element) in elements.iter().enumerate() {
+                if index % 2 == 1 {
+                    if !matches!(element, Syntax::Atom { val, .. } if val == ",") {
+                        return None;
+                    }
+                    continue;
+                }
+                indices.push(parse_nat_atom(element)?);
+            }
+            return Some(indices);
+        }
+        // `collections.rs` expands `[a, b]` and `a :: b` into `_root_.List.cons a b`.
+        if kind == &parser_kind(&["Term", "app"]) {
+            let [
+                head,
+                Syntax::Node {
+                    kind: args_kind,
+                    args: app_args,
+                    ..
+                },
+            ] = args.as_slice()
+            else {
+                return None;
+            };
+            if args_kind != &Name::str(Name::anonymous(), "null") {
+                return None;
+            }
+            let [elem, tail] = app_args.as_slice() else {
+                return None;
+            };
+            if !dot_or_qualified_ident(
+                head,
+                "cons",
+                &[&["List", "cons"], &["_root_", "List", "cons"]],
+            ) {
+                return None;
+            }
+            indices.push(parse_nat_atom(elem)?);
+            current = tail;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn parse_rewrite_occurrences(syntax: &Syntax) -> Option<RewriteOccs> {
+    let syntax = unwrap_config_parens(syntax);
+    if dot_or_qualified_ident(
+        syntax,
+        "all",
+        &[
+            &["Occurrences", "all"],
+            &["Lean", "Meta", "Occurrences", "all"],
+        ],
+    ) {
+        return Some(RewriteOccs::All);
+    }
+    if let Some(indices) = parse_nat_list_literal(syntax) {
+        return Some(RewriteOccs::Pos(indices));
+    }
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return None;
+    };
+    if kind != &parser_kind(&["Term", "app"]) {
+        return None;
+    }
+    let [
+        head,
+        Syntax::Node {
+            kind: args_kind,
+            args: app_args,
+            ..
+        },
+    ] = args.as_slice()
+    else {
+        return None;
+    };
+    if args_kind != &Name::str(Name::anonymous(), "null") {
+        return None;
+    }
+    let [list_arg] = app_args.as_slice() else {
+        return None;
+    };
+    if dot_or_qualified_ident(
+        head,
+        "pos",
+        &[
+            &["Occurrences", "pos"],
+            &["Lean", "Meta", "Occurrences", "pos"],
+        ],
+    ) {
+        return parse_nat_list_literal(list_arg).map(RewriteOccs::Pos);
+    }
+    if dot_or_qualified_ident(
+        head,
+        "neg",
+        &[
+            &["Occurrences", "neg"],
+            &["Lean", "Meta", "Occurrences", "neg"],
+        ],
+    ) {
+        return parse_nat_list_literal(list_arg).map(RewriteOccs::Neg);
+    }
+    None
+}
+
+fn rewrite_config_struct_fields(value: &Syntax) -> Option<Vec<(&Name, &Syntax)>> {
+    fn null(syntax: &Syntax) -> Option<&[Syntax]> {
+        match syntax {
+            Syntax::Node { kind, args, .. } if kind == &Name::str(Name::anonymous(), "null") => {
+                Some(args.as_slice())
+            }
+            _ => None,
+        }
+    }
+    fn node<'a>(syntax: &'a Syntax, path: &[&str], arity: usize) -> Option<&'a [Syntax]> {
+        match syntax {
+            Syntax::Node { kind, args, .. }
+                if kind == &parser_kind(path) && args.len() == arity =>
+            {
+                Some(args.as_slice())
+            }
+            _ => None,
+        }
+    }
+    let atom =
+        |syntax: &Syntax, text: &str| matches!(syntax, Syntax::Atom { val, .. } if val == text);
+    let parts = node(unwrap_config_parens(value), &["Term", "structInst"], 6)?;
+    if !atom(&parts[0], "{")
+        || !null(&parts[1])?.is_empty()
+        || !null(&parts[4])?.is_empty()
+        || !atom(&parts[5], "}")
+    {
+        return None;
+    }
+    let ellipsis = node(&parts[3], &["Term", "optEllipsis"], 1)?;
+    if !null(&ellipsis[0])?.is_empty() {
+        return None;
+    }
+    let fields = node(&parts[2], &["Term", "structInstFields"], 1)?;
+    let mut result = Vec::new();
+    for field in null(&fields[0])? {
+        if atom(field, ",") || null(field).is_some_and(|args| args.is_empty()) {
+            continue;
+        }
+        let field = node(field, &["Term", "structInstField"], 2)?;
+        let lval = node(&field[0], &["Term", "structInstLVal"], 2)?;
+        let Syntax::Ident { val: name, .. } = &lval[0] else {
+            return None;
+        };
+        if !null(&lval[1])?.is_empty() {
+            return None;
+        }
+        let [binders, ascription, definition] = null(&field[1])? else {
+            return None;
+        };
+        if !null(binders)?.is_empty() || !null(ascription)?.is_empty() {
+            return None;
+        }
+        let definition = node(definition, &["Term", "structInstFieldDef"], 3)?;
+        if !atom(&definition[0], ":=") || !null(&definition[1])?.is_empty() {
+            return None;
+        }
+        result.push((name, &definition[2]));
+    }
+    Some(result)
+}
+
+fn apply_rewrite_config_field(
+    occs: &mut RewriteOccs,
+    field: &Name,
+    value: &Syntax,
+) -> Result<(), NatDefinitionElabError> {
+    if field == &Name::from_components(["occs"]) {
+        *occs = parse_rewrite_occurrences(value).ok_or_else(rewrite_config_unsupported)?;
+        return Ok(());
+    }
+    if field == &Name::from_components(["offsetCnstrs"]) {
+        return match unwrap_config_parens(value) {
+            Syntax::Ident { val, .. }
+                if val == &Name::from_components(["true"])
+                    || val == &Name::from_components(["Bool", "true"]) =>
+            {
+                Ok(())
+            }
+            _ => Err(rewrite_config_unsupported()),
+        };
+    }
+    if field == &Name::from_components(["transparency"]) {
+        return if dot_or_qualified_ident(
+            value,
+            "reducible",
+            &[
+                &["TransparencyMode", "reducible"],
+                &["Lean", "Meta", "TransparencyMode", "reducible"],
+            ],
+        ) {
+            Ok(())
+        } else {
+            Err(rewrite_config_unsupported())
+        };
+    }
+    if field == &Name::from_components(["newGoals"]) {
+        return if dot_or_qualified_ident(
+            value,
+            "nonDependentFirst",
+            &[
+                &["NewGoals", "nonDependentFirst"],
+                &["ApplyNewGoals", "nonDependentFirst"],
+                &["Rewrite", "NewGoals", "nonDependentFirst"],
+                &["Lean", "Meta", "ApplyNewGoals", "nonDependentFirst"],
+                &["Lean", "Meta", "Rewrite", "NewGoals", "nonDependentFirst"],
+            ],
+        ) {
+            Ok(())
+        } else {
+            Err(rewrite_config_unsupported())
+        };
+    }
+    Err(rewrite_config_unsupported())
+}
+
+/// Rebuild `term` from its direct children yielded in left-to-right `children(term)` order.
+pub(super) fn rebuild_from_children(term: &Expr, kids: &mut impl Iterator<Item = Expr>) -> Expr {
+    match term.node() {
+        ExprNode::App { .. } => {
+            let f = kids.next().expect("app function");
+            let a = kids.next().expect("app argument");
+            Expr::app(f, a)
+        }
+        ExprNode::Lam {
+            binder_name,
+            binder_info,
+            ..
+        } => {
+            let binder_type = kids.next().expect("lambda domain");
+            let body = kids.next().expect("lambda body");
+            Expr::lam(binder_name.clone(), binder_type, body, *binder_info)
+        }
+        ExprNode::ForallE {
+            binder_name,
+            binder_info,
+            ..
+        } => {
+            let binder_type = kids.next().expect("forall domain");
+            let body = kids.next().expect("forall body");
+            Expr::forall_e(binder_name.clone(), binder_type, body, *binder_info)
+        }
+        ExprNode::LetE {
+            decl_name, non_dep, ..
+        } => {
+            let type_ = kids.next().expect("let type");
+            let value = kids.next().expect("let value");
+            let body = kids.next().expect("let body");
+            Expr::let_e(decl_name.clone(), type_, value, body, *non_dep)
+        }
+        ExprNode::MData { data, .. } => {
+            let expr = kids.next().expect("mdata expr");
+            Expr::mdata(data.clone(), expr)
+        }
+        ExprNode::Proj {
+            struct_name, idx, ..
+        } => {
+            let expr = kids.next().expect("proj expr");
+            Expr::proj(struct_name.clone(), *idx, expr)
+        }
+        _ => term.clone(),
+    }
 }
 
 /// `term` with each child replaced by `child(it)`.

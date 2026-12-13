@@ -668,7 +668,7 @@ impl Context {
                 let left = self.bool_if_necessary(left, no_prop)?;
                 let right = self.bool_if_necessary(right, no_prop)?;
                 let left_type = self.instantiate(&left.type_)?;
-                let right = self.finish_term(right, Some(&left_type))?;
+                let right = self.finish_explicit_term(right, Some(&left_type))?;
                 // `ensureHasType lhsType rhs` throws a type mismatch at once
                 // when no coercion applies; a closed mismatch is not left for
                 // the declaration's kernel check.
@@ -1000,7 +1000,10 @@ impl Context {
             };
             let domain = binder_type.clone();
             let body = body.clone();
-            let argument = self.finish_term(argument, Some(&domain))?;
+            // Operands are already elaborated (`Arg.expr` in Lean's `elabAppArgs` / `mkBinOp`):
+            // check and coerce against `domain` without re-inserting implicits on explicit `@e`
+            // terms or implicit-binder lambdas.
+            let argument = self.finish_explicit_term(argument, Some(&domain))?;
             self.constrain_type(&argument.type_, &domain)?;
             function.type_ = self.substitute(&body, &argument.value)?;
             function.value = Expr::app(function.value, argument.value);

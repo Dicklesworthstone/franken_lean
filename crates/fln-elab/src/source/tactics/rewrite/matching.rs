@@ -591,13 +591,14 @@ impl Context {
     /// Instantiate a rule afresh at the first eligible occurrence. Traversal
     /// order is explicit: rewriting searches outside-in, simplification inside-out.
     /// Bound-variable occurrences needing a newly opened binder are not guessed.
-    pub(in crate::source) fn instantiate_rewrite_rule(
+    pub(in crate::source) fn instantiate_rewrite_rule_occs(
         &mut self,
         rule: Typed,
         target: &Expr,
         reverse: bool,
         inside_out: bool,
         selected_rules: &[SimpRule<'_>],
+        occs: &RewriteOccs,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         self.instantiate_rewrite_rule_with_scope(
             rule,
@@ -606,6 +607,7 @@ impl Context {
             inside_out,
             selected_rules,
             Occurrences::Every,
+            occs,
         )
     }
 
@@ -635,6 +637,7 @@ impl Context {
             } else {
                 Occurrences::Pre(node_key)
             },
+            &RewriteOccs::All,
         )
     }
 
@@ -708,6 +711,7 @@ impl Context {
             true,
             &[],
             Occurrences::RootDeferred,
+            &RewriteOccs::All,
         )
     }
 
@@ -729,9 +733,11 @@ impl Context {
             } else {
                 Occurrences::PreRoot
             },
+            &RewriteOccs::All,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn instantiate_rewrite_rule_with_scope(
         &mut self,
         mut rule: Typed,
@@ -740,6 +746,7 @@ impl Context {
         inside_out: bool,
         selected_rules: &[SimpRule<'_>],
         occurrences: Occurrences<'_>,
+        occs: &RewriteOccs,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         let global_index = inside_out && self.simp_uses_global_index(&rule.value)?;
         let root_only = matches!(
@@ -957,6 +964,11 @@ impl Context {
         else {
             return Ok(None);
         };
+        if !inside_out && !occs.is_all() {
+            return self.instantiate_rewrite_rule_selected_occs(
+                template, rule, alpha, pattern, holes, target, occs,
+            );
+        }
         // `rw` abstracts like the pin's `kabstract` (vendored Lean/Meta/KAbstract.lean:30-55):
         // a local pattern only at that local, any other only at a subterm with the pattern's
         // head symbol and argument count.
@@ -1290,6 +1302,7 @@ impl Context {
                     perm,
                     position,
                     pattern: key_pattern.clone(),
+                    pre_abstracted: None,
                 }))
             })();
             self.charge_rewrite_trial(&trial);
@@ -1305,6 +1318,207 @@ impl Context {
             }
         }
         Ok(None)
+    }
+
+    /// Single-pass `kabstract`-order matching and abstraction for `rw (occs := ...)` when
+    /// `occs != .all` (vendored `Lean/Meta/KAbstract.lean:30-67` and
+    /// `Lean/Meta/Tactic/Rewrite.lean:47`). Walks `target` left-to-right without DAG
+    /// deduplication, counting 1-based pattern matches, rolling back metavariables on skipped
+    /// matches before the first selected occurrence, and committing the instantiated pattern
+    /// once the first selected occurrence matches.
+    #[allow(clippy::too_many_arguments)]
+    fn instantiate_rewrite_rule_selected_occs(
+        &mut self,
+        mut template: Context,
+        rule: Typed,
+        alpha: Expr,
+        pattern: Expr,
+        holes: Vec<MVarId>,
+        target: &Expr,
+        occs: &RewriteOccs,
+    ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
+        enum Frame<'e> {
+            Enter(&'e Expr),
+            Exit(&'e Expr, usize),
+        }
+
+        template.txn.budget = self.txn.budget.clone();
+        let marker = FVarId(template.fresh_name()?);
+        let instantiated_pattern = template.instantiate(&pattern)?;
+        self.charge_rewrite_trial(&template);
+        let head_key = self.rewrite_head_key(&instantiated_pattern)?;
+
+        let mut stack = vec![Frame::Enter(target)];
+        let mut results: Vec<(Expr, bool)> = Vec::new();
+        let mut occ_index = 0usize;
+        let mut matched_state: Option<(Context, Typed, Expr, Vec<ProofGoal>)> = None;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(term) => {
+                    self.tick()?;
+                    if !term.has_loose_bvars() && self.rewrite_head_key(term)? == head_key {
+                        if let Some((winning_trial, _, occurrence, _)) = &mut matched_state {
+                            winning_trial.txn.budget = self.txn.budget.clone();
+                            let hit = winning_trial.rewrite_instance(term, occurrence)?;
+                            self.charge_rewrite_trial(winning_trial);
+                            if hit {
+                                occ_index += 1;
+                                if occs.contains(occ_index) {
+                                    results.push((Expr::fvar(marker.clone()), true));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let mut trial = template.rewrite_trial();
+                            trial.txn.budget = self.txn.budget.clone();
+                            let matched = match trial
+                                .match_rewrite_occurrence(&pattern, &alpha, term, true)
+                            {
+                                Ok(hit) => hit,
+                                Err(error) if Self::rewrite_nonmatch(&error) => false,
+                                Err(error) => {
+                                    self.charge_rewrite_trial(&trial);
+                                    return Err(error);
+                                }
+                            };
+                            if matched {
+                                occ_index += 1;
+                                if occs.contains(occ_index) {
+                                    let finalized: Result<Option<_>, NatDefinitionElabError> =
+                                        (|| {
+                                            trial.resolve_instances(false)?;
+                                            if holes.iter().any(|id| {
+                                                trial.instance_goals.contains(id)
+                                                    && !trial.txn.mvars.is_assigned(id)
+                                            }) {
+                                                return Ok(None);
+                                            }
+                                            let value = trial.instantiate(&rule.value)?;
+                                            let type_ = trial.instantiate(&rule.type_)?;
+                                            if value.has_level_mvar() || type_.has_level_mvar() {
+                                                let known =
+                                                    super::level_mvars(&trial.instantiate(target)?);
+                                                if !super::level_mvars(&value).is_subset(&known)
+                                                    || !super::level_mvars(&type_).is_subset(&known)
+                                                {
+                                                    return Ok(None);
+                                                }
+                                            }
+                                            let occurrence = trial.instantiate(term)?;
+                                            let mut premises = Vec::new();
+                                            for id in &holes {
+                                                trial.tick()?;
+                                                if trial.txn.mvars.is_assigned(id) {
+                                                    continue;
+                                                }
+                                                let declaration = trial
+                                                    .txn
+                                                    .mvars
+                                                    .get_decl(id)
+                                                    .expect("rule parameter was declared")
+                                                    .clone();
+                                                let premise_target =
+                                                    trial.instantiate(&declaration.type_)?;
+                                                if let Some(universe) =
+                                                    trial.known_type(&premise_target)?
+                                                {
+                                                    let universe = trial.whnf(&universe)?;
+                                                    if matches!(universe.node(), ExprNode::Sort { level } if level.is_always_zero())
+                                                    {
+                                                        trial
+                                                            .txn
+                                                            .mvars
+                                                            .set_kind(
+                                                                id,
+                                                                MetavarKind::SyntheticOpaque,
+                                                            )
+                                                            .map_err(|e| {
+                                                                failure(
+                                                                    SourceInferenceError::Unification(
+                                                                        Box::new(
+                                                                            UnificationError::Metavariable(e),
+                                                                        ),
+                                                                    ),
+                                                                )
+                                                            })?;
+                                                    }
+                                                }
+                                                premises.push(ProofGoal {
+                                                    id: id.clone(),
+                                                    target: premise_target,
+                                                    lctx: declaration.lctx,
+                                                    introduced: Vec::new(),
+                                                    no_implicit_lambda: false,
+                                                });
+                                            }
+                                            Ok(Some((Typed { value, type_ }, occurrence, premises)))
+                                        })();
+                                    self.charge_rewrite_trial(&trial);
+                                    match finalized {
+                                        Ok(Some((rule_typed, occurrence, premises))) => {
+                                            matched_state =
+                                                Some((trial, rule_typed, occurrence, premises));
+                                            results.push((Expr::fvar(marker.clone()), true));
+                                            continue;
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) if Self::rewrite_nonmatch(&error) => {}
+                                        Err(error) => return Err(error),
+                                    }
+                                } else {
+                                    self.charge_rewrite_trial(&trial);
+                                }
+                            } else {
+                                self.charge_rewrite_trial(&trial);
+                            }
+                        }
+                    }
+                    let kids = children(term);
+                    let count = kids.iter().filter(|kid| kid.is_some()).count();
+                    if count == 0 {
+                        results.push((term.clone(), false));
+                    } else {
+                        stack.push(Frame::Exit(term, count));
+                        stack.extend(kids.into_iter().rev().flatten().map(Frame::Enter));
+                    }
+                }
+                Frame::Exit(term, count) => {
+                    let start = results.len() - count;
+                    let changed = results[start..].iter().any(|(_, modified)| *modified);
+                    if !changed {
+                        results.truncate(start);
+                        results.push((term.clone(), false));
+                    } else {
+                        let rebuilt = {
+                            let mut kids = results.drain(start..).map(|(expr, _)| expr);
+                            rebuild_from_children(term, &mut kids)
+                        };
+                        results.push((rebuilt, true));
+                    }
+                }
+            }
+        }
+
+        let (built_template, matched) = results.pop().expect("finished kabstract root");
+        let Some((mut winning_trial, rule, occurrence, premises)) = matched_state else {
+            return Ok(None);
+        };
+        debug_assert!(matched);
+        winning_trial.txn.budget = self.txn.budget.clone();
+        let built_template = winning_trial.instantiate(&built_template)?;
+        self.charge_rewrite_trial(&winning_trial);
+        winning_trial.pending_synth_holes = self.pending_synth_holes.clone();
+        *self = winning_trial;
+        Ok(Some(RewriteMatch {
+            rule,
+            occurrence,
+            premises,
+            perm: false,
+            position: 0,
+            pattern: None,
+            pre_abstracted: Some((marker, built_template)),
+        }))
     }
 }
 

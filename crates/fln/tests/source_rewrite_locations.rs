@@ -227,3 +227,40 @@ fn failed_symmetry_locations_roll_back_and_cannot_admit_false_proofs() {
         assert!(!base.environment().contains(&Name::from_components(["bad"])));
     }
 }
+
+#[test]
+fn rewrite_occs_selects_and_skips_exact_left_to_right_occurrences() {
+    for source in [
+        "theorem pos1 (a b : Nat) (h : a = b) : a + a = b + a := by rw (occs := [1]) [h]",
+        "theorem pos2 (a b : Nat) (h : a = b) : a + a = a + b := by rw (occs := [2]) [h]",
+        "theorem pos_multi (a b : Nat) (h : a = b) : a + a + a = b + a + b := by rw (occs := .pos [1, 3]) [h]",
+        "theorem neg_sel (a b : Nat) (h : a = b) : a + a + a = a + b + b := by rw (occs := .neg [1, 4]) [h]",
+        "theorem all_sel (a b : Nat) (h : a = b) : a + a = b + b := by rw (occs := .all) [h]",
+        "theorem config_struct (a b : Nat) (h : a = b) : a + a = a + b := by rw (config := { occs := .pos [2] }) [h]",
+        "theorem nested_inner (f g : Nat → Nat) (a : Nat) (h : ∀ x, f x = g x) : f (f a) = f (g a) := by rw (occs := [2]) [h]",
+        "theorem distinct_pos (f g : Nat → Nat) (a b : Nat) (h : ∀ x, f x = g x) : f a + f b + f b = f a + g b + g b := by rw (occs := [2, 3]) [h]",
+        "theorem distinct_neg (f g : Nat → Nat) (a b : Nat) (h : ∀ x, f x = g x) : f a + f b + f b = f a + g b + g b := by rw (occs := .neg [1]) [h]",
+        "theorem at_hyp (P : Nat → Prop) (a b : Nat) (h : a = b) (hp : P (a + a)) : P (b + a) := by rw (occs := [1]) [h] at hp; exact hp",
+    ] {
+        check(source);
+    }
+    let base = engine();
+    let options = KVMap::new();
+    let root = base.logical_root(&options);
+    for source in [
+        "theorem bad (a b : Nat) (h : a = b) : a + a = b + b := by rw (occs := [99]) [h]",
+        "theorem bad (a b : Nat) (h : a = b) : a = a := by rw (occs := []) [h]",
+        "theorem bad (a b : Nat) (h : a = b) : a + a = a + b := by rw (occs := [1]) [h]",
+    ] {
+        assert!(
+            base.check_source_files(
+                &[source.as_bytes()],
+                &options,
+                SourceCheckLimits::new(limits())
+            )
+            .is_err(),
+            "{source}"
+        );
+        assert_eq!(base.logical_root(&options), root);
+    }
+}

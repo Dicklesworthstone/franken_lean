@@ -1466,6 +1466,7 @@ impl Context {
                         reverse,
                         post: true,
                         global: None,
+                        occs: RewriteOccs::All,
                     }),
                     origin: Used::Stx(label.clone()),
                     trace_origin: crate::source::trace::SimpTraceOrigin::Local {
@@ -1517,6 +1518,7 @@ impl Context {
                             reverse,
                             post: true,
                             global: Some(name.clone()),
+                            occs: RewriteOccs::All,
                         }),
                         origin: Used::Decl {
                             name: name.clone(),
@@ -1546,6 +1548,7 @@ impl Context {
                             reverse,
                             post: true,
                             global: Some(name.clone()),
+                            occs: RewriteOccs::All,
                         }),
                         origin: Used::Decl {
                             name: name.clone(),
@@ -1575,6 +1578,7 @@ impl Context {
                             reverse,
                             post: true,
                             global: Some(name.clone()),
+                            occs: RewriteOccs::All,
                         }),
                         origin: Used::Decl {
                             name: name.clone(),
@@ -1604,6 +1608,7 @@ impl Context {
                             reverse,
                             post: true,
                             global: Some(name.clone()),
+                            occs: RewriteOccs::All,
                         }),
                         origin: Used::Decl {
                             name: name.clone(),

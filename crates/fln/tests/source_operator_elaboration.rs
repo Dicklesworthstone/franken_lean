@@ -1031,3 +1031,41 @@ def missingOperator (w : Box) : Nat := w + true
         assert_eq!(recovery.theorems, 1);
     });
 }
+
+#[test]
+fn explicit_operator_and_relation_operands_do_not_reinsert_implicits() {
+    on_a_big_stack(|| {
+        let base =
+            Engine::with_source_seed(EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)))
+                .unwrap()
+                .into_complete()
+                .unwrap();
+        let source = r#"
+structure Lift.{u, v} (n : Type u → Type v) where
+  lift : {α : Type u} → α → n α
+
+theorem lift_ext.{u, v} {n : Type u → Type v} {a b : Lift n} (h : @a.lift = @b.lift) :
+    a = b := by
+  cases a; cases b; simp [Lift.lift] at h; simp [h]
+
+def poly.{u} {α : Type u} (x : α) : α := x
+
+theorem poly_eq_self.{u} : @poly.{u} = @poly.{u} := rfl
+"#;
+        let checked = check(&base, source)
+            .unwrap_or_else(|e| panic!("explicit operator operands must elaborate: {e:?}"))
+            .into_complete()
+            .unwrap();
+        assert_eq!(checked.theorems, 2);
+        let bad = r#"
+structure Lift.{u, v} (n : Type u → Type v) where
+  lift : {α : Type u} → α → n α
+
+theorem bad.{u, v} {n : Type u → Type v} (a : Lift n) : @a.lift = (0 : Nat) := rfl
+"#;
+        assert!(
+            check(&base, bad).is_err(),
+            "explicit projection cannot unify with Nat"
+        );
+    });
+}

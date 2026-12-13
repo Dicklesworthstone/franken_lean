@@ -460,6 +460,38 @@ impl Context {
         }
     }
 
+    /// Whether `identifier` names one of the builtin conditional pre-simprocs
+    /// (`reduceIte`, `reduceDIte`, vendored `Lean/Meta/Tactic/Simp/BuiltinSimprocs/Core.lean:14-36`),
+    /// returning `(is_ite, is_dite)`. A local variable shadows the simproc name.
+    pub(super) fn simp_conditional_procedure_argument(
+        &mut self,
+        identifier: &Name,
+    ) -> Result<Option<(bool, bool)>, NatDefinitionElabError> {
+        let mut head = identifier.clone();
+        while !head.parent().is_anonymous() {
+            head = head.parent();
+        }
+        if self.txn.lctx.find_by_user_name(identifier).is_some()
+            || self.txn.lctx.find_by_user_name(&head).is_some()
+        {
+            return Ok(None);
+        }
+        let classify = |name: &Name| -> Option<(bool, bool)> {
+            if name == &Name::from_components(["reduceIte"]) {
+                Some((true, false))
+            } else if name == &Name::from_components(["reduceDIte"]) {
+                Some((false, true))
+            } else {
+                None
+            }
+        };
+        match self.resolve_source_name(identifier) {
+            Ok(Some(resolved)) => Ok(classify(&resolved)),
+            Ok(None) => Ok(classify(&identifier.erase_macro_scopes())),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// The procedures' rewrite of `target` as evidence `node = result`, with its node: the first
     /// node, children before parents, that a procedure of `set` rewrites. Only closed nodes are
     /// candidates; one under a binder that mentions it is reached by the binder walk.

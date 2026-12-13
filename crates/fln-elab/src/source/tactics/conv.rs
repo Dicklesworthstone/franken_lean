@@ -704,8 +704,8 @@ impl Context {
                     if short == "rewrite" { "rewrite" } else { "rw" },
                     "conv rewrite keyword",
                 )?;
-                expect_default_config(config, "default conv rewrite configuration")?;
-                self.conv_rewrite(proof, goal, rules)
+                let occs = self.rewrite_config(config)?;
+                self.conv_rewrite(proof, goal, &occs, rules)
             }
             "clear" => self.conv_clear(proof, goal, args),
             "simp" => self.conv_simp(proof, goal, args, false),
@@ -1369,6 +1369,7 @@ impl Context {
         &mut self,
         proof: &mut ProofState<'_>,
         mut goal: ProofGoal,
+        occs: &RewriteOccs,
         rules: &Syntax,
     ) -> Result<(), NatDefinitionElabError> {
         let parts = expect_node(
@@ -1400,7 +1401,7 @@ impl Context {
             self.txn.lctx = goal.lctx.clone();
             let rule = self.term(&parts[1], None)?;
             let (lhs_new, equality, rule_premises) =
-                self.conv_rewrite_expression(&lhs, rule, reverse)?;
+                self.conv_rewrite_expression(&lhs, rule, reverse, occs)?;
             goal = self.conv_update_lhs(goal, lhs_new, equality)?;
             premises.extend(rule_premises);
         }

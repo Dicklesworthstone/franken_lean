@@ -241,19 +241,23 @@ impl Context {
         target: &Expr,
         rules: &[SimpRule<'_>],
         depth: usize,
+        ite: bool,
+        dite: bool,
     ) -> Result<Option<(Typed, Expr, usize)>, NatDefinitionElabError> {
         let reach_limit = self.simp_reach_limit.take();
         // The seed has no imported simproc proof lemmas. It keeps its existing
         // simplification semantics rather than manufacturing their authority.
-        if !self
-            .txn
-            .env
-            .contains(&Name::from_components(["ite_cond_eq_true"]))
-            || !self
+        let allow_ite = ite
+            && self
                 .txn
                 .env
-                .contains(&Name::from_components(["dite_cond_eq_true"]))
-        {
+                .contains(&Name::from_components(["ite_cond_eq_true"]));
+        let allow_dite = dite
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["dite_cond_eq_true"]));
+        if !allow_ite && !allow_dite {
             return Ok(None);
         }
         let selections = self.conditional_selections(rules)?;
@@ -273,7 +277,9 @@ impl Context {
             // bound variables must not escape into a condition's proof.
             if !term.has_loose_bvars() {
                 let (found, exposed) = self.conditional_head(&term, &selections)?;
-                if let Some(found) = found {
+                if let Some(found) = found
+                    && ((found.dependent && allow_dite) || (!found.dependent && allow_ite))
+                {
                     let original = self.rewrite_trial();
                     let evidence = self.simp_conditional_node(&term, found, rules, depth)?;
                     if let Some(evidence) = evidence {
@@ -312,7 +318,11 @@ impl Context {
         let nested: Vec<_> = rules
             .iter()
             .map(|rule| match rule {
-                SimpRule::Conditional { .. } => SimpRule::Conditional { depth: depth + 1 },
+                SimpRule::Conditional { ite, dite, .. } => SimpRule::Conditional {
+                    depth: depth + 1,
+                    ite: *ite,
+                    dite: *dite,
+                },
                 rule => rule.clone(),
             })
             .collect();

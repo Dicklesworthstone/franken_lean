@@ -491,3 +491,35 @@ theorem unknownCondition (p : Prop) [Decidable p] (n m : Nat) :
 "#,
     );
 }
+
+#[test]
+fn conditional_simprocs_reduce_ite_and_dite_selectively_and_honor_erasure() {
+    let base = checked(&engine(), CONDITIONAL_LEMMAS).engine;
+    checked(
+        &base,
+        r#"
+theorem dite_only (a b : Nat) : (if _ : True then a else b) = a := by
+  simp only [↓reduceDIte]
+theorem ite_only (a b : Nat) : (if False then a else b) = b := by
+  simp only [↓reduceIte]
+theorem dite_with_hyp (p : Prop) [Decidable p] (h : p) (a b : Nat) :
+    (if _ : p then a else b) = a := by
+  simp only [h, ↓reduceDIte]
+theorem ite_with_erased_dite (a b : Nat) : (if True then a else b) = a := by
+  simp [-reduceDIte]
+theorem dite_with_erased_ite (a b : Nat) : (if _ : True then a else b) = a := by
+  simp [-reduceIte]
+theorem local_shadow (reduceDIte : Nat → Nat) (a : Nat) (h : reduceDIte a = a) :
+    reduceDIte a = a := by
+  simp only [h]
+"#,
+    );
+    for source in [
+        "theorem bad (a b : Nat) : (if _ : True then a else b) = a := by simp only [↓reduceIte]",
+        "theorem bad (a b : Nat) : (if True then a else b) = a := by simp only [↓reduceDIte]",
+        "theorem bad (a b : Nat) : (if True then a else b) = a := by simp [-reduceIte]",
+        "theorem bad (a b : Nat) : (if _ : True then a else b) = a := by simp [-reduceDIte]",
+    ] {
+        refused(&base, source);
+    }
+}

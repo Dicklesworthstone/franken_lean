@@ -242,6 +242,20 @@ impl Context {
         reverse: bool,
         kabstract: bool,
     ) -> Result<Typed, NatDefinitionElabError> {
+        self.rewrite_hypothesis_value_with_template(
+            local, rule, occurrence, reverse, kabstract, None,
+        )
+    }
+
+    pub(super) fn rewrite_hypothesis_value_with_template(
+        &mut self,
+        local: &LocalDecl,
+        rule: Typed,
+        occurrence: &Expr,
+        reverse: bool,
+        kabstract: bool,
+        pre_abstracted: Option<(FVarId, Expr)>,
+    ) -> Result<Typed, NatDefinitionElabError> {
         let rule_type = self.whnf(&rule.type_)?;
         let (u, alpha, from, to) =
             equality_target(&rule_type).ok_or_else(|| error(TacticError::ExpectedEquality))?;
@@ -262,11 +276,28 @@ impl Context {
         {
             return Err(error(TacticError::ExpectedEquality));
         }
-        let marker = self.equality_local(alpha.clone())?;
-        let (template, matched) = if kabstract {
-            self.rewrite_kabstract(&original, occurrence, &Expr::fvar(marker.id.clone()))?
-        } else {
-            self.rewrite_template(&original, occurrence, &Expr::fvar(marker.id.clone()))?
+        let (marker, template, matched) = match pre_abstracted {
+            Some((id, template)) => (
+                LocalDecl {
+                    user_name: id.0.clone(),
+                    id,
+                    type_: alpha.clone(),
+                    value: None,
+                    binder_info: BinderInfo::Default,
+                    index: 0,
+                },
+                template,
+                true,
+            ),
+            None => {
+                let marker = self.equality_local(alpha.clone())?;
+                let (template, matched) = if kabstract {
+                    self.rewrite_kabstract(&original, occurrence, &Expr::fvar(marker.id.clone()))?
+                } else {
+                    self.rewrite_template(&original, occurrence, &Expr::fvar(marker.id.clone()))?
+                };
+                (marker, template, matched)
+            }
         };
         if !matched {
             return Err(error(TacticError::RewriteNoMatch));
@@ -428,7 +459,14 @@ impl Context {
             let terms = self.rule_terms(rule.syntax, &equations);
             let start = goal.clone();
             goal = self.first_rule_term(proof, &terms, &equations, |cx, proof, term| {
-                cx.rewrite_rule_at_locations(proof, start.clone(), term, rule.reverse, locations)
+                cx.rewrite_rule_at_locations(
+                    proof,
+                    start.clone(),
+                    term,
+                    rule.reverse,
+                    &rule.occs,
+                    locations,
+                )
             })?;
         }
         Ok(goal)
@@ -530,6 +568,7 @@ impl Context {
         mut goal: ProofGoal,
         rule: RuleTerm<'_>,
         reverse: bool,
+        occs: &RewriteOccs,
         locations: &RewriteLocations,
     ) -> Result<ProofGoal, NatDefinitionElabError> {
         for name in &locations.hypotheses {
@@ -547,12 +586,19 @@ impl Context {
                 rule: term,
                 occurrence,
                 premises,
+                pre_abstracted,
                 ..
             } = self
-                .instantiate_rewrite_rule(term, &target, reverse, false, &[])?
+                .instantiate_rewrite_rule_occs(term, &target, reverse, false, &[], occs)?
                 .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
-            let replacement =
-                self.rewrite_hypothesis_value(&local, term, &occurrence, reverse, true)?;
+            let replacement = self.rewrite_hypothesis_value_with_template(
+                &local,
+                term,
+                &occurrence,
+                reverse,
+                true,
+                pre_abstracted,
+            )?;
             let (next, parent, value) =
                 self.replace_rewritten_hypothesis(goal, &local, replacement, false)?;
             proof.work.push(Work::Close(parent, value));
@@ -571,11 +617,19 @@ impl Context {
                 rule: term,
                 occurrence,
                 premises,
+                pre_abstracted,
                 ..
             } = self
-                .instantiate_rewrite_rule(term, &target, reverse, false, &[])?
+                .instantiate_rewrite_rule_occs(term, &target, reverse, false, &[], occs)?
                 .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
-            let (next, value) = self.rewrite_transport(&goal, term, &occurrence, reverse, true)?;
+            let (next, value) = self.rewrite_transport_with_template(
+                &goal,
+                term,
+                &occurrence,
+                reverse,
+                true,
+                pre_abstracted,
+            )?;
             proof.work.push(Work::Close(goal, value));
             proof
                 .work
@@ -600,7 +654,14 @@ impl Context {
             let terms = self.rule_terms(rule.syntax, &equations);
             let start = goal.clone();
             goal = self.first_rule_term(proof, &terms, &equations, |cx, proof, term| {
-                cx.rewrite_rule_everywhere(proof, start.clone(), term, rule.reverse, &hypotheses)
+                cx.rewrite_rule_everywhere(
+                    proof,
+                    start.clone(),
+                    term,
+                    rule.reverse,
+                    &rule.occs,
+                    &hypotheses,
+                )
             })?;
         }
         if !close || !self.rewrite_reflexivity(&goal)? {
@@ -617,6 +678,7 @@ impl Context {
         mut goal: ProofGoal,
         rule: RuleTerm<'_>,
         reverse: bool,
+        occs: &RewriteOccs,
         hypotheses: &[Name],
     ) -> Result<ProofGoal, NatDefinitionElabError> {
         {
@@ -652,13 +714,27 @@ impl Context {
                         rule: term,
                         occurrence,
                         premises,
+                        pre_abstracted,
                         ..
-                    }) = trial.instantiate_rewrite_rule(term, &target, reverse, false, &[])?
+                    }) = trial.instantiate_rewrite_rule_occs(
+                        term,
+                        &target,
+                        reverse,
+                        false,
+                        &[],
+                        occs,
+                    )?
                     else {
                         return Ok(None);
                     };
-                    let replacement =
-                        trial.rewrite_hypothesis_value(&local, term, &occurrence, reverse, true)?;
+                    let replacement = trial.rewrite_hypothesis_value_with_template(
+                        &local,
+                        term,
+                        &occurrence,
+                        reverse,
+                        true,
+                        pre_abstracted,
+                    )?;
                     let (next, parent, value) = trial.replace_rewritten_hypothesis(
                         goal.clone(),
                         &local,
@@ -689,13 +765,27 @@ impl Context {
                     rule: term,
                     occurrence,
                     premises,
+                    pre_abstracted,
                     ..
-                }) = trial.instantiate_rewrite_rule(term, &target, reverse, false, &[])?
+                }) = trial.instantiate_rewrite_rule_occs(
+                    term,
+                    &target,
+                    reverse,
+                    false,
+                    &[],
+                    occs,
+                )?
                 else {
                     return Ok(None);
                 };
-                let (next, value) =
-                    trial.rewrite_transport(&goal, term, &occurrence, reverse, true)?;
+                let (next, value) = trial.rewrite_transport_with_template(
+                    &goal,
+                    term,
+                    &occurrence,
+                    reverse,
+                    true,
+                    pre_abstracted,
+                )?;
                 Ok(Some((next, value, premises)))
             })();
             self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;

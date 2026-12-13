@@ -898,6 +898,28 @@ pub(super) fn local_declaration(
     Ok((name, optional_type_syntax(annotation)?, value))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::source) enum RewriteOccs {
+    #[default]
+    All,
+    Pos(Vec<usize>),
+    Neg(Vec<usize>),
+}
+
+impl RewriteOccs {
+    pub(super) fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub(super) fn contains(&self, occurrence: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pos(indices) => indices.contains(&occurrence),
+            Self::Neg(indices) => !indices.contains(&occurrence),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RewriteRule<'a> {
     pub(super) syntax: &'a Syntax,
@@ -908,6 +930,8 @@ pub(super) struct RewriteRule<'a> {
     /// rule whose call holds a permutation rule; it is then keyed as the pin's discrimination
     /// tree keys that theorem (`simp_rules_keyed`).
     pub(super) global: Option<Name>,
+    /// Occurrence selector from `rw (occs := ...)`; simp rules always use `All`.
+    pub(super) occs: RewriteOccs,
 }
 
 pub(super) enum ProofAction<'a> {

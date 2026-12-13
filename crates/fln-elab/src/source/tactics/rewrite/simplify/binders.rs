@@ -48,9 +48,9 @@ impl Context {
             };
             return Ok(evidence.map(|evidence| (evidence, target.clone(), false, place)));
         }
-        if let SimpRule::Conditional { depth } = rule {
+        if let SimpRule::Conditional { depth, ite, dite } = rule {
             if let Some((evidence, occurrence, position)) =
-                self.simp_conditional_evidence(target, premises, *depth)?
+                self.simp_conditional_evidence(target, premises, *depth, *ite, *dite)?
             {
                 return Ok(Some((
                     evidence,
@@ -256,9 +256,9 @@ impl Context {
                 .simp_occurrence_equality(body, body, evidence, false)
                 .map(Some);
         }
-        if let SimpRule::Conditional { depth } = rule {
+        if let SimpRule::Conditional { depth, ite, dite } = rule {
             let Some((evidence, occurrence, _)) =
-                self.simp_conditional_evidence(body, premises, *depth)?
+                self.simp_conditional_evidence(body, premises, *depth, *ite, *dite)?
             else {
                 return Ok(None);
             };
