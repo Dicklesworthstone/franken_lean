@@ -1,6 +1,9 @@
 //! Mutual partial groups preserve every checked interface and companion at module boundaries.
 #![forbid(unsafe_code)]
-use fln::source_check::modules::{SourceModuleCheckLimits, imported::SourceOleanImportLimits};
+use fln::source_check::modules::{
+    SourceModuleBuildError, SourceModuleCheckError, SourceModuleCheckLimits,
+    imported::SourceOleanImportLimits,
+};
 use fln::{
     Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, KVMap, Name, OleanCheckLimits,
     OleanModuleInput, OleanWriteBudget, SourceCheckLimits, SourceModuleInput,
@@ -15,13 +18,34 @@ fn budget() -> Budget {
 fn limits() -> SourceModuleCheckLimits {
     SourceModuleCheckLimits::new(SourceCheckLimits::new(EngineAdmissionLimits::new(budget())))
 }
-const LIB: &str = r#"prelude
-universe u
+// Under `prelude` the pin needs the compiler markers for Inhabited and
+// the products, unit and equalities for generated matchers. As in early
+// bootstrap, declare the data types before enabling equality elimination.
+const COMPILER: &str = r#"unsafe axiom lcAny : Type
+unsafe axiom lcErased : Type
+universe v w
+structure PProd (α : Sort v) (β : Sort w) where
+  fst : α
+  snd : β
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort v where | unit
+abbrev Unit : Type := PUnit
+abbrev Unit.unit : Unit := PUnit.unit
+"#;
+const DATA: &str = r#"universe u
 class Inhabited (α : Sort u) where
   default : α
 def default {α : Sort u} [inst : Inhabited α] : α := Inhabited.default
 inductive Flag where | stop | again
-mutual
+"#;
+const EQUALITY: &str = r#"inductive Eq {α : Sort v} : α → α → Prop where | refl (a : α) : Eq a a
+inductive HEq : {α : Sort v} → α → {β : Sort v} → β → Prop where
+  | refl (a : α) : HEq a a
+"#;
+fn executable(body: &str) -> String {
+    format!("prelude\n{COMPILER}{DATA}{EQUALITY}{body}")
+}
+const LIB: &str = r#"mutual
   partial def left (x : Flag) : Flag := match x with
     | Flag.stop => Flag.again
     | Flag.again => right Flag.stop
@@ -42,6 +66,7 @@ const MAIN: &str = "prelude\nimport Lib\ndef after : Flag := left Flag.stop\ndef
 #[test]
 fn mutual_companions_survive_export_reimport_and_execute_nonwitness_results() {
     let base = Engine::builder().build_empty();
+    let source = executable(LIB);
     let lib = n("Lib");
     let main = n("Main");
     let build = base
@@ -53,7 +78,7 @@ fn mutual_companions_survive_export_reimport_and_execute_nonwitness_results() {
                 },
                 SourceModuleInput {
                     name: &lib,
-                    source: LIB.as_bytes(),
+                    source: source.as_bytes(),
                 },
             ],
             &main,
@@ -128,28 +153,34 @@ fn mutual_companions_survive_export_reimport_and_execute_nonwitness_results() {
 #[test]
 fn failed_safe_consumer_cannot_export_mutual_implementation_access() {
     let base = Engine::builder().build_empty();
+    let source = executable(LIB);
     let lib = n("Lib");
     let main = n("Main");
     let bad = b"prelude\nimport Lib\ndef leak : Flag := left._unsafe_rec Flag.stop";
-    assert!(
-        base.compile_source_modules(
-            &[
-                SourceModuleInput {
-                    name: &main,
-                    source: bad
-                },
-                SourceModuleInput {
-                    name: &lib,
-                    source: LIB.as_bytes()
-                }
-            ],
-            &main,
-            &KVMap::new(),
-            limits(),
-            OleanWriteBudget::default()
-        )
-        .is_err()
+    let result = base.compile_source_modules(
+        &[
+            SourceModuleInput {
+                name: &main,
+                source: bad,
+            },
+            SourceModuleInput {
+                name: &lib,
+                source: source.as_bytes(),
+            },
+        ],
+        &main,
+        &KVMap::new(),
+        limits(),
+        OleanWriteBudget::default(),
     );
+    let error = result
+        .err()
+        .expect("safe consumer reached a private implementation");
+    assert!(
+        matches!(&error, SourceModuleBuildError::Check(SourceModuleCheckError::Source { module, .. }) if *module == main),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("left._unsafe_rec"), "{error:?}");
     assert!(base.environment().is_empty());
 }
 #[test]
@@ -165,6 +196,7 @@ fn cancellation_at_group_and_module_publication_boundaries_returns_no_prefix() {
         }
     }
     let base = Engine::builder().build_empty();
+    let source = executable(LIB);
     let lib = n("Lib");
     let main = n("Main");
     let inputs = [
@@ -174,7 +206,7 @@ fn cancellation_at_group_and_module_publication_boundaries_returns_no_prefix() {
         },
         SourceModuleInput {
             name: &lib,
-            source: LIB.as_bytes(),
+            source: source.as_bytes(),
         },
     ];
     let count = Stop {
@@ -210,15 +242,7 @@ fn cancellation_at_group_and_module_publication_boundaries_returns_no_prefix() {
         .unwrap();
 }
 
-#[test]
-fn local_partial_closures_preserve_complete_groups_across_olean_import() {
-    let source = r#"prelude
-universe u
-class Inhabited (α : Sort u) where
-  default : α
-def default {α : Sort u} [inst : Inhabited α] : α := Inhabited.default
-inductive Flag where | stop | again
-partial def walk (answer flag : Flag) : Flag :=
+const LOCAL: &str = r#"partial def walk (answer flag : Flag) : Flag :=
   match flag with
   | Flag.stop => Flag.again
   | Flag.again =>
@@ -236,6 +260,36 @@ partial def localOnly (answer flag : Flag) : Flag :=
     | Flag.again => loop Flag.stop
   loop flag
 "#;
+#[test]
+fn bare_preludes_fail_before_compiling_the_partial_groups() {
+    let base = Engine::builder().build_empty();
+    for (name, body) in [("Lib", LIB), ("LocalClosures", LOCAL)] {
+        let module = n(name);
+        let source = format!("prelude\n{DATA}{body}");
+        let error = base
+            .compile_source_modules(
+                &[SourceModuleInput {
+                    name: &module,
+                    source: source.as_bytes(),
+                }],
+                &module,
+                &KVMap::new(),
+                limits(),
+                OleanWriteBudget::default(),
+            )
+            .err()
+            .expect("polymorphic data needs compiler markers");
+        assert_eq!(error.disposition(), ("compilation", false, 1));
+        assert!(
+            error.to_string().contains("Unknown constant `lcAny`"),
+            "{error:?}"
+        );
+        assert!(base.environment().is_empty());
+    }
+}
+#[test]
+fn local_partial_closures_preserve_complete_groups_across_olean_import() {
+    let source = executable(LOCAL);
     let base = Engine::builder().build_empty();
     let lib = n("LocalClosures");
     let build = base
