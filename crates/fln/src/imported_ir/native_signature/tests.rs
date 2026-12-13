@@ -565,6 +565,8 @@ fn pinned_array_type_slots_are_erased_without_hiding_bad_data_or_authority() {
         Err(IrExecutionError::Unsupported { .. })
     ));
     for id in [
+        "extern:Array.markLinear",
+        "extern:Array.propagateMark",
         "extern:Array.mk",
         "extern:Array.toList",
         "extern:Array.pop",
@@ -584,8 +586,20 @@ fn pinned_array_type_slots_are_erased_without_hiding_bad_data_or_authority() {
             .iter()
             .find(|row| row.id == id)
             .unwrap();
-        assert!(erased_type_runtime_arity(row).unwrap().is_some());
+        let operands = erased_type_operands(row).unwrap().unwrap();
+        assert_eq!(
+            operands.type_prefix,
+            if id == "extern:Array.propagateMark" {
+                2
+            } else {
+                1
+            }
+        );
         for changed in [
+            GeneratedExternRow {
+                levels: row.levels + 1,
+                ..*row
+            },
             GeneratedExternRow {
                 symbol: "foreign_array",
                 ..*row
@@ -603,7 +617,7 @@ fn pinned_array_type_slots_are_erased_without_hiding_bad_data_or_authority() {
                 ..*row
             },
         ] {
-            assert!(erased_type_runtime_arity(&changed).is_err());
+            assert!(erased_type_operands(&changed).is_err());
         }
     }
 }

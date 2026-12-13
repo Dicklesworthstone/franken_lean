@@ -421,16 +421,12 @@ fn native_array_prototypes(reference: &std::path::Path) -> (IrModule, IrModule) 
             declarations.push(declaration);
         }
     }
-    assert_eq!(
-        externs.len(),
-        24,
-        "20 Array and four proof-bearing ByteArray prototypes"
-    );
     let array_census: BTreeSet<_> = fln_vm::extern_table_generated::EXTERN_ROWS
         .iter()
         .filter(|row| row.name.starts_with("Array."))
         .map(|row| row.name)
         .collect();
+    assert_eq!(array_census.len(), 22, "pinned Array extern census");
     assert_eq!(
         externs
             .iter()
@@ -440,11 +436,38 @@ fn native_array_prototypes(reference: &std::path::Path) -> (IrModule, IrModule) 
         array_census,
         "every Array census row must have an actual reviewed IR prototype"
     );
+    // These modules also carry twelve ordinary ByteArray prototypes alongside
+    // the four proof-bearing ones. Check identity as well as multiplicity.
+    let bytes = BTreeSet::from([
+        "ByteArray.beq",
+        "ByteArray.copySlice",
+        "ByteArray.data",
+        "ByteArray.decEq",
+        "ByteArray.emptyWithCapacity",
+        "ByteArray.get",
+        "ByteArray.get!",
+        "ByteArray.hash",
+        "ByteArray.mk",
+        "ByteArray.push",
+        "ByteArray.set",
+        "ByteArray.set!",
+        "ByteArray.size",
+        "ByteArray.uget",
+        "ByteArray.uset",
+        "ByteArray.usize",
+    ]);
+    assert_eq!(
+        externs
+            .difference(&array_census)
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        bytes
+    );
     assert_eq!(
         wrappers, externs,
         "every raw prototype has its boxed wrapper"
     );
-    assert_eq!(declarations.len(), 48);
+    assert_eq!(declarations.len(), 2 * (array_census.len() + bytes.len()));
     assert_eq!(library_functions.len(), LIBRARY_FUNCTIONS.len());
     (
         IrModule {

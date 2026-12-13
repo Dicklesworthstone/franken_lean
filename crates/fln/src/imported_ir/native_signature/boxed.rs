@@ -13,10 +13,9 @@
 //! authority for runtime ownership, effects and bounds checks.
 
 use super::{
-    ErasedOperands, GeneratedExternRow, IrDecl, IrExecutionError, IrParam, IrType, Name,
-    array_proofs, base_io_tasks, diagnostics, erased_type_runtime_arity, extern_row,
-    natural_division_operands, primitives, state_runtime_arity, string_proofs, tasks,
-    word_literal_signature,
+    GeneratedExternRow, IrDecl, IrExecutionError, IrParam, IrType, Name, array_proofs,
+    base_io_tasks, diagnostics, erased_type_operands, extern_row, natural_division_operands,
+    primitives, state_runtime_arity, string_proofs, tasks, word_literal_signature,
 };
 
 /// Recognize the compiler's structural suffix, not a dotted-name string or
@@ -158,15 +157,7 @@ impl BoxedNative {
         if row.id == "extern:Void.mk" {
             return Ok(None);
         }
-        let operands = if let Some(runtime) = erased_type_runtime_arity(row)? {
-            Some(ErasedOperands {
-                runtime,
-                type_prefix: 1,
-                proof_suffix: 0,
-            })
-        } else {
-            array_proofs::erased_operands(row)?
-        };
+        let operands = erased_type_operands(row)?.or(array_proofs::erased_operands(row)?);
         let Some(operands) = operands else {
             return Ok(None);
         };
@@ -177,7 +168,8 @@ impl BoxedNative {
         let (parameters, result): (&'static [IrType], &'static IrType) = match row.id {
             "extern:Array.mk" => (&[IrType::TObject], &IrType::Object),
             "extern:Array.toList" => (&[IrType::Object], &IrType::TObject),
-            "extern:Array.pop" => (&[IrType::Object], &IrType::Object),
+            "extern:Array.pop" | "extern:Array.markLinear" => (&[IrType::Object], &IrType::Object),
+            "extern:Array.propagateMark" => (&[IrType::Object, IrType::Object], &IrType::Object),
             "extern:Array.swap" | "extern:Array.swapIfInBounds" => (
                 &[IrType::Object, IrType::TObject, IrType::TObject],
                 &IrType::Object,

@@ -51,12 +51,8 @@ pub(super) fn erase_type_arguments(
         else {
             continue;
         };
-        let bridge = if let Some(runtime) = erased_type_runtime_arity(row)? {
-            Some(ErasedOperands {
-                runtime,
-                type_prefix: 1,
-                proof_suffix: 0,
-            })
+        let bridge = if let Some(operands) = erased_type_operands(row)? {
+            Some(operands)
         } else if let Some(signature) = diagnostics::signature(row)? {
             Some(ErasedOperands {
                 runtime: signature.parameters.len(),
@@ -289,8 +285,30 @@ fn word_literal_signature(
     )))
 }
 
-fn erased_type_runtime_arity(row: &GeneratedExternRow) -> Result<Option<usize>, IrExecutionError> {
+fn erased_type_operands(
+    row: &GeneratedExternRow,
+) -> Result<Option<ErasedOperands>, IrExecutionError> {
     let (name, symbol, module, kind, levels, runtime, ownership, safety) = match row.id {
+        "extern:Array.markLinear" => (
+            "Array.markLinear",
+            "lean_array_mark_linear",
+            "Init.Data.Array.Basic",
+            "defn",
+            1,
+            1,
+            "abi((a: owned_arg) -> owned_res)",
+            "safe",
+        ),
+        "extern:Array.propagateMark" => (
+            "Array.propagateMark",
+            "lean_array_propagate_mark",
+            "Init.Data.Array.Basic",
+            "defn",
+            2,
+            2,
+            "abi((src: borrowed_arg, dst: owned_arg) -> owned_res)",
+            "safe",
+        ),
         "extern:Array.mk" => (
             "Array.mk",
             "lean_array_mk",
@@ -463,12 +481,19 @@ fn erased_type_runtime_arity(row: &GeneratedExternRow) -> Result<Option<usize>, 
         ),
         _ => return Ok(None),
     };
+    // Propagation can change the element type. Both α and β survive as
+    // erased slots in IR even though the native ABI takes only src and dst.
+    let type_prefix = if row.id == "extern:Array.propagateMark" {
+        2
+    } else {
+        1
+    };
     if row.name != name
         || row.symbol != symbol
         || row.module != module
         || row.kind != kind
         || row.levels != levels
-        || row.arity as usize != runtime + 1
+        || row.arity as usize != runtime + type_prefix
         || row.effect != "pure"
         || row.safety != safety
         || row.ownership != ownership
@@ -482,7 +507,11 @@ fn erased_type_runtime_arity(row: &GeneratedExternRow) -> Result<Option<usize>, 
             detail: "native primitive differs from its reviewed erased type bridge".to_owned(),
         });
     }
-    Ok(Some(runtime))
+    Ok(Some(ErasedOperands {
+        runtime,
+        type_prefix,
+        proof_suffix: 0,
+    }))
 }
 
 /// The pinned IR retains sigma, alpha and the world around these exact five
@@ -571,7 +600,7 @@ pub(super) fn validated_ir_arity(
         if arity == runtime || arity == primitive.arity() {
             return Ok(runtime);
         }
-    } else if let Some(runtime) = erased_type_runtime_arity(row)? {
+    } else if let Some(ErasedOperands { runtime, .. }) = erased_type_operands(row)? {
         if arity == runtime || (row.id == "extern:Void.mk" && arity == runtime + 1) {
             return Ok(runtime);
         }
@@ -606,7 +635,7 @@ pub(super) fn validate_extern_signature(
     tasks::validate_native_signature(row, params, result)?;
     base_io_tasks::validate_native_signature(row, params, result)?;
     if row.id == "extern:Void.mk" && params.len() == 2 {
-        erased_type_runtime_arity(row)?;
+        erased_type_operands(row)?;
         if params[0].ty != IrType::Erased
             || params[0].borrow
             || params[1].ty != IrType::TObject
