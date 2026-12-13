@@ -166,7 +166,12 @@ fn source_macro_kind_coercions_refuse_missing_prelude_selection() {
                     .contains(&name("Lean.instCoeSyntaxNodeKindSyntaxNodeKinds"))
             );
             let before = prelude.logical_root(&KVMap::new());
-            assert!(validate(prelude, &[name("term")]).is_err());
+            assert!(matches!(
+                validate(prelude, &[name("term")]),
+                Err(EngineExecutionError::NotImplemented {
+                    feature: "an exported macro without the required syntax coercion"
+                })
+            ));
             assert!(matches!(
                 validate(prelude, &[]).unwrap(),
                 Outcome::Complete(())

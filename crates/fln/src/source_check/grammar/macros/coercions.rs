@@ -364,15 +364,28 @@ pub(super) fn check_conversion(
     expected: Expr,
     changed: &'static str,
 ) -> Result<Outcome<()>, EngineExecutionError> {
-    let (candidate, captured) = match crate::source_records::elaboration_outcome(
-        fln_elab::elaborate_check_in_scope_with_budget(
-            &query,
-            Name::num(Name::anonymous(), u64::MAX - 2),
-            environment,
-            budget,
-            scope,
-        ),
-    )? {
+    let result = fln_elab::elaborate_check_in_scope_with_budget(
+        &query,
+        Name::num(Name::anonymous(), u64::MAX - 2),
+        environment,
+        budget,
+        scope,
+    );
+    // The compiler synthesized this conversion probe. In particular, Prelude
+    // alone lacks Init.Notation's SyntaxNodeKind → SyntaxNodeKinds coercion.
+    // Report the unavailable export capability at this boundary, leaving
+    // user term errors and resource/fault classification to their usual paths.
+    if matches!(
+        result,
+        Err(fln_elab::NatDefinitionElabError::Inference(
+            fln_elab::source::SourceInferenceError::TypeMismatch { .. }
+        ))
+    ) {
+        return Err(unsupported(
+            "an exported macro without the required syntax coercion",
+        ));
+    }
+    let (candidate, captured) = match crate::source_records::elaboration_outcome(result)? {
         Outcome::Complete(candidate) => candidate,
         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
