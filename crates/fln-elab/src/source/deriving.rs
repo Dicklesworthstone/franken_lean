@@ -240,6 +240,10 @@ pub enum HandlerPublication {
     /// has an exported body. The module driver resolves this after admission
     /// of the base family, including an implicit private structure constructor.
     Inhabited,
+    /// `SizeOf` hides `_sizeOf_<k>` bodies and private-constructor `sizeOf_spec`
+    /// theorems when any constructor in the mutual family is private, while still
+    /// exposing `_sizeOf_inst` (vendored `Lean/Meta/SizeOf.lean:495-531`).
+    SizeOf,
     Proof,
 }
 
@@ -288,6 +292,8 @@ pub fn handler_publication(
         HandlerPublication::HiddenHashHelper
     } else if handler.as_ref() == Some(&named("Inhabited")) {
         HandlerPublication::Inhabited
+    } else if handler.as_ref() == Some(&named("SizeOf")) {
+        HandlerPublication::SizeOf
     } else {
         HandlerPublication::Exposed
     })

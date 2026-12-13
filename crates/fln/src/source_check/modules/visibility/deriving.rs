@@ -136,9 +136,13 @@ pub(super) fn prepare(
                 .iter()
                 .any(|target| match private.environment().find(&target.name) {
                     Some(ConstantInfo::Defn(_)) => true,
-                    Some(ConstantInfo::Induct(family)) => {
-                        family.ctors.iter().any(SourceScope::is_private_name)
-                    }
+                    Some(ConstantInfo::Induct(family)) => family.all.iter().any(|member| {
+                        matches!(
+                            private.environment().find(member),
+                            Some(ConstantInfo::Induct(info))
+                                if info.ctors.iter().any(SourceScope::is_private_name)
+                        )
+                    }),
                     _ => false,
                 });
         // Delta deriving visits targets before classes. Inductive suffix
@@ -172,9 +176,12 @@ pub(super) fn prepare(
     }
     if !paired_base
         && !paired_target
-        && steps
-            .iter()
-            .all(|step| step.publication == HandlerPublication::Exposed)
+        && steps.iter().all(|step| {
+            matches!(
+                step.publication,
+                HandlerPublication::Exposed | HandlerPublication::SizeOf
+            )
+        })
     {
         return Ok(Outcome::Complete(None));
     }
@@ -372,7 +379,13 @@ impl PublicWorld<'_> {
                     detail: "derivation requires its admitted inductive target",
                 });
             };
-            let has_private_constructor = family.ctors.iter().any(SourceScope::is_private_name);
+            let has_private_constructor = family.all.iter().any(|member| {
+                matches!(
+                    staged.private.environment().find(member),
+                    Some(ConstantInfo::Induct(info))
+                        if info.ctors.iter().any(SourceScope::is_private_name)
+                )
+            });
             if has_private_constructor
                 && publication == HandlerPublication::Inhabited
                 && family.ctors.len() != 1
@@ -387,16 +400,24 @@ impl PublicWorld<'_> {
                 });
             }
             let exposed = publication == HandlerPublication::Exposed
-                || publication == HandlerPublication::Inhabited && !has_private_constructor;
+                || matches!(
+                    publication,
+                    HandlerPublication::Inhabited | HandlerPublication::SizeOf
+                ) && !has_private_constructor;
             let mut selected_scope = if exposed {
                 public_scope.clone()
             } else {
                 body_scope.clone()
             };
-            if has_private_constructor && publication == HandlerPublication::Inhabited {
+            if has_private_constructor
+                && matches!(
+                    publication,
+                    HandlerPublication::Inhabited | HandlerPublication::SizeOf
+                )
+            {
                 // withoutExposeFromCtors removes inherited section exposure
-                // for the private default implementation; its dictionary
-                // still passes an independent ordinary public admission.
+                // for private-constructor helper implementations; exported
+                // dictionaries still pass independent public admission.
                 selected_scope.expose_definitions = false;
             }
             let request = ExistingDeriving {
@@ -423,7 +444,12 @@ impl PublicWorld<'_> {
                         options,
                         limits,
                     )?,
-                HandlerPublication::Exposed | HandlerPublication::Inhabited => {
+                HandlerPublication::SizeOf if has_private_constructor => {
+                    self.stage_derived_size_of_private(&mut staged, &request, options, limits)?
+                }
+                HandlerPublication::Exposed
+                | HandlerPublication::Inhabited
+                | HandlerPublication::SizeOf => {
                     let checked = match staged.public.admit_existing_deriving(
                         &request,
                         Some(staged.private.environment()),
@@ -795,6 +821,177 @@ impl PublicWorld<'_> {
         staged.private = checked.engine;
         staged.admissions.extend(checked.admissions);
         staged.declarations.extend(declarations);
+        Ok(Outcome::Complete(()))
+    }
+
+    fn stage_derived_size_of_private(
+        &mut self,
+        staged: &mut Staged,
+        request: &ExistingDeriving,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<()>, EngineExecutionError> {
+        // Matches pinned `Lean/Meta/SizeOf.lean:495-531` under
+        // `withoutExposeFromCtors`: `_sizeOf_<k>` helpers export hidden-body
+        // interfaces, `_sizeOf_inst` dictionaries stay exposed so public
+        // `sizeOf_spec` theorems remain defeq, and private-constructor
+        // `sizeOf_spec` theorems remain private to this module.
+        let checked = match staged
+            .private
+            .admit_existing_deriving(request, None, options, limits)?
+        {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        if checked.admissions.is_empty() {
+            staged.private = checked.engine;
+            return Ok(Outcome::Complete(()));
+        }
+        let mut public_defs = Vec::new();
+        let mut public_functions = Vec::new();
+        let mut public_instances = Vec::new();
+        let mut public_specs = Vec::new();
+        for admitted in &checked.admissions {
+            match &admitted.declaration {
+                Declaration::Defn(def) if def.safety == DefinitionSafety::Safe => {
+                    if matches!(
+                        def.base.name.leaf_view(),
+                        fln_core::name::LeafView::Str("_sizeOf_inst")
+                    ) {
+                        public_instances.push(def.base.name.clone());
+                        public_defs.push(Declaration::Defn(def.clone()));
+                    } else if matches!(
+                        def.base.name.leaf_view(),
+                        fln_core::name::LeafView::Str(leaf) if leaf.starts_with("_sizeOf_")
+                    ) {
+                        public_functions.push(def.base.name.clone());
+                        public_defs.push(Declaration::Axiom(AxiomVal {
+                            base: def.base.clone(),
+                            is_unsafe: false,
+                        }));
+                    } else {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "private-constructor SizeOf deriving emitted an unexpected definition",
+                        });
+                    }
+                }
+                Declaration::Thm(thm)
+                    if matches!(
+                        thm.base.name.leaf_view(),
+                        fln_core::name::LeafView::Str("sizeOf_spec")
+                    ) =>
+                {
+                    if !SourceScope::is_private_name(&thm.base.name.parent()) {
+                        public_specs.push((
+                            thm.base.name.clone(),
+                            Declaration::Axiom(AxiomVal {
+                                base: thm.base.clone(),
+                                is_unsafe: false,
+                            }),
+                        ));
+                    }
+                }
+                Declaration::Thm(thm)
+                    if matches!(
+                        thm.base.name.leaf_view(),
+                        fln_core::name::LeafView::Str(leaf)
+                            if leaf.starts_with("_sizeOf_") && leaf.ends_with("_eq")
+                    ) =>
+                {
+                    // Nested `_sizeOf_<k>_eq` helpers are proved inside
+                    // `withoutExporting do` (`Lean/Meta/SizeOf.lean:454`) and
+                    // stay in the private world.
+                }
+                _ => {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "private-constructor SizeOf deriving emitted an unexpected declaration",
+                    });
+                }
+            }
+        }
+        self.meter
+            .work(public_defs.len() + public_specs.len())
+            .map_err(execution_error)?;
+        let mut public_engine = if public_defs.is_empty() {
+            staged.public.clone()
+        } else {
+            match staged
+                .public
+                .admit_declarations(&public_defs, options, limits)
+                .map_err(EngineExecutionError::from)?
+            {
+                Outcome::Complete(public) => public.engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let mut public_declarations = public_defs;
+        for fn_name in &public_functions {
+            public_engine.environment =
+                fln_elab::reducibility::register_default(public_engine.environment(), fn_name)
+                    .map_err(|error| {
+                        EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                            fln_elab::NatDefinitionElabError::Inference(
+                                fln_elab::source::SourceInferenceError::Unification(Box::new(
+                                    fln_elab::constraint::unify::UnificationError::Reducibility(
+                                        error,
+                                    ),
+                                )),
+                            ),
+                        ))
+                    })?;
+        }
+        for inst_name in &public_instances {
+            public_engine = match public_engine.register_checked_source_instance(
+                inst_name,
+                1000,
+                None,
+                false,
+                limits.kernel,
+            )? {
+                Outcome::Complete(next) => next,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        }
+        if !public_specs.is_empty() {
+            let spec_decls: Vec<_> = public_specs.iter().map(|(_, decl)| decl.clone()).collect();
+            public_engine = match public_engine
+                .admit_declarations(&spec_decls, options, limits)
+                .map_err(EngineExecutionError::from)?
+            {
+                Outcome::Complete(public) => public.engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            public_declarations.extend(spec_decls);
+            for (spec_name, _) in &public_specs {
+                let simp_checked = match public_engine.apply_checked_source_simp(
+                    spec_name,
+                    Some((1000, false, true)),
+                    true,
+                    true,
+                    options,
+                    limits,
+                )? {
+                    Outcome::Complete(simp_checked) => simp_checked,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                public_declarations.extend(
+                    simp_checked
+                        .admissions
+                        .into_iter()
+                        .map(|admitted| admitted.declaration),
+                );
+                public_engine = simp_checked.engine;
+            }
+        }
+        staged.public = public_engine;
+        staged.private = checked.engine;
+        staged.admissions.extend(checked.admissions);
+        staged.declarations.extend(public_declarations);
         Ok(Outcome::Complete(()))
     }
 }

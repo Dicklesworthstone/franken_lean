@@ -269,8 +269,19 @@ impl Engine {
             if base.is_some_and(|base| SourceScope::is_private_name(&base.name)) {
                 continue;
             }
+            let is_hidden_size_of_fn = matches!(
+                declaration,
+                Declaration::Defn(definition)
+                    if definition.base.name.parent() == family
+                        && matches!(
+                            definition.base.name.leaf_view(),
+                            fln_core::name::LeafView::Str(leaf)
+                                if leaf.starts_with("_sizeOf_") && leaf != "_sizeOf_inst"
+                        )
+            );
             let exposed = if private_ctor
-                && base.is_some_and(|base| hidden_wrappers.contains(&base.name))
+                && (base.is_some_and(|base| hidden_wrappers.contains(&base.name))
+                    || is_hidden_size_of_fn)
             {
                 let Declaration::Defn(definition) = declaration else {
                     return Err(EngineExecutionError::UnexpectedPublication {

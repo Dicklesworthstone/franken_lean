@@ -319,3 +319,155 @@ fn nested_equality_predecessors_are_ordered_and_generation_retains_resource_stop
     assert_eq!(error.disposition(), ("inconclusive", false, 3), "{error}");
     assert!(!base.environment().contains(&name("Deep._sizeOf_2_eq")));
 }
+
+#[test]
+fn module_mode_private_constructor_size_of_hides_helpers_and_exposes_instances() {
+    use fln::SourceModuleInput;
+    use fln::source_check::modules::SourceModuleCheckLimits;
+
+    let seed = Engine::with_source_seed(limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let module_limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(limits()));
+    let prelude_src = r#"module
+prelude
+public section
+universe u
+class SizeOf (α : Sort u) where
+  sizeOf : α → Nat
+export SizeOf (sizeOf)
+instance : SizeOf Nat where
+  sizeOf n := n
+@[simp] theorem sizeOf_nat (n : Nat) : sizeOf n = n := rfl
+end
+"#
+    .as_bytes();
+    let base_src = br#"module
+prelude
+public section
+structure PrivBox where private mk ::
+  val : Nat
+structure PrivField where
+  pubVal : Nat
+  private hiddenVal : Nat
+end
+"#;
+    let api_src = br#"module
+prelude
+public import PreludeSizeOf
+public import Base
+public section
+deriving instance SizeOf for PrivBox
+deriving instance SizeOf for PrivField
+structure PrivAuto where private mk ::
+  x : Nat
+private theorem localAutoSpec (n : Nat) : sizeOf (PrivAuto.mk n) = 1 + n := by simp
+end
+"#;
+    let main_src = br#"module
+prelude
+public import PreludeSizeOf
+public import Api
+public section
+def usePrivBox (x : PrivBox) : Nat := sizeOf x
+def usePrivField (x : PrivField) : Nat := sizeOf x
+def usePrivAuto (x : PrivAuto) : Nat := sizeOf x
+theorem boxInstExposed (x : PrivBox) : sizeOf x = PrivBox._sizeOf_1 x := rfl
+theorem fieldInstExposed (x : PrivField) : sizeOf x = PrivField._sizeOf_1 x := rfl
+theorem autoInstExposed (x : PrivAuto) : sizeOf x = PrivAuto._sizeOf_1 x := rfl
+end
+"#;
+    let prelude_name = name("PreludeSizeOf");
+    let base_name = name("Base");
+    let api_name = name("Api");
+    let main_name = name("Main");
+    let inputs = [
+        SourceModuleInput {
+            name: &main_name,
+            source: main_src,
+        },
+        SourceModuleInput {
+            name: &api_name,
+            source: api_src,
+        },
+        SourceModuleInput {
+            name: &base_name,
+            source: base_src,
+        },
+        SourceModuleInput {
+            name: &prelude_name,
+            source: prelude_src,
+        },
+    ];
+    let checked_main = seed
+        .check_source_modules(&inputs, &main_name, &KVMap::new(), module_limits)
+        .unwrap_or_else(|error| panic!("{error:?}"))
+        .into_complete()
+        .expect("module-mode private-ctor SizeOf completed");
+    let env = checked_main.checked.engine.environment();
+    for family in ["PrivBox", "PrivField", "PrivAuto"] {
+        assert!(
+            matches!(
+                env.find(&name(&format!("{family}._sizeOf_1"))),
+                Some(ConstantInfo::Axiom(_))
+            ),
+            "{family}._sizeOf_1 must export as hidden-body Axiom in public interface"
+        );
+        assert!(
+            matches!(
+                env.find(&name(&format!("{family}._sizeOf_inst"))),
+                Some(ConstantInfo::Defn(_))
+            ),
+            "{family}._sizeOf_inst must remain exposed Defn in public interface"
+        );
+    }
+    let priv_box_spec =
+        Name::num(name("_private.Base"), 0).append_core(&name("PrivBox.mk.sizeOf_spec"));
+    let priv_auto_spec =
+        Name::num(name("_private.Api"), 0).append_core(&name("PrivAuto.mk.sizeOf_spec"));
+    assert!(
+        !env.contains(&priv_box_spec),
+        "private constructor sizeOf_spec must not export to importers"
+    );
+    assert!(
+        !env.contains(&priv_auto_spec),
+        "automatic private constructor sizeOf_spec must not export to importers"
+    );
+
+    // Check that Api's own private world retains the full `_sizeOf_1` Defns
+    // and private `sizeOf_spec` theorems.
+    let api_inputs = [
+        SourceModuleInput {
+            name: &api_name,
+            source: api_src,
+        },
+        SourceModuleInput {
+            name: &base_name,
+            source: base_src,
+        },
+        SourceModuleInput {
+            name: &prelude_name,
+            source: prelude_src,
+        },
+    ];
+    let checked_api = seed
+        .check_source_modules(&api_inputs, &api_name, &KVMap::new(), module_limits)
+        .unwrap_or_else(|error| panic!("{error:?}"))
+        .into_complete()
+        .expect("Api module completed");
+    let api_env = checked_api.checked.engine.environment();
+    for family in ["PrivBox", "PrivField", "PrivAuto"] {
+        assert!(
+            matches!(
+                api_env.find(&name(&format!("{family}._sizeOf_1"))),
+                Some(ConstantInfo::Defn(_))
+            ),
+            "{family}._sizeOf_1 must retain full Defn in Api's private world"
+        );
+    }
+    assert!(
+        matches!(api_env.find(&priv_auto_spec), Some(ConstantInfo::Thm(_))),
+        "Api's private world must retain automatic private sizeOf_spec theorem"
+    );
+}
