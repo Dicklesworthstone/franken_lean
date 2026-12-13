@@ -204,3 +204,50 @@ fn a_later_dependent_sibling_can_assign_a_previously_retained_goal() {
         "theorem result (P Q : Prop) (hp : P) (hq : Q) : (P -> P) ∧ Q := by\n  constructor\n  focus intro h\n  apply_rules only [h]\n  exact hq",
     );
 }
+
+#[test]
+fn apply_matches_semireducible_function_aliases_and_tactic_match_retains_matrix_aliases() {
+    let base = engine();
+    check(
+        &base,
+        r#"
+axiom fnExt {α : Type} {β : α → Type} {f g : (x : α) → β x} : (∀ x, f x = g x) → f = g
+
+structure Pair (α β : Type) where
+  fst : α
+  snd : β
+
+def FnAlias (σ α : Type) : Type := σ → Pair α σ
+
+theorem apply_unfolds_semireducible_alias (f g : FnAlias Nat Nat) (h : ∀ a b : Nat, a = b) : f = g := by
+  apply fnExt
+  intro s
+  match f s, g s with
+  | Pair.mk a1 s1, Pair.mk a2 s2 =>
+    rw [h a1 a2, h s1 s2]
+"#,
+    );
+    for invalid in [
+        r#"
+axiom fnExt {α : Type} {β : α → Type} {f g : (x : α) → β x} : (∀ x, f x = g x) → f = g
+def FnAlias (σ α : Type) : Type := σ → α
+theorem blocked (f g : FnAlias Nat Nat) (h : ∀ s, f s = g s) : f = g := by
+  with_reducible apply fnExt
+  exact h
+"#,
+        r#"
+axiom fnExt {α : Type} {β : α → Type} {f g : (x : α) → β x} : (∀ x, f x = g x) → f = g
+@[irreducible] def OpaqueFn (σ α : Type) : Type := σ → α
+theorem blocked (f g : OpaqueFn Nat Nat) (h : ∀ s, f s = g s) : f = g := by
+  apply fnExt
+  exact h
+"#,
+        r#"
+theorem user_let_does_not_rewrite (x y : Nat) (h : ∀ a b : Nat, a = b) : x = y := by
+  let a := x
+  rw [h a y]
+"#,
+    ] {
+        refuses(&base, invalid);
+    }
+}

@@ -7121,7 +7121,12 @@ impl Context {
                                     }
                                     self.opaque_locals.remove(&id);
                                 }
-                                self.matrix_aliases.remove(&id);
+                                // Retain `matrix_aliases` entries past `Task::LetBody`: `id` is a
+                                // unique fresh `FVarId` governed by `lctx`, and tactic goals /
+                                // synthetic holes captured inside a match branch (e.g. `by match
+                                // x, y with | (a, b), (c, d) => rw [...]`) elaborate their tactic
+                                // scripts *after* `Task::LetBody` exits and must still resolve
+                                // pattern names to the branch's constructor field locals.
                                 let mut body = values.pop().expect("let body visit");
                                 body.value = self.instantiate(&body.value)?;
                                 body.type_ = self.instantiate(&body.type_)?;

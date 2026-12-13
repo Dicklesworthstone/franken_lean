@@ -3062,12 +3062,21 @@ impl Context {
         // a metavariable: no assignment makes such a target a `∀`. Each failed
         // `apply PSigma.Lex.right` of the default `decreasing_by` compared every `∀`-prefix of
         // the lemma with `x < x + 1`, unfolding the target each time.
-        let default_transparency = self.tactic_transparency
-            == Some(UnificationTransparency::SafeDefinitions)
-            || self
-                .well_founded
-                .as_ref()
-                .is_some_and(|state| state.proving);
+        // The pin's `isDefEqApply` (`Lean/Meta/Tactic/Apply.lean:162-166`) runs
+        // at ambient transparency (`Default`, unless narrowed by `with_reducible`
+        // / `with_reducible_and_instances` / `with_unfolding_none`, or raised by
+        // `with_unfolding_all`). Try `Abbreviations` first so named aliases stay
+        // intact when they already match, then fall back to `Default` when the
+        // ambient transparency permits it (e.g. `apply funext` on `StateM σ α`).
+        let default_transparency = matches!(
+            self.tactic_transparency,
+            None | Some(
+                UnificationTransparency::Default | UnificationTransparency::SafeDefinitions
+            )
+        ) || self
+            .well_founded
+            .as_ref()
+            .is_some_and(|state| state.proving);
         let target = self.whnf(&goal.target)?;
         if self.apply_conclusion_has_distinct_head_at(&term.type_, &target, default_transparency)? {
             return Err(error(TacticError::ApplyMismatch));
@@ -3084,21 +3093,18 @@ impl Context {
         loop {
             self.tick()?;
             let mut budget = UnificationBudget::new(self.kernel);
-            if self.tactic_transparency == Some(UnificationTransparency::SafeDefinitions)
-                || self
-                    .well_founded
-                    .as_ref()
-                    .is_some_and(|state| state.proving)
-            {
-                // An explicit all scope applies to apply's own conversion.
-                // WF obligations also retain ordinary conversion after clean_wf;
-                // outside an all scope their irreducible definitions stay closed.
-                budget.transparency = UnificationTransparency::Default;
-            }
             let premise_left =
                 rigid_target && matches!(term.type_.node(), ExprNode::ForallE { .. });
-            if !premise_left && self.apply_conclusion_matches(&term.type_, &goal.target, budget)? {
-                break;
+            if !premise_left {
+                if self.apply_conclusion_matches(&term.type_, &goal.target, budget)? {
+                    break;
+                }
+                if default_transparency {
+                    budget.transparency = UnificationTransparency::Default;
+                    if self.apply_conclusion_matches(&term.type_, &goal.target, budget)? {
+                        break;
+                    }
+                }
             }
             term.type_ = self.whnf(&term.type_)?;
             let ExprNode::ForallE {
