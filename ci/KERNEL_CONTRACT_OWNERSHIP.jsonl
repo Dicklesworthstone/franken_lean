@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":786,"projection_hash":"69df960800299d3c884ba05f4c681b4f8eb6c43b1224ba4474b72673ca408c87"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":792,"projection_hash":"beed268333404548440a4b6ca1d3971c9700e31e1ec3fd60a4218bc6280d4a53"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -106,6 +106,7 @@
 {"id":"fln-census-empty-referent-no-mock-krb0"}
 {"id":"fln-census-out-of-git-2ya9"}
 {"id":"fln-check-optparam-signature-isge"}
+{"id":"fln-check-source-drops-stop-cause-0g78"}
 {"id":"fln-checker-associator-time-y8wc"}
 {"id":"fln-checker-exhaustion-roots-1mr1"}
 {"id":"fln-checker-free-binding-cycle-false-reject-u1vk"}
@@ -113,6 +114,7 @@
 {"id":"fln-ci-fixture-root-dev-host-path-8gdb"}
 {"id":"fln-ci-tests-need-pin-d3ci"}
 {"id":"fln-class-def-reducibility-warnings-3hbf"}
+{"id":"fln-cli-copied-binary-etxtbsy-a1kl"}
 {"id":"fln-cli-tests-assert-non-pin-output-ly3m"}
 {"id":"fln-coercion-arrow-elaboration-chb4"}
 {"id":"fln-coercion-value-zeta-whnf-q5v1"}
@@ -147,6 +149,7 @@
 {"id":"fln-elab-refusal-command-start-column-30jb"}
 {"id":"fln-elab-unexpected-syntax-exit-class-gsah"}
 {"id":"fln-elab-unknown-name-notes-and-constant-wording-9l1c"}
+{"id":"fln-elaboration-limits-reported-as-rejections-dz1l"}
 {"id":"fln-ellipsis-argument-elaboration-wj22"}
 {"id":"fln-elp6"}
 {"id":"fln-env-merge-resource-envelope-9m74"}
@@ -230,6 +233,7 @@
 {"id":"fln-implicit-lambda-qzra"}
 {"id":"fln-import-reuse-composes-4ngt"}
 {"id":"fln-import-std-metadata-entry-cap-rzwa"}
+{"id":"fln-imported-scoped-syntax-not-activated-lr35"}
 {"id":"fln-in1"}
 {"id":"fln-index-proof-omega-fallback-ov8v"}
 {"id":"fln-inductive-inferred-sort-normalization-f178"}
@@ -286,6 +290,7 @@
 {"id":"fln-llg3"}
 {"id":"fln-log-derived-disposition-not-execution-xes2"}
 {"id":"fln-loop-gaps-9gwk"}
+{"id":"fln-loop-returns-test-stack-overflow-fpnd"}
 {"id":"fln-lsp-capability-published-as-error-2iq9"}
 {"id":"fln-lst4"}
 {"id":"fln-lvdh"}
@@ -447,6 +452,7 @@
 {"id":"fln-ubs-timeout-promoted-to-rejection-pekl"}
 {"id":"fln-uc44"}
 {"id":"fln-um4a"}
+{"id":"fln-undecided-elaboration-reported-as-rejection-l9yn"}
 {"id":"fln-unused-simp-args-linter-fdk7"}
 {"id":"fln-upstream-suite-scoreboard-n04o"}
 {"id":"fln-user-partial-unsafe-def-c3hh"}
