@@ -25,17 +25,83 @@ The evidence matrix and Beads tracker remain authoritative where they carry stro
 
 ## Reality check, 2026-12-12
 
-**The independent auditor is the closest product to shipping. Its best evidence covers the pinned toolchain library. The decisive missing result is a complete, authoritative comparison over the current Mathlib closure.** Source compatibility is much earlier. The native compiler cannot yet process the first file of Init. A green result for an imported module answers a different question from rebuilding that module from source.
+**The native auditor accepted every module in the materialized v4.36.0 corpus against its own imports.** The next question for G1 is whether the two kernels agree over the whole corpus. Checking compiled artifacts establishes no result for rebuilding the same modules from source.
 
 Use this section for the v4.36.0 assessment. Older numbers below belong to their original epochs. The [design gates](COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md#223-the-convergence-gates) define completion. Refresh this assessment when the pin changes or a retained run replaces one of these observations.
 
-**Next decisions.** Verify the cold census repair on hosted CI and reconcile the Council's changed imports and declarations. In parallel, prove that the Judge checked the exact requested corpus and teach the frontend to use the eliminator attributes at Prelude command 122. Docs, search, self-diff and MCP agreed on the small Proofs.Base module in the shared build. Check that agreement on a landed revision.
+**Next decisions.** Independently reproduce the Judge run below, compare the full set against the Reference and verify the cold census repair on hosted CI. Resolve the five remaining public type mismatches and account for missing Prelude declarations. Docs, search, self-diff and MCP agreed on the small Proofs.Base module in the shared build. Check that agreement on a landed revision.
 
 Use the [example sweep](#what-a-user-can-reproduce-on-the-examples) for user-visible behavior, the [twenty outcomes](#the-twenty-product-promises-one-acceptance-test-at-a-time) for product coverage, [measurements](#three-measurements-that-can-change-the-engineering-order) for the live fork and corpus design, [execution order](#execution-order-and-tracking) for the ten work pairs and [verification](#verification-boundary) for the remaining failures.
 
+### December 13 follow-up
+
+**Judge.** Both stages of the [population check](scripts/tribunal/check_judge_population.py)
+exited zero under the release policy. The first run accepted all 11,726
+modules. The second rechecked the original inputs against the receipt and
+accounted for all 838,059 declarations. It found 837,994 fresh decisions
+and 65 identical prior admissions across 46 modules. The verifier traced
+those admissions to 27 originating modules in a graph of 63,942 import
+edges. There were no skipped decisions, blocked modules or inconclusive
+results.
+
+The toolchain accounts for 50 repeats, Mathlib for 14 and Batteries for
+one. The [exact Reference driver](scripts/tribunal/exact_leanchecker.lean)
+crashed on this mixed selection before the process-lifetime repair in
+`7c9d68cfe`. All 46 modules then passed in six processes. That comparison
+covers only those modules. The [reproduction command](README.md#checking-receipt-coverage)
+uses the same root discovery for the full native run.
+
+This is an author-run observation on Linux x86-64. The launch snapshot was
+`d7244af93` with local changes. Beads `fln-judge-population-slwc` and
+`fln-r0yh` record the host-local files and SHA-256 digests for the inputs,
+executable, receipt and coverage result. Independent reproduction on a
+clean revision remains open.
+
+**Prelude.** The pinned Reference and a native release `lean` both accepted
+the same 241,706-byte `Init/Prelude.lean`. On the frozen Judge executable,
+two `fln check-source --json` runs produced byte-identical reports with 781
+commands, 110 theorems, 11 axioms and no `sorry` declarations. This moves
+source checking past the earlier stop at command 122. Statement identity
+requires a separate comparison with the Reference.
+
+**Consuming a native Prelude.** Native `lake --json build +Init.Prelude:olean`
+emitted the public, server and private parts. On the first build, pinned
+Lean accepted a downstream proof using `Fin.isLt` but refused this example
+on the native library. The identical consumer passed on the pin's library.
+
+```lean
+prelude
+import Init.Prelude
+example : Sort 2 :=
+  @Trans.{0, 0, 0, 2, 0, 0} Type True True
+    (fun _ _ => True) (fun _ _ => True) (fun _ _ => True)
+```
+
+The inferred record sort lost the domain bound when the range specialized
+to `Prop`. After [the inference repair](crates/fln-elab/src/source/record.rs)
+in `4b4350aa6`, the same example passed on the newly built native library.
+The Reference's `--deps` output confirmed the chosen artifact in each case.
+The native release checker verified all 1,973 decisions and replayed the
+receipt. The two builds have the same declaration count. Swapping their
+receipts in either direction failed at row 1, byte 415, with authority
+false. The Reference replay also completed on the repaired input. Its
+procedure excludes 25 unsafe or partial entries.
+
+**What still differs.** The pin exposed 2,239 public names, the native
+build 1,943. They share 1,941 names, leaving 298 missing and two extra.
+For each shared name, a local Tribunal probe aligned universe parameters
+by position and asked the pinned kernel whether the types were
+definitionally equal, once in each environment. Both comparisons went
+from seven disagreements to five. `Trans` and `Trans.noConfusion` now
+agree. The remaining differences are `Monad.seq._default`,
+`Applicative.seqLeft._default`, `Applicative.seqRight._default`,
+`String.decEq.match_1` and `List.foldl.match_1`. The shared name
+`List.hasDecEq.go` also differs in declaration kind. This diagnostic
+does not establish T2. Bead `franken_lean-z8j.1.12` records the inputs.
+
 ### What changed after the first probes
 
-These reruns cover changes through `309a7a763` in the shared checkout. The initial failures and test selections below give the baseline.
+The December 12 reruns cover changes through `309a7a763` in the shared checkout. The initial failures and test selections below give the baseline. The December 13 follow-up supersedes the earlier Prelude and corpus results.
 
 * **Build inputs.** The warm census check had accepted a stale lock header. A cold walk at the same pin refused it. After `0a32f2e29`, a separate cold extraction matched the regenerated contracts and VM projection byte for byte. A lock-only change failed the prospective commit check. This restores a local prerequisite for all thirteen product shards. Hosted results remain outstanding.
 * **Source.** Both native entry points advanced from command 112 to 122 on the unchanged Prelude. The next work is registration and use of custom eliminators. The [record tests](crates/fln/tests/source_records.rs) now exercise field overrides, checked constructors and typed shadowing. The six record targets passed 119 cases. The imported tactic target passed all 43 after switching the fixture to normal source registration.
@@ -47,7 +113,7 @@ To reproduce the import boundary, copy the exported, server and private parts of
 
 The JSON matched byte for byte at 1, 8 and 32 jobs and again with the roots reversed at 8 jobs after interruption. SHA-256 was `8d9b6db371ff1e96fd5c44bf6de1bf7ac1dc71b6ff9c7f9747709c2fe7d7cc8c`. This one set reports 10,898 full-policy checks and zero skipped, with `extensionsInterpreted=false`, `k2Checked=false` and `g1Satisfied=false`. The unfiltered Council target after repairing the one-sided inspection still had 21 passes and 25 failures. Its subset inventories and dependencies need review. A whole-Mathlib result remains open.
 
-### What the evidence covers
+### What the initial evidence covers
 
 * **Identity.** [SUITE.lock](SUITE.lock) and the built `fln identity --json` agree on Lean `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Mathlib `fc4f59e577feb1a4956671bc04ac18aaaf8cd842` and nightly-2026-12-12. Both sibling checkouts matched their locks. The local Reference executable matched the inventory SHA-256. Explicitly setting `FLN_MATHLIB_CORPUS=/data/ssd/data/mathlib4-v4.36.0` changed the doctor corpus probe from missing to OK.
 * **Local observations.** Linux x86-64, shared canonical checkout starting at `be900986a`, debug build, offline locked Cargo, version 0.0.0. Eight build-input file hashes changed during initial compilation, including matcher, split and trace sources. Cargo relinked before the probes. The retained copies used for the CLI observations have SHA-256 prefixes `06492847023b` (fln), `6227c843a01f` (lean), `2f82e3eab355` (lake) and `f27219df464d` (leanc). No clean-commit attribution, hosted pass or release qualification follows. The Reference ran separately as a Tribunal oracle.
@@ -59,10 +125,10 @@ The JSON matched byte for byte at 1, 8 and 32 jobs and again with the roots reve
 |---|---|---|
 | [Toolchain report](crates/fln-conformance/evidence/stdlib_frontier/v4.36.0.json) and [receipt](crates/fln-conformance/evidence/stdlib_frontier/v4.36.0.receipt.json) | 2,591 distinct module names, exactly the installed library set. All accepted under release recheck, 224,237 declarations by row sum. Policy counters show 224,187 K1 decisions and 224,187 checker selections, zero skipped. | Source `345345d3d`, previous nightly. Receipt summary fields match. Report SHA-256 starts `9fd3901f8ae70000`, computed here since the receipt carries no result digest. [Admission](crates/fln-admission/src/lib.rs) emits already-present entries with no new policy decision. The aggregates alone cannot attribute the 50-row difference to individual names. |
 | [Mathlib inventory](crates/fln-conformance/evidence/mathlib_corpus/v4.36.0.json) | Recomputed 8,712 sources and 8,712 objects under Mathlib/, 404 dependency objects, all eight package revisions and counts. Cli has zero library objects. The sorted path and size digest matches `9320cd339cdb1928…`. | File sizes cannot authenticate contents. The enclosing library directory contains 8,731 objects, including the top-level `Mathlib.olean` and 18 Cache objects outside that subtree. |
-| Combined run requested by `fln-r0yh` | These complete directory roots contain **11,726** object files before name, duplicate, import and companion validation. The three inventory subtotals alone give 11,707. | Derive the actual set from the roots, publish every exclusion and distinguish the aggregate library from auxiliary tools. Require a bijection with terminal rows. No current whole-set verdict found. |
+| Combined roots, December 13 follow-up to `fln-r0yh` | The [population check](scripts/tribunal/check_judge_population.py) found **11,726** public modules in nine roots, including the umbrella and Cache modules. All 2,591 toolchain, 8,731 Mathlib and 404 package modules passed the release policy. | Each module sees its own import closure. A single merged environment fails on distinct executable definitions of `main`. The unbuilt Cli package and Cache.Test executable supplied no objects. |
 | [S27](crates/fln-conformance/evidence/combined_frontier/S27.json) and [receipt](crates/fln-conformance/evidence/combined_frontier/S27.receipt.json) | Confirmed SHA-256 `402743883d006be20c81bb66dc1dc026201816d98e2a48400291dac7f03f8fdc`. Of 11,083 distinct v4.32.0 modules, 10,906 accepted in phase one, 135 accepted under assumptions, 7 inconclusive, 35 blocked. | Exit 1, provisional, authority false. Later individual root successes cannot settle a different epoch's closure. |
 
-### Reproducible product checks
+### Reproducible product checks at the initial assessment
 
 1. **Read and check a real artifact.** Run `fln olean verify-rebuild --json "$FLN_REFERENCE_LIB/Init/Prelude.olean"` and `fln check-olean --json --policy release "$FLN_REFERENCE_LIB/Init/Prelude.olean"`. Rebuild reported byte identity over three parts and 4,853,720 bytes. Recheck selected and checked 2,352 declarations. Flipping the first byte of a separate copy returned a decode error with authority false.
 2. **Build the same file from source.** The pinned Reference exited 0 on `vendor/lean4-src/src/Init/Prelude.lean`. Both native `lean` and `fln check-source --json` first stopped at command 112, byte 44,693, on `@[csimp] theorem Bool.and_eq_internalAnd`. Global compiler rewrites moved the failure to `Decidable.isFalse` at command 120. Correcting how a field overrides a projection parameter moved both entry points to command 122, byte 47,808. The unchanged prefix checks with 39 theorems, 11 axioms and zero sorry declarations. The next declaration, `Decidable.falseTrueCases`, checks without its attributes in a controlled copy. The pin accepts `cases_eliminator`, `induction_eliminator` and `elab_as_elim` together and separately. Native rejects each form.
@@ -149,7 +215,7 @@ The numbers below follow [§24](COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEA
 
 ### Where the interfaces disagree
 
-**Version identity already diverges at a real boundary.** The two-suite integration in [fln-cli](crates/fln-cli/Cargo.toml) selects asupersync and four fastmcp crates. [MCP stdio](crates/fln-cli/src/mcp_server.rs) uses the runtime and server. The build has 245 Cargo.lock packages, including 202 with source entries. [Witness](crates/fln-conformance/src/witness.rs) still describes 33 packages, none external, and two claims failed the real-tree test. Its declared scope is 24 rows over five documents with three concept censuses. This is meaningful enforcement with limited coverage. The [upstream ledger](UPSTREAM_LEDGER.md) describes fastmcp at `3e9b981f` while the lock selects `71f670c0`. Reconcile the historical contribution with the active pin. Derive the present direct edges, feature closure and executable consumer from the same inputs used by the build.
+**Suite linkage, updated December 13.** Two [Witness](crates/fln-conformance/src/witness.rs) claims still assumed zero external sources when the lock contained 202. The [offline check](scripts/ci/suite_consumers.py) now reads the host CLI's normal dependencies, selected features and checkout revisions. The [upstream ledger](UPSTREAM_LEDGER.md) distinguishes the historical fastmcp contribution at `3e9b981f` from the active pin at `71f670c0`. The CLI selects asupersync and four fastmcp crates. All 15 lab, cancellation, cache, replay and MCP process tests passed locally. The matrix governs 24 rows over five documents and three concept censuses. It leaves 13 overclaims acknowledged.
 
 No direct workspace edge surfaced to frankensqlite, franken_networkx, frankensearch, frankentui, franken_markdown or atp. Each needs a product test before adoption counts. In that order, require recovered build transactions, matching impact cones, ranked retrieval, accessible live goal rendering, rendered math and verified inter-host hydration. Local storage, algorithms and renderers can pass their current tests independently. Keep optional learned ranking and widget hosting off the required path. See `franken_lean-foo` and `fln-h25`.
 
