@@ -60,11 +60,9 @@ fn live_pinned_boxed_primitives_preserve_values_captures_and_canonical_replay() 
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeScalarModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeScalarModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let boxed_partials: BTreeSet<_> = module
         .decls
@@ -471,7 +469,7 @@ fn native_prototypes_from_library(library: &Path) -> IrModule {
         let bytes = std::fs::read(&path).unwrap();
         fln_olean::pin::check_pinned_header(&bytes)
             .unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
-        let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024)
+        let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024)
             .unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
         for declaration in module.decls {
             let (row, is_boxed) = match crate::imported_ir::native_row(declaration.name()) {
@@ -607,11 +605,9 @@ public section
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr),
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("StringPredicateModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("StringPredicateModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let mut partials = BTreeSet::new();
     let mut direct = BTreeSet::new();
@@ -920,11 +916,9 @@ public section
     );
     assert!(generated.stdout.is_empty());
     assert!(generated.stderr.is_empty());
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeByteArray.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeByteArray.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let partials: BTreeSet<_> = module
         .decls

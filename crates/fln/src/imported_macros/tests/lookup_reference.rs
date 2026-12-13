@@ -79,8 +79,10 @@ fn live_native_macro_lookup_uses_explicit_isolated_environments_and_preserves_st
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeMacroLookupModule.ir")).unwrap(),
+    let ir_path = dir.join("NativeMacroLookupModule.ir");
+    let module = crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap();

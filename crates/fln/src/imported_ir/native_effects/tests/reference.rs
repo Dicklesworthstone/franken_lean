@@ -60,7 +60,12 @@ fn live_pinned_local_state_matches_reference_and_canonical_replay() {
         String::from_utf8_lossy(&generated.stderr),
     );
     let bytes = std::fs::read(dir.join("NativeStateModule.ir")).unwrap();
-    let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+    let module = crate::imported_ir::decode_test_ir(
+        &dir.join("NativeStateModule.ir"),
+        &bytes,
+        32 * 1024 * 1024,
+    )
+    .unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let library = std::env::var_os("FLN_REFERENCE_LIB")
         .map(PathBuf::from)
@@ -73,7 +78,12 @@ fn live_pinned_local_state_matches_reference_and_canonical_replay() {
                 .join("lib/lean")
         });
     let state_bytes = std::fs::read(library.join("Init/System/ST.ir")).unwrap();
-    let state_module = crate::decode_ir_artifact(&state_bytes, 32 * 1024 * 1024).unwrap();
+    let state_module = crate::imported_ir::decode_test_ir(
+        &library.join("Init/System/ST.ir"),
+        &state_bytes,
+        32 * 1024 * 1024,
+    )
+    .unwrap();
     std::fs::write(
         dir.join("state-library-ir.txt"),
         format!("{state_module:#?}"),

@@ -55,7 +55,8 @@ fn live_pinned_output_matches_reference_and_consumes_native_io_results() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
+    let module = crate::imported_ir::decode_test_ir(
+        &dir.join("NativeOutputModule.ir"),
         &std::fs::read(dir.join("NativeOutputModule.ir")).unwrap(),
         32 * 1024 * 1024,
     )

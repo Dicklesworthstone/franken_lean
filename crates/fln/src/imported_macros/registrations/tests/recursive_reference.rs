@@ -79,8 +79,10 @@ fn live_recursive_macro_method_preserves_scope_fallback_state_and_diagnostics() 
         assert_eq!(matching.len(), 1, "one emitted registration for {kind}");
         matching[0].declaration.clone()
     };
-    let code = [crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeRecursiveMacroModule.ir")).unwrap(),
+    let ir_path = dir.join("NativeRecursiveMacroModule.ir");
+    let code = [crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap()];

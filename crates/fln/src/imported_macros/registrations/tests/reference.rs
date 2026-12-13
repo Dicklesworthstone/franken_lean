@@ -89,8 +89,10 @@ fn live_metadata_drives_ordered_macro_dispatch_state_diagnostics_and_authority()
         .map(|row| row.declaration.clone())
         .collect();
     assert_eq!(expected_order.iter().collect::<BTreeSet<_>>().len(), 3);
-    let ir = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeRegisteredMacroModule.ir")).unwrap(),
+    let ir_path = dir.join("NativeRegisteredMacroModule.ir");
+    let ir = crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap();

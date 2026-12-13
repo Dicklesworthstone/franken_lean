@@ -45,8 +45,10 @@ fn live_pinned_macro_runs_native_syntax_methods_and_matches_complete_subtrees() 
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeMacroModule.ir")).unwrap(),
+    let ir_path = dir.join("NativeMacroModule.ir");
+    let module = crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap();

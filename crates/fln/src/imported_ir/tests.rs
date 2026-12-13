@@ -22,6 +22,24 @@ fn fixture() -> IrModule {
     .expect("the committed pinned IR fixture decodes")
 }
 
+#[test]
+fn paired_fixture_needs_its_signature_region_before_ir_execution() {
+    let body = include_bytes!("../../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir");
+    let signature = include_bytes!("../../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir.sig");
+    let other = include_bytes!("../../../fln-olean/fixtures/ir/Lean.Util.Profile.ir.sig");
+    assert!(!fixture().decls.is_empty());
+    assert!(matches!(
+        crate::decode_ir_artifact(body, 32 << 20),
+        Err(crate::IrArtifactError::Container {
+            phase: "entries",
+            error: fln_olean::region::RegionError::PtrOutOfBounds { .. },
+        })
+    ));
+    for bad in [&signature[..8], &other[..], &[0; 176][..]] {
+        assert!(decode_ir_artifact_with_sig(body, Some(bad), 32 << 20).is_err());
+    }
+}
+
 fn bounded_partition(rows: &[(&str, &str)]) -> VerifiedPartition {
     let mut text = format!("constant_count\t{}\n", rows.len());
     for (n, class) in rows {
@@ -1812,7 +1830,11 @@ fn pinned_string_list_ir_executes_native_conversions_and_replays() {
             std::process::id()
         ));
     std::fs::create_dir_all(&root).unwrap();
-    let source = r#"import Init
+    let source = r#"module
+prelude
+public import Init
+public meta import Init
+public section
 @[noinline] def listStringRoundTrip (text : String) : String := String.ofList text.toList
 set_option linter.deprecated false in
 @[noinline] def listStringLegacy (text : String) : String := String.mk text.toList
@@ -1840,7 +1862,8 @@ set_option linter.deprecated false in
         "true\ntrue\ntrue\n"
     );
     assert!(oracle.stderr.is_empty());
-    let module = crate::decode_ir_artifact(
+    let module = crate::imported_ir::decode_test_ir(
+        &root.join("NativeListString.ir"),
         &std::fs::read(root.join("NativeListString.ir")).unwrap(),
         32 * 1024 * 1024,
     )

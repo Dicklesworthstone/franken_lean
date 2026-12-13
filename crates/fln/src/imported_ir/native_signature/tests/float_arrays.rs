@@ -368,9 +368,10 @@ fn live_float_array_ir_matches_pin_with_full_native_and_boxed_prototypes() {
                 .unwrap()
                 .join("lib/lean")
         });
-    let bytes = std::fs::read(library.join("Init/Data/FloatArray/Basic.ir")).unwrap();
+    let path = library.join("Init/Data/FloatArray/Basic.ir");
+    let bytes = std::fs::read(&path).unwrap();
     fln_olean::pin::check_pinned_header(&bytes).unwrap();
-    let raw = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+    let raw = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     let mut declarations = Vec::new();
     let mut externs = BTreeSet::new();
     let mut wrappers = BTreeSet::new();
@@ -424,6 +425,7 @@ fn live_float_array_ir_matches_pin_with_full_native_and_boxed_prototypes() {
     let source = r#"module
 prelude
 public import Init
+public meta import Init
 public import Init.Data.FloatArray.Basic
 public section
 @[noinline] def floatArrayAnswer (first second : Float) : UInt64 :=
@@ -466,11 +468,9 @@ public section
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "true\ntrue\n");
     assert!(output.stderr.is_empty());
-    let user = crate::decode_ir_artifact(
-        &std::fs::read(root.join("NativeFloatArray.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = root.join("NativeFloatArray.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let user = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     // The pin hoists closed values into helpers owned by this user module.
     // Those helpers must be executable without admitting toolchain bodies.
     let users: BTreeSet<_> = user

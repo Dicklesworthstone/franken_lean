@@ -43,8 +43,10 @@ fn live_pinned_identifier_constructors_preserve_spelling_hygiene_positions_and_s
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("IdentifierMacroModule.ir")).unwrap(),
+    let ir_path = dir.join("IdentifierMacroModule.ir");
+    let module = crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap();

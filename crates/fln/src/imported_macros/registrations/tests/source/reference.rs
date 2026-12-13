@@ -1329,8 +1329,10 @@ fn live_imported_ir_changes_source_checks_with_the_pins_order_and_scoped_behavio
         name("SourceScoped.sourceChooseLeft")
     );
     assert_eq!(plus_rows[2].scope, Some(name("SourceScoped")));
-    let code = [crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeSourceMacroModule.ir")).unwrap(),
+    let ir_path = dir.join("NativeSourceMacroModule.ir");
+    let code = [crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap()];

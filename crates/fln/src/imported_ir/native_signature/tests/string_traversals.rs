@@ -246,11 +246,9 @@ fn live_pinned_traversals_run_imported_callbacks_and_all_five_boxed_entry_points
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeStringTraversalModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeStringTraversalModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let users: BTreeSet<_> = module
         .decls
@@ -277,9 +275,10 @@ fn live_pinned_traversals_run_imported_callbacks_and_all_five_boxed_entry_points
             _ => None,
         })
         .collect();
-    let bytes = std::fs::read(library.join("Init/Data/String/Bootstrap.ir")).unwrap();
+    let path = library.join("Init/Data/String/Bootstrap.ir");
+    let bytes = std::fs::read(&path).unwrap();
     fln_olean::pin::check_pinned_header(&bytes).unwrap();
-    let bootstrap = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+    let bootstrap = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     let mut prototypes = IrModule::default();
     for target in STRING_TRAVERSALS {
         let row = crate::imported_ir::native_row(&name(target)).unwrap();
@@ -333,7 +332,13 @@ fn live_pinned_traversals_run_imported_callbacks_and_all_five_boxed_entry_points
             ));
         }
     }
-    let mut oracle_source = source.to_owned();
+    // The generated #eval calls below use IO.println at elaboration time.
+    // Keep the compiled fixture and every callback under test unchanged.
+    let mut oracle_source = source.replacen(
+        "public import Init\n",
+        "public import Init\npublic meta import Init.System.IO\n",
+        1,
+    );
     for (entry, arguments, text) in &cases {
         let mut invocation = format!("NativeStringTraversal.{entry}");
         for argument in arguments {

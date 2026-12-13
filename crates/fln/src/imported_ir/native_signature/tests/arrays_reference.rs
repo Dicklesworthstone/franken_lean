@@ -70,11 +70,9 @@ fn live_pinned_arrays_match_reference_with_erased_proofs_and_canonical_replay() 
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeArrayModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeArrayModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     // Supply the pin's actual full extern and boxed declarations for the
     // complete Array family. Native bodies never acquire interpretation
@@ -382,7 +380,7 @@ fn native_array_prototypes(reference: &std::path::Path) -> (IrModule, IrModule) 
         let bytes = std::fs::read(&path).unwrap();
         fln_olean::pin::check_pinned_header(&bytes)
             .unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
-        let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024)
+        let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024)
             .unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
         for declaration in module.decls {
             if library_names.contains(declaration.name()) {

@@ -328,11 +328,9 @@ fn live_pinned_integer_closures_match_signed_arithmetic_and_exact_native_prototy
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeIntModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeIntModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let boxed_partials: BTreeSet<_> = module
         .decls
@@ -560,7 +558,8 @@ fn native_integer_prototypes(reference: &Path) -> IrModule {
     let mut declarations = Vec::new();
     for relative in ["Init/Data/Int/Basic.ir", "Init/Data/Int/DivMod/Basic.ir"] {
         let path = library.join(relative);
-        let module = crate::decode_ir_artifact(&std::fs::read(&path).unwrap(), 32 * 1024 * 1024)
+        let bytes = std::fs::read(&path).unwrap();
+        let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024)
             .unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
         for declaration in module.decls {
             let (row, is_boxed) = match crate::imported_ir::native_row(declaration.name()) {

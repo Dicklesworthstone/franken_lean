@@ -71,7 +71,9 @@ fn live_pinned_recursive_updates_match_reference_and_canonical_replay() {
         String::from_utf8_lossy(&generated.stderr),
     );
     let bytes = std::fs::read(dir.join("ResetModule.ir")).unwrap();
-    let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+    let module =
+        crate::imported_ir::decode_test_ir(&dir.join("ResetModule.ir"), &bytes, 32 * 1024 * 1024)
+            .unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     // This is a real test of the new form, not an oracle case optimized into a
     // constant that never exercises reset/reuse or the recursive call.

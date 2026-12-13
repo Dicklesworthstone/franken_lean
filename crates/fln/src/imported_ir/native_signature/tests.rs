@@ -1251,11 +1251,9 @@ fn live_pinned_thunk_ir_preserves_native_prototypes_laziness_and_boxed_calls() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(directory.join("NativeThunkModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = directory.join("NativeThunkModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(directory.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let users: BTreeSet<_> = module
         .decls
@@ -1293,11 +1291,9 @@ fn live_pinned_thunk_ir_preserves_native_prototypes_laziness_and_boxed_calls() {
                 .unwrap()
                 .join("lib/lean")
         });
-    let core = crate::decode_ir_artifact(
-        &std::fs::read(library.join("Init/Core.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = library.join("Init/Core.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let core = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     let targets = ["Thunk.pure", "Thunk.mk", "Thunk.get"].map(name);
     let prototypes = IrModule {
         decls: core

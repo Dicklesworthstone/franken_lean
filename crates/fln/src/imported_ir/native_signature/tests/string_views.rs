@@ -73,9 +73,10 @@ fn native_prototypes(library: &Path) -> IrModule {
     let mut raw = BTreeSet::new();
     let mut boxed = BTreeSet::new();
     for relative in ["Init/Data/String/Bootstrap.ir", "Init/Data/String/Slice.ir"] {
-        let bytes = std::fs::read(library.join(relative)).unwrap();
+        let path = library.join(relative);
+        let bytes = std::fs::read(&path).unwrap();
         fln_olean::pin::check_pinned_header(&bytes).unwrap();
-        let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+        let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
         for declaration in module.decls {
             let (row, is_boxed) = match crate::imported_ir::native_row(declaration.name()) {
                 Some(row) => (row, false),
@@ -279,9 +280,10 @@ fn live_pinned_string_views_preserve_boxed_values_captures_and_replay() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let bytes = std::fs::read(dir.join("NativeStringViewsModule.ir")).unwrap();
+    let path = dir.join("NativeStringViewsModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
     fln_olean::pin::check_pinned_header(&bytes).unwrap();
-    let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let mut partials = BTreeSet::new();
     for declaration in &module.decls {

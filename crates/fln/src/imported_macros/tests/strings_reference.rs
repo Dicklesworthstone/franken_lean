@@ -55,8 +55,10 @@ fn live_pinned_string_literals_preserve_spelling_metadata_state_and_native_prove
         String::from_utf8_lossy(&compiled.stdout),
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("StringMacroModule.ir")).unwrap(),
+    let ir_path = dir.join("StringMacroModule.ir");
+    let module = crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap();

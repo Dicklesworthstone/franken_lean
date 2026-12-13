@@ -60,11 +60,9 @@ fn live_pinned_level_primitives_preserve_structure_data_and_boxed_calls() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeLevelModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeLevelModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     let users: BTreeSet<_> = module
         .decls
         .iter()
@@ -77,9 +75,10 @@ fn live_pinned_level_primitives_preserve_structure_data_and_boxed_calls() {
     );
 
     let wanted = ["Lean.Level.beq", "Lean.Level.mkData"];
-    let bytes = std::fs::read(library.join("Lean/Level.ir")).unwrap();
+    let path = library.join("Lean/Level.ir");
+    let bytes = std::fs::read(&path).unwrap();
     fln_olean::pin::check_pinned_header(&bytes).unwrap();
-    let prototypes = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+    let prototypes = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     let mut native = IrModule::default();
     for target in wanted {
         let row = crate::imported_ir::native_row(&name(target)).unwrap();

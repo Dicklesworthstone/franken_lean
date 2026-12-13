@@ -99,7 +99,12 @@ fn live_pinned_named_globals_share_state_replay_and_recover_after_resource_stops
         String::from_utf8_lossy(&generated.stderr)
     );
     let bytes = std::fs::read(dir.join("InitializedGlobalsModule.ir")).unwrap();
-    let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+    let module = crate::imported_ir::decode_test_ir(
+        &dir.join("InitializedGlobalsModule.ir"),
+        &bytes,
+        32 * 1024 * 1024,
+    )
+    .unwrap();
     assert_eq!(module.initializers.len(), 2);
     assert!(
         module
@@ -312,7 +317,8 @@ fn live_pinned_module_journals_preserve_standalone_effects_and_named_snapshots()
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
+    let module = crate::imported_ir::decode_test_ir(
+        &dir.join("ModuleStartup.ir"),
         &std::fs::read(dir.join("ModuleStartup.ir")).unwrap(),
         32 * 1024 * 1024,
     )

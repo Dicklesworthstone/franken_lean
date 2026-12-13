@@ -323,7 +323,8 @@ fn live_pin_syntax_option_and_user_sum_defaults_match_reference() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
+    let module = crate::imported_ir::decode_test_ir(
+        &dir.join("CaseModule.ir"),
         &std::fs::read(dir.join("CaseModule.ir")).unwrap(),
         32 * 1024 * 1024,
     )

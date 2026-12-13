@@ -592,11 +592,18 @@ fn pinned_float_native_prototypes_match_boxed_and_unboxed_contracts() {
         eprintln!("SKIP: native float prototypes require FLN_REFERENCE_LIB");
         return;
     };
-    for family in ["Float", "Float32", "SInt/Float", "SInt/Float32"] {
-        let path = std::path::Path::new(&library).join(format!("Init/Data/{family}.ir"));
+    // Init.Data.Float is an umbrella at the pin. Keep the four prototype
+    // families separate and inspect their actual defining modules.
+    for (family, module) in [
+        ("Float", "Float/Float"),
+        ("Float32", "Float/Float32"),
+        ("SInt/Float", "SInt/Float"),
+        ("SInt/Float32", "SInt/Float32"),
+    ] {
+        let path = std::path::Path::new(&library).join(format!("Init/Data/{module}.ir"));
         let bytes = std::fs::read(&path).unwrap();
         fln_olean::pin::check_pinned_header(&bytes).unwrap();
-        let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+        let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
         let wanted = float_prototypes(family);
         let mut raw = BTreeSet::new();
         let mut boxed = BTreeSet::new();

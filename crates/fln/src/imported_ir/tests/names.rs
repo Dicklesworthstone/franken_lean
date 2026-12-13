@@ -49,7 +49,8 @@ fn live_pinned_name_constructors_match_components_hashes_and_canonical_replay() 
     for helper in &helpers {
         assert_eq!(partition.classify(helper), Some(GraphClass::LibraryCode));
     }
-    let mut prelude = crate::decode_ir_artifact(
+    let mut prelude = crate::imported_ir::decode_test_ir(
+        &library.join("Init/Prelude.ir"),
         &std::fs::read(library.join("Init/Prelude.ir")).unwrap(),
         32 * 1024 * 1024,
     )
@@ -105,7 +106,8 @@ fn live_pinned_name_constructors_match_components_hashes_and_canonical_replay() 
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
+    let module = crate::imported_ir::decode_test_ir(
+        &dir.join("NativeNameModule.ir"),
         &std::fs::read(dir.join("NativeNameModule.ir")).unwrap(),
         32 * 1024 * 1024,
     )

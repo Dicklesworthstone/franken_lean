@@ -54,8 +54,10 @@ fn live_pinned_macro_context_forwarding_matches_reference_and_refuses_method_esc
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let mut module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeContextForwardingModule.ir")).unwrap(),
+    let ir_path = dir.join("NativeContextForwardingModule.ir");
+    let mut module = crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap();

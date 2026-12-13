@@ -685,11 +685,9 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(directory.join("NativeBaseIOTaskModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = directory.join("NativeBaseIOTaskModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(directory.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let users: BTreeSet<_> = module
         .decls
@@ -758,11 +756,9 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
         .collect();
     let mut prototypes = IrModule::default();
     for relative in ["Init/Core.ir", "Init/System/ST.ir", "Init/System/IO.ir"] {
-        let imported = crate::decode_ir_artifact(
-            &std::fs::read(library.join(relative)).unwrap(),
-            32 * 1024 * 1024,
-        )
-        .unwrap();
+        let path = library.join(relative);
+        let bytes = std::fs::read(&path).unwrap();
+        let imported = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
         prototypes
             .decls
             .extend(imported.decls.into_iter().filter(|declaration| {

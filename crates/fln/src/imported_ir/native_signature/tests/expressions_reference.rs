@@ -88,11 +88,9 @@ fn live_pinned_expr_primitives_preserve_binders_arrays_data_and_boxed_calls() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeExprModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeExprModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let users: BTreeSet<_> = module
         .decls
@@ -111,9 +109,10 @@ fn live_pinned_expr_primitives_preserve_binders_arrays_data_and_boxed_calls() {
         "Lean/Util/ReplaceExpr.ir",
         "Lean/Util/FindExpr.ir",
     ] {
-        let bytes = std::fs::read(library.join(path)).unwrap();
+        let path = library.join(path);
+        let bytes = std::fs::read(&path).unwrap();
         fln_olean::pin::check_pinned_header(&bytes).unwrap();
-        let decoded = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+        let decoded = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
         prototypes.decls.extend(decoded.decls);
     }
     let mut native = IrModule::default();

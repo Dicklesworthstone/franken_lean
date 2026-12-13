@@ -33,11 +33,10 @@ fn live_pinned_name_equality_preserves_captures_and_native_scalar_abi() {
                 .unwrap()
                 .join("lib/lean")
         });
-    let mut prototypes = crate::decode_ir_artifact(
-        &std::fs::read(library.join("Init/Prelude.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = library.join("Init/Prelude.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut prototypes =
+        crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     let equality = name("Lean.Name.beq");
     let boxed = Name::str(equality.clone(), "_boxed");
     let numeric_constructor = name("Lean.Name.num._override");
@@ -122,11 +121,9 @@ fn live_pinned_name_equality_preserves_captures_and_native_scalar_abi() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeNameModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeNameModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     assert!(module.decls.iter().any(|declaration| {
         let IrDecl::Function { body, .. } = declaration else { return false; };

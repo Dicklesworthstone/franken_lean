@@ -486,11 +486,9 @@ fn live_pinned_task_ir_preserves_native_prototypes_partial_calls_and_universes()
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(directory.join("NativeTaskModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = directory.join("NativeTaskModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(directory.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     let users: BTreeSet<_> = module
         .decls
@@ -591,11 +589,9 @@ fn live_pinned_task_ir_preserves_native_prototypes_partial_calls_and_universes()
                 .unwrap()
                 .join("lib/lean")
         });
-    let core = crate::decode_ir_artifact(
-        &std::fs::read(library.join("Init/Core.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = library.join("Init/Core.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let core = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     let targets = TASKS.map(name);
     let prototypes = IrModule {
         decls: core

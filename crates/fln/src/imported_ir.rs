@@ -47,6 +47,24 @@ mod native_signature;
 mod operands;
 mod sha256;
 
+/// Live pin tests compile a pair of regions. The body can point back into
+/// its sibling signature even for a module that exports no user signatures.
+/// Require the companion at the exact generated path. Standalone fixtures
+/// continue to exercise the single-region reader.
+#[cfg(test)]
+pub(crate) fn decode_test_ir(
+    path: &std::path::Path,
+    artifact: &[u8],
+    max_bytes: usize,
+) -> Result<IrModule, crate::IrArtifactError> {
+    assert_eq!(path.extension().and_then(|s| s.to_str()), Some("ir"));
+    let companion = path.with_extension("ir.sig");
+    let sig = std::fs::read(&companion)
+        .unwrap_or_else(|error| panic!("read pinned {}: {error}", companion.display()));
+    assert!(artifact.len().saturating_add(sig.len()) <= max_bytes);
+    decode_ir_artifact_with_sig(artifact, Some(&sig), max_bytes)
+}
+
 /// Decode the compiled declarations stored in one `.ir` file of the pinned
 /// Reference epoch, optionally chained against its `.ir.sig` companion region.
 ///

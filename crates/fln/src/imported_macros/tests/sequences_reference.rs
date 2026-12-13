@@ -53,8 +53,10 @@ fn live_pinned_sequence_builders_preserve_syntax_state_and_generated_terms() {
         String::from_utf8_lossy(&emitted.stdout),
         String::from_utf8_lossy(&emitted.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("SequenceMacroModule.ir")).unwrap(),
+    let ir_path = dir.join("SequenceMacroModule.ir");
+    let module = crate::imported_ir::decode_test_ir(
+        &ir_path,
+        &std::fs::read(&ir_path).unwrap(),
         32 * 1024 * 1024,
     )
     .unwrap();

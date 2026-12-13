@@ -348,11 +348,9 @@ fn live_pinned_slice_equality_and_partial_memcmp_match_reference() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let module = crate::decode_ir_artifact(
-        &std::fs::read(dir.join("NativeStringSliceModule.ir")).unwrap(),
-        32 * 1024 * 1024,
-    )
-    .unwrap();
+    let path = dir.join("NativeStringSliceModule.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
     std::fs::write(dir.join("decoded-ir.txt"), format!("{module:#?}")).unwrap();
     assert!(
         module.decls.iter().any(|declaration| {
@@ -394,9 +392,10 @@ fn live_pinned_slice_equality_and_partial_memcmp_match_reference() {
         "Init/Data/String/Pattern/Basic.ir",
         "Init/Data/String/Slice.ir",
     ] {
-        let bytes = std::fs::read(library.join(relative)).unwrap();
+        let path = library.join(relative);
+        let bytes = std::fs::read(&path).unwrap();
         fln_olean::pin::check_pinned_header(&bytes).unwrap();
-        let imported = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
+        let imported = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
         imports.decls.extend(
             imported
                 .decls

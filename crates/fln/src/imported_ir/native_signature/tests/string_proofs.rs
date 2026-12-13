@@ -325,11 +325,9 @@ fn pinned_string_artifacts_agree_with_native_and_boxed_proof_telescopes() {
         "Init/Data/String/Basic.ir",
         "Init/Data/String/Pattern/Basic.ir",
     ] {
-        let module = crate::decode_ir_artifact(
-            &std::fs::read(library.join(file)).unwrap(),
-            32 * 1024 * 1024,
-        )
-        .unwrap();
+        let path = library.join(file);
+        let bytes = std::fs::read(&path).unwrap();
+        let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
         for declaration in &module.decls {
             for target in targets().chain(["String.Slice.Pattern.Internal.memcmpStr"]) {
                 let native = name(target);
