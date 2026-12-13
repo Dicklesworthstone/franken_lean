@@ -17,6 +17,7 @@
 pub mod capability;
 pub mod orchestration;
 pub mod snapshot;
+mod snapshot_live;
 
 use std::fmt;
 
@@ -33,9 +34,11 @@ pub use orchestration::{
     MissionExecutionResult, PatchProposal, compute_env_root,
 };
 pub use snapshot::{
-    McpError, McpInconclusive, McpLimits, SNAPSHOT_CODEC_VERSION, SNAPSHOT_WIRE_MAGIC,
-    SnapshotEnvelope, SnapshotStore, StoredSnapshot, decode_snapshot, decode_snapshot_envelope,
-    encode_snapshot, encode_snapshot_envelope,
+    ExportedSnapshot, ForkReceipt, GoalRef, LiveSnapshotEditor, LiveSnapshotHandle,
+    MAX_TAG_DELTA_DEPTH, McpError, McpInconclusive, McpLimits, SNAPSHOT_CODEC_VERSION,
+    SNAPSHOT_WIRE_MAGIC, SharedGoal, SnapshotDelta, SnapshotEnvelope, SnapshotRetentionStats,
+    SnapshotStore, SnapshotStoreLimits, SnapshotWork, StoredSnapshot, decode_snapshot,
+    decode_snapshot_envelope, encode_snapshot, encode_snapshot_envelope,
 };
 
 // ---------------------------------------------------------------------------

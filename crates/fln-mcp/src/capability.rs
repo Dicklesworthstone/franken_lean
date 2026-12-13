@@ -340,6 +340,7 @@ struct CachedReply {
     response: ToolResponse,
     provenance: ToolProvenance,
     payload_digest: [u8; 32],
+    payload_text: Option<String>,
 }
 
 /// Capability-gated, budget-checked, idempotency-aware MCP dispatcher (§16.3).
@@ -501,6 +502,138 @@ impl EnvoyDispatcher {
                     response: response.clone(),
                     provenance: provenance.clone(),
                     payload_digest: output.receipt_digest.unwrap_or([0u8; 32]),
+                    payload_text: None,
+                });
+        }
+
+        Ok(RobotToolResult {
+            response,
+            provenance,
+            payload: output.payload,
+        })
+    }
+
+    /// Like [`dispatch_tool`], but binds `args_digest` into the request
+    /// fingerprint and replays the exact cached `String` reply when an
+    /// identical `(token_id, idempotency_key)` retry arrives, without
+    /// re-executing `handler` or allocating duplicate store state.
+    pub fn dispatch_tool_idempotent<F>(
+        &mut self,
+        token: &CapabilityToken,
+        request: &ToolRequest,
+        env_root: [u8; 32],
+        args_digest: [u8; 32],
+        requested_consensus: ConsensusPolicy,
+        handler: F,
+    ) -> Result<RobotToolResult<String>, McpError>
+    where
+        F: FnOnce(&ResolvedCapability) -> Result<HandlerOutput<String>, McpError>,
+    {
+        let resolved = token.verify_and_resolve(&self.secret, self.epoch)?;
+        if !resolved.permits_env_root(&env_root) {
+            return Err(McpError::Unauthorized(
+                "environment root outside capability scope".to_owned(),
+            ));
+        }
+        if !resolved.permits_tool(request.tool) {
+            return Err(McpError::Unauthorized(format!(
+                "tool `{}` not permitted by capability token",
+                request.tool
+            )));
+        }
+        if !resolved.permits_budget(request.budget) {
+            return Err(McpError::Unauthorized(
+                "requested tool budget exceeds capability envelope".to_owned(),
+            ));
+        }
+
+        let effective_consensus = requested_consensus.max(resolved.scope.min_consensus);
+        let req_fp = fingerprint_tool_request_with_args(
+            request,
+            &env_root,
+            &args_digest,
+            effective_consensus,
+        );
+
+        if let Some(ref key) = request.idempotency_key {
+            if key.trim().is_empty() {
+                return Err(McpError::PreconditionFailed(
+                    "tool idempotency_key must not be empty or whitespace".to_owned(),
+                ));
+            }
+            if let Some(prev) = self
+                .idempotency_cache
+                .get(&(resolved.token_id.clone(), key.clone()))
+            {
+                if !ct_eq_32(&prev.request_fingerprint, &req_fp) {
+                    return Err(McpError::PreconditionFailed(format!(
+                        "idempotency key `{key}` reused with mismatched request parameters"
+                    )));
+                }
+                if let Some(ref cached_text) = prev.payload_text {
+                    let mut prov = prev.provenance.clone();
+                    prov.replayed_from_idempotency = true;
+                    return Ok(RobotToolResult {
+                        response: prev.response.clone(),
+                        provenance: prov,
+                        payload: cached_text.clone(),
+                    });
+                }
+            }
+        }
+
+        let output = handler(&resolved)?;
+        check_resources_within_budget(output.resources, request.budget)?;
+
+        let effective_env_root = match output.resulting_env_root {
+            Some(next_root) => {
+                if !resolved.permits_env_root(&next_root) {
+                    return Err(McpError::Unauthorized(
+                        "resulting environment root outside capability scope".to_owned(),
+                    ));
+                }
+                next_root
+            }
+            None => env_root,
+        };
+
+        let grade = if output.receipt_digest.is_some() {
+            DataGrade::Verified
+        } else {
+            DataGrade::Provisional
+        };
+
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+
+        let response = ToolResponse {
+            tool: request.tool,
+            grade,
+            snapshot_id: output.resulting_snapshot_id.or(request.snapshot_id),
+            resources: output.resources,
+        };
+        let token_id = resolved.token_id.clone();
+        let provenance = ToolProvenance {
+            schema_version: SNAPSHOT_CODEC_VERSION,
+            epoch: self.epoch,
+            profile_id: self.profile_id.clone(),
+            request_id,
+            token_id: resolved.token_id,
+            env_root: effective_env_root,
+            consensus_policy: effective_consensus,
+            receipt_digest: output.receipt_digest,
+            replayed_from_idempotency: false,
+        };
+
+        if let Some(ref key) = request.idempotency_key {
+            self.idempotency_cache
+                .entry((token_id, key.clone()))
+                .or_insert_with(|| CachedReply {
+                    request_fingerprint: req_fp,
+                    response: response.clone(),
+                    provenance: provenance.clone(),
+                    payload_digest: output.receipt_digest.unwrap_or([0u8; 32]),
+                    payload_text: Some(output.payload.clone()),
                 });
         }
 
@@ -630,6 +763,7 @@ impl EnvoyDispatcher {
                 response: response.clone(),
                 provenance: provenance.clone(),
                 payload_digest: output.payload,
+                payload_text: None,
             },
         );
 
@@ -751,6 +885,20 @@ fn fingerprint_tool_request(
         }
         None => out.push(0),
     }
+    sha256(&out)
+}
+
+fn fingerprint_tool_request_with_args(
+    req: &ToolRequest,
+    env_root: &[u8; 32],
+    args_digest: &[u8; 32],
+    consensus: ConsensusPolicy,
+) -> [u8; 32] {
+    let base = fingerprint_tool_request(req, env_root, consensus);
+    let mut out = Vec::with_capacity(80);
+    out.extend_from_slice(b"fln.mcp.tool-req-args/1");
+    out.extend_from_slice(&base);
+    out.extend_from_slice(args_digest);
     sha256(&out)
 }
 

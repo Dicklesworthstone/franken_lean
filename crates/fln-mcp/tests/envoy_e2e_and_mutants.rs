@@ -198,15 +198,9 @@ fn snapshot_codec_covers_all_expr_variants_deep_terms_o1_fork_and_mutants() {
     // 4. SnapshotStore O(1) fork, lineage, prune_subtree (sibling isolation), and rollback_descendants.
     let mut store = SnapshotStore::new();
     let root_id = store.insert_root(envelope).unwrap();
-    let branch_a = store
-        .fork(root_id, |env| env.snapshot.journal_position += 1)
-        .unwrap();
-    let branch_a_child = store
-        .fork(branch_a, |env| env.snapshot.journal_position += 1)
-        .unwrap();
-    let branch_b = store
-        .fork(root_id, |env| env.snapshot.journal_position += 10)
-        .unwrap();
+    let branch_a = store.fork(root_id, |env| env.advance_journal(1)).unwrap();
+    let branch_a_child = store.fork(branch_a, |env| env.advance_journal(1)).unwrap();
+    let branch_b = store.fork(root_id, |env| env.advance_journal(10)).unwrap();
 
     assert_eq!(
         store.lineage(branch_a_child).unwrap(),
@@ -581,7 +575,7 @@ fn multi_agent_orchestration_enforces_disjointness_kernel_gate_rollback_conflict
             .unwrap();
         // Plant an unrelated sibling branch under base_id to prove rollback isolation!
         let sibling_id = store
-            .fork(base_id, |env| env.snapshot.journal_position = 999)
+            .fork(base_id, |env| env.set_journal_position(999))
             .unwrap();
         (store, base_id, sibling_id)
     };
@@ -856,14 +850,15 @@ fn fresh_eyes_regressions_default_store_id_fork_pinning_expanded_weight_and_dupl
 
     let child_id = store
         .fork(root_id, |env| {
-            // Hostile/buggy closure attempts to corrupt store lineage!
-            env.snapshot.snapshot_id = 777;
-            env.parent_snapshot_id = Some(777);
+            // Store identity (`snapshot_id`, `parent_snapshot_id`) is structurally immutable
+            // through `LiveSnapshotEditor`; only header/payload deltas are permitted.
+            env.advance_journal(7);
         })
         .unwrap();
     let stored_child = store.get(child_id).unwrap();
-    assert_eq!(stored_child.envelope.snapshot.snapshot_id, child_id);
-    assert_eq!(stored_child.envelope.parent_snapshot_id, Some(root_id));
+    assert_eq!(stored_child.snapshot_id(), child_id);
+    assert_eq!(stored_child.parent_snapshot_id(), Some(root_id));
+    assert_eq!(stored_child.journal_position(), 7);
     assert_eq!(store.lineage(child_id).unwrap(), vec![root_id, child_id]);
 
     // 2. Expanded-weight enforcement and blank idempotency_key rejection on dispatch_tool.

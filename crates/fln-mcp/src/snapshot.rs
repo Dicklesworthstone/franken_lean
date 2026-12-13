@@ -4,13 +4,17 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 
 use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId, Literal, MVarId, NatLit};
 use fln_core::level::{LMVarId, Level, LevelView};
 use fln_core::name::{LeafView, Name};
 use fln_core::options::{DataValue, KVMap, SyntaxHandle};
 
+pub use crate::snapshot_live::{
+    ExportedSnapshot, ForkReceipt, GoalRef, LiveSnapshotEditor, LiveSnapshotHandle,
+    MAX_TAG_DELTA_DEPTH, SharedGoal, SnapshotDelta, SnapshotRetentionStats, SnapshotStore,
+    SnapshotStoreLimits, SnapshotWork, StoredSnapshot,
+};
 use crate::{Goal, Hypothesis, ProofStateSnapshot};
 
 /// Magic header for canonical Envoy snapshot wire frames (`FLNSNP01`).
@@ -150,197 +154,6 @@ impl SnapshotEnvelope {
     pub fn content_hash(&self) -> [u8; 32] {
         let bytes = encode_snapshot_envelope(self);
         sha256(&bytes)
-    }
-}
-
-/// A structurally shared entry inside [`SnapshotStore`].
-#[derive(Debug, Clone)]
-pub struct StoredSnapshot {
-    pub envelope: Arc<SnapshotEnvelope>,
-    pub content_hash: [u8; 32],
-}
-
-/// O(1)-fork persistent snapshot store backing Envoy search trees and
-/// transactional multi-agent orchestration (§16.3).
-///
-/// Forking a branch clones only an `Arc` handle to the parent snapshot (or
-/// creates a child pointing to `parent_snapshot_id` sharing untouched `Expr`
-/// `Arc` subtrees), and `rollback_to` prunes speculative descendants cleanly
-/// without disturbing ancestors or unrelated branches.
-#[derive(Debug, Clone)]
-pub struct SnapshotStore {
-    next_id: u64,
-    entries: BTreeMap<u64, StoredSnapshot>,
-}
-
-impl Default for SnapshotStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SnapshotStore {
-    pub fn new() -> Self {
-        Self {
-            next_id: 1,
-            entries: BTreeMap::new(),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn get(&self, id: u64) -> Option<&StoredSnapshot> {
-        self.entries.get(&id)
-    }
-
-    /// Insert a root snapshot envelope, assigning a fresh monotonic `snapshot_id`
-    /// if `envelope.snapshot.snapshot_id == 0` (or preserving an explicit non-zero
-    /// ID if unused). Rejects dangling or self-referential `parent_snapshot_id`.
-    pub fn insert_root(&mut self, mut envelope: SnapshotEnvelope) -> Result<u64, McpError> {
-        let id = if envelope.snapshot.snapshot_id == 0 {
-            let assigned = self.next_id;
-            if self.entries.contains_key(&assigned) {
-                return Err(McpError::PreconditionFailed(
-                    "snapshot id space exhausted".to_owned(),
-                ));
-            }
-            self.next_id = self.next_id.saturating_add(1);
-            envelope.snapshot.snapshot_id = assigned;
-            assigned
-        } else {
-            let requested = envelope.snapshot.snapshot_id;
-            if self.entries.contains_key(&requested) {
-                return Err(McpError::PreconditionFailed(format!(
-                    "snapshot id {requested} already exists"
-                )));
-            }
-            self.next_id = self.next_id.max(requested.saturating_add(1));
-            requested
-        };
-        if let Some(pid) = envelope.parent_snapshot_id
-            && (pid == id || !self.entries.contains_key(&pid))
-        {
-            return Err(McpError::PreconditionFailed(format!(
-                "invalid parent_snapshot_id {pid} for snapshot {id}"
-            )));
-        }
-        let content_hash = envelope.content_hash();
-        self.entries.insert(
-            id,
-            StoredSnapshot {
-                envelope: Arc::new(envelope),
-                content_hash,
-            },
-        );
-        Ok(id)
-    }
-
-    /// O(1) structural fork of `parent_id`: allocates a child snapshot sharing
-    /// the parent's `Expr` DAG subtrees and advancing `journal_position` if
-    /// mutated by `mutate`. Store identity fields (`snapshot_id`, `parent_snapshot_id`)
-    /// are pinned after `mutate` so closures cannot corrupt store lineage.
-    pub fn fork<F>(&mut self, parent_id: u64, mutate: F) -> Result<u64, McpError>
-    where
-        F: FnOnce(&mut SnapshotEnvelope),
-    {
-        let parent = self
-            .entries
-            .get(&parent_id)
-            .ok_or(McpError::UnknownSnapshot(parent_id))?
-            .envelope
-            .clone();
-
-        let child_id = self.next_id;
-        if self.entries.contains_key(&child_id) {
-            return Err(McpError::PreconditionFailed(
-                "snapshot id space exhausted".to_owned(),
-            ));
-        }
-        self.next_id = self.next_id.saturating_add(1);
-
-        let mut child = (*parent).clone();
-        child.parent_snapshot_id = Some(parent_id);
-        child.snapshot.snapshot_id = child_id;
-        mutate(&mut child);
-        // Re-pin lineage invariants after user mutation closure.
-        child.parent_snapshot_id = Some(parent_id);
-        child.snapshot.snapshot_id = child_id;
-        let content_hash = child.content_hash();
-
-        self.entries.insert(
-            child_id,
-            StoredSnapshot {
-                envelope: Arc::new(child),
-                content_hash,
-            },
-        );
-        Ok(child_id)
-    }
-
-    /// Return the ancestor lineage from the root down to `snapshot_id`.
-    pub fn lineage(&self, snapshot_id: u64) -> Result<Vec<u64>, McpError> {
-        if !self.entries.contains_key(&snapshot_id) {
-            return Err(McpError::UnknownSnapshot(snapshot_id));
-        }
-        let mut chain = Vec::new();
-        let mut cur = Some(snapshot_id);
-        let mut guard = 0usize;
-        while let Some(id) = cur {
-            guard += 1;
-            if guard > self.entries.len().saturating_add(1) {
-                return Err(McpError::Encoding("cycle in snapshot lineage"));
-            }
-            chain.push(id);
-            cur = self
-                .entries
-                .get(&id)
-                .and_then(|e| e.envelope.parent_snapshot_id);
-        }
-        chain.reverse();
-        Ok(chain)
-    }
-
-    /// Remove all strict descendants of `target_id`, restoring `target_id` as
-    /// a leaf rollback point. Returns the number of pruned descendant snapshots.
-    pub fn rollback_descendants(&mut self, target_id: u64) -> Result<usize, McpError> {
-        if !self.entries.contains_key(&target_id) {
-            return Err(McpError::UnknownSnapshot(target_id));
-        }
-        let mut to_remove = Vec::new();
-        for &id in self.entries.keys() {
-            if id == target_id {
-                continue;
-            }
-            if let Ok(chain) = self.lineage(id)
-                && chain.contains(&target_id)
-            {
-                to_remove.push(id);
-            }
-        }
-        let removed = to_remove.len();
-        for id in to_remove {
-            self.entries.remove(&id);
-        }
-        Ok(removed)
-    }
-
-    /// Remove `root_id` and all of its descendants without disturbing sibling
-    /// branches that share an ancestor with `root_id`.
-    pub fn prune_subtree(&mut self, root_id: u64) -> Result<usize, McpError> {
-        if !self.entries.contains_key(&root_id) {
-            return Err(McpError::UnknownSnapshot(root_id));
-        }
-        let mut removed = self.rollback_descendants(root_id)?;
-        if self.entries.remove(&root_id).is_some() {
-            removed += 1;
-        }
-        Ok(removed)
     }
 }
 
@@ -598,7 +411,7 @@ fn read_name(r: &mut ByteReader<'_>) -> Result<Name, McpError> {
     Ok(name)
 }
 
-fn write_kvmap(out: &mut Vec<u8>, kv: &KVMap) {
+pub(crate) fn write_kvmap(out: &mut Vec<u8>, kv: &KVMap) {
     let entries = kv.entries();
     out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for (k, v) in entries {

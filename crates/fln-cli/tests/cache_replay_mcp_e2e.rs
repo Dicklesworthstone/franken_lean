@@ -1476,6 +1476,196 @@ fn fln_serve_mcp_module_source_controls_both_protocol_revisions() {
     assert!(unclaimed.is_empty(), "{unclaimed:?}");
 }
 
+/// Real-stdio Envoy live-fork end-to-end test (`fln-live-fork-d5ii` / `fln-live-fork-test-wyby`):
+/// obtains a root snapshot, exports the parent, forks siblings with zero live encoding,
+/// repeats an idempotent fork without spending a duplicate ID, rejects a mismatched
+/// idempotency key, forks with explicit measured `export_digest: true`, cancels a queued
+/// fork cleanly, and verifies surviving goal state, lineage, and parent/sibling digests.
+#[test]
+fn fln_serve_mcp_live_fork_siblings_idempotency_export_and_cancellation() {
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+    let mut mcp = McpChild::spawn(&[]);
+    let discover = mcp.request(
+        1,
+        &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{meta}}}}}"#),
+    );
+    assert_eq!(discover["result"]["resultType"], "complete", "{discover}");
+
+    // 1. Obtain root snapshot 1 via `fln_goal_state`.
+    let goal = mcp.request(
+        2,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"fln_goal_state","arguments":{{"source":"theorem g (P : Prop) (h : P) : P := by\n  exact h\n","offset":41}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, goal_robot) = tool_payload(&goal);
+    assert!(!is_error, "{goal}");
+    assert_eq!(goal_robot["data"]["snapshotId"], 1, "{goal_robot}");
+
+    // 2. Explicitly export parent snapshot 1 before any forks.
+    let exp_parent_before = mcp.request(
+        3,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":1,"export_only":true}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, parent_exp_before) = tool_payload(&exp_parent_before);
+    assert!(!is_error, "{exp_parent_before}");
+    assert_eq!(parent_exp_before["data"]["snapshotId"], 1);
+    assert_eq!(parent_exp_before["data"]["exported"], true);
+    assert_eq!(parent_exp_before["data"]["lineage"], serde_json::json!([1]));
+    let parent_sha = parent_exp_before["data"]["contentSha256"]
+        .as_str()
+        .expect("parent sha")
+        .to_owned();
+    assert_eq!(parent_sha.len(), 64);
+
+    // 3. Fork sibling A (default O(1) live fork: zero encoding, zero hashing, contentSha256=null).
+    let sib_a = mcp.request(
+        4,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":1,"tag":"sib-a","idempotency_key":"fork-sib-a"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, sib_a_robot) = tool_payload(&sib_a);
+    assert!(!is_error, "{sib_a}");
+    assert_eq!(sib_a_robot["data"]["parentSnapshotId"], 1);
+    assert_eq!(sib_a_robot["data"]["snapshotId"], 2);
+    assert_eq!(sib_a_robot["data"]["exported"], false);
+    assert!(sib_a_robot["data"]["contentSha256"].is_null());
+    assert_eq!(sib_a_robot["data"]["forkWork"]["encodedBytes"], 0);
+    assert_eq!(sib_a_robot["data"]["forkWork"]["hashCalls"], 0);
+    assert_eq!(sib_a_robot["data"]["forkWork"]["goalsCopied"], 0);
+    assert_eq!(sib_a_robot["data"]["forkWork"]["hypothesesCopied"], 0);
+    assert_eq!(sib_a_robot["provenance"]["replayedFromIdempotency"], false);
+
+    // 4. Repeat the exact idempotent fork request -> replays snapshot 2, no duplicate ID spent.
+    let sib_a_replay = mcp.request(
+        5,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":1,"tag":"sib-a","idempotency_key":"fork-sib-a"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, sib_a_replay_robot) = tool_payload(&sib_a_replay);
+    assert!(!is_error, "{sib_a_replay}");
+    assert_eq!(
+        sib_a_replay_robot["provenance"]["replayedFromIdempotency"], true,
+        "{sib_a_replay_robot}"
+    );
+    assert_eq!(sib_a_replay_robot["data"]["snapshotId"], 2);
+
+    // Negative control: reusing idempotency_key with a different tag fails closed (-32602) and spends no ID.
+    let mismatch = mcp.request(
+        6,
+        &format!(
+            // Negative control: mismatched idempotency_key must be refused.
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":1,"tag":"sib-wrong","idempotency_key":"fork-sib-a"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, mismatch_payload) = tool_payload(&mismatch);
+    assert!(is_error, "{mismatch}");
+    assert_eq!(mismatch_payload["error"]["code"], -32602, "{mismatch}");
+
+    // 5. Fork sibling B with explicit measured export (`export_digest: true`) -> snapshot 3!
+    let sib_b = mcp.request(
+        7,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":1,"tag":"sib-b","export_digest":true}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, sib_b_robot) = tool_payload(&sib_b);
+    assert!(!is_error, "{sib_b}");
+    assert_eq!(sib_b_robot["data"]["snapshotId"], 3, "{sib_b_robot}");
+    assert_eq!(sib_b_robot["data"]["exported"], true, "{sib_b_robot}");
+    assert_eq!(sib_b_robot["data"]["forkWork"]["encodedBytes"], 0);
+    assert_eq!(sib_b_robot["data"]["forkWork"]["hashCalls"], 0);
+    assert!(
+        sib_b_robot["data"]["exportWork"]["encodedBytes"]
+            .as_u64()
+            .unwrap()
+            > 64
+    );
+    assert_eq!(sib_b_robot["data"]["exportWork"]["hashCalls"], 2);
+    let sib_b_sha = sib_b_robot["data"]["contentSha256"]
+        .as_str()
+        .expect("sib_b sha")
+        .to_owned();
+    assert_ne!(sib_b_sha, parent_sha);
+
+    // 6. Queue a fork behind a slow rejected check and cancel the queued fork; it must spend no ID.
+    let mut slow_reject = String::from("prelude\\n");
+    for i in 0..250 {
+        slow_reject.push_str(&format!("theorem holdf{i} (P : Prop) (h : P) : P := h\\n"));
+    }
+    slow_reject.push_str("theorem holdfBad (P : Prop) (Q : Prop) (h : P) : Q := h\\n");
+    mcp.send(&format!(
+        // Negative control: slow rejected check holds the blocking lane without mutating state.
+        r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"fln_check_source","arguments":{{"source":"{slow_reject}"}},{meta}}}}}"#
+    ));
+    mcp.send(&format!(
+        // Negative control: queued fork cancelled before execution must spend no snapshot ID.
+        r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":2,"tag":"cancelled-child"}},{meta}}}}}"#
+    ));
+    mcp.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}"#);
+    let _slow_done = mcp.response(8);
+
+    // Next real fork from sibling A gets snapshotId 4 (confirming cancelled call 9 spent no ID!).
+    let child_of_a = mcp.request(
+        10,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":2,"tag":"child-of-a"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, child_a_robot) = tool_payload(&child_of_a);
+    assert!(!is_error, "{child_of_a}");
+    assert_eq!(child_a_robot["data"]["snapshotId"], 4, "{child_a_robot}");
+
+    // 7. Re-export parent 1, sibling A (2), and child-of-A (4) and verify lineage & digests.
+    let exp_parent_after = mcp.request(
+        11,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":1,"export_only":true}},{meta}}}}}"#
+        ),
+    );
+    let (_, parent_after_robot) = tool_payload(&exp_parent_after);
+    assert_eq!(
+        parent_after_robot["data"]["contentSha256"], parent_sha,
+        "parent snapshot digest must stay identical after sibling forks"
+    );
+
+    let exp_sib_a = mcp.request(
+        12,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":2,"export_only":true}},{meta}}}}}"#
+        ),
+    );
+    let (_, sib_a_exp) = tool_payload(&exp_sib_a);
+    assert_eq!(sib_a_exp["data"]["lineage"], serde_json::json!([1, 2]));
+    let sib_a_sha = sib_a_exp["data"]["contentSha256"]
+        .as_str()
+        .expect("sib_a sha")
+        .to_owned();
+    assert_ne!(sib_a_sha, parent_sha);
+    assert_ne!(sib_a_sha, sib_b_sha);
+
+    let exp_child_a = mcp.request(
+        13,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"fln_fork_snapshot","arguments":{{"snapshot_id":4,"export_only":true}},{meta}}}}}"#
+        ),
+    );
+    let (_, child_a_exp) = tool_payload(&exp_child_a);
+    assert_eq!(child_a_exp["data"]["lineage"], serde_json::json!([1, 2, 4]));
+
+    let (code, stderr, unclaimed) = mcp.finish();
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(
+        unclaimed.iter().all(|m| m["id"] != 9),
+        "cancelled fork produced a response: {unclaimed:?}"
+    );
+    assert!(unclaimed.is_empty(), "{unclaimed:?}");
+}
+
 fn extract_json_str(haystack: &str, needle: &str) -> String {
     let start = haystack
         .find(needle)

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fln_core::name::Name;
 
-use crate::snapshot::{SnapshotStore, sha256, write_name};
+use crate::snapshot::{SnapshotDelta, SnapshotStore, sha256, write_name};
 use crate::{AgentRecord, McpError, McpInconclusive, MergeOutcome, MissionReceipt};
 
 /// Semantic summary of one declaration inside a mission's base/merged environment.
@@ -90,10 +90,8 @@ impl MissionCoordinator {
         base_env: BTreeMap<Name, MissionDeclState>,
         agent_regions: BTreeMap<String, BTreeSet<Name>>,
     ) -> Result<Self, McpError> {
-        let base_stored = store
-            .get(base_snapshot_id)
-            .ok_or(McpError::UnknownSnapshot(base_snapshot_id))?;
-        let rollback_root = base_stored.envelope.snapshot.env_root;
+        let base_stored = store.get_live(base_snapshot_id)?;
+        let rollback_root = base_stored.env_root();
 
         // Enforce strict disjointness across all agent impact regions BEFORE forking.
         let mut owner_by_decl: BTreeMap<Name, String> = BTreeMap::new();
@@ -115,19 +113,18 @@ impl MissionCoordinator {
         // Fork an isolated snapshot branch per agent (deterministic BTreeMap order).
         let mut assignments: BTreeMap<String, AgentAssignment> = BTreeMap::new();
         for (agent_id, impact_region) in agent_regions {
-            let branch_snapshot_id = match store.fork(base_snapshot_id, |env| {
-                env.snapshot.journal_position = env.snapshot.journal_position.saturating_add(1);
-            }) {
-                Ok(id) => id,
-                Err(err) => {
-                    for assign in assignments.values() {
-                        if store.get(assign.branch_snapshot_id).is_some() {
-                            let _ = store.prune_subtree(assign.branch_snapshot_id);
+            let branch_snapshot_id =
+                match store.fork_delta(base_snapshot_id, SnapshotDelta::AdvanceJournal(1)) {
+                    Ok(receipt) => receipt.snapshot_id,
+                    Err(err) => {
+                        for assign in assignments.values() {
+                            if store.get(assign.branch_snapshot_id).is_some() {
+                                let _ = store.prune_subtree(assign.branch_snapshot_id);
+                            }
                         }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
-            };
+                };
             assignments.insert(
                 agent_id.clone(),
                 AgentAssignment {
@@ -342,13 +339,19 @@ impl MissionCoordinator {
         // (1) tight snapshot limits do not spuriously reject an otherwise valid
         // commit, and (2) even if the commit fork fails, no speculative branches leak.
         self.prune_mission_branches(store);
-        let committed_snapshot_id = store.fork(self.base_snapshot_id, |env| {
-            env.snapshot.env_root = merged_root;
-            env.snapshot.journal_position = env
-                .snapshot
-                .journal_position
-                .saturating_add(accepted_proposals.len() as u64 + 1);
-        })?;
+        let next_pos = store
+            .get_live(self.base_snapshot_id)?
+            .journal_position()
+            .saturating_add(accepted_proposals.len() as u64 + 1);
+        let committed_snapshot_id = store
+            .fork_delta(
+                self.base_snapshot_id,
+                SnapshotDelta::SetEnvRootAndJournal {
+                    env_root: merged_root,
+                    journal_position: next_pos,
+                },
+            )?
+            .snapshot_id;
 
         Ok(MissionExecutionResult {
             receipt: MissionReceipt {
