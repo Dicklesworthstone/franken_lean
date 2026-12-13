@@ -509,6 +509,7 @@ impl SourceModuleRecord {
             fln_elab::implemented_by::journal_name(),
             fln_elab::externs::journal_name(),
             fln_elab::records::imported::export::journal_name(),
+            fln_elab::records::imported::export::parent_journal_name(),
             fln_elab::source::equation_theorems::journal::journal_name(),
             fln_elab::source::matcher::journal::journal_name(),
             super::super::grammar::journal_name(),
@@ -851,6 +852,37 @@ pub(super) fn readmit(
         if export.require_artifact_support(module).is_err() {
             return refuse(ModuleRecordRefusal::Extension);
         }
+        // Public records with private constructors expose recOn/casesOn as
+        // axioms. Their tags must still validate against actual definitions.
+        // Restore the same witness as admit_public_source_record, only after
+        // both worlds, their roots and the public signatures have checked.
+        // Keep logical lookup public and require exact re-encoding below.
+        let mut public = public_engine.environment().clone();
+        let structures = fln_elab::records::imported::export::journal_name();
+        if record
+            .extensions
+            .iter()
+            .any(|row| row.descriptor.name == structures)
+        {
+            let mut limits = crate::IngressLimits::default();
+            limits.max_nodes = limits
+                .max_nodes
+                .min(
+                    usize::try_from(meter.limits.source.admission.kernel.steps)
+                        .unwrap_or(usize::MAX),
+                )
+                .min(meter.limits.max_work.saturating_sub(meter.work));
+            limits.max_literal_bytes = limits
+                .max_literal_bytes
+                .min(meter.limits.max_extension_bytes.saturating_sub(meter.bytes));
+            let Ok((implementation, work, bytes)) = engine.runtime_environment_with_usage(limits)
+            else {
+                return refuse(ModuleRecordRefusal::Artifact);
+            };
+            meter.work(work)?;
+            meter.bytes(bytes)?;
+            public = public.with_imported_metadata_validation(&implementation.environment);
+        }
         let Ok(artifact) = artifacts::PendingArtifact::capture(
             module,
             header,
@@ -859,7 +891,7 @@ pub(super) fn readmit(
                 parsers: None,
             },
             &engine,
-            Some((public_imported.environment(), public_engine.environment())),
+            Some((public_imported.environment(), &public)),
             options,
             meter,
         ) else {
@@ -876,7 +908,7 @@ pub(super) fn readmit(
         }
         (
             engine,
-            Some(public_engine.environment().clone()),
+            Some(public),
             base_root,
             result_root,
             export,
@@ -1454,7 +1486,7 @@ mod tests {
         let graph = [
             (
                 "Base",
-                "prelude\nnamespace Original\ninductive Token where | mk\ndef identity (x : Token) : Token := x\nend Original\nnamespace Public\nexport Original (Token identity)\nend Public\nstructure Box where\n  value : Original.Token\n@[macro_inline] def choose (x : Original.Token) : Original.Token := x",
+                "prelude\nnamespace Original\ninductive Token where | mk\ndef identity (x : Token) : Token := x\nend Original\nnamespace Public\nexport Original (Token identity)\nend Public\nstructure Parent where\n  value : Original.Token\nstructure Box extends Parent where\n  extra : Original.Token\n@[macro_inline] def choose (x : Original.Token) : Original.Token := x",
             ),
             (
                 "Main",
@@ -1485,6 +1517,29 @@ mod tests {
         assert_eq!(
             warm.checked.checked.result_logical_root,
             cold.checked.checked.result_logical_root
+        );
+
+        // The parent suffix has its own identity. A valid seal cannot opt
+        // it into different merge semantics.
+        let key = key_of(&cold, "Base");
+        let mut record = SourceModuleRecord::parse(
+            &store.load(key).unwrap().unwrap(),
+            key,
+            identity,
+            &n("Base"),
+        )
+        .unwrap();
+        let parents = fln_elab::records::imported::export::parent_journal_name();
+        let suffix = record
+            .extensions
+            .iter_mut()
+            .find(|row| row.descriptor.name == parents)
+            .expect("Box must persist its Parent subobject");
+        assert_eq!(suffix.entries.len(), 1);
+        suffix.descriptor.merge = MergeSemantics::SetUnion;
+        assert_eq!(
+            SourceModuleRecord::parse(&record.to_bytes(), key, identity, &n("Base")),
+            Err(ModuleRecordRefusal::Extension)
         );
     }
 
@@ -1925,6 +1980,124 @@ def logical (A : Type) (x y : A) : A := x
                 SourceModuleRecord::parse(&bytes[..length], key, identity, &n("Main")).is_err(),
                 "length {length}"
             );
+        }
+    }
+
+    #[test]
+    fn computed_getters_replay_with_their_own_worlds_compiler_types() {
+        use crate::source_check::modules::imported::tests as fixture;
+
+        let Some(lib) = fixture::pinned_lib() else {
+            return;
+        };
+        fixture::on_import_stack(|| {
+            let closure = fixture::closure(&lib, &["Init.Prelude"]);
+            let imports = Engine::builder()
+                .build_empty()
+                .import_olean_modules_for_source(
+                    &fixture::inputs(&closure),
+                    &[n("Init.Prelude")],
+                    &KVMap::new(),
+                    fixture::limits(1),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let mut session = SourceModuleSession::from_imports(
+                imports,
+                KVMap::new(),
+                SourceModuleCheckLimits::new(SourceCheckLimits::new(EngineAdmissionLimits::new(
+                    Budget::for_stack_bytes(2 * 1024 * 1024),
+                ))),
+                SourceModuleCacheLimits::default(),
+            );
+            let store = Memory::default();
+            let module = n("Digest");
+            let source = r#"module
+prelude
+public import Init.Prelude
+public section
+inductive Digest where
+  | empty
+  | add (n : UInt64) (tail : Digest)
+with
+  @[computed_field, inline] hash : Digest → UInt64
+    | .empty => UInt64.ofNatLT 1 (of_decide_eq_true rfl)
+    | .add n tail => mixHash tail.hash n
+"#;
+            let mut run = || {
+                session.clear();
+                session
+                    .compile_with_records(
+                        &[SourceModuleInput {
+                            name: &module,
+                            source: source.as_bytes(),
+                        }],
+                        &module,
+                        OleanWriteBudget::default(),
+                        Some(PersistedModules {
+                            checker: checker(b"computed-getters"),
+                            store: &store,
+                        }),
+                        None,
+                    )
+                    .unwrap()
+                    .into_complete()
+                    .unwrap()
+            };
+            let cold = run();
+            let warm = run();
+            assert_eq!(cold.elaborated_modules, 1);
+            assert_eq!(warm.modules[0].record, ModuleRecordLookup::Hit);
+            assert_eq!(warm.elaborated_modules, 0);
+            assert_eq!(products(&warm), products(&cold));
+            let first = cold.artifacts[0].companions.as_ref().unwrap();
+            let second = warm.artifacts[0].companions.as_ref().unwrap();
+            assert_eq!(first.server, second.server);
+            assert_eq!(first.private, second.private);
+        });
+    }
+
+    #[test]
+    fn private_constructor_tags_replay_without_publishing_their_implementations() {
+        // The bootstrap only generates casesOn after PUnit has been admitted.
+        let graph = [(
+            "Main",
+            "module\nprelude\npublic inductive PUnit where | unit\n\
+             public inductive Token where | left | right\n\
+             public structure Hidden where\n  private mk ::\n  value : Token\n\
+             private def secret : Token := Token.left\n",
+        )];
+        let store = Memory::default();
+        let identity = checker(b"record-with-private-constructor");
+        let run = || {
+            compile(&store, identity, fln_core::mode::Mode::DEFAULT, &graph)
+                .unwrap()
+                .into_complete()
+                .unwrap()
+        };
+        let cold = run();
+        let warm = run();
+        assert_eq!(cold.elaborated_modules, 1);
+        assert_eq!(warm.modules[0].record, ModuleRecordLookup::Hit);
+        assert_eq!(warm.elaborated_modules, 0);
+        assert_eq!(products(&warm), products(&cold));
+        let first = cold.artifacts[0].companions.as_ref().unwrap();
+        let second = warm.artifacts[0].companions.as_ref().unwrap();
+        assert_eq!(first.server, second.server);
+        assert_eq!(first.private, second.private);
+        for build in [&cold, &warm] {
+            let public = build.checked.public_environment.as_ref().unwrap();
+            let private = build.checked.checked.engine.environment();
+            let tags = fln_elab::aux_recursors::AuxRecursors::read(public).unwrap();
+            for name in [n("Hidden.recOn"), n("Hidden.casesOn")] {
+                assert!(tags.contains(&name), "{name:?}");
+                assert!(matches!(public.find(&name), Some(ConstantInfo::Axiom(_))));
+                assert!(matches!(private.find(&name), Some(ConstantInfo::Defn(_))));
+            }
+            let secret = Name::num(n("_private.Main"), 0).append_core(&n("secret"));
+            assert!(private.contains(&secret));
+            assert!(!public.contains(&secret));
         }
     }
 

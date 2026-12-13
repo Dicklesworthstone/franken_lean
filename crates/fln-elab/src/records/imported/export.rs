@@ -76,6 +76,12 @@ pub fn journal_name() -> Name {
     extension_name()
 }
 
+/// The second structure journal accepted by `supports`. Persisted source
+/// records resolve both identities before validating the full descriptor.
+pub fn parent_journal_name() -> Name {
+    inheritance::extension_name()
+}
+
 pub fn supports(candidate: &ExtensionDescriptor) -> bool {
     *candidate == descriptor() || *candidate == inheritance::descriptor()
 }

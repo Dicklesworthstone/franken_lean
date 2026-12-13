@@ -3,14 +3,10 @@
 //! headers reuse that immutable evidence without pretending to contain bodies.
 use super::*;
 use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId, Literal, NatLit};
-use fln_elab::computed_fields::{self, ComputedFamily, ComputedFieldError};
+pub(super) use fln_elab::computed_fields::ComputedFamily as Family;
+use fln_elab::computed_fields::{self, ComputedFieldError};
 use fln_elab::constraint::unify::{UnificationBudget, UnificationError, UnificationTransparency};
 use fln_elab::records::RecordBudget;
-
-pub(super) struct Family {
-    model: ComputedFamily,
-    data: [CompilerData; 2],
-}
 
 #[derive(Default)]
 pub(super) struct Captured {
@@ -127,25 +123,6 @@ pub(super) fn models(
         meter.work(work)?;
         let model = model
             .ok_or_else(|| error(module, "computed-field generation provenance disappeared"))?;
-        let Some(ConstantInfo::Induct(original)) = private.find(&model.family) else {
-            return Err(error(
-                module,
-                "computed-field logical compiler interface is absent",
-            ));
-        };
-        let Some(ConstantInfo::Induct(implementation)) = private.find(&model.implementation) else {
-            return Err(error(
-                module,
-                "computed-field implementation compiler interface is absent",
-            ));
-        };
-        let data = CompilerData::from_computed_family(
-            original,
-            implementation,
-            |name| private.find(name),
-            |work| meter.work(work),
-        )?
-        .ok_or_else(|| error(module, "computed-field artifacts require supported logical and implementation compiler layouts"))?;
         let words: Vec<_> = word_widths(module, private, &model, meter)?
             .into_iter()
             .filter(|width| !words_checked.contains(width))
@@ -164,7 +141,7 @@ pub(super) fn models(
             word_bound(module, private, width, words.len() - index, meter)?;
             words_checked.insert(width);
         }
-        models.push(Family { model, data });
+        models.push(model);
     }
     Ok(Captured {
         owned: models,
@@ -175,7 +152,7 @@ pub(super) fn models(
 fn word_widths(
     module: &Name,
     private: &Environment,
-    model: &ComputedFamily,
+    model: &Family,
     meter: &mut Meter,
 ) -> Result<BTreeSet<u32>, SourceModuleCheckError> {
     let mut widths = BTreeSet::new();
@@ -467,27 +444,25 @@ pub(super) fn entries(
     for family in families {
         meter.work(
             family
-                .model
                 .fields
                 .len()
-                .saturating_add(family.model.inline_fields.len())
+                .saturating_add(family.inline_fields.len())
                 .saturating_add(1),
         )?;
         entries.push(computed_fields::ComputedFieldEntry {
-            family: family.model.family.clone(),
+            family: family.family.clone(),
             fields: family
-                .model
                 .fields
                 .iter()
                 .map(|field| field.name.clone())
                 .collect(),
-            inline_fields: family.model.inline_fields.clone(),
+            inline_fields: family.inline_fields.clone(),
         });
     }
     Ok(entries)
 }
 
-/// Add the two precomputed compiler-data interfaces.
+/// Project both compiler interfaces from the world being serialized.
 /// Return the families already projected so the ordinary writer cannot emit
 /// duplicate maps or substitute the original telescope for the cached one.
 pub(super) fn append(
@@ -499,8 +474,7 @@ pub(super) fn append(
     meter: &mut Meter,
 ) -> Result<BTreeSet<Name>, SourceModuleCheckError> {
     let mut projected = BTreeSet::new();
-    for family in models {
-        let model = &family.model;
+    for model in models {
         for declaration in [&model.family, &model.implementation] {
             owned(module, base, checked, declaration, meter)?;
             if !projected.insert(declaration.clone()) {
@@ -510,10 +484,30 @@ pub(super) fn append(
         for field in &model.fields {
             owned(module, base, checked, &field.name, meter)?;
         }
-        // Public projection already checked that every generated family and
-        // constructor equals the private inventory. Reuse those immutable rows;
-        // public primitive/getter headers need not contain implementation bodies.
-        metadata.compiler_data.extend(family.data.iter().cloned());
+        // The private world validated generation, including the getter bodies.
+        // The writer preserves expression sharing by identity. On replay the
+        // two worlds were decoded separately, so taking private field types
+        // into public monoTypeExt would duplicate nodes shared with getters.
+        let Some(ConstantInfo::Induct(original)) = checked.find(&model.family) else {
+            return Err(error(
+                module,
+                "computed-field logical compiler interface is absent",
+            ));
+        };
+        let Some(ConstantInfo::Induct(implementation)) = checked.find(&model.implementation) else {
+            return Err(error(
+                module,
+                "computed-field implementation compiler interface is absent",
+            ));
+        };
+        let data = CompilerData::from_computed_family(
+            original,
+            implementation,
+            |name| checked.find(name),
+            |work| meter.work(work),
+        )?
+        .ok_or_else(|| error(module, "computed-field artifacts require supported logical and implementation compiler layouts"))?;
+        metadata.compiler_data.extend(data);
     }
     Ok(projected)
 }
