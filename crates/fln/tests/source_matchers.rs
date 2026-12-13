@@ -112,6 +112,44 @@ fn a_definition_by_matching_declares_its_matcher_before_it() {
 }
 
 #[test]
+fn matcher_universes_visit_the_motive_before_captured_parameter_domains() {
+    let after = check(
+        &with_unit(),
+        r#"
+universe u v
+inductive Bag (B : Type v) where
+  | empty
+  | single (b : B)
+def pick {A : Type u} {B : Type v} : A → Bag B → A
+  | a, .empty => a
+  | a, .single _ => a
+def capture {A : Type u} {B : Type v} : A → B → Nat → A
+  | a, _, 0 => a
+  | a, _, _+1 => a
+"#,
+    );
+    // Bag mentions v directly. The second matcher sees both universes
+    // only through the types of its captured parameters, last to first.
+    for (matcher, position) in [("pick.match_1", 1), ("capture.match_1", 0)] {
+        let row = fln_elab::source::matcher::journal::find(after.environment(), &name(matcher))
+            .unwrap()
+            .expect("matcher metadata");
+        assert_eq!(row.u_elim_pos, Some(position), "{matcher}");
+    }
+    check(
+        &after,
+        r#"
+theorem pickLevels :
+    @pick.match_1.{0, 1, 2} (Type 1) Nat (fun _ _ => Nat) Type (@Bag.empty Nat)
+      (fun _ => 5) (fun _ _ => 7) = 5 := rfl
+theorem captureLevels :
+    @capture.match_1.{1, 0, 2} (Type 1) Nat (fun _ _ _ => Nat) Type 1 0
+      (fun _ _ => 5) (fun _ _ _ => 7) = 5 := rfl
+"#,
+    );
+}
+
+#[test]
 fn equal_matches_share_one_matcher() {
     let after = check(
         &with_unit(),

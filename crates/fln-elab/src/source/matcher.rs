@@ -614,11 +614,34 @@ impl Context {
         if value.has_fvar() || type_.has_fvar() || value.has_expr_mvar() || type_.has_expr_mvar() {
             return Ok(None);
         }
-        // Universe parameters `u_1, …` by first occurrence in the type, the motive's among
-        // them where its `Sort` first appears, generalizing both params and level mvars.
+        // Closure.mkValueTypeClosure visits the open type and value first.
+        // Captured fvars are queued, then processed in decreasing local index.
+        // Reading the already closed telescope from the outside instead would
+        // put a captured type's universe before the motive (e.g. List.foldl).
+        let (mut open_type, mut open_value) = (&type_, &value);
+        let mut captured_domains = Vec::with_capacity(closure.len());
+        for _ in &closure {
+            let (
+                ExprNode::ForallE {
+                    binder_type,
+                    body: codomain,
+                    ..
+                },
+                ExprNode::Lam { body, .. },
+            ) = (open_type.node(), open_value.node())
+            else {
+                return Err(failure(SourceInferenceError::Scope));
+            };
+            captured_domains.push(binder_type);
+            open_type = codomain;
+            open_value = body;
+        }
         let mut order = Vec::new();
-        expr_level_atoms(&type_, &mut order);
-        expr_level_atoms(&value, &mut order);
+        expr_level_atoms(open_type, &mut order);
+        expr_level_atoms(open_value, &mut order);
+        for domain in captured_domains.into_iter().rev() {
+            expr_level_atoms(domain, &mut order);
+        }
         let renamed: Vec<Level> = (0..order.len())
             .map(|index| Level::param(universe_name(index)))
             .collect();
