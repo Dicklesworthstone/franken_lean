@@ -299,26 +299,39 @@ impl Context {
                     let pre = self.simp_pre_rewrite(&active, &target, |this, rule| {
                         this.simp_hypothesis_step(&local, rule, &active)
                     })?;
-                    let transition = if pre.is_some() {
-                        pre
-                    } else {
-                        let index = self.simp_target_index(&target)?;
-                        self.simp_first_rewrite(
-                            &active,
-                            permute,
-                            |this, rule| {
-                                Ok(rule.post()
-                                    && this.simp_rule_admitted(
-                                        rule,
-                                        index.as_ref(),
-                                        SimpKeySide::Rewrite,
-                                    ))
-                            },
-                            |this, rule| this.simp_hypothesis_step(&local, rule, &active),
-                        )?
-                    };
+                    let transition: Option<(Option<usize>, (Typed, bool))> =
+                        if let Some((chosen, found)) = pre {
+                            Some((Some(chosen), found))
+                        } else if let Some(normalized) = self.simp_normalize(&target)? {
+                            Some((
+                                None,
+                                (
+                                    Typed {
+                                        value: Expr::fvar(local.id.clone()),
+                                        type_: normalized,
+                                    },
+                                    true,
+                                ),
+                            ))
+                        } else {
+                            let index = self.simp_target_index(&target)?;
+                            self.simp_first_rewrite(
+                                &active,
+                                permute,
+                                |this, rule| {
+                                    Ok(rule.post()
+                                        && this.simp_rule_admitted(
+                                            rule,
+                                            index.as_ref(),
+                                            SimpKeySide::Rewrite,
+                                        ))
+                                },
+                                |this, rule| this.simp_hypothesis_step(&local, rule, &active),
+                            )?
+                            .map(|(chosen, found)| (Some(chosen), found))
+                        };
                     if let Some((chosen, (replacement, unfolded))) = transition {
-                        let rule = &active[chosen];
+                        let rule = chosen.map(|index| &active[index]);
                         if steps >= MAX_SIMPLIFICATION_STEPS {
                             return Err(failure(SourceInferenceError::ResourceLimit));
                         }
@@ -370,7 +383,10 @@ impl Context {
                         // `simp_all` re-asserts by its own rule.
                         let at_end = !saturate
                             && !unfolded
-                            && !self.simp_rule_reflexive(rule, &mut tagged)?;
+                            && match rule {
+                                Some(rule) => !self.simp_rule_reflexive(rule, &mut tagged)?,
+                                None => false,
+                            };
                         let (next, parent, value) =
                             self.replace_rewritten_hypothesis(goal, &local, replacement, at_end)?;
                         let replacement_id = next

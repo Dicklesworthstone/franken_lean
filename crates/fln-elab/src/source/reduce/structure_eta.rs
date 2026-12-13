@@ -219,66 +219,123 @@ impl Context {
         if depth >= MAX_STRUCTURE_ETA_TYPE_DEPTH {
             return Ok(false);
         }
-        let mut pending = vec![(left, right)];
-        while let Some((left, right)) = pending.pop() {
-            self.tick()?;
-            if left == right {
-                continue;
-            }
-            let left = self.reduce_source_head_with_depth(
-                &left,
-                transparency,
-                transparency,
-                zeta_delta,
-                depth + 1,
-            )?;
-            let right = self.reduce_source_head_with_depth(
-                &right,
-                transparency,
-                transparency,
-                zeta_delta,
-                depth + 1,
-            )?;
-            if left == right {
-                continue;
-            }
-            match (left.node(), right.node()) {
-                (ExprNode::App { f: lf, a: la }, ExprNode::App { f: rf, a: ra }) => {
-                    pending.push((la.clone(), ra.clone()));
-                    pending.push((lf.clone(), rf.clone()));
-                }
-                (
-                    ExprNode::Proj {
-                        struct_name: ls,
-                        idx: li,
-                        expr: le,
-                    },
-                    ExprNode::Proj {
-                        struct_name: rs,
-                        idx: ri,
-                        expr: re,
-                    },
-                ) if ls == rs && li == ri => {
-                    pending.push((le.clone(), re.clone()));
-                }
-                (
-                    ExprNode::Const {
-                        name: ln,
-                        levels: ll,
-                    },
-                    ExprNode::Const {
-                        name: rn,
-                        levels: rl,
-                    },
-                ) if ln == rn
-                    && ll.len() == rl.len()
-                    && ll.iter().zip(rl).all(|(a, b)| a.is_equiv(b)) => {}
-                (ExprNode::Sort { level: ll }, ExprNode::Sort { level: rl }) if ll.is_equiv(rl) => {
-                }
-                _ => return Ok(false),
-            }
+        enum CompareStep {
+            Pair(Expr, Expr),
+            PushBinder(Expr),
+            PopBinder,
         }
-        Ok(true)
+        let saved_bvars = self.source_bvar_types.len();
+        let result = (|| -> Result<bool, NatDefinitionElabError> {
+            let mut pending = vec![CompareStep::Pair(left, right)];
+            while let Some(step) = pending.pop() {
+                self.tick()?;
+                match step {
+                    CompareStep::PushBinder(ty) => {
+                        self.source_bvar_types.push(ty);
+                        continue;
+                    }
+                    CompareStep::PopBinder => {
+                        self.source_bvar_types.pop();
+                        continue;
+                    }
+                    CompareStep::Pair(left, right) => {
+                        if left == right {
+                            continue;
+                        }
+                        let left = self.reduce_source_head_with_depth(
+                            &left,
+                            transparency,
+                            transparency,
+                            zeta_delta,
+                            depth + 1,
+                        )?;
+                        let right = self.reduce_source_head_with_depth(
+                            &right,
+                            transparency,
+                            transparency,
+                            zeta_delta,
+                            depth + 1,
+                        )?;
+                        if left == right {
+                            continue;
+                        }
+                        match (left.node(), right.node()) {
+                            (ExprNode::MData { expr: le, .. }, _) => {
+                                pending.push(CompareStep::Pair(le.clone(), right));
+                            }
+                            (_, ExprNode::MData { expr: re, .. }) => {
+                                pending.push(CompareStep::Pair(left, re.clone()));
+                            }
+                            (ExprNode::App { f: lf, a: la }, ExprNode::App { f: rf, a: ra }) => {
+                                pending.push(CompareStep::Pair(la.clone(), ra.clone()));
+                                pending.push(CompareStep::Pair(lf.clone(), rf.clone()));
+                            }
+                            (
+                                ExprNode::Lam {
+                                    binder_type: lt,
+                                    body: lb,
+                                    ..
+                                },
+                                ExprNode::Lam {
+                                    binder_type: rt,
+                                    body: rb,
+                                    ..
+                                },
+                            )
+                            | (
+                                ExprNode::ForallE {
+                                    binder_type: lt,
+                                    body: lb,
+                                    ..
+                                },
+                                ExprNode::ForallE {
+                                    binder_type: rt,
+                                    body: rb,
+                                    ..
+                                },
+                            ) => {
+                                pending.push(CompareStep::PopBinder);
+                                pending.push(CompareStep::Pair(lb.clone(), rb.clone()));
+                                pending.push(CompareStep::PushBinder(lt.clone()));
+                                pending.push(CompareStep::Pair(lt.clone(), rt.clone()));
+                            }
+                            (
+                                ExprNode::Proj {
+                                    struct_name: ls,
+                                    idx: li,
+                                    expr: le,
+                                },
+                                ExprNode::Proj {
+                                    struct_name: rs,
+                                    idx: ri,
+                                    expr: re,
+                                },
+                            ) if ls == rs && li == ri => {
+                                pending.push(CompareStep::Pair(le.clone(), re.clone()));
+                            }
+                            (
+                                ExprNode::Const {
+                                    name: ln,
+                                    levels: ll,
+                                },
+                                ExprNode::Const {
+                                    name: rn,
+                                    levels: rl,
+                                },
+                            ) if ln == rn
+                                && ll.len() == rl.len()
+                                && ll.iter().zip(rl).all(|(a, b)| a.is_equiv(b)) => {}
+                            (ExprNode::Sort { level: ll }, ExprNode::Sort { level: rl })
+                                if ll.is_equiv(rl) => {}
+                            _ => return Ok(false),
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })();
+        self.source_bvar_types.truncate(saved_bvars);
+        result
     }
 
     fn source_neutral_major_type(
@@ -326,6 +383,20 @@ impl Context {
                     return Ok(None);
                 };
                 local.type_.clone()
+            }
+            ExprNode::BVar { idx } => {
+                let Some(slot) = usize::try_from(*idx)
+                    .ok()
+                    .and_then(|offset| self.source_bvar_types.len().checked_sub(offset + 1))
+                else {
+                    return Ok(None);
+                };
+                let shift = idx
+                    .checked_add(1)
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                self.source_bvar_types[slot]
+                    .lift_loose(0, shift)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?
             }
             ExprNode::Const { name, levels } => {
                 let Some(info) = self.txn.env.find(name).cloned() else {

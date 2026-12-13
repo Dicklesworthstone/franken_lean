@@ -159,6 +159,7 @@ impl Engine<'_> {
                 _ => break,
             }
         }
+        let mut binder_types: Vec<&Expr> = Vec::new();
         let head_type: &Expr = match head.node() {
             ExprNode::Sort { .. } | ExprNode::ForallE { .. } | ExprNode::Lit { .. } => {
                 return Ok(true);
@@ -209,6 +210,7 @@ impl Engine<'_> {
                             if seen == target {
                                 break binder_type;
                             }
+                            binder_types.push(binder_type);
                             seen += 1;
                             cursor = body;
                         }
@@ -224,15 +226,15 @@ impl Engine<'_> {
             self.meter.tick()?;
             match cursor.node() {
                 ExprNode::MData { expr, .. } => cursor = expr,
-                ExprNode::ForallE { body, .. } => {
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    binder_types.push(binder_type);
                     foralls += 1;
                     cursor = body;
                 }
                 _ => break,
             }
-        }
-        if arity > foralls {
-            return Ok(false);
         }
         let mut codomain_head = cursor;
         loop {
@@ -243,8 +245,11 @@ impl Engine<'_> {
                 _ => break,
             }
         }
+        // A Type-valued codomain (Sort (never_zero), Type-valued inductive, or a
+        // type-constructor binder `f : ... → Sort (never_zero)`) guarantees by CIC
+        // `imax` that neither the expression nor any application of it inhabits `Prop`.
         match codomain_head.node() {
-            ExprNode::Sort { .. } => Ok(true),
+            ExprNode::Sort { .. } if arity <= foralls => Ok(true),
             ExprNode::Const { name, .. } => {
                 let Some(ConstantInfo::Induct(induct)) = self.work.env.find(name) else {
                     return Ok(false);
@@ -255,6 +260,44 @@ impl Engine<'_> {
                     match ind_cursor.node() {
                         ExprNode::MData { expr, .. } => ind_cursor = expr,
                         ExprNode::ForallE { body, .. } => ind_cursor = body,
+                        ExprNode::Sort { level } => return Ok(level.is_never_zero()),
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            ExprNode::FVar { id } => {
+                let Some(local) = locals.find(id) else {
+                    return Ok(false);
+                };
+                let mut local_cursor = &local.type_;
+                loop {
+                    self.meter.tick()?;
+                    match local_cursor.node() {
+                        ExprNode::MData { expr, .. } => local_cursor = expr,
+                        ExprNode::ForallE { body, .. } => local_cursor = body,
+                        ExprNode::Sort { level } => return Ok(level.is_never_zero()),
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            ExprNode::BVar { idx } => {
+                let Some(mut binder_cursor) = usize::try_from(*idx)
+                    .ok()
+                    .and_then(|offset| {
+                        binder_types
+                            .len()
+                            .checked_sub(1)
+                            .and_then(|last| last.checked_sub(offset))
+                    })
+                    .and_then(|pos| binder_types.get(pos).copied())
+                else {
+                    return Ok(false);
+                };
+                loop {
+                    self.meter.tick()?;
+                    match binder_cursor.node() {
+                        ExprNode::MData { expr, .. } => binder_cursor = expr,
+                        ExprNode::ForallE { body, .. } => binder_cursor = body,
                         ExprNode::Sort { level } => return Ok(level.is_never_zero()),
                         _ => return Ok(false),
                     }

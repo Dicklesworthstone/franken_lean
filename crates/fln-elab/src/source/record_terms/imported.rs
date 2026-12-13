@@ -1526,41 +1526,96 @@ impl Context {
             if name != &projection.owner {
                 return Err(malformed());
             }
-            let (base, value) = match self.txn.env.find(&projection.name).cloned() {
+            let (value, projected_type) = match self.txn.env.find(&projection.name).cloned() {
                 Some(ConstantInfo::Defn(definition))
                     if definition.safety == DefinitionSafety::Safe =>
                 {
-                    (definition.base, definition.value)
+                    self.apply_imported_projection_body(
+                        &definition.base,
+                        &definition.value,
+                        levels,
+                        parameters,
+                        receiver.value,
+                        projection,
+                    )?
                 }
-                Some(ConstantInfo::Thm(theorem)) => (theorem.base, theorem.value),
+                Some(ConstantInfo::Thm(theorem)) => self.apply_imported_projection_body(
+                    &theorem.base,
+                    &theorem.value,
+                    levels,
+                    parameters,
+                    receiver.value,
+                    projection,
+                )?,
+                // In Lean 4's module system (`module` files), public projections of
+                // `Prop`-valued classes (e.g. `LawfulMonadAttach.toWeaklyLawfulMonadAttach`,
+                // `WeaklyLawfulMonadAttach.map_attach`) and opaque public projections are
+                // exported as `Axiom` in the public `.olean` interface with their proof/body
+                // erased. Apply the projection constant directly and verify its type.
+                Some(ConstantInfo::Axiom(axiom)) if !axiom.is_unsafe => {
+                    let base = axiom.base;
+                    if base.level_params.len() != levels.len() {
+                        return Err(malformed());
+                    }
+                    let mut value = Expr::const_(projection.name.clone(), levels.clone());
+                    let mut type_ =
+                        self.instantiate_params(&base.type_, &base.level_params, levels)?;
+                    parameters.push(receiver.value);
+                    for parameter in parameters {
+                        self.tick()?;
+                        let current = self.whnf(&type_)?;
+                        let ExprNode::ForallE {
+                            binder_type, body, ..
+                        } = current.node()
+                        else {
+                            return Err(malformed());
+                        };
+                        let arg_type = self.known_type(&parameter)?.ok_or_else(malformed)?;
+                        self.constrain(&arg_type, binder_type)?;
+                        value = Expr::app(value, parameter.clone());
+                        type_ = self.substitute(body, &parameter)?;
+                    }
+                    (value, type_)
+                }
                 _ => return Err(malformed()),
             };
-            if base.level_params.len() != levels.len() {
-                return Err(malformed());
-            }
-            let mut projected = Typed {
-                value: self.instantiate_params(&value, &base.level_params, levels)?,
-                type_: self.instantiate_params(&base.type_, &base.level_params, levels)?,
-            };
-            parameters.push(receiver.value);
-            for parameter in parameters {
-                self.apply_imported_record_body(&mut projected, &parameter)?;
-            }
-            if let Some(index) = projection.index
-                && !matches!(projected.value.node(), ExprNode::Proj { struct_name, idx, .. }
-                    if struct_name == &projection.owner && *idx == u64::from(index))
-            {
-                return Err(malformed());
-            }
             // Preserve the written receiver. Reducing a projection here expands
             // source lets, duplicating shared thunks and delayed state actions.
             // Conversion may reduce its type; executable value preparation may not.
-            let value = projected.value;
             let type_ = self.known_type(&value)?.ok_or_else(malformed)?;
-            self.constrain(&type_, &projected.type_)?;
+            self.constrain(&type_, &projected_type)?;
             receiver = Typed { value, type_ };
         }
         Ok(receiver)
+    }
+
+    fn apply_imported_projection_body(
+        &mut self,
+        base: &fln_env::constants::ConstantVal,
+        body: &Expr,
+        levels: &[Level],
+        mut parameters: Vec<Expr>,
+        receiver_value: Expr,
+        projection: &Projection,
+    ) -> Result<(Expr, Expr), NatDefinitionElabError> {
+        if base.level_params.len() != levels.len() {
+            return Err(malformed());
+        }
+        let mut projected = Typed {
+            value: self.instantiate_params(body, &base.level_params, levels)?,
+            type_: self.instantiate_params(&base.type_, &base.level_params, levels)?,
+        };
+        parameters.push(receiver_value);
+        for parameter in parameters {
+            self.apply_imported_record_body(&mut projected, &parameter)?;
+        }
+        if let Some(index) = projection.index
+            && !matches!(projected.value.node(), ExprNode::Proj { struct_name, idx, .. }
+                if struct_name == &projection.owner && *idx == u64::from(index))
+        {
+            return Err(malformed());
+        }
+        Ok((projected.value, projected.type_))
     }
 }
 

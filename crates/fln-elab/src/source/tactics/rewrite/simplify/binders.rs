@@ -10,7 +10,9 @@ struct BinderFrame {
     parent: Option<usize>,
     root: Expr,
     binder: Expr,
-    local: LocalDecl,
+    /// `Some(local)` when opening a binder body; `None` when descending into
+    /// the non-dependent domain `P` of a propositional implication `P → Q`.
+    local: Option<LocalDecl>,
     outer: LocalContext,
     inner: LocalContext,
 }
@@ -319,8 +321,11 @@ impl Context {
         else {
             return Err(error(TacticError::MalformedScript));
         };
+        let Some(local) = &frame.local else {
+            return Err(error(TacticError::MalformedScript));
+        };
         let closed = body
-            .abstract_fvar(&frame.local.id, 0)
+            .abstract_fvar(&local.id, 0)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
         let next = Expr::lam(
             binder_name.clone(),
@@ -329,7 +334,7 @@ impl Context {
             *binder_info,
         );
         // Abstract the body evidence before restoring the enclosing context.
-        let pointwise = self.close_equality_binder(&frame.local, evidence.value, true)?;
+        let pointwise = self.close_equality_binder(local, evidence.value, true)?;
         self.txn.lctx = frame.outer.clone();
         let type_ = self
             .known_type(&frame.binder)?
@@ -374,9 +379,12 @@ impl Context {
         else {
             return Err(error(TacticError::MalformedScript));
         };
+        let Some(local) = &frame.local else {
+            return Err(error(TacticError::MalformedScript));
+        };
         let close = |expression: &Expr, non_dep| {
             expression
-                .abstract_fvar(&frame.local.id, 0)
+                .abstract_fvar(&local.id, 0)
                 .map(|body| {
                     Expr::let_e(
                         decl_name.clone(),
@@ -421,6 +429,9 @@ impl Context {
         let previous = self.simp_reductions.take();
         let result = match frame.binder.node() {
             ExprNode::Lam { .. } => self.simp_close_lambda(frame, body, evidence),
+            ExprNode::ForallE { .. } if frame.local.is_none() => {
+                self.simp_close_forall_domain(frame, body, evidence)
+            }
             ExprNode::ForallE { .. } => self.simp_close_forall(frame, body, evidence),
             ExprNode::LetE { non_dep: true, .. } => self.simp_close_have(frame, body, evidence),
             _ => unreachable!("only opened binders have frames"),
@@ -516,8 +527,8 @@ impl Context {
                     parent: scan.parent,
                     root: scan.root.clone(),
                     binder: scan.term.clone(),
-                    local: local.clone(),
-                    outer: enclosing,
+                    local: Some(local.clone()),
+                    outer: enclosing.clone(),
                     inner: self.txn.lctx.clone(),
                 };
                 let index = frames.len();
@@ -548,6 +559,25 @@ impl Context {
                     term: opened,
                     parent: Some(index),
                 });
+                // A non-dependent propositional arrow `P → Q` also simplifies
+                // binders inside `P` (`simpArrow` at the pin), lifting `P = P'`
+                // via `congrArg (fun X => X → Q)` without disturbing `Q`.
+                if matches!(scan.term.node(), ExprNode::ForallE { .. }) && !body.has_loose_bvars() {
+                    let domain_index = frames.len();
+                    frames.push(BinderFrame {
+                        parent: scan.parent,
+                        root: scan.root.clone(),
+                        binder: scan.term.clone(),
+                        local: None,
+                        outer: enclosing.clone(),
+                        inner: enclosing,
+                    });
+                    pending.push(Scan {
+                        root: binder_type.clone(),
+                        term: binder_type.clone(),
+                        parent: Some(domain_index),
+                    });
+                }
                 continue;
             }
             // Dependent lets only admit definitional simplification at the pin.

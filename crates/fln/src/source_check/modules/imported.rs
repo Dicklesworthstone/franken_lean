@@ -2137,11 +2137,16 @@ impl Engine {
                         Some(fln_env::constants::ConstantInfo::Defn(defn))
                             if defn.safety == fln_env::constants::DefinitionSafety::Safe
                     );
+                    let has_discr_eq = row.discr_h_names.iter().any(Option::is_some);
                     let plain_alts = !row.alt_infos.is_empty()
                         && row.num_discrs > 0
-                        && row.discr_h_names.iter().all(Option::is_none)
                         && row.alt_infos.iter().all(|alt| {
-                            alt.num_overlaps == 0 && (alt.num_fields == 0) == alt.has_unit_thunk
+                            alt.num_overlaps == 0
+                                && if has_discr_eq {
+                                    !alt.has_unit_thunk
+                                } else {
+                                    (alt.num_fields == 0) == alt.has_unit_thunk
+                                }
                         });
                     if is_safe_defn && plain_alts {
                         imported_rows.push(fln_elab::source::matcher::journal::ImportedRow {

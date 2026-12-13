@@ -79,7 +79,7 @@ impl Context {
         };
         let alpha_whnf = self.whnf(&alpha)?;
         let beta_whnf = self.whnf(&beta)?;
-        if !self.proof_types_match(&alpha_whnf, &beta_whnf)? {
+        if !self.proof_types_match_default(&alpha_whnf, &beta_whnf)? {
             return Ok(None);
         }
         Ok(Some(Typed {
@@ -425,7 +425,7 @@ impl Context {
                 .ok_or_else(|| error(TacticError::SubstitutionLocal))?;
             let alpha_whnf = self.whnf(&alpha)?;
             let beta_whnf = self.whnf(&beta)?;
-            let same_type = self.proof_types_match(&alpha_whnf, &beta_whnf)?;
+            let same_type = self.proof_types_match_default(&alpha_whnf, &beta_whnf)?;
             if !same_type && stage != 0 {
                 return Err(error(TacticError::SubstitutionLocal));
             }

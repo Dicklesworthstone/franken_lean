@@ -214,8 +214,10 @@ impl Context {
             || &right.constructor.induct != name
             || !family.ctors.contains(&left.constructor.base.name)
             || !family.ctors.contains(&right.constructor.base.name)
-            || left.levels != *levels
-            || right.levels != *levels
+            || left.levels.len() != levels.len()
+            || !left.levels.iter().zip(levels).all(|(a, b)| a.is_equiv(b))
+            || right.levels.len() != levels.len()
+            || !right.levels.iter().zip(levels).all(|(a, b)| a.is_equiv(b))
             || recursor.base.level_params.len() != levels.len() + 1
             || recursor.base.level_params[1..] != family.base.level_params
         {
@@ -231,7 +233,9 @@ impl Context {
             return Err(error(TacticError::ConstructorEquality));
         }
         for ((left, right), actual) in left.parameters.iter().zip(&right.parameters).zip(&values) {
-            if !self.proof_types_match(left, actual)? || !self.proof_types_match(right, actual)? {
+            if !self.proof_types_match_default(left, actual)?
+                || !self.proof_types_match_default(right, actual)?
+            {
                 return Err(error(TacticError::ConstructorEquality));
             }
         }
@@ -455,7 +459,8 @@ impl Context {
                 let mut equalities = Vec::new();
                 for (field, old) in binders[..field_count].iter().zip(&left.fields) {
                     let universe = self.type_universe(&old.type_)?;
-                    let heterogeneous = !self.proof_types_match(&old.type_, &field.type_)?;
+                    let heterogeneous =
+                        !self.proof_types_match_default(&old.type_, &field.type_)?;
                     let relation = FieldRelation {
                         universe,
                         heterogeneous,

@@ -1073,16 +1073,28 @@ impl Engine<'_> {
             return Ok(None);
         }
         if !auxiliary {
-            let compatible = if recursor.base.level_params == family.base.level_params {
-                levels == constructor_levels
+            let expected_levels = if recursor.base.level_params == family.base.level_params {
+                Some(levels.as_slice())
+            } else if recursor.base.level_params.len() == family.base.level_params.len() + 1
+                && recursor.base.level_params[1..] == family.base.level_params
+                && levels.len() == constructor_levels.len() + 1
+            {
+                Some(&levels[1..])
             } else {
-                recursor.base.level_params.len() == family.base.level_params.len() + 1
-                    && recursor.base.level_params[1..] == family.base.level_params
-                    && levels.len() == constructor_levels.len() + 1
-                    && levels[1..] == *constructor_levels
+                None
             };
-            if !compatible {
+            let Some(expected_levels) = expected_levels else {
                 return Ok(None);
+            };
+            if expected_levels.len() != constructor_levels.len() {
+                return Ok(None);
+            }
+            for (expected, actual) in expected_levels.iter().zip(constructor_levels) {
+                let expected = simplify_level(expected, &mut self.meter)?;
+                let actual = simplify_level(actual, &mut self.meter)?;
+                if !same_levels(&expected, &actual, &mut self.meter)? {
+                    return Ok(None);
+                }
             }
         }
         let pending = if auxiliary {

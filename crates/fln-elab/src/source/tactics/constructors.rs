@@ -197,7 +197,11 @@ impl Context {
             || ctor.induct != family.family.base.name
             || !family.family.ctors.contains(name)
             || ctor.num_params != family.family.num_params
-            || levels != &family.levels
+            || levels.len() != family.levels.len()
+            || !levels
+                .iter()
+                .zip(&family.levels)
+                .all(|(a, b)| a.is_equiv(b))
             || arguments.len() != ctor.num_params as usize + ctor.num_fields as usize
         {
             return Ok(None);
@@ -370,7 +374,7 @@ impl Context {
             };
             let actual_type = self.whnf(&actual_type)?;
             let expected_type = self.whnf(&minor_type)?;
-            if !self.proof_types_match(&actual_type, &expected_type)? {
+            if !self.proof_types_match_default(&actual_type, &expected_type)? {
                 return Ok(None);
             }
             let mut minor = value;
@@ -478,7 +482,7 @@ impl Context {
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         let field = &left.fields[index];
         let other = &right.fields[index];
-        if !self.proof_types_match(&field.type_, &other.type_)? {
+        if !self.proof_types_match_default(&field.type_, &other.type_)? {
             return self.dependent_constructor_field_equality(equality, family, left, right, index);
         }
         let Some(selector) = self.equality_selector(
@@ -953,7 +957,7 @@ impl Context {
             if let Some((_, alpha, left, beta, right)) =
                 super::equality::heterogeneous_target(&type_)
             {
-                if !self.proof_types_match(&alpha, &beta)? {
+                if !self.proof_types_match_default(&alpha, &beta)? {
                     return Ok(false);
                 }
                 return self.injections_sides_not_literals(&left, &right);
@@ -1034,7 +1038,7 @@ impl Context {
         // `h`, so a later `subst` of its right-hand variable would be cyclic.
         for (field, other) in left.fields.iter().zip(&right.fields) {
             self.tick()?;
-            if !self.proof_types_match(&field.type_, &other.type_)? {
+            if !self.proof_types_match_default(&field.type_, &other.type_)? {
                 return self.inject_dependent_proof_goal(proof, goal, &equality, names);
             }
         }

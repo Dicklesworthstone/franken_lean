@@ -152,6 +152,31 @@ impl Context {
         term: Typed,
         transform: impl FnOnce(&mut Self, &Expr, &Expr, &Expr) -> Result<Expr, NatDefinitionElabError>,
     ) -> Result<(ProofGoal, FVarId), NatDefinitionElabError> {
+        self.generalized_proof_goal_with_eq(
+            proof,
+            goal,
+            name,
+            equality,
+            term,
+            |ctx, target, expr, marker, _| transform(ctx, target, expr, marker),
+        )
+    }
+
+    pub(super) fn generalized_proof_goal_with_eq(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        name: Name,
+        equality: Option<Name>,
+        term: Typed,
+        transform: impl FnOnce(
+            &mut Self,
+            &Expr,
+            &Expr,
+            &Expr,
+            Option<&Expr>,
+        ) -> Result<Expr, NatDefinitionElabError>,
+    ) -> Result<(ProofGoal, FVarId), NatDefinitionElabError> {
         self.tick()?;
         if name.is_anonymous()
             || equality
@@ -171,7 +196,18 @@ impl Context {
         let target = self.instantiate(&goal.target)?;
         self.require_resolved(&[expression.clone(), domain.clone(), target.clone()])?;
         let marker = FVarId(self.fresh_name()?);
-        let mut target = transform(self, &target, &expression, &Expr::fvar(marker.clone()))?;
+        let eq_marker = equality
+            .as_ref()
+            .map(|_| self.fresh_name().map(FVarId))
+            .transpose()?;
+        let eq_marker_expr = eq_marker.as_ref().map(|id| Expr::fvar(id.clone()));
+        let mut target = transform(
+            self,
+            &target,
+            &expression,
+            &Expr::fvar(marker.clone()),
+            eq_marker_expr.as_ref(),
+        )?;
         let mut reflexivity = None;
         if let Some(equality) = &equality {
             let sort = self
@@ -189,7 +225,13 @@ impl Context {
                     Expr::fvar(marker.clone()),
                 ],
             );
-            target = Expr::forall_e(equality.clone(), equation, target, BinderInfo::Default);
+            let eq_body = match &eq_marker {
+                Some(id) => target
+                    .abstract_fvar(id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                None => target,
+            };
+            target = Expr::forall_e(equality.clone(), equation, eq_body, BinderInfo::Default);
             reflexivity = Some(app(
                 Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
                 [domain.clone(), expression.clone()],

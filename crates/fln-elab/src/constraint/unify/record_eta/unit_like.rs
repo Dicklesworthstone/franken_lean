@@ -15,10 +15,17 @@ impl Engine<'_> {
         locals: &LocalContext,
         pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
+        if self.cannot_be_unit_like(left, locals)? {
+            return Ok(false);
+        }
         let Some(left_type) = self.eta_neutral_type(left, locals)? else {
             return Ok(false);
         };
-        let left_type = self.whnf(&left_type, locals)?;
+        let left_type = if self.is_whnf_type_head(&left_type) {
+            left_type
+        } else {
+            self.whnf(&left_type, locals)?
+        };
         let (head, parameters) = self.eta_spine(&left_type)?;
         let ExprNode::Const { name, levels } = head.node() else {
             return Ok(false);
@@ -98,5 +105,142 @@ impl Engine<'_> {
             pending.push_front((left_type, right_type, locals.clone()));
         }
         Ok(true)
+    }
+
+    /// O(1) syntactic filter: returns `true` only when `expr`'s type is
+    /// syntactically guaranteed not to be a safe, nonrecursive, nonindexed,
+    /// zero-field structure (`Sort`, `ForallE`, or an inductive failing
+    /// `unit_like_eta`'s shape preconditions). Avoiding `eta_neutral_type` on
+    /// functions, sorts, and non-unit-like records (`Monad`, `Functor`,
+    /// `Except`, `Subtype`, etc.) eliminates deep typeclass-diamond walks.
+    fn cannot_be_unit_like(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        let mut head = expr;
+        let mut arity = 0usize;
+        loop {
+            self.meter.tick()?;
+            match head.node() {
+                ExprNode::App { f, .. } => {
+                    arity += 1;
+                    head = f;
+                }
+                ExprNode::MData { expr, .. } => head = expr,
+                _ => break,
+            }
+        }
+        let head_type: &Expr = match head.node() {
+            ExprNode::Sort { .. }
+            | ExprNode::ForallE { .. }
+            | ExprNode::Lam { .. }
+            | ExprNode::Lit { .. } => return Ok(true),
+            ExprNode::FVar { id } => {
+                let Some(local) = locals.find(id) else {
+                    return Ok(false);
+                };
+                &local.type_
+            }
+            ExprNode::MVar { id } => {
+                let Some(decl) = self.work.mvars.get_decl(id) else {
+                    return Ok(false);
+                };
+                &decl.type_
+            }
+            ExprNode::Const { name, .. } => {
+                let Some(info) = self.work.env.find(name) else {
+                    return Ok(false);
+                };
+                if matches!(info, ConstantInfo::Induct(_)) {
+                    return Ok(true);
+                }
+                &info.constant_val().type_
+            }
+            ExprNode::Proj {
+                struct_name, idx, ..
+            } => {
+                let Some(ConstantInfo::Induct(family)) = self.work.env.find(struct_name) else {
+                    return Ok(false);
+                };
+                let [ctor_name] = family.ctors.as_slice() else {
+                    return Ok(false);
+                };
+                let Some(ConstantInfo::Ctor(ctor)) = self.work.env.find(ctor_name) else {
+                    return Ok(false);
+                };
+                let target = (ctor.num_params as usize).saturating_add(*idx as usize);
+                let mut cursor = &ctor.base.type_;
+                let mut seen = 0usize;
+                loop {
+                    self.meter.tick()?;
+                    match cursor.node() {
+                        ExprNode::MData { expr, .. } => cursor = expr,
+                        ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            if seen == target {
+                                break binder_type;
+                            }
+                            seen += 1;
+                            cursor = body;
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            _ => return Ok(false),
+        };
+        let mut cursor = head_type;
+        let mut foralls = 0usize;
+        loop {
+            self.meter.tick()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::ForallE { body, .. } => {
+                    foralls += 1;
+                    cursor = body;
+                }
+                _ => break,
+            }
+        }
+        if arity < foralls {
+            return Ok(true);
+        }
+        if arity > foralls {
+            return Ok(false);
+        }
+        let mut codomain_head = cursor;
+        loop {
+            self.meter.tick()?;
+            match codomain_head.node() {
+                ExprNode::App { f, .. } => codomain_head = f,
+                ExprNode::MData { expr, .. } => codomain_head = expr,
+                _ => break,
+            }
+        }
+        match codomain_head.node() {
+            ExprNode::Sort { .. } => Ok(true),
+            ExprNode::Const { name, .. } => {
+                let Some(ConstantInfo::Induct(induct)) = self.work.env.find(name) else {
+                    return Ok(false);
+                };
+                if induct.is_unsafe
+                    || induct.is_rec
+                    || induct.is_reflexive
+                    || induct.num_indices != 0
+                    || induct.num_nested != 0
+                    || induct.all.len() != 1
+                    || induct.ctors.len() != 1
+                {
+                    return Ok(true);
+                }
+                let Some(ConstantInfo::Ctor(ctor)) = self.work.env.find(&induct.ctors[0]) else {
+                    return Ok(false);
+                };
+                Ok(ctor.num_fields != 0)
+            }
+            _ => Ok(false),
+        }
     }
 }

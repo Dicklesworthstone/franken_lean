@@ -337,126 +337,290 @@ impl Context {
         root: &Expr,
         selection: Option<&Selection>,
     ) -> Result<Expr, NatDefinitionElabError> {
+        enum UnfoldTask<'a> {
+            Visit {
+                term: &'a Expr,
+                function_position: bool,
+                scope_id: usize,
+            },
+            Finish {
+                term: &'a Expr,
+                function_position: bool,
+                scope_id: usize,
+                body_scope_id: usize,
+            },
+            EnterBinder {
+                type_term: &'a Expr,
+                outer_scope_id: usize,
+            },
+            ExitBinder,
+        }
+        let cache_key = |term: &Expr, function_position: bool, scope_id: usize| {
+            (
+                term.allocation_identity(),
+                function_position,
+                if term.has_loose_bvars() { scope_id } else { 0 },
+            )
+        };
         // A curried function prefix belongs to its enclosing application.
         // Unfolding it first can expose a lambda and lose the original
         // arguments' permission to instantiate a selected definition under
         // `-beta`. Standalone occurrences still need their own reduction.
-        let mut done: HashMap<(usize, bool), Expr> = HashMap::new();
-        let mut work = vec![(root, false, false)];
-        while let Some((term, exit, function_position)) = work.pop() {
-            self.tick()?;
-            let key = (term.allocation_identity(), function_position);
-            if done.contains_key(&key) {
-                continue;
+        // Enclosing binder types are pushed onto `self.source_bvar_types` so
+        // `source_structure_eta_iota` can eta-reduce single-constructor
+        // structure matchers applied to loose `BVar`s beneath binders.
+        let saved_bvars = self.source_bvar_types.len();
+        let result = (|| -> Result<Expr, NatDefinitionElabError> {
+            let mut done: HashMap<(usize, bool, usize), Expr> = HashMap::new();
+            let mut next_scope_id = 0usize;
+            let mut work = vec![UnfoldTask::Visit {
+                term: root,
+                function_position: false,
+                scope_id: 0,
+            }];
+            while let Some(task) = work.pop() {
+                self.tick()?;
+                match task {
+                    UnfoldTask::EnterBinder {
+                        type_term,
+                        outer_scope_id,
+                    } => {
+                        let ty = done[&cache_key(type_term, false, outer_scope_id)].clone();
+                        self.source_bvar_types.push(ty);
+                    }
+                    UnfoldTask::ExitBinder => {
+                        self.source_bvar_types.pop();
+                    }
+                    UnfoldTask::Visit {
+                        term,
+                        function_position,
+                        scope_id,
+                    } => {
+                        let key = cache_key(term, function_position, scope_id);
+                        if done.contains_key(&key) {
+                            continue;
+                        }
+                        match term.node() {
+                            ExprNode::App { f, a } => {
+                                work.push(UnfoldTask::Finish {
+                                    term,
+                                    function_position,
+                                    scope_id,
+                                    body_scope_id: scope_id,
+                                });
+                                work.push(UnfoldTask::Visit {
+                                    term: a,
+                                    function_position: false,
+                                    scope_id,
+                                });
+                                work.push(UnfoldTask::Visit {
+                                    term: f,
+                                    function_position: true,
+                                    scope_id,
+                                });
+                            }
+                            ExprNode::Lam {
+                                binder_type, body, ..
+                            }
+                            | ExprNode::ForallE {
+                                binder_type, body, ..
+                            } => {
+                                next_scope_id += 1;
+                                let body_scope_id = next_scope_id;
+                                work.push(UnfoldTask::Finish {
+                                    term,
+                                    function_position,
+                                    scope_id,
+                                    body_scope_id,
+                                });
+                                work.push(UnfoldTask::ExitBinder);
+                                work.push(UnfoldTask::Visit {
+                                    term: body,
+                                    function_position: false,
+                                    scope_id: body_scope_id,
+                                });
+                                work.push(UnfoldTask::EnterBinder {
+                                    type_term: binder_type,
+                                    outer_scope_id: scope_id,
+                                });
+                                work.push(UnfoldTask::Visit {
+                                    term: binder_type,
+                                    function_position: false,
+                                    scope_id,
+                                });
+                            }
+                            ExprNode::LetE {
+                                type_, value, body, ..
+                            } => {
+                                next_scope_id += 1;
+                                let body_scope_id = next_scope_id;
+                                work.push(UnfoldTask::Finish {
+                                    term,
+                                    function_position,
+                                    scope_id,
+                                    body_scope_id,
+                                });
+                                work.push(UnfoldTask::ExitBinder);
+                                work.push(UnfoldTask::Visit {
+                                    term: body,
+                                    function_position: false,
+                                    scope_id: body_scope_id,
+                                });
+                                work.push(UnfoldTask::EnterBinder {
+                                    type_term: type_,
+                                    outer_scope_id: scope_id,
+                                });
+                                work.push(UnfoldTask::Visit {
+                                    term: value,
+                                    function_position: false,
+                                    scope_id,
+                                });
+                                work.push(UnfoldTask::Visit {
+                                    term: type_,
+                                    function_position: false,
+                                    scope_id,
+                                });
+                            }
+                            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                                work.push(UnfoldTask::Finish {
+                                    term,
+                                    function_position,
+                                    scope_id,
+                                    body_scope_id: scope_id,
+                                });
+                                work.push(UnfoldTask::Visit {
+                                    term: expr,
+                                    function_position: false,
+                                    scope_id,
+                                });
+                            }
+                            _ => {
+                                work.push(UnfoldTask::Finish {
+                                    term,
+                                    function_position,
+                                    scope_id,
+                                    body_scope_id: scope_id,
+                                });
+                            }
+                        }
+                    }
+                    UnfoldTask::Finish {
+                        term,
+                        function_position,
+                        scope_id,
+                        body_scope_id,
+                    } => {
+                        let key = cache_key(term, function_position, scope_id);
+                        if done.contains_key(&key) {
+                            continue;
+                        }
+                        let child = |term: &Expr, child_scope: usize| {
+                            done[&cache_key(term, false, child_scope)].clone()
+                        };
+                        let rebuilt = match term.node() {
+                            ExprNode::App { f, a } => Expr::app(
+                                done[&cache_key(f, true, scope_id)].clone(),
+                                child(a, scope_id),
+                            ),
+                            ExprNode::Lam {
+                                binder_name,
+                                binder_type,
+                                body,
+                                binder_info,
+                            } => Expr::lam(
+                                binder_name.clone(),
+                                child(binder_type, scope_id),
+                                child(body, body_scope_id),
+                                *binder_info,
+                            ),
+                            ExprNode::ForallE {
+                                binder_name,
+                                binder_type,
+                                body,
+                                binder_info,
+                            } => Expr::forall_e(
+                                binder_name.clone(),
+                                child(binder_type, scope_id),
+                                child(body, body_scope_id),
+                                *binder_info,
+                            ),
+                            ExprNode::LetE {
+                                decl_name,
+                                type_,
+                                value,
+                                body,
+                                non_dep,
+                            } => Expr::let_e(
+                                decl_name.clone(),
+                                child(type_, scope_id),
+                                child(value, scope_id),
+                                child(body, body_scope_id),
+                                *non_dep,
+                            ),
+                            ExprNode::MData { data, expr } => {
+                                Expr::mdata(data.clone(), child(expr, scope_id))
+                            }
+                            ExprNode::Proj {
+                                struct_name,
+                                idx,
+                                expr,
+                            } => Expr::proj(struct_name.clone(), *idx, child(expr, scope_id)),
+                            ExprNode::FVar { id } => match selection {
+                                Some(Selection::Local(selected, value)) if selected == id => {
+                                    value.clone()
+                                }
+                                _ => term.clone(),
+                            },
+                            _ => term.clone(),
+                        };
+                        let rebuilt = match selection {
+                            _ if function_position => rebuilt,
+                            Some(Selection::Global(definition)) if self.unfold_tactic => {
+                                self.unfold_selected_definition(&rebuilt, definition)?
+                            }
+                            Some(Selection::Global(definition)) => self.unfold_simp_definition(
+                                &rebuilt,
+                                definition,
+                                self.simp_unfold_partial_app,
+                            )?,
+                            Some(Selection::Automatic(policy)) => {
+                                self.simp_auto_unfold_head(&rebuilt, policy)?
+                            }
+                            _ => rebuilt,
+                        };
+                        // Metadata already on `term` is kept, as the pin's `Simp.visit` keeps it
+                        // (`mkMData m r.expr`): its child is already reduced, and reducing the node again
+                        // would only strip the annotation (such as `borrowed` from `Nat.add`'s `@&` binder).
+                        // When unfolding a definition just produced a fresh `MData` wrapper (e.g. a compiled
+                        // match's `split_info`), its body has not been reduced yet and must still normalize.
+                        let normalized = if function_position
+                            || (matches!(term.node(), ExprNode::MData { .. })
+                                && matches!(rebuilt.node(), ExprNode::MData { .. }))
+                        {
+                            rebuilt
+                        } else {
+                            self.simp_beta_zeta(&rebuilt)?
+                        };
+                        // Different occurrence roles must not split an unchanged shared
+                        // DAG. Compare with metered pair memoization, then reuse the node.
+                        let normalized = if let Some(other) =
+                            done.get(&(key.0, !key.1, key.2)).cloned()
+                            && self.rewrite_same(&normalized, &other)?
+                        {
+                            other
+                        } else {
+                            normalized
+                        };
+                        done.insert(key, normalized);
+                    }
+                }
             }
-            if !exit {
-                work.push((term, true, function_position));
-                if let ExprNode::App { f, a } = term.node() {
-                    work.push((a, false, false));
-                    work.push((f, false, true));
-                } else {
-                    work.extend(
-                        children(term)
-                            .into_iter()
-                            .rev()
-                            .flatten()
-                            .map(|child| (child, false, false)),
-                    );
-                }
-                continue;
-            }
-            let child = |term: &Expr| done[&(term.allocation_identity(), false)].clone();
-            let rebuilt = match term.node() {
-                ExprNode::App { f, a } => {
-                    Expr::app(done[&(f.allocation_identity(), true)].clone(), child(a))
-                }
-                ExprNode::Lam {
-                    binder_name,
-                    binder_type,
-                    body,
-                    binder_info,
-                } => Expr::lam(
-                    binder_name.clone(),
-                    child(binder_type),
-                    child(body),
-                    *binder_info,
-                ),
-                ExprNode::ForallE {
-                    binder_name,
-                    binder_type,
-                    body,
-                    binder_info,
-                } => Expr::forall_e(
-                    binder_name.clone(),
-                    child(binder_type),
-                    child(body),
-                    *binder_info,
-                ),
-                ExprNode::LetE {
-                    decl_name,
-                    type_,
-                    value,
-                    body,
-                    non_dep,
-                } => Expr::let_e(
-                    decl_name.clone(),
-                    child(type_),
-                    child(value),
-                    child(body),
-                    *non_dep,
-                ),
-                ExprNode::MData { data, expr } => Expr::mdata(data.clone(), child(expr)),
-                ExprNode::Proj {
-                    struct_name,
-                    idx,
-                    expr,
-                } => Expr::proj(struct_name.clone(), *idx, child(expr)),
-                ExprNode::FVar { id } => match selection {
-                    Some(Selection::Local(selected, value)) if selected == id => value.clone(),
-                    _ => term.clone(),
-                },
-                _ => term.clone(),
-            };
-            let rebuilt = match selection {
-                _ if function_position => rebuilt,
-                Some(Selection::Global(definition)) if self.unfold_tactic => {
-                    self.unfold_selected_definition(&rebuilt, definition)?
-                }
-                Some(Selection::Global(definition)) => {
-                    self.unfold_simp_definition(&rebuilt, definition, self.simp_unfold_partial_app)?
-                }
-                Some(Selection::Automatic(policy)) => {
-                    self.simp_auto_unfold_head(&rebuilt, policy)?
-                }
-                _ => rebuilt,
-            };
-            // Metadata already on `term` is kept, as the pin's `Simp.visit` keeps it
-            // (`mkMData m r.expr`): its child is already reduced, and reducing the node again
-            // would only strip the annotation (such as `borrowed` from `Nat.add`'s `@&` binder).
-            // When unfolding a definition just produced a fresh `MData` wrapper (e.g. a compiled
-            // match's `split_info`), its body has not been reduced yet and must still normalize.
-            let normalized = if function_position
-                || (matches!(term.node(), ExprNode::MData { .. })
-                    && matches!(rebuilt.node(), ExprNode::MData { .. }))
-            {
-                rebuilt
-            } else {
-                self.simp_beta_zeta(&rebuilt)?
-            };
-            // Different occurrence roles must not split an unchanged shared
-            // DAG. Compare with metered pair memoization, then reuse the node.
-            let normalized = if let Some(other) = done.get(&(key.0, !key.1)).cloned()
-                && self.rewrite_same(&normalized, &other)?
-            {
-                other
-            } else {
-                normalized
-            };
-            done.insert(key, normalized);
-        }
-        Ok(done
-            .remove(&(root.allocation_identity(), false))
-            .expect("selected unfolding finishes the root"))
+            Ok(done
+                .remove(&cache_key(root, false, 0))
+                .expect("selected unfolding finishes the root"))
+        })();
+        self.source_bvar_types.truncate(saved_bvars);
+        result
     }
 
     /// No head delta: selected definitions remain under the simp set's control.

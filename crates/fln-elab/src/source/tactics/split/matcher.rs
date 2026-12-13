@@ -51,6 +51,15 @@ struct OpenedAlt {
     fields: Vec<LocalDecl>,
     patterns: Vec<Expr>,
     overlap_props: Vec<Expr>,
+    has_unit_thunk: bool,
+    discr_eq_types: Vec<Expr>,
+}
+
+struct OpenedAltParts {
+    fields: Vec<LocalDecl>,
+    patterns: Vec<Expr>,
+    has_unit_thunk: bool,
+    discr_eq_types: Vec<Expr>,
 }
 
 fn unsupported() -> NatDefinitionElabError {
@@ -352,15 +361,15 @@ impl Context {
                 let discr_name = self.fresh_inaccessible(&plan.motive_names[r])?;
                 let eq_name = self.fresh_inaccessible(&super::name(&["heq"]))?;
                 let pos = plan.row.num_params + 1 + r;
-                let (next_goal, id) = self.generalized_proof_goal_with(
+                let (next_goal, id) = self.generalized_proof_goal_with_eq(
                     proof,
                     goal,
                     discr_name,
                     Some(eq_name),
                     discr.clone(),
-                    |context, target, expression, marker| {
+                    |context, target, expression, marker, eq_marker| {
                         context.split_generalize_declared_matcher(
-                            target, &plan, pos, expression, marker,
+                            target, &plan, pos, expression, marker, eq_marker,
                         )
                     },
                 )?;
@@ -917,6 +926,7 @@ impl Context {
         Ok((branch_term, branch))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn split_generalize_declared_matcher(
         &mut self,
         target: &Expr,
@@ -924,6 +934,7 @@ impl Context {
         position: usize,
         expression: &Expr,
         marker: &Expr,
+        eq_marker: Option<&Expr>,
     ) -> Result<Expr, NatDefinitionElabError> {
         let prefix = self.instantiate(&plan.prefix)?;
         let mut done = HashMap::<usize, Expr>::new();
@@ -970,6 +981,20 @@ impl Context {
             {
                 let (vhead, mut vargs) = spine(&value);
                 vargs[position] = marker.clone();
+                if let Some(eq_marker) = eq_marker
+                    && self.txn.env.contains(&super::name(&["Eq", "trans"]))
+                {
+                    let alt_offset = plan.row.prefix();
+                    for (alt_idx, &field_count) in plan.row.alt_fields.iter().enumerate() {
+                        vargs[alt_offset + alt_idx] = self.rewrite_alt_discr_eqs(
+                            &vargs[alt_offset + alt_idx],
+                            field_count,
+                            expression,
+                            marker,
+                            eq_marker,
+                        )?;
+                    }
+                }
                 value = vargs.into_iter().fold(vhead, Expr::app);
                 found = true;
             }
@@ -980,6 +1005,101 @@ impl Context {
         }
         done.remove(&target.allocation_identity())
             .ok_or_else(unsupported)
+    }
+
+    /// `withNewAltEqs` (`Lean/Meta/Tactic/Split.lean:184-187`): when generalizing
+    /// computed discriminant `expression` to `marker` with `eq_marker : expression = marker`,
+    /// update each dependent `match h : e with` alternative's `h : expression = pat` binder
+    /// to `h' : marker = pat`, substituting `Eq.trans eq_marker h'` for `h` in the body.
+    fn rewrite_alt_discr_eqs(
+        &mut self,
+        alt: &Expr,
+        field_count: usize,
+        expression: &Expr,
+        marker: &Expr,
+        eq_marker: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut cursor = alt.clone();
+        let mut fields: Vec<(Name, Expr, BinderInfo, FVarId)> = Vec::with_capacity(field_count);
+        for _ in 0..field_count {
+            let ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = cursor.node()
+            else {
+                return Ok(alt.clone());
+            };
+            let id = FVarId(self.fresh_name()?);
+            let (name, ty, bi, inner) = (
+                binder_name.clone(),
+                binder_type.clone(),
+                *binder_info,
+                body.clone(),
+            );
+            cursor = self.substitute(&inner, &Expr::fvar(id.clone()))?;
+            fields.push((name, ty, bi, id));
+        }
+        let mut eq_binders: Vec<(Name, Expr, BinderInfo, FVarId)> = Vec::new();
+        let mut changed = false;
+        while let ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } = cursor.node()
+        {
+            let Some((level, ty, lhs, rhs)) = equality_target(binder_type) else {
+                break;
+            };
+            let (name, bi, inner) = (binder_name.clone(), *binder_info, body.clone());
+            let new_id = FVarId(self.fresh_name()?);
+            if lhs == *expression {
+                let new_eq_ty = apps(
+                    Expr::const_(super::name(&["Eq"]), vec![level.clone()]),
+                    [ty.clone(), marker.clone(), rhs.clone()],
+                );
+                let trans = apps(
+                    Expr::const_(super::name(&["Eq", "trans"]), vec![level]),
+                    [
+                        ty,
+                        expression.clone(),
+                        marker.clone(),
+                        rhs,
+                        eq_marker.clone(),
+                        Expr::fvar(new_id.clone()),
+                    ],
+                );
+                cursor = self.substitute(&inner, &trans)?;
+                eq_binders.push((name, new_eq_ty, bi, new_id));
+                changed = true;
+            } else {
+                let eq_ty = binder_type.clone();
+                cursor = self.substitute(&inner, &Expr::fvar(new_id.clone()))?;
+                eq_binders.push((name, eq_ty, bi, new_id));
+            }
+        }
+        if !changed {
+            return Ok(alt.clone());
+        }
+        for (name, ty, bi, id) in eq_binders.into_iter().rev() {
+            cursor = Expr::lam(
+                name,
+                ty,
+                cursor.abstract_fvar(&id, 0).map_err(|_| unsupported())?,
+                bi,
+            );
+        }
+        for (name, ty, bi, id) in fields.into_iter().rev() {
+            cursor = Expr::lam(
+                name,
+                ty,
+                cursor.abstract_fvar(&id, 0).map_err(|_| unsupported())?,
+                bi,
+            );
+        }
+        Ok(cursor)
     }
 
     fn open_declared_matcher_alternatives(
@@ -1038,7 +1158,12 @@ impl Context {
             for (index, alt_type) in raw_alt_types.iter().enumerate() {
                 self.tick()?;
                 let base_len = self.txn.lctx.len();
-                let (fields, patterns) = self.open_single_alt_type(
+                let OpenedAltParts {
+                    fields,
+                    patterns,
+                    has_unit_thunk,
+                    discr_eq_types,
+                } = self.open_single_alt_type(
                     alt_type,
                     plan.row.alt_fields[index],
                     &plan.alt_binder_names[index],
@@ -1049,7 +1174,11 @@ impl Context {
                 let mut overlap_props = Vec::new();
                 for earlier in 0..index {
                     let earlier_checkpoint = self.txn.lctx.len();
-                    let (earlier_fields, earlier_patterns) = self.open_single_alt_type(
+                    let OpenedAltParts {
+                        fields: earlier_fields,
+                        patterns: earlier_patterns,
+                        ..
+                    } = self.open_single_alt_type(
                         &raw_alt_types[earlier],
                         plan.row.alt_fields[earlier],
                         &plan.alt_binder_names[earlier],
@@ -1079,6 +1208,8 @@ impl Context {
                     fields,
                     patterns,
                     overlap_props,
+                    has_unit_thunk,
+                    discr_eq_types,
                 });
             }
             Ok(opened)
@@ -1094,14 +1225,22 @@ impl Context {
         names: &[Name],
         motive_id: &FVarId,
         num_discrs: usize,
-    ) -> Result<(Vec<LocalDecl>, Vec<Expr>), NatDefinitionElabError> {
+    ) -> Result<OpenedAltParts, NatDefinitionElabError> {
         let mut cursor = alt_type.clone();
         let mut fields = Vec::with_capacity(field_count);
+        let mut has_unit_thunk = false;
         if field_count == 0 {
-            let ExprNode::ForallE { body, .. } = cursor.node() else {
-                return Err(unsupported());
-            };
-            cursor = self.substitute(body, &constant("Unit.unit", Vec::new()))?;
+            if let ExprNode::ForallE {
+                binder_type, body, ..
+            } = cursor.node()
+                && matches!(
+                    binder_type.node(),
+                    ExprNode::Const { name, levels } if *name == super::name(&["Unit"]) && levels.is_empty()
+                )
+            {
+                has_unit_thunk = true;
+                cursor = self.substitute(body, &constant("Unit.unit", Vec::new()))?;
+            }
         } else {
             for idx in 0..field_count {
                 let (binder_name, binder_type, body) = match cursor.node() {
@@ -1123,13 +1262,40 @@ impl Context {
                 cursor = self.substitute(&body, &Expr::fvar(id))?;
             }
         }
+        // Dependent `match h : e with` matchers append non-dependent `Eq`/`HEq`
+        // discriminant equality binders after the pattern fields.
+        let mut discr_eq_types = Vec::new();
+        while let ExprNode::ForallE {
+            binder_type, body, ..
+        } = cursor.node()
+        {
+            if body.has_loose_bvars() {
+                break;
+            }
+            let (eq_head, _) = spine(binder_type);
+            let is_eq = matches!(
+                eq_head.node(),
+                ExprNode::Const { name, .. }
+                    if *name == super::name(&["Eq"]) || *name == super::name(&["HEq"])
+            );
+            if !is_eq {
+                break;
+            }
+            discr_eq_types.push(binder_type.clone());
+            cursor = body.clone();
+        }
         let (head, args) = spine(&cursor);
         if !matches!(head.node(), ExprNode::FVar { id } if id == motive_id)
             || args.len() != num_discrs
         {
             return Err(unsupported());
         }
-        Ok((fields, args))
+        Ok(OpenedAltParts {
+            fields,
+            patterns: args,
+            has_unit_thunk,
+            discr_eq_types,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1465,6 +1631,53 @@ impl Context {
         branch_terms: &[Expr],
         level_params: &[Name],
     ) -> Result<Expr, NatDefinitionElabError> {
+        if opened.iter().any(|alt| !alt.discr_eq_types.is_empty()) {
+            if !opened.iter().all(|alt| alt.overlap_props.is_empty()) {
+                return Err(unsupported());
+            }
+            let mut proof = Expr::const_(plan.matcher.base.name.clone(), splitter_levels.to_vec());
+            for param in &plan.params {
+                proof = Expr::app(proof, param.clone());
+            }
+            proof = Expr::app(proof, motive.clone());
+            for var in vars {
+                proof = Expr::app(proof, Expr::fvar(var.local.id.clone()));
+            }
+            for (alt_index, alt) in opened.iter().enumerate() {
+                let mut alt_body = branch_terms[alt_index].clone();
+                for field in &alt.fields {
+                    alt_body = Expr::app(alt_body, Expr::fvar(field.id.clone()));
+                }
+                for eq_ty in alt.discr_eq_types.iter().rev() {
+                    alt_body = Expr::lam(
+                        Name::anonymous(),
+                        eq_ty.clone(),
+                        alt_body,
+                        BinderInfo::Default,
+                    );
+                }
+                if alt.has_unit_thunk {
+                    alt_body = Expr::lam(
+                        Name::anonymous(),
+                        constant("Unit", Vec::new()),
+                        alt_body,
+                        BinderInfo::Default,
+                    );
+                }
+                for field in alt.fields.iter().rev() {
+                    alt_body = Expr::lam(
+                        field.user_name.clone(),
+                        field.type_.clone(),
+                        alt_body
+                            .abstract_fvar(&field.id, 0)
+                            .map_err(|_| unsupported())?,
+                        BinderInfo::Default,
+                    );
+                }
+                proof = Expr::app(proof, alt_body);
+            }
+            return Ok(proof);
+        }
         let mut body = self.instantiate_params(
             &plan.matcher.value,
             &plan.matcher.base.level_params,

@@ -1346,6 +1346,9 @@ impl Context {
         {
             return Ok(None);
         }
+        let levels_equiv = |lhs: &[Level], rhs: &[Level]| {
+            lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(a, b)| a.is_equiv(b))
+        };
         let compatible = if auxiliary {
             self.source_nested_major_matches(
                 recursor,
@@ -1356,12 +1359,12 @@ impl Context {
                 major_arguments,
             )?
         } else if recursor.base.level_params == family.base.level_params {
-            *levels == constructor_levels
+            levels_equiv(levels, &constructor_levels)
         } else {
             recursor.base.level_params.len() == family.base.level_params.len() + 1
                 && recursor.base.level_params[1..] == family.base.level_params
                 && levels.len() == constructor_levels.len() + 1
-                && levels[1..] == constructor_levels
+                && levels_equiv(&levels[1..], &constructor_levels)
         };
         if !compatible {
             return Ok(None);

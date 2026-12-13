@@ -508,6 +508,56 @@ impl Context {
                 return Ok(false);
             }
         }
+        let head_is_unassigned_mvar = |expr: &Expr| -> bool {
+            let mut head = expr;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                head = f;
+            }
+            matches!(head.node(), ExprNode::MVar { id } if !self.txn.mvars.is_assigned(id))
+        };
+        let head_is_nonreducible_defn = |expr: &Expr| -> bool {
+            let mut head = expr;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                head = f;
+            }
+            matches!(
+                head.node(),
+                ExprNode::Const { name, .. }
+                    if matches!(
+                        self.txn.env.find(name),
+                        Some(ConstantInfo::Defn(def))
+                            if def.hints != fln_env::constants::ReducibilityHints::Abbrev
+                    )
+            )
+        };
+        let may_alias_carrier = !head_is_unassigned_mvar(alpha)
+            && (head_is_nonreducible_defn(&type_) || head_is_nonreducible_defn(alpha))
+            && !self.rewrite_same(&type_, alpha)?;
+        if may_alias_carrier {
+            // The pin's `MVarId.rewrite` (`Lean/Meta/Tactic/Rewrite.lean:47,59`)
+            // matches `occurrence =?= pattern` at `kabstract` transparency and
+            // checks motive carrier typing (`type_ =?= alpha`, e.g.
+            // `ExceptT ε m α =?= m (Except ε α)`) at default transparency.
+            let before = self.rewrite_trial();
+            self.queue_rewrite_selection_with_types(
+                occurrence,
+                pattern,
+                Some(Some(type_.clone())),
+                None,
+                rewrite,
+            )?;
+            let matched = self.flush(true).and_then(|()| {
+                self.constrain(&type_, alpha)?;
+                self.flush(true)
+            });
+            if let Err(error) = matched {
+                let mut restored = before;
+                restored.txn.budget.heartbeats_consumed = self.txn.budget.heartbeats_consumed;
+                *self = restored;
+                return Err(error);
+            }
+            return Ok(true);
+        }
         self.queue_rewrite_selection_with_types(
             &type_,
             alpha,

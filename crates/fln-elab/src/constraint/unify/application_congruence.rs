@@ -32,25 +32,75 @@ impl Engine<'_> {
         left: &Expr,
         right: &Expr,
         locals: &LocalContext,
+        outer_pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         if self.budget.transparency != UnificationTransparency::Default {
             return Ok(false);
         }
-        self.try_shared_head_congruence(left, right, locals)
+        self.try_shared_head_congruence(left, right, locals, outer_pending)
+    }
+
+    /// The pin's `isNonTrivialRegular` (`Lean/Meta/ExprDefEq.lean:1570-1628`):
+    /// a `Regular(d)` definition with height > 2, or with a non-simple body
+    /// (such as a typeclass instance or non-alias function), is worth comparing
+    /// by arguments even when both sides are ground.
+    fn is_non_trivial_regular(
+        hints: ReducibilityHints,
+        value: &Expr,
+        meter: &mut Meter<'_>,
+    ) -> Result<bool, UnificationError> {
+        let ReducibilityHints::Regular(height) = hints else {
+            return Ok(false);
+        };
+        if height > 2 {
+            return Ok(true);
+        }
+        let mut cursor = value;
+        loop {
+            meter.tick()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } | ExprNode::Lam { body: expr, .. } => cursor = expr,
+                _ => break,
+            }
+        }
+        let mut stack = vec![cursor];
+        while let Some(node) = stack.pop() {
+            meter.tick()?;
+            match node.node() {
+                ExprNode::BVar { .. }
+                | ExprNode::Sort { .. }
+                | ExprNode::Lit { .. }
+                | ExprNode::FVar { .. }
+                | ExprNode::MVar { .. } => {}
+                ExprNode::App { f, a } => {
+                    stack.push(a);
+                    stack.push(f);
+                }
+                ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => {
+                    stack.push(expr);
+                }
+                ExprNode::Lam { .. }
+                | ExprNode::LetE { .. }
+                | ExprNode::ForallE { .. }
+                | ExprNode::Const { .. } => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 
     /// The pin's same-head heuristic without its transparency gate: compare
     /// the arguments, then the universe levels, of two applications of one
-    /// unfoldable definition, in a trial that commits only a complete solution.
+    /// unfoldable definition, in a trial that commits only a complete solution
+    /// (with assignable-mvar level equations deferred onto `outer_pending`, as
+    /// at Lean's `postponeIsLevelDefEq`).
     pub(super) fn try_shared_head_congruence(
         &mut self,
         left: &Expr,
         right: &Expr,
         locals: &LocalContext,
+        outer_pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
-        if self.congruence_depth >= MAX_CONGRUENCE_DEPTH
-            || (!left.has_expr_mvar() && !right.has_expr_mvar())
-        {
+        if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
             return Ok(false);
         }
         let (left_head, left_arguments) = self.congruence_spine(left)?;
@@ -83,6 +133,15 @@ impl Engine<'_> {
         {
             return Ok(false);
         }
+        let has_mvar = left.has_expr_mvar()
+            || right.has_expr_mvar()
+            || left.has_level_mvar()
+            || right.has_level_mvar();
+        if !has_mvar
+            && !Self::is_non_trivial_regular(definition.hints, &definition.value, &mut self.meter)?
+        {
+            return Ok(false);
+        }
 
         // Arguments precede universe levels, as at the pin. An early rigid
         // argument can fix the type of a later argument or universe equation.
@@ -99,13 +158,27 @@ impl Engine<'_> {
                 locals.clone(),
             ));
         }
-        // At `instances` transparency this rung precedes the unfolding path it falls back
-        // to; a refused trial must cost what the pin's failing `isDefEqArgs` costs.
-        let fail_fast = self.budget.transparency == UnificationTransparency::Instances;
-        Ok(matches!(
-            self.try_congruence_equations(&equations, fail_fast, true)?,
+        // At `instances` transparency (or on ground pairs, where no assignment
+        // can advance generation) this rung precedes the unfolding path it falls
+        // back to; a refused trial must abort at its first unsettled argument.
+        let fail_fast = self.budget.transparency == UnificationTransparency::Instances || !has_mvar;
+        let defer_levels = self.budget.max_assignments > 0 && has_mvar;
+        let mut deferred_levels = Vec::new();
+        let solved = matches!(
+            self.try_congruence_equations_inner(
+                &equations,
+                fail_fast,
+                true,
+                defer_levels.then_some(&mut deferred_levels),
+            )?,
             CongruenceResult::Solved
-        ))
+        );
+        if solved {
+            for equation in deferred_levels {
+                outer_pending.push_back(equation);
+            }
+        }
+        Ok(solved)
     }
 
     /// At `Abbreviations` (`.reducible`) transparency, `isDefEqArgs` checks
@@ -119,6 +192,7 @@ impl Engine<'_> {
         left: &Expr,
         right: &Expr,
         locals: &LocalContext,
+        outer_pending: &mut VecDeque<Equation>,
     ) -> Result<Option<CongruenceResult>, UnificationError> {
         if self.budget.transparency != UnificationTransparency::Abbreviations
             || self.congruence_depth >= MAX_CONGRUENCE_DEPTH
@@ -203,8 +277,15 @@ impl Engine<'_> {
         }
 
         let generation = self.generation();
+        let mut deferred_levels = Vec::new();
+        let defer_levels = self.budget.max_assignments > 0;
         if !first_pass.is_empty() {
-            match self.try_congruence_equations(&first_pass, self.fail_fast, true)? {
+            match self.try_congruence_equations_inner(
+                &first_pass,
+                self.fail_fast,
+                true,
+                defer_levels.then_some(&mut deferred_levels),
+            )? {
                 CongruenceResult::Solved => {}
                 refused @ CongruenceResult::Refused { .. } => return Ok(Some(refused)),
             }
@@ -217,10 +298,20 @@ impl Engine<'_> {
         let saved_budget = self.budget;
         self.budget.transparency = UnificationTransparency::Instances;
         enable_implicit_reductions(&mut self.budget);
-        let inst_result = self.try_congruence_equations(&inst_pass, self.fail_fast, true);
+        let inst_result = self.try_congruence_equations_inner(
+            &inst_pass,
+            self.fail_fast,
+            true,
+            defer_levels.then_some(&mut deferred_levels),
+        );
         self.budget = saved_budget;
         let outcome = match inst_result? {
-            CongruenceResult::Solved => CongruenceResult::Solved,
+            CongruenceResult::Solved => {
+                for equation in deferred_levels {
+                    outer_pending.push_back(equation);
+                }
+                CongruenceResult::Solved
+            }
             CongruenceResult::Refused { made_assignments } => CongruenceResult::Refused {
                 made_assignments: made_assignments || self.generation() != generation,
             },
@@ -245,6 +336,16 @@ impl Engine<'_> {
         equations: &[Equation],
         fail_fast: bool,
         allow_pending: bool,
+    ) -> Result<CongruenceResult, UnificationError> {
+        self.try_congruence_equations_inner(equations, fail_fast, allow_pending, None)
+    }
+
+    fn try_congruence_equations_inner(
+        &mut self,
+        equations: &[Equation],
+        fail_fast: bool,
+        allow_pending: bool,
+        deferred_levels_out: Option<&mut Vec<Equation>>,
     ) -> Result<CongruenceResult, UnificationError> {
         // In-place speculative trial with O(delta) undo trails: only mutations
         // actually performed inside this trial are rolled back and metered,
@@ -283,6 +384,10 @@ impl Engine<'_> {
             pending::PendingState::new(None, u64::MAX)
         };
         let saved_pending = std::mem::replace(&mut self.pending, subtrial_pending);
+        let saved_postponed_levels = std::mem::replace(
+            &mut self.postponed_levels,
+            deferred_levels_out.is_some().then(Vec::new),
+        );
         self.congruence_depth += 1;
         self.fail_fast = saved_fail_fast || fail_fast;
 
@@ -292,6 +397,8 @@ impl Engine<'_> {
         self.fail_fast = saved_fail_fast;
         let mut used_pending = std::mem::replace(&mut self.pending, saved_pending);
         self.pending.restore_from_subtrial(&mut used_pending);
+        let collected_levels =
+            std::mem::replace(&mut self.postponed_levels, saved_postponed_levels);
         let made_assignments = self.generation() != generation;
 
         match result {
@@ -302,11 +409,17 @@ impl Engine<'_> {
                     self.reserved_trail.clear();
                     self.checked_trail.clear();
                 }
+                if let (Some(out), Some(levels)) = (deferred_levels_out, collected_levels) {
+                    out.extend(levels);
+                }
                 Ok(CongruenceResult::Solved)
             }
             Err(error) => {
                 let mut undone = self.work.mvars.rollback_trial(mvar_mark);
                 undone += self.work.universes.rollback_trial(uvar_mark);
+                if undone > 0 {
+                    self.invalidate_eta_type_cache();
+                }
                 while self.reserved_trail.len() > reserved_mark {
                     if let Some(id) = self.reserved_trail.pop() {
                         self.reserved.remove(&id);
@@ -390,6 +503,7 @@ impl Engine<'_> {
             &mut self.pending,
             pending::PendingState::new(None, u64::MAX),
         );
+        let saved_postponed_levels = self.postponed_levels.take();
 
         self.budget = query_budget;
         self.fail_fast = false;
@@ -403,8 +517,12 @@ impl Engine<'_> {
         self.fail_fast = saved_fail_fast;
         self.first_order_trial = saved_first_order;
         self.pending = saved_pending;
+        self.postponed_levels = saved_postponed_levels;
         let mut undone = self.work.mvars.rollback_trial(mvar_mark);
         undone += self.work.universes.rollback_trial(uvar_mark);
+        if undone > 0 {
+            self.invalidate_eta_type_cache();
+        }
         while self.reserved_trail.len() > reserved_mark {
             if let Some(id) = self.reserved_trail.pop() {
                 self.reserved.remove(&id);

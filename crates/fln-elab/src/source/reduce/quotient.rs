@@ -90,8 +90,8 @@ impl Context {
         };
         // Do not solve universe holes just to unlock computation. A later
         // equation can assign them and the ordinary retry loop will revisit it.
-        // Structural equality here is sufficient, not a negative conversion verdict.
-        if level != &constructor_levels[0] {
+        // Normalization is a sufficient equality test, not an assignment rule.
+        if !level.is_equiv(&constructor_levels[0]) {
             return Ok(None);
         }
         let Some(branch_position) = arguments.len().checked_sub(4) else {

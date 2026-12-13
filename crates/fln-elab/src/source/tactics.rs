@@ -1182,6 +1182,19 @@ impl Context {
         self.proof_types_match_with_budget(left, right, UnificationBudget::new(self.kernel))
     }
 
+    /// Ambient (`Default`, or active tactic transparency scope) transactional
+    /// definitional equality, matching the pin's `Meta.isDefEq` in `heqToEq`,
+    /// `injection`, and `cases` index refinement (`Lean/Meta/Tactic/Subst.lean:122-138`).
+    pub(in crate::source) fn proof_types_match_default(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut budget = UnificationBudget::new(self.kernel);
+        budget.transparency = UnificationTransparency::Default;
+        self.proof_types_match_with_budget(left, right, budget)
+    }
+
     fn proof_types_match_with_budget(
         &mut self,
         left: &Expr,
@@ -3175,11 +3188,49 @@ impl Context {
         conclusion: &Expr,
         target: &Expr,
         budget: UnificationBudget,
+        instance_start: usize,
     ) -> Result<bool, NatDefinitionElabError> {
         self.flush(false)?;
+        // At the pin (`Lean/Meta/Tactic/Apply.lean`), `forallMetaTelescopeReducing`
+        // introduces `[inst : C ...]` holes as assignable `MetavarKind.synthetic`,
+        // so `isDefEq` can unify them with instances already in the goal (e.g.
+        // `apply bind_congr` matching `Bind.bind ?m ?inst` -> `?inst := instM`
+        // -> `Bind ?m =?= Bind m` -> `?m := m`) before `synthInstances` runs.
+        let mut flipped = Vec::new();
+        for id in &self.instance_goals[instance_start..] {
+            if !self.txn.mvars.is_assigned(id)
+                && self
+                    .txn
+                    .mvars
+                    .get_decl(id)
+                    .is_some_and(|decl| decl.kind == MetavarKind::SyntheticOpaque)
+            {
+                self.txn
+                    .mvars
+                    .set_kind(id, MetavarKind::Synthetic)
+                    .map_err(|e| {
+                        failure(SourceInferenceError::Unification(Box::new(
+                            UnificationError::Metavariable(e),
+                        )))
+                    })?;
+                flipped.push(id.clone());
+            }
+        }
         let saved = std::mem::replace(&mut self.txn.quasi_pattern_approx, true);
         let matched = self.proof_types_match_with_budget(conclusion, target, budget);
         self.txn.quasi_pattern_approx = saved;
+        for id in &flipped {
+            if self.txn.mvars.get_decl(id).is_some() {
+                self.txn
+                    .mvars
+                    .set_kind(id, MetavarKind::SyntheticOpaque)
+                    .map_err(|e| {
+                        failure(SourceInferenceError::Unification(Box::new(
+                            UnificationError::Metavariable(e),
+                        )))
+                    })?;
+            }
+        }
         matched
     }
 
@@ -3285,12 +3336,22 @@ impl Context {
             let premise_left =
                 rigid_target && matches!(term.type_.node(), ExprNode::ForallE { .. });
             if !premise_left {
-                if self.apply_conclusion_matches(&term.type_, &goal.target, budget)? {
+                if self.apply_conclusion_matches(
+                    &term.type_,
+                    &goal.target,
+                    budget,
+                    instance_start,
+                )? {
                     break;
                 }
                 if default_transparency {
                     budget.transparency = UnificationTransparency::Default;
-                    if self.apply_conclusion_matches(&term.type_, &goal.target, budget)? {
+                    if self.apply_conclusion_matches(
+                        &term.type_,
+                        &goal.target,
+                        budget,
+                        instance_start,
+                    )? {
                         break;
                     }
                 }

@@ -1161,6 +1161,10 @@ struct Context {
     /// Reducing a matcher's discriminants below default transparency: `canUnfoldAtMatcher`'s
     /// definitions unfold too (`reduce::matcher`).
     matcher_unfold: bool,
+    /// Enclosing binder types (outermost to innermost) while reducing beneath
+    /// un-opened binders in `simp_unfold_selected` / `source_eta_types_equal`,
+    /// so `source_structure_eta_iota` can typecheck loose `BVar` majors.
+    source_bvar_types: Vec<Expr>,
     /// Only the definition body's root match is watched. Its borrowed syntax
     /// stays alive through equation capture, and the watch is cleared before
     /// definition elaboration returns. No owned macro allocation is registered.
@@ -1317,6 +1321,7 @@ impl Context {
             equation_info: None,
             matcher_state: None,
             matcher_unfold: false,
+            source_bvar_types: Vec::new(),
             equation_pattern_source: None,
             equation_patterns: None,
             equation_macros: None,

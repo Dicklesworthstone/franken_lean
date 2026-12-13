@@ -37,11 +37,26 @@ pub(super) struct RecordEtaEquations {
     pub(super) children: Vec<Equation>,
 }
 
+const MAX_ETA_TYPE_CACHE_KEYS: usize = 4096;
+const MAX_ETA_TYPE_CACHE_BUCKET: usize = 8;
+
+fn lctx_prefix_matches(prefix: &[LocalDecl], locals: &LocalContext) -> bool {
+    let decls = locals.decls();
+    decls.len() >= prefix.len()
+        && prefix.iter().zip(decls.iter()).all(|(x, y)| {
+            x.id == y.id
+                && x.type_.allocation_identity() == y.type_.allocation_identity()
+                && x.value.as_ref().map(Expr::allocation_identity)
+                    == y.value.as_ref().map(Expr::allocation_identity)
+        })
+}
+
 /// Neutral type synthesis uses heap continuations even for nested projections
 /// and applications of projected, function-valued fields.
 enum NeutralTypeFrame {
     Application(Expr),
     Projection {
+        node: Expr,
         structure: Name,
         index: u64,
         receiver: Expr,
@@ -241,6 +256,124 @@ impl Engine<'_> {
         )
     }
 
+    fn is_whnf_type_head(&self, expr: &Expr) -> bool {
+        match expr.node() {
+            ExprNode::Sort { .. }
+            | ExprNode::ForallE { .. }
+            | ExprNode::Lam { .. }
+            | ExprNode::Lit { .. } => true,
+            ExprNode::Const { .. } | ExprNode::App { .. } => {
+                let mut cursor = expr;
+                while let ExprNode::App { f, .. } = cursor.node() {
+                    cursor = f;
+                }
+                matches!(
+                    cursor.node(),
+                    ExprNode::Const { name, .. }
+                        if matches!(
+                            self.work.env.find(name),
+                            Some(ConstantInfo::Induct(_) | ConstantInfo::Ctor(_))
+                        )
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Shortest prefix of `locals` needed to determine `eta_neutral_type(expr, locals)`.
+    /// In a well-typed local context, any local at index `k` only depends on locals `< k`,
+    /// so later lambda/forall binders pushed after `prefix_len` cannot change the type of
+    /// an outer neutral projection like `i.0.2.0`.
+    fn eta_type_lctx_prefix_len(&self, expr: &Expr, locals: &LocalContext) -> usize {
+        if expr.has_expr_mvar() {
+            return locals.len();
+        }
+        if !expr.has_fvar() {
+            return 0;
+        }
+        let decls = locals.decls();
+        if decls.is_empty() {
+            return 0;
+        }
+        let mut max_end = 0usize;
+        if let Some((_, cached_facts)) = self.fact_cache.get(&expr.allocation_identity()) {
+            for fvar in &cached_facts.fvars {
+                match decls.iter().position(|d| &d.id == fvar) {
+                    Some(idx) => max_end = max_end.max(idx + 1),
+                    None => return decls.len(),
+                }
+            }
+            return max_end;
+        }
+        // Quick stack walk for FVars without mutating fact_cache.
+        let mut seen = HashSet::new();
+        let mut stack = vec![expr];
+        while let Some(cur) = stack.pop() {
+            if !cur.has_fvar() || !seen.insert(cur.allocation_identity()) {
+                continue;
+            }
+            match cur.node() {
+                ExprNode::FVar { id } => match decls.iter().position(|d| &d.id == id) {
+                    Some(idx) => max_end = max_end.max(idx + 1),
+                    None => return decls.len(),
+                },
+                _ => stack.extend(children(cur).into_iter().flatten()),
+            }
+        }
+        max_end
+    }
+
+    fn eta_type_cache_get(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<Option<Expr>>, UnificationError> {
+        let policy = self.eta_type_policy();
+        if self.eta_type_cache_policy != Some(policy) {
+            self.eta_type_cache.clear();
+            self.eta_type_cache_policy = Some(policy);
+            return Ok(None);
+        }
+        let key = expr.allocation_identity();
+        let Some(bucket) = self.eta_type_cache.get(&key) else {
+            return Ok(None);
+        };
+        for (_, cached_prefix, value) in bucket {
+            if lctx_prefix_matches(cached_prefix, locals) {
+                let out = value.clone();
+                self.meter.tick()?;
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
+    fn eta_type_cache_put(&mut self, expr: &Expr, locals: &LocalContext, value: Option<Expr>) {
+        let policy = self.eta_type_policy();
+        if self.eta_type_cache_policy != Some(policy) {
+            self.eta_type_cache.clear();
+            self.eta_type_cache_policy = Some(policy);
+        }
+        let key = expr.allocation_identity();
+        if !self.eta_type_cache.contains_key(&key)
+            && self.eta_type_cache.len() >= MAX_ETA_TYPE_CACHE_KEYS
+        {
+            return;
+        }
+        let prefix_len = self.eta_type_lctx_prefix_len(expr, locals);
+        let prefix = locals.decls()[..prefix_len].to_vec();
+        let bucket = self.eta_type_cache.entry(key).or_default();
+        if bucket.iter().any(|(_, existing, _)| {
+            existing.len() == prefix.len() && lctx_prefix_matches(existing, locals)
+        }) {
+            return;
+        }
+        if bucket.len() >= MAX_ETA_TYPE_CACHE_BUCKET {
+            return;
+        }
+        bucket.push((expr.clone(), prefix, value));
+    }
+
     fn eta_apply_type(
         &mut self,
         mut type_: Expr,
@@ -281,7 +414,7 @@ impl Engine<'_> {
         if type_.has_expr_mvar() || type_.has_level_mvar() {
             type_ = self.instantiate(&type_)?;
         }
-        Ok(Some(if matches!(type_.node(), ExprNode::Sort { .. }) {
+        Ok(Some(if self.is_whnf_type_head(&type_) {
             type_
         } else {
             self.whnf(&type_, locals)?
@@ -355,10 +488,20 @@ impl Engine<'_> {
         expr: &Expr,
         locals: &LocalContext,
     ) -> Result<Option<Expr>, UnificationError> {
+        if let Some(cached) = self.eta_type_cache_get(expr, locals)? {
+            return Ok(cached);
+        }
         let mut head = expr.clone();
         let mut frames = Vec::new();
+        let mut cached_head: Option<Option<Expr>> = None;
         loop {
             self.meter.node()?;
+            if !frames.is_empty()
+                && let Some(cached) = self.eta_type_cache_get(&head, locals)?
+            {
+                cached_head = Some(cached);
+                break;
+            }
             match head.node() {
                 ExprNode::App { f, a } => {
                     frames.push(NeutralTypeFrame::Application(a.clone()));
@@ -367,53 +510,60 @@ impl Engine<'_> {
                 ExprNode::Proj {
                     struct_name,
                     idx,
-                    expr,
+                    expr: inner,
                 } => {
                     frames.push(NeutralTypeFrame::Projection {
+                        node: head.clone(),
                         structure: struct_name.clone(),
                         index: *idx,
-                        receiver: expr.clone(),
+                        receiver: inner.clone(),
                     });
-                    head = expr.clone();
+                    head = inner.clone();
                 }
-                ExprNode::MData { expr, .. } => head = expr.clone(),
+                ExprNode::MData { expr: inner, .. } => head = inner.clone(),
                 _ => break,
             }
         }
-        let type_ = match head.node() {
-            ExprNode::FVar { id } => locals.find(id).map(|local| local.type_.clone()),
-            ExprNode::MVar { id } => self
-                .work
-                .mvars
-                .get_decl(id)
-                .map(|local| local.type_.clone()),
-            ExprNode::Const { name, levels } => {
-                let Some(info) = self.work.env.find(name) else {
-                    return Ok(None);
-                };
-                let safe = match info {
-                    ConstantInfo::Axiom(v) => !v.is_unsafe,
-                    ConstantInfo::Defn(v) => v.safety == DefinitionSafety::Safe,
-                    ConstantInfo::Opaque(v) => !v.is_unsafe,
-                    ConstantInfo::Induct(v) => !v.is_unsafe,
-                    ConstantInfo::Ctor(v) => !v.is_unsafe,
-                    ConstantInfo::Rec(v) => !v.is_unsafe,
-                    ConstantInfo::Thm(_) | ConstantInfo::Quot(_) => true,
-                };
-                let base = info.constant_val();
-                if !safe || base.level_params.len() != levels.len() {
-                    return Ok(None);
+        let type_ = match cached_head {
+            Some(cached) => cached,
+            None => match head.node() {
+                ExprNode::FVar { id } => locals.find(id).map(|local| local.type_.clone()),
+                ExprNode::MVar { id } => self
+                    .work
+                    .mvars
+                    .get_decl(id)
+                    .map(|local| local.type_.clone()),
+                ExprNode::Const { name, levels } => {
+                    let Some(info) = self.work.env.find(name) else {
+                        self.eta_type_cache_put(expr, locals, None);
+                        return Ok(None);
+                    };
+                    let safe = match info {
+                        ConstantInfo::Axiom(v) => !v.is_unsafe,
+                        ConstantInfo::Defn(v) => v.safety == DefinitionSafety::Safe,
+                        ConstantInfo::Opaque(v) => !v.is_unsafe,
+                        ConstantInfo::Induct(v) => !v.is_unsafe,
+                        ConstantInfo::Ctor(v) => !v.is_unsafe,
+                        ConstantInfo::Rec(v) => !v.is_unsafe,
+                        ConstantInfo::Thm(_) | ConstantInfo::Quot(_) => true,
+                    };
+                    let base = info.constant_val();
+                    if !safe || base.level_params.len() != levels.len() {
+                        self.eta_type_cache_put(expr, locals, None);
+                        return Ok(None);
+                    }
+                    for _ in &base.level_params {
+                        self.meter.node()?;
+                    }
+                    let parameters = base.level_params.clone();
+                    let type_ = base.type_.clone();
+                    Some(self.eta_specialize(&type_, &parameters, levels)?)
                 }
-                for _ in &base.level_params {
-                    self.meter.node()?;
-                }
-                let parameters = base.level_params.clone();
-                let type_ = base.type_.clone();
-                Some(self.eta_specialize(&type_, &parameters, levels)?)
-            }
-            _ => None,
+                _ => None,
+            },
         };
         let Some(mut type_) = type_ else {
+            self.eta_type_cache_put(expr, locals, None);
             return Ok(None);
         };
         while let Some(frame) = frames.pop() {
@@ -429,17 +579,26 @@ impl Engine<'_> {
                     self.eta_apply_type(type_, &batch, locals)?
                 }
                 NeutralTypeFrame::Projection {
+                    node,
                     structure,
                     index,
                     receiver,
-                } => self.eta_projection_type(type_, &structure, index, &receiver, locals)?,
+                } => {
+                    let projected =
+                        self.eta_projection_type(type_, &structure, index, &receiver, locals)?;
+                    self.eta_type_cache_put(&node, locals, projected.clone());
+                    projected
+                }
             };
             let Some(next) = next else {
+                self.eta_type_cache_put(expr, locals, None);
                 return Ok(None);
             };
             type_ = next;
         }
-        self.eta_apply_type(type_, &[], locals)
+        let result = self.eta_apply_type(type_, &[], locals)?;
+        self.eta_type_cache_put(expr, locals, result.clone());
+        Ok(result)
     }
 
     /// A dependent field's domain refers to earlier projections of this exact
@@ -488,8 +647,12 @@ impl Engine<'_> {
         let mut selected = None;
         for prior in 0..shape.fields {
             self.meter.node()?;
-            type_ = self.instantiate(&type_)?;
-            type_ = self.whnf(&type_, locals)?;
+            if type_.has_expr_mvar() || type_.has_level_mvar() {
+                type_ = self.instantiate(&type_)?;
+            }
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                type_ = self.whnf(&type_, locals)?;
+            }
             let ExprNode::ForallE {
                 binder_type, body, ..
             } = type_.node()
@@ -500,9 +663,13 @@ impl Engine<'_> {
             if prior == index {
                 selected = Some(binder_type.clone());
             }
-            self.meter.node()?;
-            let field = Expr::proj(structure.clone(), prior, receiver.clone());
-            type_ = self.substitute(body, &field)?;
+            if body.has_loose_bvars() {
+                self.meter.node()?;
+                let field = Expr::proj(structure.clone(), prior, receiver.clone());
+                type_ = self.substitute(body, &field)?;
+            } else {
+                type_ = body.clone();
+            }
         }
         let Some(result) = self.eta_apply_type(type_, &[], locals)? else {
             return Ok(None);

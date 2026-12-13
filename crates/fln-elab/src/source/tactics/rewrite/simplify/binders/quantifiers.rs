@@ -37,6 +37,9 @@ impl Context {
         else {
             return Err(error(TacticError::MalformedScript));
         };
+        let Some(local) = &frame.local else {
+            return Err(error(TacticError::MalformedScript));
+        };
         let family_frame = BinderFrame {
             parent: frame.parent,
             root: frame.root.clone(),
@@ -46,7 +49,7 @@ impl Context {
                 original_body.clone(),
                 *binder_info,
             ),
-            local: frame.local.clone(),
+            local: Some(local.clone()),
             outer: frame.outer.clone(),
             inner: frame.inner.clone(),
         };
@@ -63,15 +66,55 @@ impl Context {
         let (_, family_type, _, _) =
             equality_target(&equality.type_).ok_or_else(|| error(TacticError::ExpectedEquality))?;
         let family = self.equality_local(family_type)?;
-        let body = Expr::app(
-            Expr::fvar(family.id.clone()),
-            Expr::fvar(frame.local.id.clone()),
-        );
-        let selector = self.close_equality_binder(&frame.local, body, false)?;
+        let body = Expr::app(Expr::fvar(family.id.clone()), Expr::fvar(local.id.clone()));
+        let selector = self.close_equality_binder(local, body, false)?;
         let selector = self.close_equality_binder(&family, selector, true)?;
         let prop = Expr::sort(Level::zero());
         let value = self
             .selector_congruence(&equality, &prop, &Level::one(), &selector)?
+            .value;
+        Ok((
+            next.clone(),
+            Typed {
+                value,
+                type_: equality::equation(Level::one(), prop, frame.binder.clone(), next),
+            },
+        ))
+    }
+
+    pub(super) fn simp_close_forall_domain(
+        &mut self,
+        frame: &BinderFrame,
+        domain: Expr,
+        evidence: Typed,
+    ) -> Result<(Expr, Typed), NatDefinitionElabError> {
+        let ExprNode::ForallE {
+            binder_name,
+            body,
+            binder_info,
+            ..
+        } = frame.binder.node()
+        else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        if body.has_loose_bvars() {
+            return Err(error(TacticError::MalformedScript));
+        }
+        self.txn.lctx = frame.outer.clone();
+        let next = Expr::forall_e(binder_name.clone(), domain, body.clone(), *binder_info);
+        let (_, domain_sort, _, _) =
+            equality_target(&evidence.type_).ok_or_else(|| error(TacticError::ExpectedEquality))?;
+        let domain_local = self.equality_local(domain_sort)?;
+        let arrow = Expr::forall_e(
+            binder_name.clone(),
+            Expr::fvar(domain_local.id.clone()),
+            body.clone(),
+            *binder_info,
+        );
+        let selector = self.close_equality_binder(&domain_local, arrow, true)?;
+        let prop = Expr::sort(Level::zero());
+        let value = self
+            .selector_congruence(&evidence, &prop, &Level::one(), &selector)?
             .value;
         Ok((
             next.clone(),

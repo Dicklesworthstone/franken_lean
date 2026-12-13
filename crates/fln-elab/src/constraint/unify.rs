@@ -372,17 +372,21 @@ fn same_levels(
     right: &Level,
     meter: &mut Meter<'_>,
 ) -> Result<bool, UnificationError> {
-    same_levels_with(left, right, None, meter)
+    same_levels_with(left, right, None, false, meter)
 }
 
 fn same_levels_with<'a>(
     left: &'a Level,
     right: &'a Level,
     assigned: Option<&Assigned<'a>>,
+    normalize_on_mismatch: bool,
     meter: &mut Meter<'_>,
 ) -> Result<bool, UnificationError> {
+    let orig_left = left;
+    let orig_right = right;
     let mut pending = vec![(left, right)];
     let mut seen = HashSet::new();
+    let mut matched = true;
     while let Some((left, right)) = pending.pop() {
         if !seen.insert((std::ptr::from_ref(left), std::ptr::from_ref(right))) {
             continue;
@@ -404,17 +408,51 @@ fn same_levels_with<'a>(
                 pending.push((b, d));
                 pending.push((a, c));
             }
-            _ => return Ok(false),
+            _ => {
+                matched = false;
+                break;
+            }
         }
     }
-    Ok(true)
+    if matched {
+        return Ok(true);
+    }
+    if !normalize_on_mismatch {
+        return Ok(false);
+    }
+    let may_normalize = |level: &Level| {
+        matches!(
+            level.view(),
+            LevelView::Max(..) | LevelView::IMax(..) | LevelView::Succ(_) | LevelView::MVar(_)
+        )
+    };
+    if !may_normalize(orig_left) && !may_normalize(orig_right) {
+        return Ok(false);
+    }
+    let inst_left = match assigned {
+        Some(stores) if orig_left.has_mvar() => stores
+            .universes
+            .instantiate(orig_left)
+            .map_err(UnificationError::Universe)?,
+        _ => orig_left.clone(),
+    };
+    let inst_right = match assigned {
+        Some(stores) if orig_right.has_mvar() => stores
+            .universes
+            .instantiate(orig_right)
+            .map_err(UnificationError::Universe)?,
+        _ => orig_right.clone(),
+    };
+    let norm_left = simplify_level(&inst_left, meter)?;
+    let norm_right = simplify_level(&inst_right, meter)?;
+    same_levels(&norm_left, &norm_right, meter)
 }
 
 /// A sufficient reflexivity test, not a negative definitional-equality verdict.
 /// Binder names/styles and metadata do not affect this equality. Pair memoization
 /// prevents exponentially shared terms from becoming exponentially many tasks.
 fn same_terms(left: &Expr, right: &Expr, meter: &mut Meter<'_>) -> Result<bool, UnificationError> {
-    same_terms_with(left, right, None, meter)
+    same_terms_with(left, right, None, false, meter)
 }
 
 /// [`same_terms`], reading through `assigned` when it is given.
@@ -422,6 +460,7 @@ fn same_terms_with<'a>(
     left: &'a Expr,
     right: &'a Expr,
     assigned: Option<&Assigned<'a>>,
+    normalize_levels: bool,
     meter: &mut Meter<'_>,
 ) -> Result<bool, UnificationError> {
     let mut pending = vec![(left, right)];
@@ -451,7 +490,7 @@ fn same_terms_with<'a>(
             _ if let Some(right) = value(right) => pending.push((left, right)),
             (ExprNode::Lit { literal: a }, ExprNode::Lit { literal: b }) if a == b => {}
             (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => {
-                if !same_levels_with(a, b, assigned, meter)? {
+                if !same_levels_with(a, b, assigned, normalize_levels, meter)? {
                     return Ok(false);
                 }
             }
@@ -466,7 +505,7 @@ fn same_terms_with<'a>(
                 },
             ) if a == b && ua.len() == ub.len() => {
                 for (a, b) in ua.iter().zip(ub) {
-                    if !same_levels_with(a, b, assigned, meter)? {
+                    if !same_levels_with(a, b, assigned, normalize_levels, meter)? {
                         return Ok(false);
                     }
                 }
@@ -592,6 +631,22 @@ impl std::fmt::Debug for NatSubModelCache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EtaTypePolicy {
+    generation: usize,
+    transparency: UnificationTransparency,
+    beta: bool,
+    zeta: bool,
+    zeta_have: bool,
+    zeta_unused: bool,
+    zeta_delta: bool,
+    iota: bool,
+    proj: bool,
+}
+
+use crate::LocalDecl;
+type EtaTypeCacheBucket = Vec<(Expr, Vec<LocalDecl>, Option<Expr>)>;
+
 struct Engine<'a> {
     work: ElabTxn,
     budget: UnificationBudget,
@@ -614,6 +669,12 @@ struct Engine<'a> {
     // freed temporary cannot donate its address to an unrelated expression.
     fact_cache: HashMap<usize, (Expr, Facts)>,
     local_facts: local_facts::Cache,
+    // Per-generation/policy cache for `eta_neutral_type`, pinning keys and
+    // contexts so nested class-projection spines (e.g. `Monad.toApplicative`)
+    // are not re-walked across `proof_irrelevance`, `record_eta`, `unit_like_eta`,
+    // and application peeling. Cleared on generation/policy change or rollback.
+    eta_type_cache_policy: Option<EtaTypePolicy>,
+    eta_type_cache: HashMap<usize, EtaTypeCacheBucket>,
     nat_literals_valid: Option<bool>,
     nat_sub_model_valid: Option<bool>,
     projection_registry: crate::instances::RegistryCache,
@@ -631,6 +692,14 @@ struct Engine<'a> {
     // immutable inside `Engine`, so nested congruence trials need not re-walk it.
     lctx_reserved: bool,
     work_lctx_validated: bool,
+    // Active only inside `try_shared_head_congruence` / `try_instance_arg_congruence`
+    // trials when assignments are permitted: mirrors Lean's `postponeIsLevelDefEq`
+    // (`Lean/Meta/LevelDefEq.lean:167-176`) so a deferred level equation containing an
+    // assignable level metavariable (e.g. `max ?a ?b =?= max u_1 u_2` before a sibling
+    // instance solves `?a, ?b`) is deferred to the enclosing worklist rather than
+    // refusing the congruence trial and unfolding a typeclass diamond. Always `None`
+    // at congruence depth 0.
+    postponed_levels: Option<Vec<Equation>>,
 }
 
 pub(super) struct PatternCandidate {
@@ -688,26 +757,55 @@ impl Engine<'_> {
         Ok(found)
     }
 
+    fn eta_type_policy(&self) -> EtaTypePolicy {
+        EtaTypePolicy {
+            generation: self.generation(),
+            transparency: self.budget.transparency,
+            beta: self.budget.beta,
+            zeta: self.budget.zeta,
+            zeta_have: self.budget.zeta_have,
+            zeta_unused: self.budget.zeta_unused,
+            zeta_delta: self.budget.zeta_delta,
+            iota: self.budget.iota,
+            proj: self.budget.proj,
+        }
+    }
+
+    fn invalidate_eta_type_cache(&mut self) {
+        self.eta_type_cache_policy = None;
+        self.eta_type_cache.clear();
+    }
+
     fn instantiate(&mut self, expr: &Expr) -> Result<Expr, UnificationError> {
-        self.scan(expr)?;
         if !expr.has_expr_mvar() && !expr.has_level_mvar() {
+            self.meter.tick()?;
             return Ok(expr.clone());
         }
-        let expanded = self.work.mvars.instantiate(expr);
-        self.scan(&expanded)?;
-        if !expanded.has_level_mvar() {
-            return Ok(expanded);
+        self.scan(expr)?;
+        let mut expanded = if expr.has_expr_mvar() {
+            let next = self.work.mvars.instantiate(expr);
+            if next.allocation_identity() != expr.allocation_identity() {
+                self.scan(&next)?;
+            }
+            next
+        } else {
+            expr.clone()
+        };
+        if expanded.has_level_mvar() {
+            let before = expanded.allocation_identity();
+            let remaining = self
+                .budget
+                .max_visited_nodes
+                .saturating_sub(self.meter.nodes);
+            expanded = self
+                .work
+                .universes
+                .instantiate_expr_with_limit(&expanded, remaining)
+                .map_err(UnificationError::Universe)?;
+            if expanded.allocation_identity() != before {
+                self.scan(&expanded)?;
+            }
         }
-        let remaining = self
-            .budget
-            .max_visited_nodes
-            .saturating_sub(self.meter.nodes);
-        let expanded = self
-            .work
-            .universes
-            .instantiate_expr_with_limit(&expanded, remaining)
-            .map_err(UnificationError::Universe)?;
-        self.scan(&expanded)?;
         Ok(expanded)
     }
 
@@ -1252,6 +1350,48 @@ impl Engine<'_> {
         .then(|| name.clone()))
     }
 
+    /// Whether `level` contains an unassigned, assignable universe metavariable
+    /// (the pin's `hasAssignableLevelMVar` in `Lean/Meta/LevelDefEq.lean:167`).
+    fn has_assignable_level_mvar(&mut self, level: &Level) -> Result<bool, UnificationError> {
+        if self.budget.max_assignments == 0 || !level.has_mvar() {
+            return Ok(false);
+        }
+        let mut stack = vec![level];
+        let mut seen = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(std::ptr::from_ref(current)) {
+                continue;
+            }
+            self.meter.node()?;
+            match current.view() {
+                LevelView::MVar(id) => {
+                    if let Some(assigned) = self.work.universes.get_assignment(id) {
+                        if assigned.has_mvar() {
+                            stack.push(assigned);
+                        }
+                    } else if self.work.universes.assignment_permitted(id) {
+                        return Ok(true);
+                    }
+                }
+                LevelView::Succ(inner) => {
+                    if inner.has_mvar() {
+                        stack.push(inner);
+                    }
+                }
+                LevelView::Max(a, b) | LevelView::IMax(a, b) => {
+                    if b.has_mvar() {
+                        stack.push(b);
+                    }
+                    if a.has_mvar() {
+                        stack.push(a);
+                    }
+                }
+                LevelView::Zero | LevelView::Param(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
     fn levels(&mut self, left: &Level, right: &Level) -> Result<(), UnificationError> {
         let mut pending = vec![(left.clone(), right.clone())];
         while let Some((left, right)) = pending.pop() {
@@ -1489,7 +1629,18 @@ impl Engine<'_> {
             mvars: &self.work.mvars,
             universes: &self.work.universes,
         });
-        same_terms_with(left, right, assigned.as_ref(), &mut self.meter)
+        same_terms_with(left, right, assigned.as_ref(), true, &mut self.meter)
+    }
+
+    fn head_is_defn(&self, expr: &Expr) -> bool {
+        let mut head = expr;
+        while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+            head = f;
+        }
+        matches!(
+            head.node(),
+            ExprNode::Const { name, .. } if matches!(self.work.env.find(name), Some(ConstantInfo::Defn(_)))
+        )
     }
 
     fn compare(
@@ -1581,18 +1732,36 @@ impl Engine<'_> {
         // an instance unfolds only after both (`isDefEqProjInst`). Unfolding
         // first turned `m + n + 1 =?= ?a + ?b + ?c` into `Nat.succ (m + n) =?=
         // Nat.add (?a + ?b) ?c`, which `rw` reported as no occurrence, and
-        // assigned `?c` an unfolded `k + x` that `rfl` could not close.
-        if self.budget.transparency == UnificationTransparency::Instances
-            && (left.has_expr_mvar() || right.has_expr_mvar())
-        {
+        // assigned `?c` an unfolded `k + x` that `rfl` could not close; on
+        // ground non-trivial instances (`ExceptT.instMonad`), unfolding first
+        // blew up the full `Monad`/`Applicative`/`Functor` diamond before
+        // comparing the instance's own arguments and universe levels.
+        let (left, right) = if self.budget.transparency == UnificationTransparency::Instances {
             let lazy_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
             let lazy_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
-            if self.try_shared_head_congruence(&lazy_left, &lazy_right, locals)? {
+            if self.same_up_to_assignment(&lazy_left, &lazy_right)? {
                 return Ok(());
             }
-        }
-        let left = self.whnf_for_comparison(left, locals)?;
-        let right = self.whnf_for_comparison(right, locals)?;
+            if self.try_shared_head_congruence(&lazy_left, &lazy_right, locals, pending)? {
+                return Ok(());
+            }
+            let left = if self.head_is_defn(&lazy_left) {
+                self.whnf_for_comparison(&lazy_left, locals)?
+            } else {
+                lazy_left
+            };
+            let right = if self.head_is_defn(&lazy_right) {
+                self.whnf_for_comparison(&lazy_right, locals)?
+            } else {
+                lazy_right
+            };
+            (left, right)
+        } else {
+            (
+                self.whnf_for_comparison(left, locals)?,
+                self.whnf_for_comparison(right, locals)?,
+            )
+        };
         if self.same_up_to_assignment(&left, &right)? {
             return Ok(());
         }
@@ -1689,7 +1858,7 @@ impl Engine<'_> {
             pending.push_front((left, right, locals.clone()));
             return Ok(());
         }
-        if self.try_definition_congruence(&left, &right, locals)? {
+        if self.try_definition_congruence(&left, &right, locals, pending)? {
             return Ok(());
         }
         if let Some(id) = self.preserve_pending_opaque_equation(&left, &right)? {
@@ -1712,7 +1881,21 @@ impl Engine<'_> {
             return Ok(());
         }
         match (left.node(), right.node()) {
-            (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => self.levels(a, b)?,
+            (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => match self.levels(a, b) {
+                Ok(()) => {}
+                Err(UnificationError::Deferred(UnificationDeferred::UnsupportedEquation))
+                    if self.postponed_levels.is_some()
+                        && (self.has_assignable_level_mvar(a)?
+                            || self.has_assignable_level_mvar(b)?) =>
+                {
+                    self.postponed_levels.as_mut().expect("checked").push((
+                        left.clone(),
+                        right.clone(),
+                        locals.clone(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            },
             (
                 ExprNode::Const {
                     name: a,
@@ -1723,8 +1906,30 @@ impl Engine<'_> {
                     levels: ub,
                 },
             ) if a == b && ua.len() == ub.len() => {
+                let mut deferred = None;
                 for (a, b) in ua.iter().zip(ub) {
-                    self.levels(a, b)?;
+                    match self.levels(a, b) {
+                        Ok(()) => {}
+                        Err(UnificationError::Deferred(
+                            UnificationDeferred::UnsupportedEquation,
+                        )) if self.postponed_levels.is_some()
+                            && (self.has_assignable_level_mvar(a)?
+                                || self.has_assignable_level_mvar(b)?) =>
+                        {
+                            self.postponed_levels.as_mut().expect("checked").push((
+                                Expr::sort(a.clone()),
+                                Expr::sort(b.clone()),
+                                locals.clone(),
+                            ));
+                        }
+                        Err(UnificationError::Deferred(reason)) => {
+                            deferred.get_or_insert(reason);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(reason) = deferred {
+                    return Err(UnificationError::Deferred(reason));
                 }
             }
             (ExprNode::App { f: a, a: b }, ExprNode::App { f: c, a: d }) => {
@@ -1752,7 +1957,9 @@ impl Engine<'_> {
                     // application, but cannot repair discarded head equations.
                     return Err(UnificationError::Deferred(reason));
                 }
-                if let Some(outcome) = self.try_instance_arg_congruence(&left, &right, locals)? {
+                if let Some(outcome) =
+                    self.try_instance_arg_congruence(&left, &right, locals, pending)?
+                {
                     return match outcome {
                         application_congruence::CongruenceResult::Solved => Ok(()),
                         application_congruence::CongruenceResult::Refused { .. } => {
@@ -1990,110 +2197,139 @@ impl Engine<'_> {
         delayed: &[DelayedConstraint],
     ) -> Result<(), UnificationError> {
         let mut pending = VecDeque::new();
-        let mut prev_locals: Option<&LocalContext> = None;
-        for (left, right, locals) in equations {
-            if left.has_loose_bvars() || right.has_loose_bvars() {
-                return Err(UnificationError::LooseBoundVariable);
-            }
-            self.scan(left)?;
-            self.scan(right)?;
-            let already_reserved = prev_locals.is_some_and(|prev| prev == locals)
-                || (self.work_lctx_validated && locals == &self.work.lctx);
-            if !already_reserved {
-                self.reserve_context(locals)?;
-                if self.congruence_depth == 0 && locals == &self.work.lctx {
-                    self.work_lctx_validated = true;
+        if self.congruence_depth > 0
+            && self.lctx_reserved
+            && typings.is_empty()
+            && delayed.is_empty()
+        {
+            // Nested congruence/frozen-query subtrials only receive subterms
+            // and contexts derived from the depth-0 batch (plus `self.fresh()`
+            // locals already registered in `self.reserved`). Skip redundant
+            // context/subterm rescans and only traverse any mvar-bearing roots
+            // that a mid-batch `pending` synthesis could have introduced.
+            let mut roots = Vec::new();
+            for (left, right, locals) in equations {
+                self.meter.tick()?;
+                if left.has_loose_bvars() || right.has_loose_bvars() {
+                    return Err(UnificationError::LooseBoundVariable);
                 }
-                prev_locals = Some(locals);
-            }
-            pending.push_back((left.clone(), right.clone(), locals.clone()));
-        }
-        for typing in typings {
-            if typing.expr.has_loose_bvars() || typing.expected_type.has_loose_bvars() {
-                return Err(UnificationError::LooseBoundVariable);
-            }
-            self.scan(&typing.expr)?;
-            self.scan(&typing.expected_type)?;
-            let already_reserved = prev_locals.is_some_and(|prev| prev == &typing.locals)
-                || (self.work_lctx_validated && typing.locals == self.work.lctx);
-            if !already_reserved {
-                self.reserve_context(&typing.locals)?;
-                if self.congruence_depth == 0 && typing.locals == self.work.lctx {
-                    self.work_lctx_validated = true;
+                if left.has_expr_mvar() {
+                    roots.push(left.clone());
                 }
-                prev_locals = Some(&typing.locals);
-            }
-        }
-        for obligation in delayed {
-            self.scan(&Expr::mvar(obligation.mvar.clone()))?;
-            self.scan(&obligation.val)?;
-            let already_reserved = prev_locals.is_some_and(|prev| prev == &obligation.locals)
-                || (self.work_lctx_validated && obligation.locals == self.work.lctx);
-            if !already_reserved {
-                self.reserve_context(&obligation.locals)?;
-                if self.congruence_depth == 0 && obligation.locals == self.work.lctx {
-                    self.work_lctx_validated = true;
+                if right.has_expr_mvar() {
+                    roots.push(right.clone());
                 }
-                prev_locals = Some(&obligation.locals);
+                pending.push_back((left.clone(), right.clone(), locals.clone()));
             }
-            if obligation.val.has_loose_bvars() {
-                return Err(UnificationError::LooseBoundVariable);
+            if !roots.is_empty() {
+                self.reserve_reachable(roots)?;
             }
-            for local in &obligation.fvars {
-                self.meter.node()?;
-                self.reserve_id(local.clone());
-            }
-        }
-        // Reserve the pre-existing identities a fresh local could meet before
-        // opening binders. Fresh locals are numbered from the store's counter, which
-        // every earlier batch advanced past its own locals, so what remains to avoid
-        // are identities from elsewhere, and only where a fresh local could be
-        // captured: the transaction's context and the local contexts of the
-        // metavariables this batch can reach (an assignment's free variables must be
-        // declared in its metavariable's context). Walking that closure rather than
-        // the whole store keeps a batch proportional to what it can touch.
-        let mut roots = Vec::new();
-        for (left, right, _) in equations {
-            if left.has_fvar() || left.has_expr_mvar() {
-                roots.push(left.clone());
-            }
-            if right.has_fvar() || right.has_expr_mvar() {
-                roots.push(right.clone());
-            }
-        }
-        for typing in typings {
-            if typing.expr.has_fvar() || typing.expr.has_expr_mvar() {
-                roots.push(typing.expr.clone());
-            }
-            if typing.expected_type.has_fvar() || typing.expected_type.has_expr_mvar() {
-                roots.push(typing.expected_type.clone());
-            }
-        }
-        for obligation in delayed {
-            roots.push(Expr::mvar(obligation.mvar.clone()));
-            if obligation.val.has_fvar() || obligation.val.has_expr_mvar() {
-                roots.push(obligation.val.clone());
-            }
-        }
-        if !self.lctx_reserved {
-            let lctx_decls: Vec<_> = self.work.lctx.decls().to_vec();
-            for local in lctx_decls {
-                self.reserve_id(local.id);
-                if local.type_.has_fvar() || local.type_.has_expr_mvar() {
-                    roots.push(local.type_);
+        } else {
+            let mut prev_locals: Option<&LocalContext> = None;
+            for (left, right, locals) in equations {
+                if left.has_loose_bvars() || right.has_loose_bvars() {
+                    return Err(UnificationError::LooseBoundVariable);
                 }
-                if let Some(value) = local.value
-                    && (value.has_fvar() || value.has_expr_mvar())
-                {
-                    roots.push(value);
+                self.scan(left)?;
+                self.scan(right)?;
+                let already_reserved = prev_locals.is_some_and(|prev| prev == locals)
+                    || (self.work_lctx_validated && locals == &self.work.lctx);
+                if !already_reserved {
+                    self.reserve_context(locals)?;
+                    if self.congruence_depth == 0 && locals == &self.work.lctx {
+                        self.work_lctx_validated = true;
+                    }
+                    prev_locals = Some(locals);
+                }
+                pending.push_back((left.clone(), right.clone(), locals.clone()));
+            }
+            for typing in typings {
+                if typing.expr.has_loose_bvars() || typing.expected_type.has_loose_bvars() {
+                    return Err(UnificationError::LooseBoundVariable);
+                }
+                self.scan(&typing.expr)?;
+                self.scan(&typing.expected_type)?;
+                let already_reserved = prev_locals.is_some_and(|prev| prev == &typing.locals)
+                    || (self.work_lctx_validated && typing.locals == self.work.lctx);
+                if !already_reserved {
+                    self.reserve_context(&typing.locals)?;
+                    if self.congruence_depth == 0 && typing.locals == self.work.lctx {
+                        self.work_lctx_validated = true;
+                    }
+                    prev_locals = Some(&typing.locals);
                 }
             }
-        }
-        if !roots.is_empty() {
-            self.reserve_reachable(roots)?;
-        }
-        if self.congruence_depth == 0 {
-            self.lctx_reserved = true;
+            for obligation in delayed {
+                self.scan(&Expr::mvar(obligation.mvar.clone()))?;
+                self.scan(&obligation.val)?;
+                let already_reserved = prev_locals.is_some_and(|prev| prev == &obligation.locals)
+                    || (self.work_lctx_validated && obligation.locals == self.work.lctx);
+                if !already_reserved {
+                    self.reserve_context(&obligation.locals)?;
+                    if self.congruence_depth == 0 && obligation.locals == self.work.lctx {
+                        self.work_lctx_validated = true;
+                    }
+                    prev_locals = Some(&obligation.locals);
+                }
+                if obligation.val.has_loose_bvars() {
+                    return Err(UnificationError::LooseBoundVariable);
+                }
+                for local in &obligation.fvars {
+                    self.meter.node()?;
+                    self.reserve_id(local.clone());
+                }
+            }
+            // Reserve the pre-existing identities a fresh local could meet before
+            // opening binders. Fresh locals are numbered from the store's counter, which
+            // every earlier batch advanced past its own locals, so what remains to avoid
+            // are identities from elsewhere, and only where a fresh local could be
+            // captured: the transaction's context and the local contexts of the
+            // metavariables this batch can reach (an assignment's free variables must be
+            // declared in its metavariable's context). Walking that closure rather than
+            // the whole store keeps a batch proportional to what it can touch.
+            let mut roots = Vec::new();
+            for (left, right, _) in equations {
+                if left.has_fvar() || left.has_expr_mvar() {
+                    roots.push(left.clone());
+                }
+                if right.has_fvar() || right.has_expr_mvar() {
+                    roots.push(right.clone());
+                }
+            }
+            for typing in typings {
+                if typing.expr.has_fvar() || typing.expr.has_expr_mvar() {
+                    roots.push(typing.expr.clone());
+                }
+                if typing.expected_type.has_fvar() || typing.expected_type.has_expr_mvar() {
+                    roots.push(typing.expected_type.clone());
+                }
+            }
+            for obligation in delayed {
+                roots.push(Expr::mvar(obligation.mvar.clone()));
+                if obligation.val.has_fvar() || obligation.val.has_expr_mvar() {
+                    roots.push(obligation.val.clone());
+                }
+            }
+            if !self.lctx_reserved {
+                let lctx_decls: Vec<_> = self.work.lctx.decls().to_vec();
+                for local in lctx_decls {
+                    self.reserve_id(local.id);
+                    if local.type_.has_fvar() || local.type_.has_expr_mvar() {
+                        roots.push(local.type_);
+                    }
+                    if let Some(value) = local.value
+                        && (value.has_fvar() || value.has_expr_mvar())
+                    {
+                        roots.push(value);
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                self.reserve_reachable(roots)?;
+            }
+            if self.congruence_depth == 0 {
+                self.lctx_reserved = true;
+            }
         }
         // Revisit assignment-derived typing at most once per generation. A
         // missing Pi/sort at assignment time may become known through a later
@@ -2261,12 +2497,26 @@ impl Engine<'_> {
             // hint is authority to discharge an unchecked obligation.
             pending.extend(postponed);
         }
-        for id in self.assigned.clone() {
-            if self.checked_assignments.contains(&id) {
-                continue;
+        // A nested congruence trial that deferred assignable-mvar level
+        // equations onto the enclosing worklist cannot K1-validate assignments
+        // whose types still reference those unresolved level holes until the
+        // enclosing batch solves them. Leave those assignments unmarked in
+        // `checked_assignments` so `congruence_depth == 0` still K1-checks
+        // every assignment before publication.
+        let defer_assignment_checks = self.congruence_depth > 0
+            && self
+                .postponed_levels
+                .as_ref()
+                .is_some_and(|levels| !levels.is_empty());
+        if !defer_assignment_checks {
+            let to_check: Vec<MVarId> = self.assigned[assigned_start..].to_vec();
+            for id in to_check {
+                if self.checked_assignments.contains(&id) {
+                    continue;
+                }
+                self.check_assignment(&id)?;
+                self.mark_checked_assignment(id);
             }
-            self.check_assignment(&id)?;
-            self.mark_checked_assignment(id);
         }
         let mut checked_delayed = HashSet::new();
         for obligation in delayed {
@@ -2520,6 +2770,8 @@ impl ElabTxn {
             checked_trail: Vec::new(),
             fact_cache: HashMap::new(),
             local_facts: local_facts::Cache::default(),
+            eta_type_cache_policy: None,
+            eta_type_cache: HashMap::new(),
             nat_literals_valid: None,
             nat_sub_model_valid: None,
             projection_registry: self.registry_cache.clone(),
@@ -2529,6 +2781,7 @@ impl ElabTxn {
             fail_fast: false,
             lctx_reserved: false,
             work_lctx_validated: false,
+            postponed_levels: None,
         }
     }
 
