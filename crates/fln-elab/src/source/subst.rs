@@ -9,12 +9,16 @@
 //!
 //! A failed operand check retries the pin's reverse transport for a fully inferred local
 //! value or explicitly type-ascribed operand. Expected-type-dependent syntax is
-//! not reinterpreted without its expected type. The bad-motive `subst` fallback
-//! remains unsupported. Abstraction follows `Meta.kabstract`: equal head keys
-//! and arities admit a Default-transparency conversion that may infer missing
-//! equality arguments. Successful assignments constrain later occurrences.
+//! not reinterpreted without its expected type. When the abstracted `Eq.rec`
+//! motive is ill-typed (for example because the expected type mentions the
+//! equality witness itself), `elabSubst` falls back to `subst` on a free-
+//! variable endpoint before refusing with `SubstError::BadMotive`. Abstraction
+//! follows `Meta.kabstract`: equal head keys and arities admit a Default-
+//! transparency conversion that may infer missing equality arguments.
+//! Successful assignments constrain later occurrences.
 use super::*;
 
+mod fallback;
 mod operand;
 
 /// Why `▸` was refused: the pin's messages' first lines.
@@ -26,6 +30,8 @@ pub enum SubstError {
     ExpectedNotMentioned,
     /// Neither side of `h` occurs in `e`'s type.
     NotMentioned,
+    /// The abstracted `Eq.rec` motive is not type-correct and `subst` cannot apply.
+    BadMotive,
 }
 
 impl std::fmt::Display for SubstError {
@@ -36,12 +42,35 @@ impl std::fmt::Display for SubstError {
                 f.write_str("invalid `▸` notation, expected result type of cast is ")
             }
             Self::NotMentioned => f.write_str("invalid `▸` notation, the equality"),
+            Self::BadMotive => {
+                f.write_str("invalid `▸` notation, failed to compute motive for the substitution")
+            }
         }
     }
 }
 
 fn refuse(error: SubstError) -> NatDefinitionElabError {
     failure(SourceInferenceError::Subst(error))
+}
+
+fn is_subst_non_recoverable(error: &NatDefinitionElabError) -> bool {
+    matches!(
+        error,
+        NatDefinitionElabError::Inference(
+            SourceInferenceError::ObservationComplete
+                | SourceInferenceError::ResourceLimit
+                | SourceInferenceError::TypeObligation(_)
+        )
+    ) || matches!(
+        error,
+        NatDefinitionElabError::Inference(SourceInferenceError::Unification(reason))
+            if matches!(
+                reason.as_ref(),
+                UnificationError::Cancelled
+                    | UnificationError::StepLimit { .. }
+                    | UnificationError::NodeLimit { .. }
+            )
+    )
 }
 
 /// `Eq.{u} α a b`'s parts.
@@ -128,6 +157,7 @@ impl Context {
         }
         self.flush(false)?;
         let mut proof = self.instantiate(&heq.value)?;
+        let orig_proof = proof.clone();
         let heq_type = self.instantiate(&heq.type_)?;
         let parts = match equality(&heq_type) {
             Some(parts) => parts,
@@ -142,8 +172,11 @@ impl Context {
             mut lhs,
             mut rhs,
         } = parts;
-        let (abstracted, operand) = match expected {
+        let orig_lhs = lhs.clone();
+        let orig_rhs = rhs.clone();
+        match expected {
             Some(expected) => {
+                let mut swapped = false;
                 let mut abstracted = self.substitution_abstract(&expected, &rhs)?;
                 if !abstracted.has_loose_bvars() {
                     abstracted = self.substitution_abstract(&expected, &lhs)?;
@@ -152,6 +185,7 @@ impl Context {
                     }
                     proof = self.symm(&level, &alpha, &lhs, &rhs, proof)?;
                     std::mem::swap(&mut lhs, &mut rhs);
+                    swapped = true;
                 }
                 let operand_expected = self.substitute(&abstracted, &lhs)?;
                 let oriented = Equality {
@@ -160,9 +194,166 @@ impl Context {
                     lhs: lhs.clone(),
                     rhs: rhs.clone(),
                 };
-                let operand =
-                    self.substitution_operand(operand, &operand_expected, &oriented, &proof)?;
-                (abstracted, operand)
+                // Elaborate the operand first (matching Lean's `elabSubst`),
+                // keeping `self` clean until the direct `Eq.rec` succeeds so a
+                // bad motive can still fall back to `by subst; exact`.
+                let mut op_trial = self.clone();
+                let op_result =
+                    op_trial.substitution_operand(operand, &operand_expected, &oriented, &proof);
+                self.txn.budget.heartbeats_consumed = op_trial.txn.budget.heartbeats_consumed;
+                let prefer_right = !swapped;
+                match op_result {
+                    Ok(op_term) => {
+                        let direct = op_trial.substitution_transport(
+                            &oriented,
+                            abstracted,
+                            op_term.clone(),
+                            proof,
+                            true,
+                        );
+                        self.txn.budget.heartbeats_consumed =
+                            op_trial.txn.budget.heartbeats_consumed;
+                        match direct {
+                            Ok(result) => {
+                                *self = op_trial;
+                                Ok(result)
+                            }
+                            Err(NatDefinitionElabError::Inference(
+                                SourceInferenceError::Subst(SubstError::BadMotive),
+                            )) => {
+                                if op_trial.is_subst_candidate(&orig_lhs, &orig_rhs)?
+                                    || op_trial.is_subst_candidate(&orig_rhs, &orig_lhs)?
+                                {
+                                    let fallback = op_trial.substitution_via_subst(
+                                        orig_proof,
+                                        heq_type,
+                                        &expected,
+                                        Some(op_term),
+                                        operand,
+                                        prefer_right,
+                                    );
+                                    self.txn.budget.heartbeats_consumed =
+                                        op_trial.txn.budget.heartbeats_consumed;
+                                    let result = fallback?;
+                                    *self = op_trial;
+                                    return Ok(result);
+                                }
+                                self.txn.budget.heartbeats_consumed =
+                                    op_trial.txn.budget.heartbeats_consumed;
+                                Err(refuse(SubstError::BadMotive))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error,
+                            NatDefinitionElabError::Inference(
+                                SourceInferenceError::ObservationComplete
+                            )
+                        ) =>
+                    {
+                        *self = op_trial;
+                        Err(error)
+                    }
+                    Err(error) if is_subst_non_recoverable(&error) => Err(error),
+                    Err(error) => {
+                        let reverse_bad_motive = matches!(
+                            error,
+                            NatDefinitionElabError::Inference(SourceInferenceError::Subst(
+                                SubstError::BadMotive
+                            ))
+                        );
+                        let outer_bad_motive = if reverse_bad_motive {
+                            true
+                        } else {
+                            !self.substitution_motive_valid(&oriented, &abstracted)?
+                        };
+                        if outer_bad_motive {
+                            if self.is_subst_candidate(&orig_lhs, &orig_rhs)?
+                                || self.is_subst_candidate(&orig_rhs, &orig_lhs)?
+                            {
+                                // Match Lean's `elabTerm` + `withLocalIdentFor` split:
+                                // if the operand elaborates cleanly without the broken
+                                // `operand_expected` (e.g. `use (h ▸ q)` referencing `h`),
+                                // bind it before `subst` removes `h` from scope.
+                                let mut infer_trial = self.clone();
+                                let inferred = (|| {
+                                    let term = infer_trial.term(operand, None)?;
+                                    infer_trial.flush(false)?;
+                                    let value = infer_trial.instantiate(&term.value)?;
+                                    let type_ = infer_trial.instantiate(&term.type_)?;
+                                    if !value.has_expr_mvar()
+                                        && !value.has_level_mvar()
+                                        && !type_.has_expr_mvar()
+                                        && !type_.has_level_mvar()
+                                    {
+                                        Ok(Some(Typed { value, type_ }))
+                                    } else {
+                                        Ok(None)
+                                    }
+                                })();
+                                self.txn.budget.heartbeats_consumed =
+                                    infer_trial.txn.budget.heartbeats_consumed;
+                                match inferred {
+                                    Ok(Some(inferred_op)) => {
+                                        let res = infer_trial.substitution_via_subst(
+                                            orig_proof.clone(),
+                                            heq_type.clone(),
+                                            &expected,
+                                            Some(inferred_op),
+                                            operand,
+                                            prefer_right,
+                                        );
+                                        self.txn.budget.heartbeats_consumed =
+                                            infer_trial.txn.budget.heartbeats_consumed;
+                                        match res {
+                                            Ok(result) => {
+                                                *self = infer_trial;
+                                                return Ok(result);
+                                            }
+                                            Err(err) if is_subst_non_recoverable(&err) => {
+                                                if matches!(
+                                                    err,
+                                                    NatDefinitionElabError::Inference(
+                                                        SourceInferenceError::ObservationComplete
+                                                    )
+                                                ) {
+                                                    *self = infer_trial;
+                                                }
+                                                return Err(err);
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) if is_subst_non_recoverable(&err) => {
+                                        if matches!(
+                                            err,
+                                            NatDefinitionElabError::Inference(
+                                                SourceInferenceError::ObservationComplete
+                                            )
+                                        ) {
+                                            *self = infer_trial;
+                                        }
+                                        return Err(err);
+                                    }
+                                    Err(_) => {}
+                                }
+                                return self.substitution_via_subst(
+                                    orig_proof,
+                                    heq_type,
+                                    &expected,
+                                    None,
+                                    operand,
+                                    prefer_right,
+                                );
+                            }
+                            return Err(refuse(SubstError::BadMotive));
+                        }
+                        Err(error)
+                    }
+                }
             }
             None => {
                 let operand = self.term(operand, None)?;
@@ -177,34 +368,27 @@ impl Context {
                     proof = self.symm(&level, &alpha, &lhs, &rhs, proof)?;
                     std::mem::swap(&mut lhs, &mut rhs);
                 }
-                (abstracted, operand)
+                self.substitution_transport(
+                    &Equality {
+                        level,
+                        alpha,
+                        lhs,
+                        rhs,
+                    },
+                    abstracted,
+                    operand,
+                    proof,
+                    true,
+                )
             }
-        };
-        self.substitution_transport(
-            &Equality {
-                level,
-                alpha,
-                lhs,
-                rhs,
-            },
-            abstracted,
-            operand,
-            proof,
-        )
+        }
     }
 
-    /// Build only an ordinary equality recursor. Final declaration admission
-    /// checks both this motive and the operand, including an inner retry cast.
-    fn substitution_transport(
+    fn build_substitution_motive(
         &mut self,
         parts: &Equality,
-        abstracted: Expr,
-        operand: Typed,
-        proof: Expr,
-    ) -> Result<Typed, NatDefinitionElabError> {
-        // Matching can specialize the equality after its components were
-        // first read. Construct the motive and proof with those assignments,
-        // including universe arguments, visible to type reconstruction.
+        abstracted: &Expr,
+    ) -> Result<(Equality, Expr, Expr, Expr, Level), NatDefinitionElabError> {
         let resolved = self.instantiate(&eq(
             &parts.level,
             &parts.alpha,
@@ -212,16 +396,8 @@ impl Context {
             parts.rhs.clone(),
         ))?;
         let resolved = equality(&resolved).ok_or_else(|| failure(SourceInferenceError::Scope))?;
-        let Equality {
-            level,
-            alpha,
-            lhs,
-            rhs,
-        } = &resolved;
-        let abstracted = self.instantiate(&abstracted)?;
-        let proof = self.instantiate(&proof)?;
-        // The motive `fun x (h : lhs = x) => abstracted[x]`, and its universe.
-        let result_type = self.substitute(&abstracted, rhs)?;
+        let abstracted = self.instantiate(abstracted)?;
+        let result_type = self.substitute(&abstracted, &resolved.rhs)?;
         let sort = self
             .known_type(&result_type)?
             .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
@@ -233,17 +409,66 @@ impl Context {
             .lift_loose(0, 1)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
         let x = Expr::bvar(0).map_err(|_| failure(SourceInferenceError::Scope))?;
+        let eq_lhs_x = eq(&resolved.level, &resolved.alpha, resolved.lhs.clone(), x);
         let motive = Expr::lam(
             Name::from_components(["x"]),
-            alpha.clone(),
+            resolved.alpha.clone(),
             Expr::lam(
                 Name::from_components(["h"]),
-                eq(level, alpha, lhs.clone(), x),
+                eq_lhs_x.clone(),
                 body,
                 BinderInfo::Default,
             ),
             BinderInfo::Default,
         );
+        let motive_type = Expr::forall_e(
+            Name::from_components(["x"]),
+            resolved.alpha.clone(),
+            Expr::forall_e(
+                Name::from_components(["h"]),
+                eq_lhs_x,
+                Expr::sort(motive_level.clone()),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        );
+        Ok((resolved, result_type, motive, motive_type, motive_level))
+    }
+
+    fn substitution_motive_valid(
+        &mut self,
+        parts: &Equality,
+        abstracted: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let (_, _, motive, motive_type, _) = self.build_substitution_motive(parts, abstracted)?;
+        self.substitution_motive_is_type_correct(&motive, &motive_type)
+    }
+
+    /// Build only an ordinary equality recursor. Final declaration admission
+    /// checks both this motive and the operand, including an inner retry cast.
+    fn substitution_transport(
+        &mut self,
+        parts: &Equality,
+        abstracted: Expr,
+        operand: Typed,
+        proof: Expr,
+        check_motive: bool,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        // Matching can specialize the equality after its components were
+        // first read. Construct the motive and proof with those assignments,
+        // including universe arguments, visible to type reconstruction.
+        let (resolved, result_type, motive, motive_type, motive_level) =
+            self.build_substitution_motive(parts, &abstracted)?;
+        if check_motive && !self.substitution_motive_is_type_correct(&motive, &motive_type)? {
+            return Err(refuse(SubstError::BadMotive));
+        }
+        let Equality {
+            level,
+            alpha,
+            lhs,
+            rhs,
+        } = &resolved;
+        let proof = self.instantiate(&proof)?;
         let rec = Expr::const_(
             Name::from_components(["Eq", "rec"]),
             vec![motive_level, level.clone()],
@@ -291,7 +516,7 @@ impl Context {
             value: reflexivity,
             type_: eq(level, alpha, lhs.clone(), lhs.clone()),
         };
-        self.substitution_transport(&equality, abstracted, operand, proof)
+        self.substitution_transport(&equality, abstracted, operand, proof, false)
             .map(|term| term.value)
     }
 }

@@ -127,7 +127,7 @@ impl Context {
             &equality.rhs,
             proof.clone(),
         )?;
-        self.substitution_transport(&reverse, abstracted, operand, reverse_proof)
+        self.substitution_transport(&reverse, abstracted, operand, reverse_proof, true)
             .map(Some)
     }
 }

@@ -235,3 +235,74 @@ fn empty_type_ascription_refuses_expected_dependent_terms_and_stuck_instances() 
         assert_eq!(error.disposition().0, "elaboration", "{source}: {error}");
     }
 }
+
+/// When abstracting an equality endpoint out of the expected type produces an
+/// ill-typed `Eq.rec` motive (for example because the expected type mentions the
+/// equality witness itself, as in `Init/Prelude.lean`'s `List.hasDecEq.go`),
+/// `elabSubst` falls back to `subst` on a free-variable endpoint.
+#[test]
+fn substitution_falls_back_to_subst_on_ill_typed_dependent_motives() {
+    for source in [
+        // Forward dependent motive mentioning `h : a = b`.
+        "def depFwd {α : Type} (a b : α) {P : (x : α) → a = x → Type} (h : a = b) (v : P a rfl) : P b h := h ▸ v",
+        // Reverse dependent motive mentioning `h : a = b`.
+        "def depRev {α : Type} (a b : α) {P : (x : α) → x = b → Type} (h : a = b) (v : P b rfl) : P a h := h ▸ v",
+        // Prop-valued dependent motive.
+        "theorem depProp {α : Type} (a b : α) {P : (x : α) → a = x → Prop} (h : a = b) (v : P a rfl) : P b h := h ▸ v",
+        // Compound equality proof (`withLocalIdentFor` binds `aux_heq`).
+        "theorem mySymm {α : Type} {a b : α} (h : a = b) : b = a := h ▸ rfl\ndef depCompound {α : Type} (a b : α) {P : (x : α) → a = x → Type} (h : b = a) (v : P a rfl) : P b (mySymm h) := (mySymm h) ▸ v",
+        // Non-FVar operand (`withLocalIdentFor` binds `aux_op`).
+        "def depOpApp {α : Type} (a b : α) {P : (x : α) → a = x → Type} (mk : (x : α) → (q : a = x) → P x q) (h : a = b) : P b h := h ▸ (mk a rfl)",
+        // Dependent local alongside `h : a = b`.
+        "def depExtraLocal {α : Type} (a b : α) {P : (x : α) → a = x → Type} {Q : α → Type} (h : a = b) (q : Q b) (use : Q a → P a rfl) : P b h := h ▸ (use (h ▸ q))",
+        // Exact `Init/Prelude.lean` `List.hasDecEq.go` shape: `Bool.Reflects` on
+        // an unreduced `@isTrue (a = b) h` inside the expected type of `h' ▸ h ▸ rfl`.
+        r#"
+def reflects (b : Bool) (p : Prop) : Prop :=
+  match b with
+  | true => p
+  | false => Not p
+
+structure Dec (p : Prop) where
+  decide : Bool
+  ok : reflects decide p
+
+abbrev yes {p : Prop} (h : p) : Dec p := Dec.mk true h
+
+theorem list_deceq_shape {α : Type} (a b : α) (as bs : List α)
+    (h : reflects true (a = b)) (h' : reflects true (as = bs)) :
+    reflects (Dec.decide (yes h)) (List.cons a as = List.cons b bs) :=
+  h' ▸ h ▸ rfl
+"#,
+    ] {
+        let result = check(source);
+        assert!(
+            matches!(result, Ok(Outcome::Complete(_))),
+            "{source}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn substitution_refuses_bad_motive_without_subst_candidate_and_backtracks_in_first() {
+    for source in [
+        // Neither endpoint is a free variable: `subst` cannot apply.
+        "def badNonVar {α : Type} (f : Nat → α) {P : (x : α) → f 0 = x → Type} (h : f 0 = f 1) (v : P (f 0) rfl) : P (f 1) h := h ▸ v",
+        // Cyclic variable equation `a = f a`: `isSubstCandidate` is false.
+        "def badCyclic {α : Type} (a : α) (f : α → α) {P : (x : α) → a = x → Type} (h : a = f a) (v : P a rfl) : P (f a) h := h ▸ v",
+        // No expected type (`(h ▸ v :)`): `elabSubst` does not run `subst` fallback.
+        "def badNoExp {α : Type} (a b : α) {P : (x : α) → x = b → Type} (h : a = b) (v : P a h) : P b rfl := (h ▸ v :)",
+    ] {
+        let error = check(source).expect_err(source);
+        assert_eq!(error.disposition().0, "elaboration", "{source}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid `▸` notation, failed to compute motive for the substitution"),
+            "{source}: unexpected error {error}"
+        );
+    }
+    let backtrack = "theorem recovers {α : Type} (f : Nat → α) {P : (x : α) → f 0 = x → Prop} (h : f 0 = f 1) (v : P (f 0) rfl) (ok : P (f 1) h) : P (f 1) h := by\n  first\n  | exact (h ▸ v)\n  | exact ok";
+    let result = check(backtrack);
+    assert!(matches!(result, Ok(Outcome::Complete(_))), "{result:?}");
+}

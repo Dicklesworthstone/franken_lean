@@ -96,7 +96,7 @@ impl Context {
         }))
     }
 
-    pub(super) fn close_equality_binder(
+    pub(in crate::source) fn close_equality_binder(
         &mut self,
         local: &LocalDecl,
         body: Expr,
@@ -122,7 +122,7 @@ impl Context {
         })
     }
 
-    pub(super) fn equality_local(
+    pub(in crate::source) fn equality_local(
         &mut self,
         type_: Expr,
     ) -> Result<LocalDecl, NatDefinitionElabError> {
@@ -183,7 +183,10 @@ impl Context {
     /// source. K1 and the independent checker still validate the complete term.
     /// Use this view only to recognize the variable being eliminated; retain
     /// the opposite endpoint for dependency checks and the generated term.
-    fn substitution_endpoint(&mut self, expr: &Expr) -> Result<Expr, NatDefinitionElabError> {
+    pub(in crate::source) fn substitution_endpoint(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
         let rec_name = Name::from_components(["Eq", "rec"]);
         let Some(fln_env::constants::ConstantInfo::Rec(rec)) = self.txn.env.find(&rec_name) else {
             return self.whnf(expr);
@@ -226,7 +229,7 @@ impl Context {
 
     /// Validate an orientation before changing any context. Dependencies hidden
     /// by local let aliases count as occurrences, just like visible occurrences.
-    fn substitution_orientation(
+    pub(in crate::source) fn substitution_orientation(
         &mut self,
         variable: &FVarId,
         witness: &FVarId,
