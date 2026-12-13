@@ -15,6 +15,7 @@ use std::collections::HashSet;
 struct AuxiliaryMetadata {
     reducible: Vec<Name>,
     tagged: Vec<Name>,
+    no_confusion: Vec<Name>,
     protected: Vec<Name>,
     constructor_eliminators: Vec<Name>,
     macro_inline: Vec<Name>,
@@ -340,6 +341,20 @@ impl Engine {
             )
             .map_err(|error| frontend(SourceInferenceError::AuxiliaryJournal(error)))?;
         }
+        if !metadata.no_confusion.is_empty() {
+            batch.engine.environment = fln_elab::aux_recursors::register_no_confusion(
+                batch.engine.environment(),
+                &metadata.no_confusion,
+            )
+            .map_err(|error| {
+                frontend(match error {
+                    fln_elab::aux_recursors::AuxRecursorError::Limit => {
+                        SourceInferenceError::ResourceLimit
+                    }
+                    error => SourceInferenceError::AuxiliaryJournal(error),
+                })
+            })?;
+        }
         if !metadata.protected.is_empty() {
             batch.engine.environment = fln_elab::protected_names::register_module(
                 batch.engine.environment(),
@@ -411,6 +426,9 @@ impl Engine {
         batch.engine = successor.engine;
         metadata.reducible.extend(candidates.metadata.reducible);
         metadata.tagged.extend(candidates.metadata.tagged);
+        metadata
+            .no_confusion
+            .extend(candidates.metadata.no_confusion);
         metadata.protected.extend(candidates.metadata.protected);
         metadata
             .constructor_eliminators
@@ -744,8 +762,16 @@ impl Engine {
             // vs `NoConfusion.lean:392-430` (enum: reducible, not protected).
             let protected = !cands.is_enum_construction;
             nc_candidates.push(cands.no_confusion_type, true, false, protected);
+            nc_candidates
+                .metadata
+                .no_confusion
+                .push(cands.no_confusion.base.name.clone());
             nc_candidates.push(cands.no_confusion, true, false, protected);
             for constructor in cands.constructors {
+                nc_candidates
+                    .metadata
+                    .no_confusion
+                    .push(constructor.base.name.clone());
                 nc_candidates.push(constructor, true, false, false);
             }
         }

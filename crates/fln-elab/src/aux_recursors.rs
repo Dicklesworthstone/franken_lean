@@ -6,6 +6,8 @@
 //! an ordinary user definition called `casesOn` is still an ordinary function.
 //! Each imported module contributes only its own tags after both checking seats
 //! admitted its declarations. A malformed journal is refused, not read as empty.
+//! Generated no-confusion helpers use the same bounded name codec in a
+//! separate journal. They are compiler annotations, never eliminator tags.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
 use fln_core::name::Name;
 use fln_env::constants::ConstantInfo;
@@ -16,6 +18,7 @@ use fln_env::extensions::{
 use std::collections::BTreeSet;
 
 const MAGIC: &[u8] = b"FLNAUXR\x01";
+const NO_CONFUSION_MAGIC: &[u8] = b"FLNNOCF\x01";
 const MAX_ROWS: usize = 65_536;
 const MAX_NAMES: usize = 1 << 20;
 const MAX_ENTRY_BYTES: usize = 16 << 20;
@@ -80,6 +83,21 @@ pub fn supports(candidate: &ExtensionDescriptor) -> bool {
     *candidate == descriptor()
 }
 
+pub fn no_confusion_journal_name() -> Name {
+    Name::from_components(["FrankenLean", "sourceNoConfusion", "v1"])
+}
+
+fn no_confusion_descriptor() -> ExtensionDescriptor {
+    ExtensionDescriptor {
+        name: no_confusion_journal_name(),
+        ..descriptor()
+    }
+}
+
+pub fn supports_no_confusion(candidate: &ExtensionDescriptor) -> bool {
+    *candidate == no_confusion_descriptor()
+}
+
 pub fn journal_digest(env: &Environment) -> Option<[u8; 32]> {
     env.extension(&journal_name())
         .map(|extension| extension.content_digest().0)
@@ -101,6 +119,24 @@ fn validate(env: &Environment, name: &Name) -> Result<(), AuxRecursorError> {
 /// within this batch fail immediately; repeats across batches are refused by
 /// [`AuxRecursors::read`] without rereading the whole journal for every module.
 pub fn register_module(env: &Environment, names: &[Name]) -> Result<Environment, AuxRecursorError> {
+    register_names(env, names, descriptor(), MAGIC)
+}
+
+/// Called after admission of the generator's batch, never from an untrusted
+/// object-file descriptor. The writer derives the layout from the checked type.
+pub fn register_no_confusion(
+    env: &Environment,
+    names: &[Name],
+) -> Result<Environment, AuxRecursorError> {
+    register_names(env, names, no_confusion_descriptor(), NO_CONFUSION_MAGIC)
+}
+
+fn register_names(
+    env: &Environment,
+    names: &[Name],
+    descriptor: ExtensionDescriptor,
+    magic: &[u8],
+) -> Result<Environment, AuxRecursorError> {
     if names.is_empty() {
         return Ok(env.clone());
     }
@@ -108,7 +144,7 @@ pub fn register_module(env: &Environment, names: &[Name]) -> Result<Environment,
         return Err(AuxRecursorError::Limit);
     }
     let mut seen = BTreeSet::new();
-    let mut payload = MAGIC.to_vec();
+    let mut payload = magic.to_vec();
     payload.extend(
         u32::try_from(names.len())
             .map_err(|_| AuxRecursorError::Limit)?
@@ -124,17 +160,18 @@ pub fn register_module(env: &Environment, names: &[Name]) -> Result<Environment,
             return Err(AuxRecursorError::Limit);
         }
     }
-    let env = match env.extension(&journal_name()) {
-        Some(state) if state.descriptor != descriptor() => {
+    let key = descriptor.name.clone();
+    let env = match env.extension(&key) {
+        Some(state) if state.descriptor != descriptor => {
             return Err(AuxRecursorError::Malformed);
         }
         Some(state) if state.len() >= MAX_ROWS => return Err(AuxRecursorError::Limit),
         Some(_) => env.clone(),
         None => env
-            .register_extension(descriptor())
+            .register_extension(descriptor)
             .map_err(|_| AuxRecursorError::Malformed)?,
     };
-    env.push_extension_entry(&journal_name(), payload)
+    env.push_extension_entry(&key, payload)
         .map_err(|_| AuxRecursorError::Malformed)
 }
 
@@ -147,23 +184,35 @@ impl AuxRecursors {
     /// Validate and read the exact tag set. Every entry must still name an
     /// admitted definition; suffix spelling does not grant membership.
     pub fn read(env: &Environment) -> Result<Self, AuxRecursorError> {
-        let Some(extension) = env.extension(&journal_name()) else {
+        Self::read_names(env, descriptor(), MAGIC)
+    }
+
+    pub fn read_no_confusion(env: &Environment) -> Result<Self, AuxRecursorError> {
+        Self::read_names(env, no_confusion_descriptor(), NO_CONFUSION_MAGIC)
+    }
+
+    fn read_names(
+        env: &Environment,
+        descriptor: ExtensionDescriptor,
+        magic: &[u8],
+    ) -> Result<Self, AuxRecursorError> {
+        let Some(extension) = env.extension(&descriptor.name) else {
             return Ok(Self::default());
         };
-        if extension.descriptor != descriptor() {
+        if extension.descriptor != descriptor {
             return Err(AuxRecursorError::Malformed);
         }
         if extension.len() > MAX_ROWS {
             return Err(AuxRecursorError::Limit);
         }
         let mut names = BTreeSet::new();
-        for (entry, validation) in env.metadata_validation_entries(&journal_name()) {
+        for (entry, validation) in env.metadata_validation_entries(&descriptor.name) {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(AuxRecursorError::Limit);
             }
             let mut bytes = entry
                 .payload
-                .strip_prefix(MAGIC)
+                .strip_prefix(magic)
                 .ok_or(AuxRecursorError::Malformed)?;
             if bytes.len() < 4 {
                 return Err(AuxRecursorError::Malformed);
@@ -324,6 +373,16 @@ mod tests {
             .unwrap()
             .payload
             .to_vec();
+        let crossed = tagged
+            .register_extension(no_confusion_descriptor())
+            .unwrap()
+            .push_extension_entry(&no_confusion_journal_name(), valid.clone())
+            .unwrap();
+        assert_eq!(
+            AuxRecursors::read_no_confusion(&crossed),
+            Err(AuxRecursorError::Malformed)
+        );
+        assert_eq!(AuxRecursors::read(&crossed), AuxRecursors::read(&tagged));
         for bad in [
             Vec::new(),
             MAGIC.to_vec(),

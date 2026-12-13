@@ -12,6 +12,125 @@ mod original_kinds;
 mod parsers;
 pub use ir::{SourceModuleIrError, SourceModuleIrLimits, empty_ir_sig_bytes};
 
+/// Export only the local generator's checked definitions. In particular a user
+/// definition with the same final name, or a tag decoded from an imported
+/// module, cannot cause a local compiler annotation.
+fn append_no_confusion(
+    module: &Name,
+    base: &Environment,
+    checked: &Environment,
+    metadata: &mut SourceMetadata,
+    meter: &mut Meter,
+) -> Result<(), SourceModuleCheckError> {
+    use fln_core::expr::ExprNode;
+    use fln_elab::aux_recursors::{AuxRecursorError, AuxRecursors, no_confusion_journal_name};
+    use fln_olean::source_extensions::{NoConfusionEntry, NoConfusionInfo};
+
+    let invalid = || SourceModuleCheckError::Extension {
+        module: module.clone(),
+        extension: no_confusion_journal_name(),
+        reason: "invalid or nonlocal generated no-confusion declaration",
+    };
+    let limit = || SourceModuleCheckError::Limit {
+        resource: "no-confusion arity",
+        limit: u32::MAX as usize,
+    };
+    let read = |env: &Environment, meter: &mut Meter| {
+        if let Some(journal) = env.extension(&no_confusion_journal_name()) {
+            for entry in journal.entries() {
+                meter.work(1)?;
+                meter.bytes(entry.payload.len())?;
+            }
+        }
+        AuxRecursors::read_no_confusion(env).map_err(|error| match error {
+            AuxRecursorError::Limit => SourceModuleCheckError::Limit {
+                resource: "no-confusion journal",
+                limit: meter.limits.max_extension_bytes,
+            },
+            _ => invalid(),
+        })
+    };
+    let inherited = read(base, meter)?;
+    for helper in read(checked, meter)?.iter() {
+        meter.work(1)?;
+        if inherited.contains(helper) {
+            continue;
+        }
+        let parent = helper.parent();
+        if base.contains(helper)
+            || base.contains(&parent)
+            || *helper != Name::str(parent.clone(), "noConfusion")
+        {
+            return Err(invalid());
+        }
+        let mut ty = &checked
+            .find(helper)
+            .ok_or_else(invalid)?
+            .constant_val()
+            .type_;
+        let mut last = None;
+        let mut binders = 0u32;
+        while let ExprNode::ForallE {
+            binder_type, body, ..
+        } = ty.node()
+        {
+            meter.work(1)?;
+            binders = binders.checked_add(1).ok_or_else(limit)?;
+            last = Some(binder_type);
+            ty = body;
+        }
+        let info = match checked.find(&parent) {
+            Some(ConstantInfo::Induct(ind)) => {
+                // Motive, two copies of (parameters, indices, major), then
+                // one equality per pair. The positions are zero-based.
+                let lhs = ind
+                    .num_params
+                    .checked_add(ind.num_indices)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(limit)?;
+                let rhs = lhs.checked_mul(2).ok_or_else(limit)?;
+                let arity = rhs
+                    .checked_add(lhs)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(limit)?;
+                if binders != arity {
+                    return Err(invalid());
+                }
+                NoConfusionInfo::Regular { arity, lhs, rhs }
+            }
+            Some(ConstantInfo::Ctor(ctor)) if ctor.num_fields > 0 => {
+                // The pin omits reflexive index equations and proof fields.
+                // Read the actual telescope, excluding the final continuation
+                // from arity and counting only its head foralls as fields.
+                let mut continuation = last.ok_or_else(invalid)?;
+                let arity = binders.checked_sub(1).ok_or_else(invalid)?;
+                let mut fields = 0u32;
+                while let ExprNode::ForallE { body, .. } = continuation.node() {
+                    meter.work(1)?;
+                    fields = fields.checked_add(1).ok_or_else(limit)?;
+                    continuation = body;
+                }
+                let minimum = ctor
+                    .num_fields
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(ctor.num_params))
+                    .and_then(|n| n.checked_add(2))
+                    .ok_or_else(limit)?;
+                if fields > ctor.num_fields || arity < minimum {
+                    return Err(invalid());
+                }
+                NoConfusionInfo::PerCtor { arity, fields }
+            }
+            _ => return Err(invalid()),
+        };
+        metadata.no_confusion.push(NoConfusionEntry {
+            declaration: helper.clone(),
+            info,
+        });
+    }
+    Ok(())
+}
+
 fn artifact_discrimination_key(
     key: fln_elab::instances::discr_tree::Key,
 ) -> fln_olean::source_extensions::DiscrTreeKey {
@@ -682,6 +801,7 @@ impl ArtifactData {
                 metadata.aux_recursors.push(tagged.clone());
             }
         }
+        append_no_confusion(name, base, checked, &mut metadata, meter)?;
         // Compilation effects belong only to their declaring module. Preserve
         // explicit tags and generated partial-companion tags without copying
         // dependencies' journals or changing their executable interpretation.

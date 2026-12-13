@@ -4,9 +4,26 @@ use super::*;
 use fln::source_check::modules::SourceModuleIrLimits;
 use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln_olean::ir::{IrDecl, IrType};
+use fln_olean::source_extensions::{self, NoConfusionInfo};
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
+
+fn no_confusion_map(bytes: &[u8]) -> BTreeMap<Name, NoConfusionInfo> {
+    let mut blocks = fln_olean::region::OleanView::parse(bytes)
+        .unwrap()
+        .extension_payloads(fln::OleanWalkBudget::default(), 64 << 20)
+        .unwrap();
+    blocks.retain(|block| block.name == name("Lean.noConfusionExt"));
+    let decoded = source_extensions::decode(&blocks, Default::default()).unwrap();
+    assert!(decoded.uninterpreted.is_empty());
+    decoded
+        .no_confusion
+        .into_iter()
+        .map(|row| (row.declaration, row.info))
+        .collect()
+}
 
 #[test]
 fn ordinary_auxiliary_lookalikes_keep_executable_entries() {
@@ -28,6 +45,7 @@ fn ordinary_auxiliary_lookalikes_keep_executable_entries() {
         .into_complete()
         .unwrap();
     let artifact = &mut built.artifacts[0];
+    assert!(no_confusion_map(&artifact.bytes).is_empty());
     let encoded = artifact
         .compile_ir(SourceModuleIrLimits::new(fln::EngineExecutionLimits::new(
             limits().source.admission.kernel,
@@ -83,6 +101,30 @@ fn check_recursive_module_consumers(lib: PathBuf) {
     let prelude = name("Init.Prelude");
     let path = lib.join("Init/Prelude.olean");
     let exported = std::fs::read(&path).unwrap();
+    // Check the wire reader on a real, independently produced artifact.
+    let reference = no_confusion_map(&exported);
+    assert_eq!(
+        reference[&name("List.noConfusion")],
+        NoConfusionInfo::Regular {
+            arity: 7,
+            lhs: 2,
+            rhs: 4
+        }
+    );
+    assert_eq!(
+        reference[&name("List.cons.noConfusion")],
+        NoConfusionInfo::PerCtor {
+            arity: 7,
+            fields: 2
+        }
+    );
+    assert_eq!(
+        reference[&name("Fin.mk.noConfusion")],
+        NoConfusionInfo::PerCtor {
+            arity: 7,
+            fields: 1
+        }
+    );
     let server = std::fs::read(path.with_extension("olean.server")).unwrap();
     let private = std::fs::read(path.with_extension("olean.private")).unwrap();
     let prelude_input = OleanModuleInput {
@@ -156,6 +198,33 @@ fn check_recursive_module_consumers(lib: PathBuf) {
     let mut executable_modules = Vec::new();
     let mut users = BTreeSet::new();
     for artifact in &mut built.artifacts {
+        let tags = no_confusion_map(&artifact.bytes);
+        if artifact.name == name("Base") {
+            let regular = NoConfusionInfo::Regular {
+                arity: 4,
+                lhs: 1,
+                rhs: 2,
+            };
+            assert_eq!(
+                tags,
+                BTreeMap::from([
+                    (name("Lib.Color.noConfusion"), regular),
+                    (name("Lib.Chain.noConfusion"), regular),
+                    (
+                        name("Lib.Chain.next.noConfusion"),
+                        NoConfusionInfo::PerCtor {
+                            arity: 4,
+                            fields: 1
+                        }
+                    ),
+                ])
+            );
+        } else {
+            assert!(
+                tags.is_empty(),
+                "a child must not re-export the parent's compiler tags"
+            );
+        }
         let encoded = artifact
             .compile_ir(SourceModuleIrLimits::new(execution))
             .unwrap()
@@ -314,6 +383,8 @@ fn check_recursive_module_consumers(lib: PathBuf) {
     // returned children and their shared caller-owned aliases must stay valid.
     std::fs::write(directory.join("Consumer.lean"), concat!(
         "import Lean\nimport Main\n",
+        "def viaNext {A : Type} (x : A) (h : Eq (Lib.Chain.next .stop) (Lib.Chain.next .stop)) : A :=\n",
+        "  Lib.Chain.next.noConfusion h (fun _ => x)\n",
         "def depth : Lib.Chain -> Nat\n",
         "  | .stop => 0\n",
         "  | .next tail => depth tail + 1\n",
@@ -331,7 +402,7 @@ fn check_recursive_module_consumers(lib: PathBuf) {
         "  let two ← fetch Lib.Chain env `Lib.two\n",
         "  let color ← fetch Lib.Color env `Lib.firstColor\n",
         "  let p := prepend (prepend .stop)\n",
-        "  let q := invoke (fun t => .next t) p\n",
+        "  let q := viaNext (invoke (fun t => .next t) p) rfl\n",
         "  IO.println (reprStr (depth two, depth (keep p), depth (tail p), depth q, depth p))\n",
         "  IO.println (match color with | .red => \"red\" | .green => \"green\")\n",
     )).unwrap();

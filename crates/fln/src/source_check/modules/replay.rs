@@ -33,6 +33,7 @@ pub(super) fn supports_artifact_extension(descriptor: &ExtensionDescriptor) -> b
         || fln_elab::namespaces::supports(descriptor)
         || fln_elab::protected_names::supports(descriptor)
         || fln_elab::aux_recursors::supports(descriptor)
+        || fln_elab::aux_recursors::supports_no_confusion(descriptor)
         || fln_elab::noncomputable::supports(descriptor)
         || fln_elab::unbox::supports(descriptor)
         || fln_elab::never_extract::supports(descriptor)

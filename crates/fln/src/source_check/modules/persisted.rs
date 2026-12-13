@@ -480,6 +480,7 @@ impl SourceModuleRecord {
             fln_elab::namespaces::journal_name(),
             fln_elab::protected_names::journal_name(),
             fln_elab::aux_recursors::journal_name(),
+            fln_elab::aux_recursors::no_confusion_journal_name(),
             fln_elab::reducibility::export::journal_name(),
             fln_elab::noncomputable::journal_name(),
             fln_elab::unbox::journal_name(),
@@ -1547,6 +1548,53 @@ axiom lcErased : Type
             cold.checked.checked.result_logical_root
         );
         (cold, warm)
+    }
+
+    #[test]
+    fn no_confusion_tags_survive_a_persisted_diamond_and_stay_in_the_owner() {
+        let source = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
+axiom lcVoid : Type
+universe u
+noncomputable def id {A : Sort u} (a : A) : A := a
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort u where
+  | unit : PUnit
+inductive Eq {A : Sort u} : A → A → Prop where
+  | refl (a : A) : Eq a a
+noncomputable abbrev Eq.ndrec.{u1, u2} {A : Sort u2} {a : A} {motive : A → Sort u1}
+    (m : motive a) {b : A} (h : Eq a b) : motive b := h.rec m
+inductive HEq : {A : Sort u} → A → {B : Sort u} → B → Prop where
+  | refl (a : A) : HEq a a
+inductive Chain where
+  | stop
+  | next (tail : Chain)
+def logical (A : Type) (x y : A) : A := x
+"#;
+        let (cold, warm) = replay_executable_journal(source);
+        for build in [&cold, &warm] {
+            let env = build.checked.checked.engine.environment();
+            let tags = fln_elab::aux_recursors::AuxRecursors::read_no_confusion(env).unwrap();
+            let auxiliary = fln_elab::aux_recursors::AuxRecursors::read(env).unwrap();
+            assert_eq!(tags.len(), 2);
+            for helper in [n("Chain.noConfusion"), n("Chain.next.noConfusion")] {
+                assert!(tags.contains(&helper));
+                assert!(!auxiliary.contains(&helper));
+            }
+            for artifact in &build.artifacts {
+                let blocks = fln_olean::region::OleanView::parse(&artifact.bytes)
+                    .unwrap()
+                    .extension_payloads(Default::default(), 1 << 20)
+                    .unwrap();
+                let decoded =
+                    fln_olean::source_extensions::decode(&blocks, Default::default()).unwrap();
+                assert_eq!(
+                    decoded.no_confusion.len(),
+                    if artifact.name == n("Base") { 2 } else { 0 }
+                );
+            }
+        }
     }
 
     #[test]
