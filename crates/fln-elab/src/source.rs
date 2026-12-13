@@ -3577,11 +3577,17 @@ impl Context {
             }
             Ok(false)
         }
-        // A generated descendant can reenter this evaluator. Return from the
-        // large native task dispatcher before calling either macro boundary;
-        // the queues and checkpoints already keep its continuations on the heap.
+        // A generated descendant or an overload trial can reenter this
+        // evaluator. Return from the large native task dispatcher first.
+        // The queues and checkpoints keep its continuations on the heap.
         enum Step<'a> {
             Complete(TermResult),
+            SyntaxChoice {
+                alternatives: &'a [Syntax],
+                arguments: Option<&'a [Syntax]>,
+                expected: Option<Expr>,
+                explicit: bool,
+            },
             ExpandTerm {
                 syntax: &'a Syntax,
                 expected: Option<Expr>,
@@ -4065,13 +4071,12 @@ impl Context {
                                 }
                                 if let Syntax::Node { kind, args, .. } = syntax {
                                     if kind == &Name::from_components(["choice"]) {
-                                        values.push(self.syntax_choice(
-                                            args,
-                                            None,
-                                            expected.as_ref(),
-                                            false,
-                                        )?);
-                                        continue;
+                                        return Ok(Step::SyntaxChoice {
+                                            alternatives: args,
+                                            arguments: None,
+                                            expected,
+                                            explicit: false,
+                                        });
                                     }
                                     if kind == &parser_kind(&["Term", "set_option"]) {
                                         let (body, options) = self.enter_source_options(args)?;
@@ -6118,13 +6123,12 @@ impl Context {
                                     // Each reading must see the entire application:
                                     // its arguments and expected result can distinguish
                                     // functions that are ambiguous in isolation.
-                                    values.push(self.syntax_choice(
+                                    return Ok(Step::SyntaxChoice {
                                         alternatives,
-                                        Some(arguments),
-                                        expected.as_ref(),
+                                        arguments: Some(arguments),
+                                        expected,
                                         explicit,
-                                    )?);
-                                    continue;
+                                    });
                                 }
                                 // Quotation metadata fixes the head's declaration
                                 // candidates at its definition site. Resolve it
@@ -7517,6 +7521,20 @@ impl Context {
                 });
                 match step {
                     Ok(Step::Complete(result)) => break Ok(result),
+                    Ok(Step::SyntaxChoice {
+                        alternatives,
+                        arguments,
+                        expected,
+                        explicit,
+                    }) => match self.syntax_choice(
+                        alternatives,
+                        arguments,
+                        expected.as_ref(),
+                        explicit,
+                    ) {
+                        Ok(term) => values.push(term),
+                        Err(problem) => break Err(problem),
+                    },
                     Ok(Step::ExpandTerm {
                         syntax,
                         expected,
