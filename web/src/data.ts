@@ -482,7 +482,10 @@ const road = (() => {
         name: m[2]!.trim(),
         next: m[3]!.trim(),
       }));
-      if (items.length > 0) return { kind: "promises" as const, date: check.date, items };
+      // A heading without rows is a table that changed shape, not a check without a road: stop rather than
+      // quietly show an older check's list.
+      if (items.length === 0) throw new Error(`The site cannot be built: the ${check.date} product promises table changed shape.`);
+      return { kind: "promises" as const, date: check.date, items };
     }
     const items = [...check.text.matchAll(/^\| (\d+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$/gm)].map((m) => ({
       n: Number(m[1]),
