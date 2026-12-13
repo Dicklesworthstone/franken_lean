@@ -592,7 +592,9 @@ impl Engine<'_> {
                         outer[position] = self.rebuild_application(head, args)?;
                         let candidate = match reduced {
                             Some(candidate) => Some(candidate),
-                            None => self.nullary_candidate(&rec_head, &recursor, &outer, locals)?,
+                            None => {
+                                self.singleton_candidate(&rec_head, &recursor, &outer, locals)?
+                            }
                         };
                         if let Some(candidate) = candidate {
                             let comparison = Box::new(k::Comparison {

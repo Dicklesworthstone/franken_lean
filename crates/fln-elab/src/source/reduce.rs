@@ -15,6 +15,7 @@ mod projection_tests;
 mod quotient;
 #[cfg(test)]
 mod selected_k_tests;
+mod structure_eta;
 
 use super::*;
 use fln_env::constants::{ConstantInfo, DefinitionVal, RecursorVal};
@@ -175,9 +176,20 @@ impl Context {
     fn reduce_source_head_with_demand(
         &mut self,
         expr: &Expr,
+        transparency: UnificationTransparency,
+        demand_transparency: UnificationTransparency,
+        zeta_delta: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.reduce_source_head_with_depth(expr, transparency, demand_transparency, zeta_delta, 0)
+    }
+
+    pub(super) fn reduce_source_head_with_depth(
+        &mut self,
+        expr: &Expr,
         mut transparency: UnificationTransparency,
         demand_transparency: UnificationTransparency,
         zeta_delta: bool,
+        structure_eta_depth: u8,
     ) -> Result<Expr, NatDefinitionElabError> {
         let mut head = self.instantiate(expr)?;
         let reductions = self.simp_active_reductions.unwrap_or_default();
@@ -565,7 +577,21 @@ impl Context {
                                 } else {
                                     KEndpointCheck::Syntactic
                                 };
-                                self.source_k_iota_checked(&rec_head, &recursor, &outer, endpoints)?
+                                match self.source_k_iota_checked(
+                                    &rec_head, &recursor, &outer, endpoints,
+                                )? {
+                                    Some(reduced) => Some(reduced),
+                                    None => self.source_structure_eta_iota(
+                                        &rec_head,
+                                        &recursor,
+                                        &outer,
+                                        &head,
+                                        &arguments,
+                                        demand_transparency,
+                                        zeta_delta,
+                                        structure_eta_depth,
+                                    )?,
+                                }
                             }
                         };
                         if let Some(reduced) = reduced {

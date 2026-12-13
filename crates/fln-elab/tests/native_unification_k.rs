@@ -1107,3 +1107,280 @@ fn nested_index_conversions_use_heap_continuations_on_a_small_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn multifield_dependent_structure_reduces_on_neutral_fvar_app_const_and_proj() {
+    let mut txn = transaction();
+    let n_param = fln_elab::lctx::LocalDecl {
+        id: FVarId(name("n")),
+        user_name: name("n"),
+        type_: nat(),
+        value: None,
+        binder_info: BinderInfo::Default,
+        index: 0,
+    };
+    let val_field = fln_elab::lctx::LocalDecl {
+        id: FVarId(name("val")),
+        user_name: name("val"),
+        type_: nat(),
+        value: None,
+        binder_info: BinderInfo::Default,
+        index: 1,
+    };
+    let proof_field = fln_elab::lctx::LocalDecl {
+        id: FVarId(name("eq")),
+        user_name: name("eq"),
+        type_: equality(
+            Expr::fvar(val_field.id.clone()),
+            Expr::fvar(n_param.id.clone()),
+        ),
+        value: None,
+        binder_info: BinderInfo::Default,
+        index: 2,
+    };
+    let box_decl = inductive_declaration(
+        &InductiveSpec {
+            name: name("DepBox"),
+            level_params: Vec::new(),
+            parameters: vec![n_param.clone()],
+            indices: Vec::new(),
+            constructors: vec![ConstructorSpec {
+                name: name("mk"),
+                fields: vec![val_field, proof_field],
+                result_indices: Vec::new(),
+            }],
+            result_level: Level::one(),
+        },
+        RecordBudget::default(),
+    )
+    .unwrap();
+    txn.env = publish(txn.env.clone(), box_decl);
+
+    let outer_param = fln_elab::lctx::LocalDecl {
+        id: FVarId(name("m")),
+        user_name: name("m"),
+        type_: nat(),
+        value: None,
+        binder_info: BinderInfo::Default,
+        index: 0,
+    };
+    let inner_field = fln_elab::lctx::LocalDecl {
+        id: FVarId(name("inner")),
+        user_name: name("inner"),
+        type_: Expr::app(constant("DepBox"), Expr::fvar(outer_param.id.clone())),
+        value: None,
+        binder_info: BinderInfo::Default,
+        index: 1,
+    };
+    let outer_decl = inductive_declaration(
+        &InductiveSpec {
+            name: name("Outer"),
+            level_params: Vec::new(),
+            parameters: vec![outer_param],
+            indices: Vec::new(),
+            constructors: vec![ConstructorSpec {
+                name: name("mk"),
+                fields: vec![inner_field],
+                result_indices: Vec::new(),
+            }],
+            result_level: Level::one(),
+        },
+        RecordBudget::default(),
+    )
+    .unwrap();
+    txn.env = publish(txn.env.clone(), outer_decl);
+
+    let sample_name = name("sampleDepBox");
+    let sample_axiom = Declaration::Axiom(fln_env::constants::AxiomVal {
+        base: ConstantVal {
+            name: sample_name.clone(),
+            level_params: Vec::new(),
+            type_: Expr::app(constant("DepBox"), number(7)),
+        },
+        is_unsafe: false,
+    });
+    let Outcome::Complete(admitted) = admit(&txn.env, sample_axiom, budget().kernel) else {
+        panic!("sample axiom admission");
+    };
+    let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted) else {
+        panic!("sample axiom checker");
+    };
+    let Outcome::Complete(Published::Committed(
+        fln_env::environment::DeclarationCommitted::Published(result),
+    )) = checked.publish(
+        DeclarationBudget::default(),
+        CollisionBudget::default(),
+        None,
+    )
+    else {
+        panic!("sample axiom publication");
+    };
+    txn.env = result.environment;
+
+    let dep_box_type = |n| Expr::app(constant("DepBox"), n);
+    let elim_val = |n: Expr, major: Expr| {
+        app(
+            Expr::const_(name("DepBox.rec"), vec![Level::one()]),
+            [
+                n.clone(),
+                lam(dep_box_type(n.clone()), nat()),
+                lam(nat(), lam(equality(bvar(0), n), bvar(1))),
+                major,
+            ],
+        )
+    };
+
+    let fvar_major = local(&mut txn, "b", dep_box_type(number(7)));
+    let func = local(&mut txn, "mkBox", pi(nat(), dep_box_type(bvar(0))));
+    let app_major = Expr::app(func, number(7));
+    let const_major = Expr::const_(sample_name, Vec::new());
+    let outer_local = local(&mut txn, "o", Expr::app(constant("Outer"), number(7)));
+    let proj_major = Expr::proj(name("Outer"), 0, outer_local);
+
+    for major in [fvar_major, app_major, const_major, proj_major] {
+        let before = txn.clone();
+        let term = elim_val(number(7), major.clone());
+        let expected = Expr::proj(name("DepBox"), 0, major);
+        let report = txn.unify(&term, &expected, budget()).unwrap();
+        assert!(report.expression_assignments.is_empty());
+        assert_eq!(report.kernel_checks, 0);
+        unchanged(&txn, &before);
+    }
+
+    // Negative controls: unassigned hole, wrong parameter, and missing local must defer.
+    let unknown = hole(
+        &mut txn,
+        "boxHole",
+        dep_box_type(number(7)),
+        MetavarKind::SyntheticOpaque,
+    );
+    let wrong_param = local(&mut txn, "wrongBox", dep_box_type(number(8)));
+    for bad_major in [
+        Expr::mvar(unknown),
+        wrong_param,
+        Expr::fvar(FVarId(name("absentBox"))),
+    ] {
+        let before = txn.clone();
+        let term = elim_val(number(7), bad_major.clone());
+        let expected = Expr::proj(name("DepBox"), 0, bad_major);
+        assert!(matches!(
+            txn.unify(&term, &expected, budget()),
+            Err(UnificationError::Deferred(_))
+        ));
+        unchanged(&txn, &before);
+    }
+}
+
+#[test]
+fn prop_structure_and_unresolved_universe_sort_do_not_eta_reduce() {
+    let mut txn = transaction();
+    let p_param = fln_elab::lctx::LocalDecl {
+        id: FVarId(name("P")),
+        user_name: name("P"),
+        type_: Expr::sort(Level::zero()),
+        value: None,
+        binder_info: BinderInfo::Default,
+        index: 0,
+    };
+    let h_field = fln_elab::lctx::LocalDecl {
+        id: FVarId(name("h")),
+        user_name: name("h"),
+        type_: Expr::fvar(p_param.id.clone()),
+        value: None,
+        binder_info: BinderInfo::Default,
+        index: 1,
+    };
+    let sprop_decls = fln_elab::records::record_declarations(
+        &fln_elab::records::RecordSpec {
+            name: name("SProp"),
+            level_params: Vec::new(),
+            parameters: vec![p_param],
+            fields: vec![h_field],
+            result_level: Level::zero(),
+            is_class: false,
+        },
+        RecordBudget::default(),
+    )
+    .unwrap();
+    txn.env = publish(txn.env.clone(), sprop_decls.into_iter().next().unwrap());
+
+    let prop_p = local(&mut txn, "Q", Expr::sort(Level::zero()));
+    let sp = local(&mut txn, "sp", Expr::app(constant("SProp"), prop_p.clone()));
+    let sprop_rec = app(
+        Expr::const_(name("SProp.rec"), vec![Level::one()]),
+        [
+            prop_p.clone(),
+            lam(Expr::app(constant("SProp"), prop_p.clone()), nat()),
+            lam(prop_p, number(42)),
+            sp,
+        ],
+    );
+    let before = txn.clone();
+    assert!(matches!(
+        txn.unify(&sprop_rec, &number(42), budget()),
+        Err(UnificationError::Deferred(_))
+    ));
+    unchanged(&txn, &before);
+
+    // Polymorphic `Sort u` singleton structure (`PUnit`) reduces at `Param(u)`, defers at `0` and `?u`.
+    let punit = fln_elab::seed::source_seed_declarations_iter()
+        .find(|decl| {
+            matches!(
+                decl,
+                Declaration::Inductive(block)
+                    if block.types.first().is_some_and(|t| t.base.name == name("PUnit"))
+            )
+        })
+        .expect("source seed includes PUnit");
+    txn.env = publish(txn.env.clone(), punit);
+
+    let u = name("u");
+    let poly_elim = |lvl: Level, major: Expr| {
+        app(
+            Expr::const_(name("PUnit.rec"), vec![Level::one(), lvl.clone()]),
+            [
+                lam(Expr::const_(name("PUnit"), vec![lvl]), nat()),
+                number(42),
+                major,
+            ],
+        )
+    };
+    let x_poly = local(
+        &mut txn,
+        "xPoly",
+        Expr::const_(name("PUnit"), vec![Level::param(u.clone())]),
+    );
+    let before = txn.clone();
+    txn.unify(&poly_elim(Level::param(u), x_poly), &number(42), budget())
+        .unwrap();
+    unchanged(&txn, &before);
+
+    let x_prop = local(
+        &mut txn,
+        "xProp",
+        Expr::const_(name("PUnit"), vec![Level::zero()]),
+    );
+    let before = txn.clone();
+    assert!(matches!(
+        txn.unify(&poly_elim(Level::zero(), x_prop), &number(42), budget()),
+        Err(UnificationError::Deferred(_))
+    ));
+    unchanged(&txn, &before);
+
+    let u_hole = LMVarId(name("uHole"));
+    let x_hole = local(
+        &mut txn,
+        "xHole",
+        Expr::const_(name("PUnit"), vec![Level::mvar(u_hole.clone())]),
+    );
+    let before = txn.clone();
+    assert!(matches!(
+        txn.unify(
+            &poly_elim(Level::mvar(u_hole), x_hole),
+            &number(42),
+            budget(),
+        ),
+        Err(UnificationError::Deferred(_))
+    ));
+    unchanged(&txn, &before);
+}

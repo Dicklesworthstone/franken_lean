@@ -431,3 +431,98 @@ fn empty_records_and_checker_resource_stops_remain_distinct() {
     ));
     assert!(!base.environment().contains(&n("Choice")));
 }
+
+#[test]
+fn multifield_structure_eta_reduces_recursors_and_no_confusion_end_to_end() {
+    let base = engine();
+    let result = check(
+        &base,
+        r#"
+structure Wrap (w : Nat) where
+  mk ::
+  val : Nat
+
+structure DepPair (n : Nat) where
+  val : Nat
+  eq : val = n
+
+structure Outer (n : Nat) where
+  inner : DepPair n
+  tag : Nat
+
+abbrev WrapZero := Wrap 0
+
+axiom sampleWrap : Wrap 0
+
+theorem wrap_cases_fvar {w : Nat} (x : Wrap w) :
+    Wrap.casesOn (motive := fun _ => Nat) x (fun v => v) = x.val :=
+  rfl
+
+theorem wrap_rec_alias (x : WrapZero) :
+    Wrap.rec (motive := fun _ => Nat) (fun v => v) x = x.val :=
+  rfl
+
+theorem wrap_rec_const :
+    Wrap.rec (motive := fun _ => Nat) (fun v => v) sampleWrap = sampleWrap.val :=
+  rfl
+
+theorem wrap_rec_app (f : Nat → Wrap 0) (k : Nat) :
+    Wrap.rec (motive := fun _ => Nat) (fun v => v) (f k) = (f k).val :=
+  rfl
+
+theorem dep_pair_rec_proj {n : Nat} (o : Outer n) :
+    DepPair.rec (motive := fun _ => Nat) (fun v _ => v) o.inner = o.inner.val :=
+  rfl
+
+def wrapNoConfType (P : Prop) {w : Nat} (x y : Wrap w) : Prop :=
+  Wrap.casesOn (motive := fun _ => Prop) x (fun a =>
+    Wrap.casesOn (motive := fun _ => Prop) y (fun b => (a = b → P) → P))
+
+theorem wrap_no_conf_apply {w : Nat} (x y : Wrap w)
+    (h : wrapNoConfType (x.val = y.val) x y) : x.val = y.val :=
+  h (fun h' => h')
+"#,
+    );
+    assert_eq!(result.theorems, 7);
+}
+
+#[test]
+fn prop_recursive_and_indexed_single_ctor_types_do_not_structure_eta_reduce() {
+    let base = engine();
+    for source in [
+        r#"
+structure SProp (P : Prop) : Prop where
+  h : P
+
+theorem sprop_no_eta {P : Prop} (x : SProp P) :
+    SProp.rec (motive := fun _ => Nat) (fun _ => 42) x = 42 :=
+  rfl
+"#,
+        r#"
+inductive Loop where
+  | mk : Loop → Loop
+
+theorem loop_no_eta (x : Loop) :
+    Loop.rec (motive := fun _ => Nat) (fun _ _ => 7) x = 7 :=
+  rfl
+"#,
+        r#"
+inductive Tag : Nat → Type where
+  | mk : (n : Nat) → Tag n
+
+theorem tag_no_eta (n : Nat) (x : Tag n) :
+    Tag.rec (motive := fun _ _ => Nat) (fun _ => 7) x = 7 :=
+  rfl
+"#,
+    ] {
+        let outcome = base.check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+        assert!(
+            !matches!(outcome, Ok(Outcome::Complete(_))),
+            "unexpectedly accepted non-eta case:\n{source}"
+        );
+    }
+}
