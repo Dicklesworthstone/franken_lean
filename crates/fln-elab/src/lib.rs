@@ -173,6 +173,16 @@ impl NatDefinitionFrontendError {
             Self::Elaborate(_) => None,
         }
     }
+
+    /// The end byte offset of this refusal when the frontend recorded a full
+    /// range (such as an unexpected-token parse error spanning preceding
+    /// whitespace through the refused token's stop).
+    pub fn primary_end_offset(&self) -> Option<BytePos> {
+        match self {
+            Self::Parse(error) => error.primary_end_offset(),
+            Self::Elaborate(_) => None,
+        }
+    }
 }
 
 /// Compatibility name for the wider bounded source door.

@@ -126,6 +126,7 @@ pub(crate) fn with_step_budget<T>(budget: usize, parse: impl FnOnce() -> T) -> T
 }
 
 fn refuse(run: &Run<'_>, at: usize, error: ParserFailure) -> Parsed {
+    let error = error.map_end_at(|end| run.view.to_original_end(end));
     WORK.with(|work| {
         let mut work = work.borrow_mut();
         if matches!(error, ParserFailure::Syntax { .. }) {

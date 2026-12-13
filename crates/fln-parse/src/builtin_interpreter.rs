@@ -381,6 +381,9 @@ pub fn reference_builtin_interpreter() -> &'static BuiltinInterpreter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterpError {
     pub pos: usize,
+    /// End byte offset of the refused token in normalized view coordinates when
+    /// `reported_with` resolves an `unexpected_tk` range (`Lean/Parser/Module.lean:46`).
+    pub end_pos: Option<usize>,
     pub unexpected: String,
     pub expected: Vec<String>,
     pub(crate) lexical_message: Option<&'static str>,
@@ -396,6 +399,7 @@ impl InterpError {
     fn new(pos: usize, unexpected: impl Into<String>, expected: Vec<String>) -> Self {
         Self {
             pos,
+            end_pos: None,
             unexpected: unexpected.into(),
             expected,
             lexical_message: None,
@@ -407,6 +411,7 @@ impl InterpError {
     fn lexical(pos: usize, message: &'static str, expected: Vec<String>) -> Self {
         Self {
             pos,
+            end_pos: None,
             unexpected: message.to_owned(),
             expected,
             lexical_message: Some(message),
@@ -427,6 +432,7 @@ impl InterpError {
         expected.extend(newer.expected.iter().cloned());
         Self {
             pos: newer.pos,
+            end_pos: newer.end_pos,
             unexpected,
             expected,
             lexical_message: newer.lexical_message.or(self.lexical_message),
@@ -436,14 +442,15 @@ impl InterpError {
     }
 
     /// This error as the pin's `mkErrorMessage` (`Parser/Module.lean:38-56`) reports it with
-    /// the syntax stack `stack`. An unexpected token's message starts at the token, and then
-    /// at the start of the whitespace before it when the last original token on the stack
-    /// trails up to it, "as the expected token could be inserted at any of these places to
-    /// fix the error" (the test upstream's comment names is `tests/elab_fail/1971.lean` at the
-    /// pin). Any other error keeps its position.
+    /// the syntax stack `stack`. An unexpected token's message starts at the token, ends at the
+    /// token's stop, and moves its start back over the whitespace before it when the last original
+    /// token on the stack trails up to it, "as the expected token could be inserted at any of
+    /// these places to fix the error" (the test upstream's comment names is
+    /// `tests/elab_fail/1971.lean` at the pin). Any other error keeps its position.
     /// The pin builds a message once, so the token is consumed here.
     fn reported_with(mut self, stack: &[VmNode]) -> Self {
-        if let Some((start, _)) = self.unexpected_tk.take() {
+        if let Some((start, stop)) = self.unexpected_tk.take() {
+            self.end_pos = Some(stop);
             match last_trailing_vm(stack) {
                 Some(trailing) if trailing.end().0 == start => {
                     self.pos = trailing.start().0;
@@ -464,6 +471,12 @@ impl InterpError {
         } else {
             view.to_original(BytePos(self.pos))
         }
+    }
+
+    /// This error's end position in the original text of `view`, when the pin records an `endPos`.
+    /// Maps with `to_original_end` so a refused token ending at CRLF stops before `\r`.
+    fn original_end_pos(&self, view: &SourceView) -> Option<BytePos> {
+        self.end_pos.map(|end| view.to_original_end(BytePos(end)))
     }
 }
 
@@ -765,6 +778,7 @@ impl BuiltinInterpreter {
             return Err(crate::NatDefinitionParseError::GeneratedParser {
                 at: error.original_pos(view),
                 error: ParserFailure::Syntax {
+                    end_at: error.original_end_pos(view),
                     unexpected: error.unexpected,
                     expected: error.expected,
                 },
@@ -776,6 +790,7 @@ impl BuiltinInterpreter {
                 error: ParserFailure::Syntax {
                     unexpected: "end of input".to_owned(),
                     expected: vec!["command".to_owned()],
+                    end_at: None,
                 },
             });
         }
@@ -808,6 +823,7 @@ impl BuiltinInterpreter {
                 error: ParserFailure::Recovered {
                     unexpected: error.unexpected.clone(),
                     expected: error.expected.clone(),
+                    end_at: error.original_end_pos(view),
                 },
             });
         }
@@ -824,6 +840,7 @@ impl BuiltinInterpreter {
             return Err(crate::NatDefinitionParseError::GeneratedParser {
                 at: error.original_pos(view),
                 error: ParserFailure::Syntax {
+                    end_at: error.original_end_pos(view),
                     unexpected: error.unexpected,
                     expected: error.expected,
                 },
@@ -835,6 +852,7 @@ impl BuiltinInterpreter {
                 error: ParserFailure::Syntax {
                     unexpected: "unexpected trailing input".to_owned(),
                     expected: vec!["end of input".to_owned()],
+                    end_at: None,
                 },
             });
         }

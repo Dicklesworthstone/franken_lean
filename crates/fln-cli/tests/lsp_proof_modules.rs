@@ -376,6 +376,85 @@ fn admission_only_editor_reports_eval_instead_of_running_or_silently_ignoring_it
     );
 }
 
+#[test]
+fn unexpected_token_parse_errors_publish_the_pins_full_range() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let pinned = lib.map(|l| l.parent().unwrap().parent().unwrap().join("bin/lean"));
+    let root = scratch();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+
+    for (label, source, start_line, start_char, end_line, end_char) in [
+        (
+            "spaces-before-token",
+            "prelude\n#check (1   ]\n",
+            1,
+            9,
+            1,
+            13,
+        ),
+        ("touching-token", "prelude\n#check (1]\n", 1, 9, 1, 10),
+        (
+            "crlf-before-token",
+            "prelude\r\n#check (1\r\n   ]\r\n",
+            1,
+            9,
+            2,
+            4,
+        ),
+        ("unexpected-eoi", "prelude\n#check (1\n", 2, 0, 2, 0),
+    ] {
+        let doc = format!("untitled:Range_{label}.lean");
+        let messages = fln(&[open(&doc, source), wait(&doc, 1, 70)]);
+        let diags = errors(&messages, &doc);
+        assert_eq!(diags.len(), 1, "{label}: {messages:#?}");
+        let expected_range = format!(
+            "\"range\":{{\"start\":{{\"line\":{start_line},\"character\":{start_char}}},\"end\":{{\"line\":{end_line},\"character\":{end_char}}}}}"
+        );
+        assert!(
+            diags[0].contains(&expected_range),
+            "{label}: expected {expected_range} in {}",
+            diags[0]
+        );
+        if let Some(ref lean) = pinned {
+            let file = root.join(format!("Range_{label}.lean"));
+            std::fs::write(&file, source).unwrap();
+            let pin = Command::new(lean)
+                .args(["--json"])
+                .arg(&file)
+                .env("LEAN_PATH", &empty_lib)
+                .env("LEAN_BACKTRACE", "0")
+                .output()
+                .unwrap();
+            assert_eq!(pin.status.code(), Some(1), "{label} pin: {pin:?}");
+            let pin_json = String::from_utf8_lossy(&pin.stdout);
+            let pin_pos = format!(
+                "\"pos\":{{\"column\":{start_char},\"line\":{}}}",
+                start_line + 1
+            );
+            assert!(pin_json.contains(&pin_pos), "{label}: pin={pin_json}");
+            if label == "unexpected-eoi" {
+                assert!(
+                    pin_json.contains("\"endPos\":null"),
+                    "{label}: pin={pin_json}"
+                );
+            } else {
+                let pin_end = format!(
+                    "\"endPos\":{{\"column\":{end_char},\"line\":{}}}",
+                    end_line + 1
+                );
+                assert!(pin_json.contains(&pin_end), "{label}: pin={pin_json}");
+            }
+        }
+    }
+}
+
 #[path = "lsp_proof_modules/reactive.rs"]
 mod reactive;
 

@@ -1038,6 +1038,7 @@ mod tests {
         let syntax = ParserFailure::Syntax {
             unexpected: "unexpected token ']'".to_owned(),
             expected: expected.clone(),
+            end_at: None,
         };
         assert_eq!(
             syntax.to_string(),
@@ -1046,6 +1047,7 @@ mod tests {
         let recovered = ParserFailure::Recovered {
             unexpected: String::new(),
             expected,
+            end_at: None,
         };
         assert_eq!(recovered.to_string(), "expected ')', ',' or ':'");
     }

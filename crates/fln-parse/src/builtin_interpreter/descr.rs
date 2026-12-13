@@ -20,13 +20,50 @@ pub enum ParserFailure {
     Syntax {
         unexpected: String,
         expected: Vec<String>,
+        end_at: Option<BytePos>,
     },
     Recovered {
         unexpected: String,
         expected: Vec<String>,
+        end_at: Option<BytePos>,
     },
     Resource(ParserResourceLimit),
     Boundary,
+}
+
+impl ParserFailure {
+    /// End byte offset of the refused token when the pin's `mkErrorMessage`
+    /// (`Lean/Parser/Module.lean:46`) attaches a full token range (`endPos`).
+    pub fn end_at(&self) -> Option<BytePos> {
+        match self {
+            Self::Syntax { end_at, .. } | Self::Recovered { end_at, .. } => *end_at,
+            Self::Description(_) | Self::Resource(_) | Self::Boundary => None,
+        }
+    }
+
+    pub(crate) fn map_end_at(self, map: impl FnOnce(BytePos) -> BytePos) -> Self {
+        match self {
+            Self::Syntax {
+                unexpected,
+                expected,
+                end_at,
+            } => Self::Syntax {
+                unexpected,
+                expected,
+                end_at: end_at.map(map),
+            },
+            Self::Recovered {
+                unexpected,
+                expected,
+                end_at,
+            } => Self::Recovered {
+                unexpected,
+                expected,
+                end_at: end_at.map(map),
+            },
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for ParserFailure {
@@ -36,10 +73,12 @@ impl fmt::Display for ParserFailure {
             Self::Syntax {
                 unexpected,
                 expected,
+                ..
             }
             | Self::Recovered {
                 unexpected,
                 expected,
+                ..
             } => f.write_str(&crate::state::render_error_message(unexpected, expected)),
             Self::Resource(limit) => write!(f, "generated parser {limit:?} limit exhausted"),
             Self::Boundary => write!(f, "generated parser crossed its source operand boundary"),
@@ -555,14 +594,17 @@ impl BuiltinInterpreter {
                 ParserFailure::Recovered {
                     unexpected: error.unexpected.clone(),
                     expected: error.expected.clone(),
+                    end_at: error.end_pos.map(BytePos),
                 },
             ))
         } else if let Some(error) = state.error.as_ref() {
+            let error = state.reported(error.clone());
             Err((
                 error.pos,
                 ParserFailure::Syntax {
-                    unexpected: error.unexpected.clone(),
-                    expected: error.expected.clone(),
+                    unexpected: error.unexpected,
+                    expected: error.expected,
+                    end_at: error.end_pos.map(BytePos),
                 },
             ))
         } else {

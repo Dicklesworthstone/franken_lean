@@ -172,7 +172,7 @@ impl Checker {
         let sources = match editor::load(uri, text, documents, SOURCE_RUN_DEFAULT_MAX_BYTES) {
             Ok(sources) => sources,
             Err(error) => {
-                let snapshot = failure(uri, text.as_bytes(), 0, error.class, &error.detail);
+                let snapshot = failure(uri, text.as_bytes(), 0, None, error.class, &error.detail);
                 return CheckOutcome::Complete(project(uri, text, &snapshot));
             }
         };
@@ -576,15 +576,23 @@ fn fault(invariant: &'static str, detail: &str) -> ProjectionSnapshot {
         evidence: None,
     })
 }
-fn diagnostic(uri: &str, source: &[u8], offset: usize, message: &str) -> ProjectionSnapshot {
+fn diagnostic(
+    uri: &str,
+    source: &[u8],
+    offset: usize,
+    end_offset: Option<usize>,
+    message: &str,
+) -> ProjectionSnapshot {
+    let pos = source_position_at(source, offset)
+        .unwrap_or(fln_core::pos::Position { line: 1, column: 0 });
+    let end_pos = end_offset.and_then(|end| source_position_at(source, end));
     ProjectionSnapshot::Complete {
         diagnostics: vec![StructuredDiagnostic {
             // Preserve the entire URI; re-encoding an already escaped path
             // would disconnect this publication from its open document.
             file_name: BoundedText::new(uri.to_owned()),
-            pos: source_position_at(source, offset)
-                .unwrap_or(fln_core::pos::Position { line: 1, column: 0 }),
-            end_pos: None,
+            pos,
+            end_pos,
             severity: Severity::Error,
             error_name: None,
             caption: BoundedText::new(message.to_owned()),
@@ -597,6 +605,14 @@ fn diagnostic(uri: &str, source: &[u8], offset: usize, message: &str) -> Project
         }],
     }
 }
+fn engine_error_end_offset(error: &fln::EngineExecutionError) -> Option<fln_parse::BytePos> {
+    match error {
+        fln::EngineExecutionError::BatchCommand { error, .. } => engine_error_end_offset(error),
+        fln::EngineExecutionError::Frontend(frontend) => frontend.primary_end_offset(),
+        _ => None,
+    }
+}
+
 fn header_failure(
     uri: &str,
     source: &[u8],
@@ -604,13 +620,15 @@ fn header_failure(
 ) -> ProjectionSnapshot {
     let (class, _, _) = fln::source_check::classify_parse_error(error);
     let offset = error.primary_offset().map_or(0, |p| p.0);
-    failure(uri, source, offset, class, &error.to_string())
+    let end_offset = error.primary_end_offset().map(|p| p.0);
+    failure(uri, source, offset, end_offset, class, &error.to_string())
 }
 
 fn failure(
     uri: &str,
     source: &[u8],
     offset: usize,
+    end_offset: Option<usize>,
     class: &'static str,
     detail: &str,
 ) -> ProjectionSnapshot {
@@ -624,7 +642,7 @@ fn failure(
             };
             nonanswer(class, &detail)
         }
-        _ => diagnostic(uri, source, offset, detail),
+        _ => diagnostic(uri, source, offset, end_offset, detail),
     }
 }
 
@@ -783,7 +801,14 @@ fn check_sources_with_cancel(
                 messages: project(
                     uri,
                     text,
-                    &self::failure(uri, text.as_bytes(), 0, failure.class, &failure.detail),
+                    &self::failure(
+                        uri,
+                        text.as_bytes(),
+                        0,
+                        None,
+                        failure.class,
+                        &failure.detail,
+                    ),
                 ),
                 cache_hit: None,
                 authoritative: false,
@@ -856,24 +881,51 @@ fn check_sources_with_cancel(
             authoritative: false,
         },
         Err(error) => {
-            let offset = match &error {
+            let (offset, end_offset) = match &error {
                 SourceModuleCheckError::Header { module, error } if module == &sources.names[0] => {
-                    error.primary_offset().map_or(0, |p| p.0)
+                    (
+                        error.primary_offset().map_or(0, |p| p.0),
+                        error.primary_end_offset().map(|p| p.0),
+                    )
                 }
                 SourceModuleCheckError::Source {
                     module,
                     error:
-                        fln::SourceCheckError::Command { offset, .. }
-                        | fln::SourceCheckError::Scope { offset, .. },
-                } if module == &sources.names[0] => *offset,
-                _ => 0,
+                        fln::SourceCheckError::Command {
+                            offset,
+                            error: cause,
+                            ..
+                        },
+                } if module == &sources.names[0] => {
+                    let start = cause
+                        .lean_source_diagnostic(fln_parse::BytePos(*offset))
+                        .map_or(*offset, |(at, _, _)| at.0.max(*offset));
+                    let end = cause
+                        .primary_source_offset()
+                        .zip(engine_error_end_offset(cause))
+                        .and_then(|(raw_start, raw_end)| raw_end.0.checked_sub(raw_start.0))
+                        .and_then(|width| start.checked_add(width));
+                    (start, end)
+                }
+                SourceModuleCheckError::Source {
+                    module,
+                    error: fln::SourceCheckError::Scope { offset, .. },
+                } if module == &sources.names[0] => (*offset, None),
+                _ => (0, None),
             };
             let (class, _, _) = error.disposition();
             CheckRunOutcome::Completed {
                 messages: project(
                     uri,
                     text,
-                    &failure(uri, &sources.sources[0], offset, class, &error.to_string()),
+                    &failure(
+                        uri,
+                        &sources.sources[0],
+                        offset,
+                        end_offset,
+                        class,
+                        &error.to_string(),
+                    ),
                 ),
                 cache_hit: None,
                 authoritative: !matches!(
@@ -1157,7 +1209,14 @@ mod tests {
         let source = b"def a : Nat := 1\nset_option foo true\n";
         let offset = 17; // start of line 2, col 0
 
-        let cap = failure(uri, source, offset, "capability", "unknown option `foo`");
+        let cap = failure(
+            uri,
+            source,
+            offset,
+            None,
+            "capability",
+            "unknown option `foo`",
+        );
         match cap {
             ProjectionSnapshot::Inconclusive(value) => {
                 assert_eq!(value.cause_class, "capability");
@@ -1170,16 +1229,43 @@ mod tests {
         }
 
         for rejection in ["input", "elaboration"] {
-            let err = failure(uri, source, offset, rejection, "bad term");
+            let err = failure(uri, source, offset, None, rejection, "bad term");
             match err {
                 ProjectionSnapshot::Complete { diagnostics } => {
                     assert_eq!(diagnostics.len(), 1);
                     assert_eq!(diagnostics[0].severity, Severity::Error);
                     assert_eq!(diagnostics[0].pos.line, 2);
                     assert_eq!(diagnostics[0].pos.column, 0);
+                    assert_eq!(diagnostics[0].end_pos, None);
                 }
                 other => panic!("{rejection} must project as Error diagnostic, got {other:?}"),
             }
+        }
+
+        let ranged = failure(
+            uri,
+            b"prelude\n#check (1   ]\n",
+            17,
+            Some(21),
+            "input",
+            "unexpected token ']'",
+        );
+        match ranged {
+            ProjectionSnapshot::Complete { diagnostics } => {
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(
+                    diagnostics[0].pos,
+                    fln_core::pos::Position { line: 2, column: 9 }
+                );
+                assert_eq!(
+                    diagnostics[0].end_pos,
+                    Some(fln_core::pos::Position {
+                        line: 2,
+                        column: 13
+                    })
+                );
+            }
+            other => panic!("ranged parse failure must project end_pos, got {other:?}"),
         }
     }
 

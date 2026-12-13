@@ -206,7 +206,7 @@ impl NatDefinitionParseError {
             },
             Self::GeneratedParser { at, error } => Self::GeneratedParser {
                 at: shifted(at),
-                error,
+                error: error.map_end_at(shifted),
             },
             Self::Build(error) => Self::Build(error),
         }
@@ -221,6 +221,7 @@ impl NatDefinitionParseError {
     /// original byte is [`SourceView::to_original`] of `start + local`.
     pub fn rebase_from_normalized_slice(self, view: &SourceView, start: BytePos) -> Self {
         let mapped = |at: BytePos| view.to_original(BytePos(start.0.saturating_add(at.0)));
+        let mapped_end = |at: BytePos| view.to_original_end(BytePos(start.0.saturating_add(at.0)));
         match self {
             Self::Source(SourceError::NotUtf8 { at }) => {
                 Self::Source(SourceError::NotUtf8 { at: mapped(at) })
@@ -244,7 +245,7 @@ impl NatDefinitionParseError {
             },
             Self::GeneratedParser { at, error } => Self::GeneratedParser {
                 at: mapped(at),
-                error,
+                error: error.map_end_at(mapped_end),
             },
             Self::Build(error) => Self::Build(error),
         }
@@ -267,6 +268,16 @@ impl NatDefinitionParseError {
             | Self::ModuleHeader { at, .. }
             | Self::GeneratedParser { at, .. } => Some(*at),
             Self::Build(_) => None,
+        }
+    }
+
+    /// The end byte offset of this refusal when the generated parser recorded a
+    /// refused-token range (`Lean/Parser/Module.lean:46`), in the same
+    /// coordinate system as [`primary_offset`](Self::primary_offset).
+    pub fn primary_end_offset(&self) -> Option<BytePos> {
+        match self {
+            Self::GeneratedParser { error, .. } => error.end_at(),
+            _ => None,
         }
     }
 }
@@ -5164,6 +5175,7 @@ pub fn parse_definition(source: &[u8]) -> Result<ParsedDefinition, DefinitionPar
                 error: builtin_interpreter::ParserFailure::Syntax {
                     unexpected: "unexpected non-declaration command".to_owned(),
                     expected: vec!["declaration".to_owned()],
+                    end_at: None,
                 },
             });
         }
