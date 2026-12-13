@@ -175,13 +175,14 @@ pub fn compile(
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
         let proof = proposition(&mut context, binder_type)?;
-        if proof {
+        if proof && !body.has_loose_bvar(0) {
             proof_suffix = true;
-            if body.has_loose_bvars() {
-                return Err(unsupported("a dependent proof parameter"));
-            }
         } else if proof_suffix {
-            return Err(unsupported("a data parameter following a proof parameter"));
+            return Err(unsupported(if proof {
+                "a dependent proof parameter"
+            } else {
+                "a data parameter following a proof parameter"
+            }));
         } else {
             data_params += 1;
         }
@@ -243,6 +244,44 @@ pub fn compile(
     };
     registry::validate(env, &row).map_err(registry_error)?;
     Ok(row)
+}
+
+fn eta_reduce_grind_pattern(expr: &Expr) -> Option<Expr> {
+    fn strip_mdata(mut expr: &Expr) -> &Expr {
+        while let ExprNode::MData { expr: inner, .. } = expr.node() {
+            expr = inner;
+        }
+        expr
+    }
+    let mut n = 0u32;
+    let mut body = strip_mdata(expr);
+    while let ExprNode::Lam {
+        body: next_body, ..
+    } = body.node()
+    {
+        n = n.checked_add(1)?;
+        body = strip_mdata(next_body);
+    }
+    if n == 0 {
+        return None;
+    }
+    let mut head = body;
+    for expected_bvar in 0..n {
+        let ExprNode::App { f, a } = head.node() else {
+            return None;
+        };
+        if !matches!(strip_mdata(a).node(), ExprNode::BVar { idx } if *idx == expected_bvar) {
+            return None;
+        }
+        head = strip_mdata(f);
+    }
+    // `prepare_grind_pattern` never descends under binders, so `expr` has no
+    // outer loose bvars; requiring `!head.has_loose_bvars()` ensures none of
+    // the `n` peeled binders appear free in `head`.
+    if head.has_loose_bvars() {
+        return None;
+    }
+    Some(head.clone())
 }
 
 impl Context {
@@ -356,6 +395,18 @@ impl Context {
                         | ExprNode::FVar { .. }
                         | ExprNode::Sort { .. }
                         | ExprNode::Lit { .. } => values.push(term),
+                        ExprNode::Lam { .. } => {
+                            // Match Lean's `preprocessPattern` (`EMatchTheorem.lean:285`,
+                            // `Sym.etaReduceAll`): e.g. `Exists fun a => p a` passes
+                            // `fun a => p a` for `{p : α → Prop}` in `P.choose`.
+                            if let Some(reduced) = eta_reduce_grind_pattern(&term) {
+                                tasks.push(Task::Visit(reduced, depth + 1));
+                            } else {
+                                return Err(unsupported(
+                                    "a binder, hole or higher-order subpattern",
+                                ));
+                            }
+                        }
                         _ => return Err(unsupported("a binder, hole or higher-order subpattern")),
                     }
                 }
@@ -369,10 +420,12 @@ impl Context {
                     let Some(type_) = self.known_type(&argument)? else {
                         return Err(unsupported("a pattern argument with unknown type"));
                     };
-                    if proposition(self, &type_)? {
-                        // The pin drops proof arguments before checking coverage.
-                        // Counting their variables here would accept invalid
-                        // patterns; the bounded matcher has no dontCare gadget.
+                    if !matches!(argument.node(), ExprNode::FVar { .. })
+                        && proposition(self, &type_)?
+                    {
+                        // The pin turns compound/ground proof arguments into `dontCare`
+                        // before checking coverage (`EMatchTheorem.lean:675,703-707`),
+                        // whereas bare theorem-parameter proof variables remain bound.
                         return Err(unsupported(
                             "a proof argument requiring wildcard preprocessing",
                         ));
@@ -395,7 +448,8 @@ impl Context {
                         let Some(type_) = self.known_type(a)? else {
                             return Err(unsupported("a projection argument with unknown type"));
                         };
-                        if proposition(self, &type_)? {
+                        if !matches!(a.node(), ExprNode::FVar { .. }) && proposition(self, &type_)?
+                        {
                             return Err(unsupported(
                                 "a proof argument requiring wildcard preprocessing",
                             ));

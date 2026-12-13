@@ -732,7 +732,7 @@ impl Theorem {
                 else {
                     return Err(unsupported());
                 };
-                if is_prop(context, binder_type)? {
+                if is_prop(context, binder_type)? && !body.has_loose_bvar(0) {
                     return Err(unsupported());
                 }
                 let local = context.equality_local(binder_type.clone())?;

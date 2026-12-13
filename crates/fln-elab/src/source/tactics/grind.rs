@@ -33,17 +33,198 @@ fn unsupported() -> Error {
         "Tactic", "grind",
     ])))
 }
+fn contains_lambda(expression: &Expr) -> bool {
+    match expression.node() {
+        ExprNode::Lam { .. } => return true,
+        ExprNode::BVar { .. }
+        | ExprNode::FVar { .. }
+        | ExprNode::MVar { .. }
+        | ExprNode::Sort { .. }
+        | ExprNode::Const { .. }
+        | ExprNode::Lit { .. } => return false,
+        _ => {}
+    }
+    let mut stack = vec![expression];
+    let mut seen = HashSet::new();
+    while let Some(term) = stack.pop() {
+        if !seen.insert(term.allocation_identity()) {
+            continue;
+        }
+        match term.node() {
+            ExprNode::Lam { .. } => return true,
+            ExprNode::App { f, a } => stack.extend([f, a]),
+            ExprNode::ForallE {
+                binder_type, body, ..
+            } => stack.extend([binder_type, body]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => stack.extend([type_, value, body]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn eta_contract(expression: &Expr) -> Result<Option<Expr>, Error> {
+    fn strip_mdata(mut expr: &Expr) -> &Expr {
+        while let ExprNode::MData { expr: inner, .. } = expr.node() {
+            expr = inner;
+        }
+        expr
+    }
+    let mut n = 0u32;
+    let mut body = strip_mdata(expression);
+    while let ExprNode::Lam {
+        body: next_body, ..
+    } = body.node()
+    {
+        n = n
+            .checked_add(1)
+            .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+        body = strip_mdata(next_body);
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut head = body;
+    for expected in 0..n {
+        let ExprNode::App { f, a } = head.node() else {
+            return Ok(None);
+        };
+        if !matches!(strip_mdata(a).node(), ExprNode::BVar { idx } if *idx == expected) {
+            return Ok(None);
+        }
+        head = strip_mdata(f);
+    }
+    for i in 0..n {
+        if head.has_loose_bvar(i) {
+            return Ok(None);
+        }
+    }
+    let lowered = if head.loose_bvar_range() > n {
+        let dummies = vec![Expr::sort(Level::zero()); n as usize];
+        head.subst_loose(0, &dummies)
+            .map_err(|_| failure(SourceInferenceError::ResourceLimit))?
+    } else {
+        head.clone()
+    };
+    Ok(Some(lowered))
+}
+
+fn beta_eta_reduce(
+    context: &mut Context,
+    expression: &Expr,
+    depth: usize,
+    budget: &mut usize,
+    memo: &mut HashMap<Expr, Expr>,
+) -> Result<Expr, Error> {
+    context.tick()?;
+    if depth >= 128 {
+        return Err(failure(SourceInferenceError::ResourceLimit));
+    }
+    if let Some(cached) = memo.get(expression) {
+        return Ok(cached.clone());
+    }
+    if !contains_lambda(expression) {
+        return Ok(expression.clone());
+    }
+    let result = match expression.node() {
+        ExprNode::App { f, a } => {
+            let f = beta_eta_reduce(context, f, depth + 1, budget, memo)?;
+            let a = beta_eta_reduce(context, a, depth + 1, budget, memo)?;
+            let mut f_head = &f;
+            while let ExprNode::MData { expr, .. } = f_head.node() {
+                f_head = expr;
+            }
+            if let ExprNode::Lam { body, .. } = f_head.node() {
+                *budget = budget
+                    .checked_sub(1)
+                    .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+                let reduced = body
+                    .subst_loose(0, &[a])
+                    .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+                beta_eta_reduce(context, &reduced, depth + 1, budget, memo)?
+            } else {
+                Expr::app(f, a)
+            }
+        }
+        ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => {
+            let binder_type = beta_eta_reduce(context, binder_type, depth + 1, budget, memo)?;
+            let body = beta_eta_reduce(context, body, depth + 1, budget, memo)?;
+            let rebuilt = Expr::lam(binder_name.clone(), binder_type, body, *binder_info);
+            if let Some(contracted) = eta_contract(&rebuilt)? {
+                *budget = budget
+                    .checked_sub(1)
+                    .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+                beta_eta_reduce(context, &contracted, depth + 1, budget, memo)?
+            } else {
+                rebuilt
+            }
+        }
+        ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => {
+            let binder_type = beta_eta_reduce(context, binder_type, depth + 1, budget, memo)?;
+            let body = beta_eta_reduce(context, body, depth + 1, budget, memo)?;
+            Expr::forall_e(binder_name.clone(), binder_type, body, *binder_info)
+        }
+        ExprNode::LetE {
+            decl_name,
+            type_,
+            value,
+            body,
+            non_dep,
+        } => {
+            let type_ = beta_eta_reduce(context, type_, depth + 1, budget, memo)?;
+            let value = beta_eta_reduce(context, value, depth + 1, budget, memo)?;
+            let body = beta_eta_reduce(context, body, depth + 1, budget, memo)?;
+            Expr::let_e(decl_name.clone(), type_, value, body, *non_dep)
+        }
+        ExprNode::MData { data, expr } => {
+            let expr = beta_eta_reduce(context, expr, depth + 1, budget, memo)?;
+            Expr::mdata(data.clone(), expr)
+        }
+        ExprNode::Proj {
+            struct_name,
+            idx,
+            expr,
+        } => {
+            let expr = beta_eta_reduce(context, expr, depth + 1, budget, memo)?;
+            Expr::proj(struct_name.clone(), *idx, expr)
+        }
+        _ => expression.clone(),
+    };
+    memo.insert(expression.clone(), result.clone());
+    Ok(result)
+}
+
 fn normalize(context: &mut Context, expression: &Expr) -> Result<Expr, Error> {
     let mut expression = context.instantiate(expression)?;
     if expression.has_expr_mvar() || expression.has_level_mvar() || expression.has_loose_bvars() {
         return Err(unsupported());
     }
+    let mut beta_eta_budget = 256usize;
     loop {
         expression = context.whnf_with_transparency(
             &expression,
             UnificationTransparency::Abbreviations,
             true,
         )?;
+        let mut memo = HashMap::new();
+        let reduced = beta_eta_reduce(context, &expression, 0, &mut beta_eta_budget, &mut memo)?;
+        if reduced != expression {
+            expression = reduced;
+            continue;
+        }
         let mut head = &expression;
         let mut arguments = Vec::new();
         while let ExprNode::App { f, a } = head.node() {

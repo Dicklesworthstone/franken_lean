@@ -87,15 +87,14 @@ pub fn import_captured(
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
         let is_proof = proposition(&mut context, binder_type)?;
-        if is_proof {
+        if is_proof && !body.has_loose_bvar(0) {
             proof_suffix = true;
-            if body.has_loose_bvars() {
-                return Err(unsupported("a dependent imported proof parameter"));
-            }
         } else if proof_suffix {
-            return Err(unsupported(
-                "an imported data parameter following a proof parameter",
-            ));
+            return Err(unsupported(if is_proof {
+                "a dependent imported proof parameter"
+            } else {
+                "an imported data parameter following a proof parameter"
+            }));
         } else {
             data_params += 1;
         }
@@ -226,7 +225,8 @@ impl Context {
             else {
                 return Err(malformed());
             };
-            if proposition(self, binder_type)? {
+            if proposition(self, binder_type)? && !matches!(argument.node(), ExprNode::FVar { .. })
+            {
                 return Err(unsupported(
                     "an imported proof argument requiring wildcard preprocessing",
                 ));

@@ -86,6 +86,14 @@ const ACCEPT: &[(&str, &str)] = &[
         "ordinary_selection_infers_minimal_patterns",
         "opaque f : Nat → Nat := fun x => x\nopaque g : Nat → Nat := fun x => x\naxiom inverse (x : Nat) : g (f x) = x\ngrind_pattern inverse => f x\nexample (a b c : Nat) (hb : f b = a) (hc : f c = a) : b = c := by grind only [inverse]",
     ),
+    (
+        "dependent_proof_parameter_pattern_triggers_grind",
+        "universe u\nnoncomputable opaque pick {α : Sort u} {p : α → Prop} (h : ∃ a, p a) : α := Classical.choose h\naxiom pick_spec {α : Sort u} {p : α → Prop} (h : ∃ a, p a) : p (pick h)\ngrind_pattern pick_spec => pick h\nexample {α : Type} {p : α → Prop} (h : ∃ a, p a) : p (pick h) := by grind\nexample {α : Type} {p : α → Prop} (h : ∃ a, p a) : p (pick h) := by grind only [usr pick_spec]",
+    ),
+    (
+        "imported_exists_choose_spec_triggers_grind",
+        "example {α : Type} {p : α → Prop} (h : ∃ a, p a) : p h.choose := by grind\nexample {α : Type} {p : α → Prop} (h : ∃ a, p a) : p h.choose := by grind only [usr Exists.choose_spec]",
+    ),
 ];
 
 const REFUSE: &[(&str, &str)] = &[

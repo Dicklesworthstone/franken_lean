@@ -323,5 +323,22 @@ fn prelude_subtype_property_uses_its_checked_polymorphic_value_projection() {
     assert!(base.environment().is_empty());
 }
 
+#[test]
+fn dependent_proof_parameter_pattern_round_trips_through_olean_artifacts() {
+    let base = Engine::builder().build_empty();
+    let source = "prelude\nuniverse u\naxiom Ex {α : Sort u} (p : α → Prop) : Prop\naxiom choose {α : Sort u} {p : α → Prop} (h : Ex p) : α\n@[reducible] noncomputable def Ex.pick {α : Sort u} {p : α → Prop} (h : Ex fun a => p a) : α := choose h\naxiom Ex.pick_spec {α : Sort u} {p : α → Prop} (h : Ex fun a => p a) : p h.pick\ngrind_pattern Ex.pick_spec => h.pick\n";
+    let built = build(&base, &[("Main", source)]);
+    let imported = import(&base, &built);
+    assert_eq!(imported.modules[0].grind_entries, 1);
+    assert_eq!(imported.modules[0].grind_patterns, 1);
+    assert_eq!(imported.modules[0].deferred_grind, 0);
+    let rows = grind_patterns::read(imported.engine.environment()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].declaration, n("Ex.pick_spec"));
+    assert_eq!(rows[0].num_params, 3);
+    assert_eq!(rows[0].data_params, 3);
+    assert_eq!(rows[0].captured.as_ref().unwrap().symbols, [n("choose")]);
+}
+
 #[path = "source_grind_modules/artifacts.rs"]
 mod artifacts;

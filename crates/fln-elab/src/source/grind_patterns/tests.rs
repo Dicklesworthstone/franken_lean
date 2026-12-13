@@ -413,3 +413,91 @@ fn pinned_init_wildcard_subapps_import_and_proof_param_bvars_defer_cleanly() {
         )),
     ));
 }
+
+#[test]
+fn dependent_proof_parameter_pattern_imports_and_round_trips() {
+    let env = fixture();
+    let u = Level::param(n("u"));
+    let env = axiom(
+        &env,
+        "Ex",
+        vec![n("u")],
+        pi(
+            "alpha",
+            Expr::sort(u.clone()),
+            pi(
+                "p",
+                pi("a", b(0), Expr::sort(Level::zero())),
+                Expr::sort(Level::zero()),
+            ),
+        ),
+    );
+    let ex_type = |alpha: Expr, pred: Expr| {
+        Expr::app(
+            Expr::app(Expr::const_(n("Ex"), vec![u.clone()]), alpha),
+            pred,
+        )
+    };
+    let env = axiom(
+        &env,
+        "choose",
+        vec![n("u")],
+        pi(
+            "alpha",
+            Expr::sort(u.clone()),
+            pi(
+                "p",
+                pi("a", b(0), Expr::sort(Level::zero())),
+                pi("h", ex_type(b(1), b(0)), b(2)),
+            ),
+        ),
+    );
+    let choose_pat = Expr::app(
+        Expr::app(
+            Expr::app(Expr::const_(n("choose"), vec![u.clone()]), b(2)),
+            b(1),
+        ),
+        b(0),
+    );
+    let env = axiom(
+        &env,
+        "choose_spec",
+        vec![n("u")],
+        pi(
+            "alpha",
+            Expr::sort(u.clone()),
+            pi(
+                "p",
+                pi("a", b(0), Expr::sort(Level::zero())),
+                pi(
+                    "h",
+                    ex_type(b(1), b(0)),
+                    Expr::app(b(1), choose_pat.clone()),
+                ),
+            ),
+        ),
+    );
+    let proof = Expr::const_(n("choose_spec"), vec![u]);
+    let imported = import_captured(
+        &env,
+        budget(),
+        &n("choose_spec"),
+        &proof,
+        3,
+        std::slice::from_ref(&choose_pat),
+        &[n("choose")],
+    )
+    .expect("dependent proof parameter pattern (Exists.choose_spec shape) must import");
+    assert_eq!(imported.num_params, 3);
+    assert_eq!(imported.data_params, 3);
+    assert_eq!(imported.patterns, [choose_pat.clone()]);
+    assert_eq!(
+        imported.captured,
+        Some(CapturedPatterns {
+            patterns: vec![choose_pat],
+            symbols: vec![n("choose")],
+        })
+    );
+    let registered = registry::register(&env, std::slice::from_ref(&imported)).unwrap();
+    assert_eq!(registry::read(&registered).unwrap(), [imported]);
+}
