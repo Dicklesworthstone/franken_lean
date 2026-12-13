@@ -364,6 +364,16 @@ fn metadata_saved_actions_replay_live_observations_and_keep_errors_catchable() {
         Some(dangling.to_str().unwrap()),
         "no such file or directory",
     );
+
+    // Replay the same program across a change of result arm. The failed
+    // observation carried a scalar sentinel in place of the metadata record.
+    let program = assert_rows(evaluation(&followed), &[Operation::Metadata]);
+    std::fs::write(&missing, b"target now exists").unwrap();
+    let replay =
+        execute_golem_with_options(&program, &KVMap::new(), VmExecutionLimits::user_program())
+            .into_complete()
+            .unwrap();
+    assert_metadata(&replay, &std::fs::metadata(&missing).unwrap(), 1);
 }
 
 #[test]

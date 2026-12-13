@@ -41,6 +41,8 @@ fn raw_pin_environment() -> Option<Environment> {
     for module in [
         "Init/Prelude",
         "Init/Coe",
+        // System.FilePath.pathExists inspects the result via Except.toBool.
+        "Init/Control/Except",
         "Init/Data/Int/Basic",
         "Init/System/ST",
         "Init/System/IOError",
@@ -109,23 +111,29 @@ fn activate_source_metadata(
                 "Monad",
                 "MonadExceptOf",
                 "MonadExcept",
+                "Decidable",
             ],
             &[
                 "Monad.toBind",
                 "Monad.toApplicative",
                 "Applicative.toPure",
                 "instMonadExceptOfMonadExceptOf",
+                "instDecidableEqBool",
             ],
         ),
         "Init/System/IO" => (&[], &["instMonadEIO", "instMonadExceptOfEIO"]),
         "Init/Coe" => (
-            &["CoeT", "CoeHTCT", "CoeHTC", "CoeOTC", "CoeTC", "Coe"],
+            &[
+                "CoeT", "CoeHTCT", "CoeHTC", "CoeOTC", "CoeTC", "Coe", "CoeSort",
+            ],
             &[
                 "instCoeTOfCoeHTCT",
                 "instCoeHTCTOfCoeHTC",
                 "instCoeHTCOfCoeOTC",
                 "instCoeOTCOfCoeTC",
                 "instCoeTCOfCoe_1",
+                // The handle locking source branches on tryLock results.
+                "boolToSort",
             ],
         ),
         "Init/System/FilePath" => (&[], &["System.instCoeStringFilePath"]),
@@ -143,11 +151,12 @@ fn activate_source_metadata(
         .into_iter()
         .filter(|row| wanted_instances.contains(&row.declaration))
         .collect();
-    let markers = [name("outParam"), name("semiOutParam")];
+    let markers = [name("outParam"), name("semiOutParam"), name("DecidableEq")];
+    let decisions = [name("instDecidableEqBool"), name("boolToSort")];
     let reducibility: Vec<_> = decoded
         .reducibility
         .into_iter()
-        .filter(|row| module == "Init/Prelude" && markers.contains(&row.declaration))
+        .filter(|row| markers.contains(&row.declaration) || decisions.contains(&row.declaration))
         .collect();
     assert_eq!(
         classes.len(),
@@ -161,8 +170,12 @@ fn activate_source_metadata(
     );
     assert_eq!(
         reducibility.len(),
-        if module == "Init/Prelude" { 2 } else { 0 },
-        "the actual output-marker reducibility journal"
+        match module {
+            "Init/Prelude" => 4,
+            "Init/Coe" => 1,
+            _ => 0,
+        },
+        "the actual marker and decision reducibility journal for {module}"
     );
     let mut activation = imported::ImportActivation::new(environment);
     if module == "Init/Prelude" {
@@ -203,8 +216,8 @@ fn activate_source_metadata(
     }
     for row in reducibility {
         use fln_elab::reducibility::Reducibility;
-        // The pin's markers are ordinary definitions with imported reducible
-        // status. Output-type inference must not depend on seed-only hints.
+        // Instance search must see through the Bool coercion to the equality
+        // it decides. Use the actual journal for both markers and decisions.
         let status = match row.status {
             metadata::ReducibilityStatus::Reducible => Reducibility::Reducible,
             metadata::ReducibilityStatus::Semireducible => Reducibility::Semireducible,
@@ -212,7 +225,11 @@ fn activate_source_metadata(
             metadata::ReducibilityStatus::ImplicitReducible => Reducibility::ImplicitReducible,
             metadata::ReducibilityStatus::InstanceReducible => Reducibility::InstanceReducible,
         };
-        assert_eq!(status, Reducibility::Reducible);
+        if decisions.contains(&row.declaration) {
+            assert_eq!(status, Reducibility::InstanceReducible);
+        } else {
+            assert_eq!(status, Reducibility::Reducible);
+        }
         activation = activation
             .register_reducibility(&row.declaration, status)
             .unwrap();

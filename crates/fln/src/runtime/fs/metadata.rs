@@ -159,11 +159,22 @@ impl Preparation<'_> {
                 word(&layout.word64, field(8)?),
             ],
         );
-        Ok(Expr::let_e(
+        // The shared transport carries an erased payload. A let annotation
+        // alone cannot refine it in FIR. Only the success arm calls this
+        // typed adapter, so the error sentinel is never projected as a record.
+        let signature = function(std::slice::from_ref(&layout.native), c("IO.FS.Metadata"));
+        let rebuild = Expr::lam(
             self.fs_adapter_name()?,
             layout.native,
-            payload,
             value,
+            BinderInfo::Default,
+        );
+        let payload = self.lift(&payload, 1)?;
+        Ok(Expr::let_e(
+            self.fs_adapter_name()?,
+            signature,
+            rebuild,
+            Expr::app(b(0)?, payload),
             false,
         ))
     }
