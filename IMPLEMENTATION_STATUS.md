@@ -166,6 +166,50 @@ changed only its artifact. On the two Prelude builds differing in compiler
 data, the fresh checker verified each build's own receipt. Swapping them in
 either direction failed at row 1, byte 415, with authority false.
 
+**Building direct imports of the Prelude.** In a December 13 local run,
+native Lake built the unchanged v4.36.0 sources of `Init.Coe`,
+`Init.MethodSpecsSimp` and `Init.Data.OfScientific.Basic` with a native
+`Init.Prelude`. The [library preflight](crates/fln/src/source_check/modules/execution/preflight.rs)
+now reads each module's header and processes imports before their users.
+Previously the implicit Init grammar already contained the notation that
+`Init.Coe` was about to declare. The pinned compiler produced identical
+client bytes against either build of `Init.Coe` for this example.
+
+```lean
+prelude
+import Init.Coe
+def asProp (b : Bool) : Prop := ↑b
+theorem boolCoercion (b : Bool) : Eq (asProp b) (Eq b Bool.true) := rfl
+```
+
+Two more clients exercised `Decidable`, `Subtype`, `Fin`, `ULift` and
+`Lean.ParserDescr` against both Preludes. A fourth used the other two
+imports to check `Add.add_eq_hAdd` and `OfScientific.ofScientific`.
+All four client files matched byte for byte. With the four native library
+modules and the four clients built by the pin, `fln check-olean` verified
+all 2,304 decisions under the release policy.
+
+**Reusing the Prelude.** In a separate run, Lake built `Init.Prelude`
+from source and read its record in a fresh package. The second build
+reported one cache hit and zero elaborations. Its public, server and
+private files matched that run's cold output byte for byte. Previously
+the record reader refused the parent journal, then failed to validate
+private constructor metadata. Even after those checks succeeded, mixing
+the two environments' expression nodes added 128 bytes to each public
+and server file during re-encoding.
+
+The [computed-field writer](crates/fln/src/source_check/modules/artifacts/computed.rs)
+now draws field types from the environment it is writing. This changed
+the public and server bytes from the earlier four-module run. The pin
+compiled the value and parser clients against the replayed Prelude with
+the same results as before. The checker verified all 2,115 decisions
+across those three files.
+
+Compiling `Init.Coe` itself with the pinned compiler against the native
+Prelude still fails on parser execution, the `Lean.Name.mkStr1` signature
+and `Monad` compiler data. Bead `fln-lake-door-library-journal-writers-44fg`
+tracks the remaining library work.
+
 **What still differs.** The remaining public type disagreement is
 `String.decEq.match_1`. The native declaration matches the outer strings,
 while the pin's first matcher handles the inner equality. The full view
