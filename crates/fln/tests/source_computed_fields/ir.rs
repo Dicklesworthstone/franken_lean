@@ -271,10 +271,14 @@ public def Independent.proofOnly
         ));
         std::fs::create_dir_all(&directory).unwrap();
         let (public, server, private) = logical_artifacts(artifact);
+        // The v4.36 loader opens standalone IR only after its signature part.
+        let signature =
+            fln::source_check::modules::empty_ir_sig_bytes(&artifact.name, 1 << 20).unwrap();
         for (suffix, bytes) in [
             ("olean", public),
             ("olean.server", server),
             ("olean.private", private),
+            ("ir.sig", signature),
             ("ir", encoded.bytes),
         ] {
             std::fs::write(

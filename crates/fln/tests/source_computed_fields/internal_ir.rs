@@ -235,15 +235,19 @@ fn private_cached_values_export_and_execute_without_exposing_their_layouts() {
         // The native provider above establishes preparation authority. Its
         // own standalone IR is still unsupported; use a genuinely compiled
         // Reference provider for this separate mixed-producer ABI probe.
-        for suffix in ["olean", "olean.server", "olean.private", "ir"] {
+        for suffix in ["olean", "olean.server", "olean.private", "ir.sig", "ir"] {
             let filename = format!("CacheProvider.{suffix}");
             std::fs::copy(reference.join(&filename), native.join(filename)).unwrap();
         }
         let (public, server, private) = logical_artifacts(&built.artifacts[0]);
+        let signature =
+            fln::source_check::modules::empty_ir_sig_bytes(&built.artifacts[0].name, 1 << 20)
+                .unwrap();
         for (suffix, bytes) in [
             ("olean", public),
             ("olean.server", server),
             ("olean.private", private),
+            ("ir.sig", signature),
             ("ir", encoded.bytes.clone()),
         ] {
             std::fs::write(native.join(format!("CacheInternals.{suffix}")), bytes).unwrap();
