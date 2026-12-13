@@ -8,12 +8,31 @@ use fln_parse::command_scope::ScopeCommand;
 use fln_parse::extensions::NativeSyntaxModule;
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Headers,
+    Program,
+    Library,
+}
+
+/// Check the declaration grammar of a Lake source closure before loading
+/// external artifacts. Imported native notation is available in dependency
+/// order. No declaration is admitted and no command is executed here.
+pub fn preflight_source_library(
+    modules: &[SourceModuleInput<'_>],
+    limits: SourceModuleCheckLimits,
+) -> Result<(), SourceModuleCheckError> {
+    check_mode(modules, limits, false, Mode::Library, None, |_| {
+        Ok(SourceParserProjection::default())
+    })
+}
+
 pub(super) fn check(
     modules: &[SourceModuleInput<'_>],
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
 ) -> Result<(), SourceModuleCheckError> {
-    check_mode(modules, limits, implicit_init, false, None, |_| {
+    check_mode(modules, limits, implicit_init, Mode::Program, None, |_| {
         Ok(SourceParserProjection::default())
     })
 }
@@ -32,7 +51,7 @@ pub(super) fn check_with_parsers(
         modules,
         limits,
         implicit_init,
-        false,
+        Mode::Program,
         Some(environment),
         project,
     )
@@ -45,7 +64,7 @@ pub(super) fn check_headers(
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
 ) -> Result<(), SourceModuleCheckError> {
-    check_mode(modules, limits, implicit_init, true, None, |_| {
+    check_mode(modules, limits, implicit_init, Mode::Headers, None, |_| {
         Ok(SourceParserProjection::default())
     })
 }
@@ -54,7 +73,7 @@ fn check_mode(
     modules: &[SourceModuleInput<'_>],
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
-    defer_commands: bool,
+    mode: Mode,
     environment: Option<&Environment>,
     mut project: impl FnMut(&Name) -> Result<SourceParserProjection, SourceModuleCheckError>,
 ) -> Result<(), SourceModuleCheckError> {
@@ -118,7 +137,7 @@ fn check_mode(
                 .collect()
         })
         .collect();
-    if defer_commands {
+    if mode == Mode::Headers {
         for root in 0..modules.len() {
             graph::postorder(root, &dependencies, modules, &mut meter)?;
         }
@@ -134,10 +153,13 @@ fn check_mode(
             }
             let module = modules[index];
             let header = &headers[index];
+            // The checked library path applies the restricted import grammar
+            // only to module-system files (check_source_files_recording).
+            let use_header = mode != Mode::Library || header.module_system;
             let mut grammar = SourceGrammar::for_header(
                 Some(module.name),
                 header.module_system,
-                header.prelude,
+                use_header && header.prelude,
                 &header.imports,
             );
             let parsers = project(module.name)?;
@@ -172,7 +194,15 @@ fn check_mode(
                         resource: "source commands",
                         limit: limits.source.max_commands,
                     })?;
-                check_command(module.name, command, at, source, &mut grammar, &mut meter)?;
+                check_command(
+                    module.name,
+                    command,
+                    at,
+                    source,
+                    &mut grammar,
+                    &mut meter,
+                    mode,
+                )?;
             }
             completed.insert(
                 index,
@@ -185,13 +215,14 @@ fn check_mode(
     Ok(())
 }
 
-pub(super) fn check_command(
+fn check_command(
     module: &Name,
     index: usize,
     at: fln_parse::BytePos,
     source: &[u8],
     grammar: &mut SourceGrammar,
     meter: &mut Meter,
+    mode: Mode,
 ) -> Result<(), SourceModuleCheckError> {
     use crate::source_check::{SourceStep, in_steps};
     let mut queue = std::collections::VecDeque::from([SourceStep::Command((at, source), true)]);
@@ -274,14 +305,25 @@ pub(super) fn check_command(
         {
             continue;
         }
-        grammar
-            .enter(|| {
-                if fln_parse::command_scope::mutual::parse(source)?.is_none() {
-                    fln_parse::parse_source_command(source)?;
-                }
-                Ok(())
-            })
-            .map_err(|error| parse_error(module, index, at, error))?;
+        if mode == Mode::Library {
+            // Keep Lake's declaration-only parser, native expansion and
+            // first-invalid-token offset. A program may also contain #eval.
+            grammar
+                .enter(|| crate::source_records::parse_scoped_command(source))
+                .map_err(|error| SourceModuleCheckError::Source {
+                    module: module.clone(),
+                    error: crate::source_check::command_error(0, index, at, error),
+                })?;
+        } else {
+            grammar
+                .enter(|| {
+                    if fln_parse::command_scope::mutual::parse(source)?.is_none() {
+                        fln_parse::parse_source_command(source)?;
+                    }
+                    Ok(())
+                })
+                .map_err(|error| parse_error(module, index, at, error))?;
+        }
     }
     Ok(())
 }
@@ -303,6 +345,35 @@ mod tests {
             SourceModuleCheckLimits::new(SourceCheckLimits::new(admission)),
             implicit_init,
         )
+    }
+
+    #[test]
+    fn library_preflight_uses_only_reachable_notation_in_dependency_order() {
+        let base = Name::from_components(["Base"]);
+        let user = Name::from_components(["User"]);
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            crate::EngineAdmissionLimits::new(crate::Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ));
+        let declaration = "prelude\nnotation \"⟪\" p \"⟫\" => p\n";
+        let consumer = "def wrap (P : Prop) (h : P) : P := ⟪h⟫\n";
+        let inputs = |source: &str| {
+            preflight_source_library(
+                &[
+                    SourceModuleInput {
+                        name: &user,
+                        source: source.as_bytes(),
+                    },
+                    SourceModuleInput {
+                        name: &base,
+                        source: declaration.as_bytes(),
+                    },
+                ],
+                limits,
+            )
+        };
+        inputs(&format!("prelude\nimport Base\n{consumer}")).unwrap();
+        assert!(inputs(&format!("prelude\n{consumer}")).is_err());
+        assert!(inputs("prelude\nimport Base\n#eval 1\n").is_err());
     }
 
     #[test]

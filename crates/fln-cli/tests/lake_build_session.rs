@@ -281,6 +281,38 @@ fn an_unparseable_module_is_refused_before_its_imports_are_resolved() {
 }
 
 #[test]
+fn prelude_syntax_is_parsed_before_resolving_only_its_declared_imports() {
+    let package = Package::new("Demo");
+    let source = "module\nprelude\npublic import Init.Prelude\npublic meta import Init.Prelude\n\
+                  public section\nsyntax:1024 (name := coeNotation) \"↑\" term:1024 : term\n\
+                  syntax:1024 (name := coeFunNotation) \"⇑\" term:1024 : term\n";
+    // Init.Coe introduces these names. Loading all of Init to preflight
+    // this header would reject the second command as a parser collision.
+    package.write("Demo/Base.lean", source);
+    let result = package.build(&["+Demo.Base:olean"], None);
+    let error = String::from_utf8(result.stderr.clone()).unwrap();
+    failure(result);
+    assert!(
+        error.contains("import `Init.Prelude` is neither a source file"),
+        "{error}"
+    );
+
+    // A malformed declaration must still fail at the original byte,
+    // before attempting to resolve the missing Prelude.
+    let invalid = format!("{source}def ok (p : Prop) := p\nthis is not lean )))(\n");
+    package.write("Demo/Base.lean", &invalid);
+    let result = package.build(&["+Demo.Base:olean"], None);
+    let error = String::from_utf8(result.stderr.clone()).unwrap();
+    failure(result);
+    let at = invalid.find("this is not lean").unwrap();
+    assert!(
+        error.contains(&format!("byte {at}:")) && error.contains("parse refused source"),
+        "{error}"
+    );
+    assert!(!package.output_dir().exists());
+}
+
+#[test]
 fn lake_build_jobs_produces_byte_identical_olean_artifacts() {
     let mut artifacts_by_jobs = Vec::new();
     for jobs in ["1", "4", "8"] {

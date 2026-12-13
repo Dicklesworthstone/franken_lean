@@ -66,14 +66,14 @@ impl ModuleBuildContext {
     ) -> Result<(Self, Option<ImportPostureReport>), BuildBaseFailure> {
         let base =
             imports::load_module_build_base(roots, source_root, jobs, posture, macros, || {
-                for module in modules {
-                    fln::source_check::preflight_source_module(module.name, module.source)
-                        .map_err(|error| {
-                            let (class, authority, exit) = error.disposition();
-                            imports::Failure::new(class, &error.to_string(), authority, exit)
-                        })?;
-                }
-                Ok(())
+                // Parse in dependency order. A prelude module can declare
+                // syntax that the implicit Init grammar already contains,
+                // and later modules can use their predecessors' notation.
+                fln::source_check::modules::execution::preflight_source_library(modules, limits)
+                    .map_err(|error| {
+                        let (class, authority, exit) = error.disposition();
+                        imports::Failure::new(class, &error.to_string(), authority, exit)
+                    })
             })
             .map_err(|error| (error.class, error.detail, error.authority))?;
         let base = match base {

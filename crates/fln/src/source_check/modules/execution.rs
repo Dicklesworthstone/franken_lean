@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 mod artifacts;
 mod preflight;
+pub use preflight::preflight_source_library;
 
 pub use artifacts::{SourceProgramArtifactError, SourceProgramArtifacts};
 
