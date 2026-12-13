@@ -599,6 +599,39 @@ theorem ownDefault (P : Token → Prop) (h : P Token.second) :
 }
 
 #[test]
+fn dependent_section_proof_uses_its_checked_tactic_quotation() {
+    on_stack(|| {
+        // A binder tactic must be quoted into the real Prelude's Lean.Syntax.
+        // Admit the Init.Tactics marker before checking the section.
+        let marker = include_str!("../../../vendor/lean4-src/src/Init/Tactics.lean")
+            .lines()
+            .find(|line| line.starts_with("abbrev autoParam."))
+            .expect("the pinned declaration of autoParam");
+        let source = "section
+        variable (A : Type) (f : A -> Nat)
+        structure Certified where
+          value : A
+          proof : f value = f value := by rfl
+        end
+        def cert : Certified Nat (fun x => x + 1) := { value := 41 }
+        theorem correct : cert.value = 41 := by rfl";
+        let checked = prelude()
+            .engine
+            .check_source_files(
+                &[marker.as_bytes(), source.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .unwrap()
+            .into_complete()
+            .expect("the omitted proof is filled by its tactic");
+        let env = checked.engine.environment();
+        assert!(env.contains(&name("Certified.proof._autoParam")));
+        assert!(env.contains(&name("correct")));
+    });
+}
+
+#[test]
 fn private_constructors_preserve_public_tactic_quotation_bodies_after_import() {
     on_stack(|| {
         let Some(library) = std::env::var_os("FLN_REFERENCE_LIB").map(std::path::PathBuf::from)

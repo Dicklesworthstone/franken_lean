@@ -265,15 +265,15 @@ fn dependent_proof_fields_and_method_shadowing_preserve_local_identity() {
             .level_params,
         [n("v")]
     );
-    // `proof : P := by rfl` is the pin's `binderTactic`, an `autoParam` field; the omitted field is
-    // filled by its tactic.
+    // Check an ordinary dependent default on the minimal seed. The matching
+    // binder tactic case in source_private_record_layout needs Lean.Syntax.
     checked(
         &engine(),
         "section
         variable (A : Type) (f : A -> Nat)
         structure Certified where
           value : A
-          proof : f value = f value := by rfl
+          proof : f value = f value := Eq.refl (f value)
         end
         def cert : Certified Nat (fun x => x + 1) := { value := 41 }
         theorem correct : cert.value = 41 := by rfl",
