@@ -936,7 +936,19 @@ impl Context {
             .map_err(|_| failure(SourceInferenceError::Scope))?;
         let variable = &decl.id;
 
-        // `then` branch: `x = val_i`, with `x` replaced by `val_i`.
+        let Some((dep_decls, elim_level)) = self.collect_dependent_locals(plan, variable)? else {
+            return Ok(None);
+        };
+        let dep_ids: Vec<FVarId> = dep_decls.iter().map(|d| d.id.clone()).collect();
+        let eq_x_v = app(
+            constant("Eq", vec![one.clone()]),
+            [nat_type(), Expr::fvar(variable.clone()), val_i.clone()],
+        );
+
+        // `then` branch: `x = val_i`, with `x` replaced by `val_i` (and any dependent locals
+        // generalized and re-introduced with updated types).
+        let then_checkpoint = self.txn.lctx.len();
+        let fresh_deps = self.reintroduce_dependent_locals(&dep_decls, variable, val_i)?;
         let mut then_rows = Vec::new();
         for row in rows {
             match &row.patterns[0] {
@@ -946,7 +958,10 @@ impl Context {
             }
             let mut assigned = Vec::with_capacity(row.assigned.len() + 1);
             for (id, assignment) in &row.assigned {
-                assigned.push((id.clone(), replace(assignment, variable, val_i)?));
+                assigned.push((
+                    id.clone(),
+                    substitute_branch_expr(assignment, variable, val_i, &dep_decls, &fresh_deps)?,
+                ));
             }
             if let Pattern::Variable(Some(id)) = &row.patterns[0] {
                 assigned.push((id.clone(), val_i.clone()));
@@ -959,39 +974,76 @@ impl Context {
         }
         let mut then_vars = Vec::with_capacity(rest.len());
         for var in rest {
-            then_vars.push(replace(var, variable, val_i)?);
+            then_vars.push(substitute_branch_expr(
+                var,
+                variable,
+                val_i,
+                &dep_decls,
+                &fresh_deps,
+            )?);
         }
-        let then_goal = replace(goal, variable, val_i)?;
-        let Some(then_body) =
-            self.compile_match(plan, then_vars, then_rows, then_goal, depth + 1)?
-        else {
-            return Ok(None);
+        let then_goal = substitute_branch_expr(goal, variable, val_i, &dep_decls, &fresh_deps)?;
+        let then_body = self.compile_match(plan, then_vars, then_rows, then_goal, depth + 1);
+        let then_body = match then_body {
+            Ok(Some(body)) => {
+                let closed = self.close_over(&fresh_deps, body, Binder::Lam);
+                self.txn.lctx.truncate(then_checkpoint);
+                closed?
+            }
+            Ok(None) => {
+                self.txn.lctx.truncate(then_checkpoint);
+                return Ok(None);
+            }
+            Err(err) => {
+                self.txn.lctx.truncate(then_checkpoint);
+                return Err(err);
+            }
         };
+        let generalized_goal = self.close_over(&dep_ids, goal.clone(), Binder::Pi)?;
         let eq_motive = Expr::lam(
             decl.user_name.clone(),
             nat_type(),
-            goal.abstract_fvar(variable, 0)
+            generalized_goal
+                .abstract_fvar(variable, 0)
                 .map_err(|_| failure(SourceInferenceError::Scope))?,
             BinderInfo::Default,
         );
-        let then_fn = app(
-            constant(
-                "Eq.ndrec_symm",
-                vec![plan.motive_level.clone(), one.clone()],
-            ),
-            [
-                nat_type(),
-                val_i.clone(),
-                eq_motive,
-                then_body,
-                Expr::fvar(variable.clone()),
-            ],
-        );
-
-        let eq_x_v = app(
-            constant("Eq", vec![one]),
-            [nat_type(), Expr::fvar(variable.clone()), val_i.clone()],
-        );
+        let then_fn = if dep_ids.is_empty() {
+            app(
+                constant("Eq.ndrec_symm", vec![elim_level, one]),
+                [
+                    nat_type(),
+                    val_i.clone(),
+                    eq_motive,
+                    then_body,
+                    Expr::fvar(variable.clone()),
+                ],
+            )
+        } else {
+            let h_eq = FVarId(self.fresh_name()?);
+            let mut applied = app(
+                constant("Eq.ndrec_symm", vec![elim_level, one]),
+                [
+                    nat_type(),
+                    val_i.clone(),
+                    eq_motive,
+                    then_body,
+                    Expr::fvar(variable.clone()),
+                    Expr::fvar(h_eq.clone()),
+                ],
+            );
+            for dep_id in &dep_ids {
+                applied = Expr::app(applied, Expr::fvar(dep_id.clone()));
+            }
+            Expr::lam(
+                Name::from_components(["h"]),
+                eq_x_v.clone(),
+                applied
+                    .abstract_fvar(&h_eq, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            )
+        };
         let dec_x_v = app(
             constant("instDecidableEqNat", Vec::new()),
             [Expr::fvar(variable.clone()), val_i.clone()],
@@ -1043,6 +1095,74 @@ impl Context {
         )))
     }
 
+    /// Collect later local parameters whose types transitively mention `variable`
+    /// (in telescope order) together with the sort level of `∀ deps, goal`.
+    fn collect_dependent_locals(
+        &mut self,
+        plan: &Plan<'_>,
+        variable: &FVarId,
+    ) -> Result<Option<(Vec<LocalDecl>, Level)>, NatDefinitionElabError> {
+        let decls = self.txn.lctx.decls().to_vec();
+        let Some(var_pos) = decls.iter().position(|d| d.id == *variable) else {
+            return Ok(None);
+        };
+        let mut dep_ids: Vec<FVarId> = Vec::new();
+        let mut dep_decls: Vec<LocalDecl> = Vec::new();
+        for candidate in &decls[var_pos + 1..] {
+            self.tick()?;
+            let ty = self.instantiate(&candidate.type_)?;
+            if mentions(&ty, variable) || dep_ids.iter().any(|id| mentions(&ty, id)) {
+                if candidate.is_let() || plan.alternatives.contains(&candidate.id) {
+                    return Ok(None);
+                }
+                dep_ids.push(candidate.id.clone());
+                let mut cloned = candidate.clone();
+                cloned.type_ = ty;
+                dep_decls.push(cloned);
+            }
+        }
+        let mut elim_level = plan.motive_level.clone();
+        for dep in dep_decls.iter().rev() {
+            self.tick()?;
+            let Some(dep_sort) = self.known_type(&dep.type_)? else {
+                return Ok(None);
+            };
+            let dep_sort = self.whnf(&dep_sort)?;
+            let ExprNode::Sort { level: dep_level } = dep_sort.node() else {
+                return Ok(None);
+            };
+            let dep_level = self.instantiate_level(dep_level)?;
+            elim_level = Level::imax(dep_level, elim_level)
+                .map_err(|_| failure(SourceInferenceError::Scope))?
+                .normalize();
+        }
+        Ok(Some((dep_decls, elim_level)))
+    }
+
+    /// Re-introduce copies of `dep_decls` with `variable := value` and earlier
+    /// reverted locals remapped to their fresh branch copies.
+    fn reintroduce_dependent_locals(
+        &mut self,
+        dep_decls: &[LocalDecl],
+        variable: &FVarId,
+        value: &Expr,
+    ) -> Result<Vec<FVarId>, NatDefinitionElabError> {
+        let mut fresh_deps: Vec<FVarId> = Vec::with_capacity(dep_decls.len());
+        for dep in dep_decls {
+            self.tick()?;
+            let mut ty = replace(&dep.type_, variable, value)?;
+            for (old, new_id) in dep_decls.iter().zip(&fresh_deps) {
+                ty = replace(&ty, &old.id, &Expr::fvar(new_id.clone()))?;
+            }
+            let fresh_id = FVarId(self.fresh_name()?);
+            self.txn
+                .lctx
+                .add_param(fresh_id.clone(), dep.user_name.clone(), ty, dep.binder_info);
+            fresh_deps.push(fresh_id);
+        }
+        Ok(fresh_deps)
+    }
+
     fn compile_constructors(
         &mut self,
         plan: &Plan<'_>,
@@ -1078,16 +1198,21 @@ impl Context {
         if !self.is_auxiliary_recursor(&cases_on)? {
             return Ok(None);
         }
+        let Some((dep_decls, elim_level)) = self.collect_dependent_locals(plan, variable)? else {
+            return Ok(None);
+        };
+        let dep_ids: Vec<FVarId> = dep_decls.iter().map(|d| d.id.clone()).collect();
         let mut cases_levels = Vec::new();
         if cases.base.level_params.len() == family_levels.len() + 1 {
-            cases_levels.push(plan.motive_level.clone());
+            cases_levels.push(elim_level);
         } else if cases.base.level_params.len() != family_levels.len()
-            || !matches!(plan.motive_level.view(), LevelView::Zero)
+            || !matches!(elim_level.view(), LevelView::Zero)
         {
             return Ok(None);
         }
         cases_levels.extend(family_levels.iter().cloned());
-        let motive_body = goal
+        let generalized_goal = self.close_over(&dep_ids, goal.clone(), Binder::Pi)?;
+        let motive_body = generalized_goal
             .abstract_fvar(variable, 0)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
         let motive = Expr::lam(
@@ -1146,6 +1271,7 @@ impl Context {
             for field in &fields {
                 value = Expr::app(value, Expr::fvar(field.clone()));
             }
+            let fresh_deps = self.reintroduce_dependent_locals(&dep_decls, variable, &value)?;
             let mut selected = Vec::new();
             for row in &rows {
                 let mut patterns = match &row.patterns[0] {
@@ -1156,12 +1282,24 @@ impl Context {
                     Pattern::Variable(_) => {
                         vec![Pattern::Variable(None); constructor.num_fields as usize]
                     }
-                    Pattern::Value { .. } => return Ok(None),
+                    Pattern::Value { .. } => {
+                        self.txn.lctx.truncate(checkpoint);
+                        return Ok(None);
+                    }
                 };
                 patterns.extend(row.patterns[1..].iter().cloned());
                 let mut assigned = Vec::new();
                 for (id, assignment) in &row.assigned {
-                    assigned.push((id.clone(), replace(assignment, variable, &value)?));
+                    assigned.push((
+                        id.clone(),
+                        substitute_branch_expr(
+                            assignment,
+                            variable,
+                            &value,
+                            &dep_decls,
+                            &fresh_deps,
+                        )?,
+                    ));
                 }
                 if let Pattern::Variable(Some(id)) = &row.patterns[0] {
                     assigned.push((id.clone(), value.clone()));
@@ -1173,14 +1311,35 @@ impl Context {
                 });
             }
             let mut vars: Vec<Expr> = fields.iter().cloned().map(Expr::fvar).collect();
-            vars.extend(rest.iter().cloned());
-            let goal = replace(&goal, variable, &value)?;
-            let Some(body) = self.compile_match(plan, vars, selected, goal, depth)? else {
-                return Ok(None);
+            for var in &rest {
+                vars.push(substitute_branch_expr(
+                    var,
+                    variable,
+                    &value,
+                    &dep_decls,
+                    &fresh_deps,
+                )?);
+            }
+            let branch_goal =
+                substitute_branch_expr(&goal, variable, &value, &dep_decls, &fresh_deps)?;
+            let body = match self.compile_match(plan, vars, selected, branch_goal, depth) {
+                Ok(Some(body)) => body,
+                Ok(None) => {
+                    self.txn.lctx.truncate(checkpoint);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.txn.lctx.truncate(checkpoint);
+                    return Err(err);
+                }
             };
-            let minor = self.close_over(&fields, body, Binder::Lam)?;
+            let minor_body = self.close_over(&fresh_deps, body, Binder::Lam)?;
+            let minor = self.close_over(&fields, minor_body, Binder::Lam)?;
             self.txn.lctx.truncate(checkpoint);
             application = Expr::app(application, minor);
+        }
+        for dep_id in &dep_ids {
+            application = Expr::app(application, Expr::fvar(dep_id.clone()));
         }
         Ok(Some(application))
     }
@@ -1243,6 +1402,20 @@ impl Context {
         }
         Ok(body)
     }
+}
+
+fn substitute_branch_expr(
+    expr: &Expr,
+    variable: &FVarId,
+    value: &Expr,
+    dep_decls: &[LocalDecl],
+    fresh_deps: &[FVarId],
+) -> Result<Expr, NatDefinitionElabError> {
+    let mut out = replace(expr, variable, value)?;
+    for (dep, fresh_id) in dep_decls.iter().zip(fresh_deps) {
+        out = replace(&out, &dep.id, &Expr::fvar(fresh_id.clone()))?;
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]

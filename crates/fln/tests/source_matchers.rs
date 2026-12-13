@@ -237,3 +237,81 @@ fn computed_discriminant_definition_declares_its_matcher_without_parameter_equat
         "computed-discriminant matches must not record bogus parameter-indexed equations"
     );
 }
+
+#[test]
+fn nested_patterns_on_dependent_structures_generalize_sibling_fields_in_matchers() {
+    let after = check(
+        &with_unit(),
+        r#"
+structure Wrap where
+  x : Nat
+inductive Valid (w : Wrap) : Prop where
+  | intro : Valid w
+structure Outer where
+  w : Wrap
+  h : Valid w
+def outerRefl (o : Outer) : o = o :=
+  match o with
+  | ⟨⟨_⟩, _⟩ => rfl
+def outerKeep (o : Outer) : Valid o.w :=
+  match o with
+  | ⟨⟨_⟩, h⟩ => h
+
+inductive Switch where
+  | on
+  | off
+structure Flag where
+  b : Switch
+def Payload : Flag → Type
+  | ⟨Switch.on⟩ => Nat
+  | ⟨Switch.off⟩ => Switch
+structure DepData where
+  f : Flag
+  p : Payload f
+def depExtract : DepData → Nat
+  | ⟨⟨Switch.on⟩, n⟩ => n
+  | ⟨⟨Switch.off⟩, _⟩ => 0
+
+theorem depExtract_true : depExtract ⟨⟨Switch.on⟩, (7 : Nat)⟩ = 7 := rfl
+theorem depExtract_false : depExtract ⟨⟨Switch.off⟩, Switch.on⟩ = 0 := rfl
+
+inductive P1 (w : Wrap) : Prop where
+  | mk : P1 w
+inductive P2 (w : Wrap) (h : P1 w) : Prop where
+  | mk : P2 w h
+structure Chain where
+  w : Wrap
+  h1 : P1 w
+  h2 : P2 w h1
+def chainRefl (c : Chain) : c = c :=
+  match c with
+  | ⟨⟨_⟩, _, _⟩ => rfl
+"#,
+    );
+    let environment = after.environment();
+    for owner in ["outerRefl", "depExtract", "chainRefl"] {
+        let matcher_name = name(&format!("{owner}.match_1"));
+        assert!(
+            matches!(environment.find(&matcher_name), Some(ConstantInfo::Defn(_))),
+            "{owner}.match_1 must be declared and admitted by both checkers"
+        );
+        let Some(ConstantInfo::Defn(definition)) = environment.find(&name(owner)) else {
+            panic!("{owner} missing");
+        };
+        assert!(
+            mentions(&definition.value, &matcher_name),
+            "{owner} must apply its declared matcher"
+        );
+    }
+    let base = after.logical_root(&KVMap::new());
+    let refused = after.check_source_files(
+        &["def badOuter (o : Outer) : o = Outer.mk (Wrap.mk 0) Valid.intro :=\n  match o with\n  | ⟨⟨_⟩, _⟩ => rfl".as_bytes()],
+        &KVMap::new(),
+        limits(),
+    );
+    assert!(
+        refused.is_err(),
+        "false dependent equality must be rejected"
+    );
+    assert_eq!(after.logical_root(&KVMap::new()), base);
+}
