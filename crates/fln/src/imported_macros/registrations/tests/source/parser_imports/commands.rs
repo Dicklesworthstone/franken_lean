@@ -948,27 +948,37 @@ fn a_command_parser_without_an_active_macro_cannot_grant_declaration_authority()
 
 #[test]
 fn custom_command_errors_keep_the_original_file_byte_offset() {
-    let (imported, code) = command_fixture(Payload::Definition, Some(2));
     let source = "prelude\r\nimport SourceLibrary\r\ndef α : Nat := 1\r\ndeclare! (def bad : Nat := unavailable)";
-    let report = check(
-        &imported,
-        &code,
-        &[("Main", source)],
-        MacroTreeLimits::default(),
-        None,
-    );
-    let Outcome::Complete(Err(SourceModuleCheckError::Source { error, .. })) = &report.outcome
-    else {
-        panic!("{report:?}")
-    };
-    let offset = match error {
-        SourceCheckError::ImportedMacro { offset, .. }
-        | SourceCheckError::Command { offset, .. } => *offset,
-        _ => panic!("unexpected error: {error:?}"),
-    };
-    assert_eq!(offset, source.find("declare!").unwrap());
-    assert_eq!(report.attempts.len(), 1);
-    assert!(report.states.is_none());
+    // Returning the keyword atom fails at the invocation. Returning the
+    // parsed command succeeds in expansion, then the pin diagnoses its
+    // unbound identifier at 4:27. Both spans refer to the original UTF-8
+    // bytes, including the preceding CRLFs and the two-byte alpha.
+    for selected in [0, 2] {
+        let (imported, code) = command_fixture(Payload::Definition, Some(selected));
+        let report = check(
+            &imported,
+            &code,
+            &[("Main", source)],
+            MacroTreeLimits::default(),
+            None,
+        );
+        let Outcome::Complete(Err(SourceModuleCheckError::Source { error, .. })) = &report.outcome
+        else {
+            panic!("{report:?}")
+        };
+        match (selected, error) {
+            (0, SourceCheckError::ImportedMacro { offset, .. }) => {
+                assert_eq!(*offset, source.find("declare!").unwrap());
+            }
+            (2, SourceCheckError::Command { offset, error, .. }) => {
+                assert_eq!(*offset, source.find("unavailable").unwrap());
+                assert!(error.to_string().contains("unavailable"), "{error:?}");
+            }
+            _ => panic!("unexpected error for child {selected}: {error:?}"),
+        }
+        assert_eq!(report.attempts.len(), 1);
+        assert!(report.states.is_none());
+    }
 }
 
 #[test]
