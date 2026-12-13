@@ -2464,6 +2464,7 @@ impl Engine {
             admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
         }))
     }
@@ -2541,6 +2542,9 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let symm = fln_elab::source::scope::symm::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let eliminators = fln_elab::source::scope::eliminators::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let noncomputable = fln_elab::source::noncomputable_registration(syntax)
@@ -2715,6 +2719,20 @@ impl Engine {
                         &scope,
                         &symm,
                         limits.kernel,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    admitted.engine.environment = environment;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if !eliminators.is_empty() {
+                    let (environment, _) = match source_records::tag_eliminators(
+                        &admitted.engine,
+                        &admitted.declaration,
+                        &scope,
+                        &eliminators,
                     )? {
                         Outcome::Complete(value) => value,
                         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -3787,6 +3805,7 @@ impl Engine {
                         | ScopeCommand::OmitBinders(_)
                         | ScopeCommand::Simp(_)
                         | ScopeCommand::Symm(_)
+                        | ScopeCommand::CustomEliminator(_)
                         | ScopeCommand::GrindPattern(_)
                         | ScopeCommand::ConstructorElims(_)
                         | ScopeCommand::Executable(_)
@@ -3844,6 +3863,7 @@ impl Engine {
                                                     admissions,
                                                     local_instance: None,
                                                     local_symm: Vec::new(),
+                                                    local_custom_eliminators: Vec::new(),
                                                     local_named_simp: Vec::new(),
                                                 },
                                             },
@@ -4895,6 +4915,16 @@ impl Engine {
                             at: Some(original_offset),
                         })?
                         .is_empty();
+                let has_eliminator = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                    && !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_empty();
                 if fln_elab::source::is_record(parsed.syntax())
                     || fln_elab::source::is_inductive(parsed.syntax())
                     || fln_elab::source::partial::is_partial(parsed.syntax())
@@ -4904,6 +4934,7 @@ impl Engine {
                     || has_deriving
                     || has_macro_inline
                     || has_executable
+                    || has_eliminator
                     || is_noncomputable
                     || (scope.noncomputable_section
                         && parsed.kind() == fln_parse::SourceCommandKind::Definition)
@@ -6929,6 +6960,10 @@ impl Engine {
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
             || !fln_elab::source::scope::executable::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            || !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
                 .is_empty()
@@ -9100,6 +9135,9 @@ pub struct DeclarationBatchAdmission {
     /// Symmetry lemmas whose local registrations begin only after this whole
     /// checked source batch succeeds. Never serialized into module metadata.
     pub local_symm: Vec<fln_elab::symm::SymmLemma>,
+    /// Custom eliminators whose local registrations begin only after this whole
+    /// checked source batch succeeds. Never serialized into module metadata.
+    pub local_custom_eliminators: Vec<fln_elab::custom_eliminators::CustomEliminator>,
     /// Checked named simp entries selected only until the enclosing scope ends.
     pub local_named_simp: Vec<fln_elab::source::scope::simp::named::LocalRegistration>,
 }

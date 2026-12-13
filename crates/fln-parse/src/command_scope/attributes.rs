@@ -820,6 +820,33 @@ pub(super) fn parse_symm(
     build(&shape, &leaves, view, tokens).map(Some)
 }
 
+pub(super) fn parse_eliminator(
+    view: &SourceView,
+    tokens: &[LexedToken],
+) -> Result<Option<Syntax>, DefinitionParseError> {
+    let requested = tokens
+        .iter()
+        .skip(2)
+        .take_while(|token| !matches!(&token.kind, TokenKind::Symbol(symbol) if symbol == "]"))
+        .any(|token| {
+            matches!(
+                view.normalized().span_str(token.extent),
+                Some("cases_eliminator" | "induction_eliminator" | "elab_as_elim")
+            )
+        });
+    if !requested {
+        return Ok(None);
+    }
+    let mut reader = AttributeReader {
+        view,
+        tokens,
+        at: 0,
+    };
+    let shape = reader.command()?;
+    let leaves = Leaves::build(view.normalized(), tokens)?;
+    build(&shape, &leaves, view, tokens).map(Some)
+}
+
 pub(super) fn parse_executable(
     view: &SourceView,
     tokens: &[LexedToken],

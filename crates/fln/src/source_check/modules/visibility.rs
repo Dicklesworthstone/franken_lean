@@ -764,6 +764,7 @@ impl<'a> PublicWorld<'a> {
         checked.result_logical_root = engine.logical_root(options);
         checked.local_instance = staged.public.local_instance;
         checked.local_symm = staged.public.local_symm;
+        checked.local_custom_eliminators = staged.public.local_custom_eliminators;
         checked.local_named_simp = staged.public.local_named_simp;
         if !equations.admissions.is_empty() {
             equations.admissions.append(&mut checked.admissions);
@@ -1044,6 +1045,149 @@ impl<'a> PublicWorld<'a> {
             .collect();
         if public_after[public_before.len()..] != exported {
             return Err(registry_error(fln_elab::symm::SymmRegistryError::Malformed));
+        }
+        replay::Export::capture(
+            &self.module,
+            self.engine.environment(),
+            &next_public,
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(cancelled());
+        }
+        let mut next = private.clone();
+        next.environment = next_private;
+        self.engine.environment = next_public;
+        Ok(Outcome::Complete(next))
+    }
+
+    /// Preserve the private command's exact insertion order for custom eliminators
+    /// and `elab_as_elim` tags while exporting only the public subset.
+    pub(crate) fn publish_custom_eliminator_attributes(
+        &mut self,
+        private: &Engine,
+        next_private: Environment,
+        next_public: Environment,
+    ) -> Result<Outcome<Engine>, EngineExecutionError> {
+        let cancelled = || {
+            Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/custom-eliminator-attributes",
+            ))
+        };
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(cancelled());
+        }
+        let custom_journal = fln_elab::custom_eliminators::journal_name();
+        let elab_journal =
+            fln_elab::eliminator_tags::journal_name(fln_elab::eliminator_tags::TagKind::ElabAsElim);
+        for journal in [&custom_journal, &elab_journal] {
+            for environment in [
+                private.environment(),
+                &next_private,
+                self.engine.environment(),
+                &next_public,
+            ] {
+                if let Some(extension) = environment.extension(journal) {
+                    self.meter.work(extension.len()).map_err(execution_error)?;
+                    for entry in extension.entries() {
+                        self.meter
+                            .bytes(entry.payload.len())
+                            .map_err(execution_error)?;
+                    }
+                }
+            }
+        }
+        let custom_error = |error| {
+            execution_error(match error {
+                fln_elab::custom_eliminators::CustomEliminatorError::Limit => {
+                    SourceModuleCheckError::Limit {
+                        resource: "module work",
+                        limit: self.meter.limits.max_work,
+                    }
+                }
+                _ => SourceModuleCheckError::Extension {
+                    module: self.module.clone(),
+                    extension: custom_journal.clone(),
+                    reason: "custom eliminator attributes require checked chronological journals",
+                },
+            })
+        };
+        let before =
+            fln_elab::custom_eliminators::read(private.environment()).map_err(custom_error)?;
+        let after = fln_elab::custom_eliminators::read(&next_private).map_err(custom_error)?;
+        let public_before =
+            fln_elab::custom_eliminators::read(self.engine.environment()).map_err(custom_error)?;
+        let public_after =
+            fln_elab::custom_eliminators::read(&next_public).map_err(custom_error)?;
+        if !after.starts_with(&before) || !public_after.starts_with(&public_before) {
+            return Err(custom_error(
+                fln_elab::custom_eliminators::CustomEliminatorError::Malformed,
+            ));
+        }
+        let exported: Vec<_> = after[before.len()..]
+            .iter()
+            .filter(|entry| {
+                self.engine
+                    .environment()
+                    .contains(&entry.eliminator.elim_name)
+            })
+            .cloned()
+            .collect();
+        if public_after[public_before.len()..] != exported {
+            return Err(custom_error(
+                fln_elab::custom_eliminators::CustomEliminatorError::Malformed,
+            ));
+        }
+        let elab_error = |error| {
+            execution_error(match error {
+                fln_elab::eliminator_tags::EliminatorTagError::Limit => {
+                    SourceModuleCheckError::Limit {
+                        resource: "module work",
+                        limit: self.meter.limits.max_work,
+                    }
+                }
+                _ => SourceModuleCheckError::Extension {
+                    module: self.module.clone(),
+                    extension: elab_journal.clone(),
+                    reason: "elab_as_elim attributes require checked tag journals",
+                },
+            })
+        };
+        let elab_kind = fln_elab::eliminator_tags::TagKind::ElabAsElim;
+        let elab_before = fln_elab::eliminator_tags::read(private.environment(), elab_kind)
+            .map_err(elab_error)?;
+        let elab_after =
+            fln_elab::eliminator_tags::read(&next_private, elab_kind).map_err(elab_error)?;
+        let elab_pub_before = fln_elab::eliminator_tags::read(self.engine.environment(), elab_kind)
+            .map_err(elab_error)?;
+        let elab_pub_after =
+            fln_elab::eliminator_tags::read(&next_public, elab_kind).map_err(elab_error)?;
+        if !elab_before.is_subset(&elab_after) || !elab_pub_before.is_subset(&elab_pub_after) {
+            return Err(elab_error(
+                fln_elab::eliminator_tags::EliminatorTagError::Malformed,
+            ));
+        }
+        let expected_public_added: std::collections::BTreeSet<_> = elab_after
+            .difference(&elab_before)
+            .filter(|name| self.engine.environment().contains(name))
+            .cloned()
+            .collect();
+        let actual_public_added: std::collections::BTreeSet<_> = elab_pub_after
+            .difference(&elab_pub_before)
+            .cloned()
+            .collect();
+        if actual_public_added != expected_public_added {
+            return Err(elab_error(
+                fln_elab::eliminator_tags::EliminatorTagError::Malformed,
+            ));
         }
         replay::Export::capture(
             &self.module,

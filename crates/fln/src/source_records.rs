@@ -177,6 +177,15 @@ fn reject_unsupported_mutual_attributes(
                 feature: "symmetry registration on a member of a mutual declaration",
             });
         }
+        if !fln_elab::source::scope::eliminators::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "eliminator registration on a member of a mutual declaration",
+            });
+        }
         if fln_elab::source::scope::simp::macro_inline_requested(member)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?
@@ -566,6 +575,7 @@ impl Engine {
                                 admissions: Vec::new(),
                                 local_instance: None,
                                 local_symm: Vec::new(),
+                                local_custom_eliminators: Vec::new(),
                                 local_named_simp: Vec::new(),
                             })
                         }
@@ -1172,6 +1182,9 @@ impl Engine {
         let symm = fln_elab::source::scope::symm::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
+        let eliminators = fln_elab::source::scope::eliminators::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
         let noncomputable = fln_elab::source::noncomputable_registration(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -1370,6 +1383,26 @@ impl Engine {
                     };
                     batch.engine.environment = environment;
                     batch.local_symm = local;
+                    batch.result_logical_root = batch.engine.logical_root(options);
+                }
+                if !eliminators.is_empty() {
+                    let [admitted] = batch.admissions.as_slice() else {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "eliminator metadata requires one checked declaration",
+                        });
+                    };
+                    let (environment, local) = match tag_eliminators(
+                        &batch.engine,
+                        &admitted.declaration,
+                        scope,
+                        &eliminators,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    batch.engine.environment = environment;
+                    batch.local_custom_eliminators = local;
                     batch.result_logical_root = batch.engine.logical_root(options);
                 }
                 if let Some(declared) = batch
@@ -1656,6 +1689,15 @@ impl Engine {
                     feature: "symmetry registration on a partial declaration",
                 });
             }
+            if !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "eliminator registration on a partial declaration",
+                });
+            }
             let declarations = match elaboration_outcome(fln_elab::source::partial::elaborate(
                 parsed.syntax(),
                 self.environment(),
@@ -1728,6 +1770,13 @@ impl Engine {
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
                     .contains(&fln_elab::source::scope::symm::Kind::Local)
+                || fln_elab::source::scope::eliminators::registrations(parsed.syntax())
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)?
+                    .iter()
+                    .any(|request| {
+                        request.kind == fln_elab::source::scope::eliminators::Kind::Local
+                    })
                 || fln_elab::source::scope::simp::named::registrations(parsed.syntax())
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
@@ -1853,6 +1902,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
             },
             (&request.handlers, &request.targets),
@@ -2438,6 +2488,35 @@ pub(crate) fn tag_symm(
         .map(|_| lemma.clone())
         .collect();
     Ok(Outcome::Complete((environment, local)))
+}
+
+/// Validate and register inline `cases_eliminator`, `induction_eliminator` and
+/// `elab_as_elim` attributes on a newly admitted declaration. Local custom
+/// eliminators stay in the source receipt and never enter module exports.
+pub(crate) fn tag_eliminators(
+    engine: &Engine,
+    declaration: &Declaration,
+    scope: &fln_elab::source::scope::SourceScope,
+    requests: &[fln_elab::source::scope::eliminators::Request],
+) -> Result<
+    Outcome<(
+        Environment,
+        Vec<fln_elab::custom_eliminators::CustomEliminator>,
+    )>,
+    EngineExecutionError,
+> {
+    use fln_elab::source::scope::eliminators;
+    let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
+        detail: "eliminator metadata requires one checked constant",
+    })?;
+    let mut scope = scope.clone();
+    elaboration_outcome(eliminators::apply(
+        engine.environment(),
+        &mut scope,
+        name,
+        requests,
+        false,
+    ))
 }
 
 #[cfg(test)]

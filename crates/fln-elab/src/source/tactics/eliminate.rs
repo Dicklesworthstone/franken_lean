@@ -26,9 +26,9 @@ struct Alternative<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct PreTactic<'a> {
     pub(super) syntax: &'a Syntax,
-    body: Option<&'a Syntax>,
-    named: bool,
-    scoped: bool,
+    pub(super) body: Option<&'a Syntax>,
+    pub(super) named: bool,
+    pub(super) scoped: bool,
 }
 pub(super) enum EliminationSyntax<'a> {
     Tactic(&'a [Syntax]),
@@ -291,7 +291,10 @@ impl Context {
     /// `rw [ih]` takes the former's `Eq` head without reducing. A recursor's own type puts no
     /// lambda in head position, so a substitution-made redex can stand only at the result of a
     /// binder's telescope (`motive tail`, `∀ a, motive (f a)`).
-    fn beta_telescope_result(&mut self, type_: &Expr) -> Result<Expr, NatDefinitionElabError> {
+    pub(super) fn beta_telescope_result(
+        &mut self,
+        type_: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
         // The motive may still be an assigned metavariable here (`?motive tail`).
         let type_ = &self.instantiate(type_)?;
         let mut binders = Vec::new();
@@ -336,7 +339,7 @@ impl Context {
         Ok(body)
     }
 
-    fn elimination_binder(
+    pub(super) fn elimination_binder(
         &mut self,
         goal: &mut ProofGoal,
         name: Name,
@@ -930,6 +933,41 @@ impl Context {
                     break;
                 };
                 major = local.clone();
+            }
+        }
+        if matches!(input, EliminationSyntax::Tactic(_))
+            && equations.is_none()
+            && self.source_scope.options.get_bool(
+                &Name::from_components(["tactic", "customEliminators"]),
+                true,
+            )
+        {
+            let target_type = self.instantiate(&major.type_)?;
+            let target_type = self.head_beta(target_type)?;
+            let mut key_head = &target_type;
+            loop {
+                self.tick()?;
+                match key_head.node() {
+                    ExprNode::App { f, .. } => key_head = f,
+                    ExprNode::MData { expr, .. } => key_head = expr,
+                    _ => break,
+                }
+            }
+            if let ExprNode::Const {
+                name: target_type_name,
+                ..
+            } = key_head.node()
+                && let Some(elim_name) = crate::custom_eliminators::lookup(
+                    &self.txn.env,
+                    &self.source_scope.custom_eliminator_scopes,
+                    induction,
+                    std::slice::from_ref(target_type_name),
+                )
+                .map_err(super::scope::eliminators::custom_error)?
+            {
+                return self.eliminate_with_custom_eliminator(
+                    proof, goal, &elim_name, &major, explicit, scoped, pre_tactic, rows, induction,
+                );
             }
         }
         let family_type = self.whnf(&major.type_)?;

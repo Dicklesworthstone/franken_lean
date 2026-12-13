@@ -3,6 +3,7 @@
 use super::*;
 pub mod computability;
 pub mod constructor_elims;
+pub mod eliminators;
 pub mod executable;
 pub mod options;
 mod reserved;
@@ -101,6 +102,9 @@ pub struct SourceScope {
     /// Symmetry lemmas activated by namespaces or selected by local attributes.
     /// Their journal offsets belong to the current public or private world.
     pub symm_scopes: crate::symm::ActiveScopes,
+    /// Custom `cases`/`induction` eliminators activated by namespaces or local attributes.
+    /// Their journal offsets belong to the current public or private world.
+    pub custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes,
     /// `attribute [local simp] x`'s rules, in order: `simp`'s default set until this scope ends.
     /// They are never registered, as the pin keeps local attributes out of the `.olean`.
     pub local_simp: Vec<simp::SimpEntry>,
@@ -158,6 +162,7 @@ impl PartialEq for SourceScope {
             variables,
             instance_scopes,
             symm_scopes,
+            custom_eliminator_scopes,
             local_simp,
             named_simp,
             local_reducibility,
@@ -185,6 +190,7 @@ impl PartialEq for SourceScope {
             && variables.same_scope(&other.variables)
             && instance_scopes == &other.instance_scopes
             && symm_scopes == &other.symm_scopes
+            && custom_eliminator_scopes == &other.custom_eliminator_scopes
             && local_simp == &other.local_simp
             && named_simp == &other.named_simp
             && local_reducibility == &other.local_reducibility
@@ -1540,6 +1546,7 @@ mod tests {
             variables: variables::SectionVariables::default(),
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
+            custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
@@ -1745,6 +1752,7 @@ mod tests {
             variables: variables::SectionVariables::default(),
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
+            custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
@@ -1832,6 +1840,7 @@ mod tests {
             variables: variables::SectionVariables::default(),
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
+            custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),

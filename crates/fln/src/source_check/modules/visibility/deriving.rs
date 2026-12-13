@@ -467,6 +467,7 @@ impl PublicWorld<'_> {
             admissions: staged.admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
         };
         self.engine = staged.public;

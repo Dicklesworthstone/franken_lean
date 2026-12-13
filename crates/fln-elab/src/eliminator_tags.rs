@@ -190,6 +190,22 @@ pub fn register_module(
         .map_err(|_| EliminatorTagError::Malformed)
 }
 
+/// Register one source declaration with `@[elab_as_elim]`.
+/// Validates the existing journal and target telescope; an already-tagged
+/// declaration is idempotent, matching the pin's `TagAttribute`.
+pub fn register_source_elab_as_elim(
+    env: &Environment,
+    name: &Name,
+) -> Result<Environment, EliminatorTagError> {
+    let existing = read(env, TagKind::ElabAsElim)?;
+    let mut remaining = MAX_VALIDATION_STEPS;
+    validate(env, TagKind::ElabAsElim, name, &mut remaining)?;
+    if existing.contains(name) {
+        return Ok(env.clone());
+    }
+    register_module(env, TagKind::ElabAsElim, std::slice::from_ref(name))
+}
+
 /// Install both tags for a batch of admitted per-constructor `.elim`
 /// definitions. A failure in either journal leaves the caller's world intact.
 /// The family-level `ctorElim` and `ctorElimType` are deliberately not tagged.

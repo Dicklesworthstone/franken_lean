@@ -512,6 +512,7 @@ pub fn registration(
         if super::visibility::exposure_attribute(attribute)?.is_some()
             || super::executable::attribute(attribute)?.is_some()
             || super::symm::attribute(attribute)?.is_some()
+            || super::eliminators::attribute(attribute)?.is_some()
             || instance_command::default_attribute(attribute)?.is_some()
             || instance_command::attribute_priority(attribute)?.is_some()
         {

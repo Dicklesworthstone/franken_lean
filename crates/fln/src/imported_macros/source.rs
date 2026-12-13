@@ -583,6 +583,7 @@ impl<'a> FileSession<'a> {
             ScopeCommand::Variable(_)
             | ScopeCommand::Executable(_)
             | ScopeCommand::Symm(_)
+            | ScopeCommand::CustomEliminator(_)
             | ScopeCommand::GrindPattern(_)
             | ScopeCommand::ConstructorElims(_)
             | ScopeCommand::Trivia => {
@@ -1139,14 +1140,20 @@ impl<'a> FileSession<'a> {
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Outcome<Result<fln_parse::command_scope::ScopeCommand, SourceMacroError>> {
         use fln_parse::command_scope::ScopeCommand;
-        let (syntax, variable, symm, constructor_elims, grind_pattern) = match control {
-            ScopeCommand::Variable(syntax) => (syntax, true, false, false, false),
-            ScopeCommand::Executable(syntax) => (syntax, false, false, false, false),
-            ScopeCommand::Symm(syntax) => (syntax, false, true, false, false),
-            ScopeCommand::ConstructorElims(syntax) => (syntax, false, false, true, false),
-            ScopeCommand::GrindPattern(syntax) => (syntax, false, false, false, true),
-            other => return Outcome::Complete(Ok(other)),
-        };
+        let (syntax, variable, symm, custom_eliminator, constructor_elims, grind_pattern) =
+            match control {
+                ScopeCommand::Variable(syntax) => (syntax, true, false, false, false, false),
+                ScopeCommand::Executable(syntax) => (syntax, false, false, false, false, false),
+                ScopeCommand::Symm(syntax) => (syntax, false, true, false, false, false),
+                ScopeCommand::CustomEliminator(syntax) => {
+                    (syntax, false, false, true, false, false)
+                }
+                ScopeCommand::ConstructorElims(syntax) => {
+                    (syntax, false, false, false, true, false)
+                }
+                ScopeCommand::GrindPattern(syntax) => (syntax, false, false, false, false, true),
+                other => return Outcome::Complete(Ok(other)),
+            };
         match source_preflight(engine, registry, source, self.limits, self.cancellation) {
             Outcome::Complete(Ok(())) => {}
             Outcome::Complete(Err(error)) => return Outcome::Complete(Err(error)),
@@ -1210,6 +1217,8 @@ impl<'a> FileSession<'a> {
                     })
                 } else if symm {
                     Ok(ScopeCommand::Symm(syntax))
+                } else if custom_eliminator {
+                    Ok(ScopeCommand::CustomEliminator(syntax))
                 } else if constructor_elims {
                     Ok(ScopeCommand::ConstructorElims(syntax))
                 } else if grind_pattern {

@@ -28,6 +28,7 @@ pub mod coe_decl;
 pub mod computed_fields;
 pub mod constraint;
 pub mod csimp;
+pub mod custom_eliminators;
 pub mod dataflow;
 pub mod decision;
 pub mod delaborator_tags;

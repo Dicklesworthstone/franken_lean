@@ -1,6 +1,7 @@
 //! Admission-only source batches. No compiler, VM, or artifact publication.
 use super::*;
 mod constructor_elims;
+mod custom_eliminators;
 pub(crate) mod grammar;
 mod grind_patterns;
 pub mod inspect;
@@ -477,6 +478,9 @@ pub(crate) fn apply_control_command(
         ScopeCommand::Symm(syntax) => {
             return symm::apply_private(engine, scope, &syntax, limits, position);
         }
+        ScopeCommand::CustomEliminator(syntax) => {
+            return custom_eliminators::apply_private(engine, scope, file_base, &syntax, position);
+        }
         ScopeCommand::ConstructorElims(syntax) => {
             return constructor_elims::apply_private(
                 engine, scope, &syntax, limits, position, options,
@@ -701,6 +705,16 @@ pub(crate) fn apply_module_control_command(
             public.as_deref_mut(),
         );
     }
+    if let ScopeCommand::CustomEliminator(syntax) = &control {
+        return custom_eliminators::apply_module(
+            engine,
+            scopes,
+            file_base,
+            syntax,
+            position,
+            public.as_deref_mut(),
+        );
+    }
     if let ScopeCommand::ConstructorElims(syntax) = &control {
         return constructor_elims::apply_module(
             engine,
@@ -920,6 +934,7 @@ pub(crate) fn apply_module_control_command(
             | ScopeCommand::Reducibility(_)
             | ScopeCommand::Executable(_)
             | ScopeCommand::Symm(_)
+            | ScopeCommand::CustomEliminator(_)
             | ScopeCommand::GrindPattern(_)
             | ScopeCommand::ConstructorElims(_)
             | ScopeCommand::Simp(_)

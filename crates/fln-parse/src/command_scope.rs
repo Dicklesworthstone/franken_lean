@@ -46,6 +46,9 @@ pub enum ScopeCommand {
     /// Preserve the attribute kinds and source order for checked symmetry
     /// registration, including lexical `local` and namespace `scoped` entries.
     Symm(Syntax),
+    /// Preserve the attribute kinds and source order for `cases_eliminator`,
+    /// `induction_eliminator` and `elab_as_elim`.
+    CustomEliminator(Syntax),
     /// Explicit E-matching triggers, elaborated in the named proof's telescope.
     GrindPattern(Syntax),
     /// Late constructor auxiliaries requested for an admitted inductive. The
@@ -986,6 +989,9 @@ pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError
         }
         if let Some(attribute) = attributes::parse_symm(&view, &tokens)? {
             return Ok(Some(ScopeCommand::Symm(attribute)));
+        }
+        if let Some(attribute) = attributes::parse_eliminator(&view, &tokens)? {
+            return Ok(Some(ScopeCommand::CustomEliminator(attribute)));
         }
         if let Some(attribute) = attributes::parse_executable(&view, &tokens)? {
             return Ok(Some(ScopeCommand::Executable(attribute)));

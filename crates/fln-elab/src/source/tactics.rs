@@ -17,6 +17,7 @@ mod constructors;
 mod context;
 mod control;
 mod conv;
+mod custom_elim;
 mod decision;
 pub(in crate::source) mod eliminate;
 mod empty;

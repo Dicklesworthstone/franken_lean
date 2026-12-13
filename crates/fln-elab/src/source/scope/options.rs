@@ -213,6 +213,13 @@ pub const ROWS: &[Row] = &[
         "Lean/Meta/Tactic/Util.lean:176",
         Honored,
     ),
+    // Read by `cases` and `induction` custom-eliminator selection (`tactics/eliminate.rs`).
+    row(
+        "tactic.customEliminators",
+        Bool(true),
+        "Lean/Elab/Tactic/Induction.lean:23",
+        Honored,
+    ),
     // Read by the elaborator's monad-lift coercion (`coercions/monad.rs`).
     row("autoLift", Bool(true), "Lean/Meta/Coe.lean:72", Honored),
     // `#eval` may derive a checked Repr instance in its private evaluation world.
@@ -1181,6 +1188,7 @@ mod tests {
                 "allowUnsafeReducibility",
                 "simprocs",
                 "tactic.skipAssignedInstances",
+                "tactic.customEliminators",
                 "autoLift",
                 "eval.derive.repr",
                 "stderrAsMessages",
