@@ -579,6 +579,7 @@ fn invalid_fields_refuse_the_whole_family_without_publishing_a_partial_world() {
         let engine = &fixture.imported.engine;
         let options = KVMap::new();
         let before = engine.logical_root(&options);
+        let mut mismatches = Vec::new();
         for (label, source, diagnostic) in cases {
             let output = reference(&fixture.compiler, source, None);
             assert!(
@@ -588,12 +589,13 @@ fn invalid_fields_refuse_the_whole_family_without_publishing_a_partial_world() {
             let error = engine
                 .check_source_files(&[source.as_bytes()], &options, check_limits())
                 .expect_err(label);
-            assert!(
-                matches!(error.disposition(), ("elaboration" | "input", false, 1))
-                    || (matches!(label, "one constructor" | "index dependence")
-                        && error.disposition() == ("capability", false, 5)),
-                "{label}: {error:?}"
-            );
+            let disposition = error.disposition();
+            if !(matches!(disposition, ("elaboration" | "input", false, 1))
+                || (matches!(label, "one constructor" | "index dependence")
+                    && disposition == ("capability", false, 5)))
+            {
+                mismatches.push((label, disposition, error));
+            }
             assert_eq!(engine.logical_root(&options), before, "{label}");
             for unpublished in [
                 "Bad",
@@ -609,9 +611,19 @@ fn invalid_fields_refuse_the_whole_family_without_publishing_a_partial_world() {
                 );
             }
         }
+        // An unimplemented modifier is a different result from an unknown
+        // one. The pin accepts this getter. Keep the whole family unpublished.
+        let valid = SINGLE.replace("computed_field, inline", "computed_field, noinline");
+        reference(&fixture.compiler, &valid, Some(""));
+        let unsupported = engine
+            .check_source_files(&[valid.as_bytes()], &options, check_limits())
+            .expect_err("noinline on a computed getter is not implemented");
+        assert_eq!(unsupported.disposition(), ("capability", false, 5));
+        assert_eq!(engine.logical_root(&options), before);
         let retry = checked(engine, SINGLE);
         assert_generated(&retry, "Cache", "add", &["total"], 1);
         assert_eq!(engine.logical_root(&options), before);
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     });
 }
 

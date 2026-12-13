@@ -56,6 +56,9 @@ fn cache_binder_name(field: &Name) -> Result<Name, ComputedFieldError> {
 pub enum ComputedFieldError {
     ResourceLimit,
     Unsupported(&'static str),
+    MissingAttribute(Name),
+    MisplacedAttribute,
+    UnknownAttribute(Name),
     InvalidField(Name),
     ConstructorReduction { field: Name, constructor: Name },
     InvalidInventory,
@@ -73,6 +76,9 @@ impl std::fmt::Display for ComputedFieldError {
         match self {
             Self::ResourceLimit => f.write_str("computed-field work limit reached"),
             Self::Unsupported(what) => write!(f, "unsupported computed fields: {what}"),
+            Self::MissingAttribute(field) => write!(f, "'{}' must be tagged with @[computed_field]", field.to_display_string()),
+            Self::MisplacedAttribute => f.write_str("The `[computed_field]` attribute can only be used in the with-block of an inductive"),
+            Self::UnknownAttribute(name) => write!(f, "Unknown attribute `{}`", name.to_display_string()),
             Self::InvalidField(name) => write!(f, "invalid computed-field signature: {}", name.to_display_string()),
             Self::ConstructorReduction { field, constructor } => write!(f,
                 "computed field {} does not reduce at constructor {}",

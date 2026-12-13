@@ -7,6 +7,9 @@ scripts/extract/gen_seed_protected.sh, which verifies the binary's commit agains
 SUITE.lock before trusting a byte of this output.
 
 Usage: lean --run gen_seed_protected.lean <names-file>
+       lean --run gen_seed_protected.lean --attributes
+
+The second mode prints the unqualified attribute names visible under import Init.
 
 `<names-file>` holds one seed constant name per line, as FrankenLean's own seed
 admits them (the shell script obtains them from the seed itself). Each is looked up
@@ -37,6 +40,17 @@ unsafe def main (args : List String) : IO Unit := do
   initSearchPath sysroot
   enableInitializersExecution
   let env ← importModules #[{ module := `Init }] {} (loadExts := true)
+  if namesPath == "--attributes" then
+    let mut names := #[]
+    for name in getAttributeNames env do
+      let .str .anonymous text := name | continue
+      if text.isEmpty || text.any Char.isWhitespace then
+        throw <| IO.userError s!"unrepresentable attribute name {name}"
+      names := names.push text
+    if names.isEmpty then throw <| IO.userError "empty attribute registry"
+    IO.println s!"fln-seed-attributes/1\t{names.size}"
+    for text in names.qsort (· < ·) do IO.println text
+    return
   for line in ← IO.FS.lines namesPath do
     if line.isEmpty then
       continue

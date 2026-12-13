@@ -14,7 +14,8 @@
 #
 # Output: crates/fln-elab/src/seed/protected.tsv
 #
-# Usage: scripts/extract/gen_seed_protected.sh [--check]
+# Usage: scripts/extract/gen_seed_protected.sh [--attributes] [--check]
+#   --attributes  extract unqualified Init attributes into seed/builtin_attributes.tsv
 #   --check  regenerate to a scratch file and diff against the checked-in table
 #            (drift mode; exit 1 on drift, 2 on setup failure)
 
@@ -47,6 +48,17 @@ if [ "$("$LEAN" --githash)" != "$PIN_COMMIT" ]; then
   exit 2
 fi
 note "oracle: $("$LEAN" --version)"
+
+if [ "${1:-}" = "--attributes" ]; then
+  TABLE="$ROOT/crates/fln-elab/src/seed/builtin_attributes.tsv"
+  case "${2:-}" in
+    --check) "$LEAN" --run "$GENERATOR" --attributes | diff -u "$TABLE" - ;;
+    "") body="$("$LEAN" --run "$GENERATOR" --attributes)"
+        printf '%s\n' "$body" > "$TABLE" ;;
+    *) note "expected --attributes [--check]"; exit 2 ;;
+  esac
+  exit 0
+fi
 
 SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/seed_protected.XXXXXX")"
 NAMES="$SCRATCH_DIR/seed-names.txt"

@@ -153,6 +153,13 @@ pub(in crate::source) fn attribute(
             let [Syntax::Ident { val, .. }, argument] = args.as_slice() else {
                 return Ok(None);
             };
+            // Computed getters consume this tag inside the inductive's
+            // with-block. It is invalid on an ordinary declaration.
+            if val == &Name::from_components(["computed_field"]) {
+                return Err(failure(SourceInferenceError::ComputedField(
+                    crate::computed_fields::ComputedFieldError::MisplacedAttribute,
+                )));
+            }
             if val == &Name::from_components(["unbox"]) {
                 expect_empty_null(argument, "unbox without arguments")?;
                 Attribute::Unbox

@@ -100,9 +100,40 @@ fn atom(text: &str) -> Syntax {
     Syntax::atom(fln_syntax::source::SourceInfo::None, text)
 }
 
+/// Only diagnose a missing simple attribute in the closed part of the
+/// registry. Imported parser categories add names ending in `_parser`.
+/// Qualified names and syntax outside this seed stay capability stops.
+fn unknown_attribute(name: &Name) -> bool {
+    use fln_core::name::LeafView;
+    use std::sync::OnceLock;
+
+    let LeafView::Str(text) = name.leaf_view() else {
+        return false;
+    };
+    if !name.parent().is_anonymous() || text.ends_with("_parser") {
+        return false;
+    }
+    // scripts/extract/gen_seed_protected.sh --attributes --check
+    static ATTRIBUTES: OnceLock<Option<BTreeSet<&str>>> = OnceLock::new();
+    let registered = ATTRIBUTES.get_or_init(|| {
+        let mut lines = include_str!("../seed/builtin_attributes.tsv").lines();
+        let count = lines
+            .next()?
+            .strip_prefix("fln-seed-attributes/1\t")?
+            .parse::<usize>()
+            .ok()?;
+        let names: BTreeSet<_> = lines.collect();
+        (names.len() == count && names.contains("computed_field") && !names.contains(""))
+            .then_some(names)
+    });
+    registered
+        .as_ref()
+        .is_some_and(|names| !names.contains(text))
+}
+
 /// Read every field modifier before lowering. Unsupported effects never vanish
 /// merely because the logical getter is elaborated by an internal adapter.
-fn field_attributes(modifiers: &[Syntax]) -> Result<bool, NatDefinitionElabError> {
+fn field_attributes(modifiers: &[Syntax], name: &Name) -> Result<bool, NatDefinitionElabError> {
     let mut computed = false;
     let mut inline = false;
     for attribute in scope::visibility::attributes(&modifiers[1])? {
@@ -133,13 +164,18 @@ fn field_attributes(modifiers: &[Syntax]) -> Result<bool, NatDefinitionElabError
             Syntax::Ident { val, .. } if val == &Name::from_components(["inline"]) => {
                 inline = true;
             }
+            Syntax::Ident { val, .. } if unknown_attribute(val) => {
+                return Err(failure(SourceInferenceError::ComputedField(
+                    crate::computed_fields::ComputedFieldError::UnknownAttribute(val.clone()),
+                )));
+            }
             _ => return Err(refused("computed_field or inline attribute")),
         }
     }
     if !computed {
-        return Err(refused(
-            "every computed field tagged with @[computed_field]",
-        ));
+        return Err(failure(SourceInferenceError::ComputedField(
+            crate::computed_fields::ComputedFieldError::MissingAttribute(name.clone()),
+        )));
     }
     Ok(inline)
 }
@@ -217,7 +253,6 @@ pub fn prepare(
             "computed-field modifiers",
         )?;
         doc_comment_slot(&modifiers[0])?;
-        let inline = field_attributes(modifiers)?;
         scope::visibility::modifier(&modifiers[2])?;
         let protected = protected_slot(&modifiers[PROTECTED_SLOT])?;
         noncomputable_slot(&modifiers[NONCOMPUTABLE_SLOT])?;
@@ -231,6 +266,7 @@ pub fn prepare(
             return Err(NatDefinitionElabError::AnonymousDeclarationName);
         }
         let name = family.append_core(val);
+        let inline = field_attributes(modifiers, &name)?;
         if !seen.insert(name.clone()) {
             return Err(refused("distinct computed-field names"));
         }
