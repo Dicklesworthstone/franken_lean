@@ -1,0 +1,8 @@
+# C3 public reader inputs copied verbatim from the leanprover/lean4 v4.36.0
+# release, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, under lib/lean.
+# The parent directory retains the corresponding v4.32.0 artifacts.
+# columns: sha256  bytes  source-relative-path  fixture-file
+schema fln-c3-manifest/1
+e619b6b24a1bf6a1b961271e047545ebe2c15a5e642f3c08033cb2f9a7accafd 5632 Init.olean Init.olean
+c7274f720697e347f9929b4d8410cb8e2eaea30288abf4173d5159f3fca15c3f 9688 Init/BinderNameHint.olean Init.BinderNameHint.olean
+8a6c80b6bb38337aa792783ebbe6c15b6c7478379907e8b3d0dd468aadbc0eb1 24648 Init/SizeOfLemmas.olean Init.SizeOfLemmas.olean

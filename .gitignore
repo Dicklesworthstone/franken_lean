@@ -16,6 +16,7 @@ a.out
 *.olean
 # Pinned Tribunal C3 compatibility fixtures are source evidence, not build outputs.
 !/tribunal/fixtures/c3/*.olean
+!/tribunal/fixtures/c3/v4.36.0/*.olean
 # Pinned real-mathlib G0-1 fixtures are source evidence likewise (manifest-bound).
 !/tribunal/fixtures/mathlib/*.olean
 # The tag import regression decodes the actual generated Prelude input offline.

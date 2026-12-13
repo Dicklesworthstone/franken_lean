@@ -11555,15 +11555,59 @@ mod tests {
         )
     }
 
-    fn olean_fixture(name: &str) -> Vec<u8> {
+    fn c3_fixture_path() -> std::path::PathBuf {
         // Resolve the invoking tree at run time. A cached test binary from a
         // different checkout must never silently read that checkout's fixture.
         let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
             .map(std::path::PathBuf::from)
             .expect("cargo identifies the invoking crate directory");
-        let path = manifest_dir.join("../../tribunal/fixtures/c3").join(name);
+        manifest_dir.join("../../tribunal/fixtures/c3")
+    }
+
+    fn olean_fixture(name: &str) -> Vec<u8> {
+        let path = c3_fixture_path().join(super::OLEAN_PIN_TAG).join(name);
         std::fs::read(&path)
             .unwrap_or_else(|error| panic!("cannot read fixture {}: {error}", path.display()))
+    }
+
+    #[test]
+    fn public_olean_readers_distinguish_current_and_historical_c3_releases() {
+        for (name, relative) in [
+            ("Init.olean", "Init.olean"),
+            ("Init.BinderNameHint.olean", "Init/BinderNameHint.olean"),
+            ("Init.SizeOfLemmas.olean", "Init/SizeOfLemmas.olean"),
+        ] {
+            let old = std::fs::read(c3_fixture_path().join(name)).unwrap();
+            assert_eq!(
+                super::OleanView::parse(&old).unwrap().header.githash,
+                "8c9756b28d64dab099da31a4c09229a9e6a2ef35"
+            );
+            assert!(matches!(
+                decode_olean_artifact(&old, OleanDecodeLimits::new(old.len())),
+                Err(OleanDecodeError::HeaderNotPinned { part: None, .. })
+            ));
+            assert!(matches!(
+                rebuild_olean_artifact(&old, old.len()),
+                Err(OleanRebuildError::HeaderNotPinned {
+                    part: super::OleanModulePart::Exported,
+                    ..
+                })
+            ));
+            let current = olean_fixture(name);
+            if let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB") {
+                let installed =
+                    std::fs::read(std::path::PathBuf::from(lib).join(relative)).unwrap();
+                assert!(
+                    installed == current,
+                    "{name} differs from the installed Reference"
+                );
+            }
+            let decoded =
+                decode_olean_artifact(&current, OleanDecodeLimits::new(current.len())).unwrap();
+            assert_eq!(decoded.header.githash, super::OLEAN_PIN_COMMIT);
+            let (rebuilt, _) = rebuild_olean_artifact(&current, current.len()).unwrap();
+            assert!(rebuilt == current, "{name} did not round-trip");
+        }
     }
 
     fn standalone_olean(constants: &[ConstantInfo]) -> Vec<u8> {
@@ -15261,7 +15305,7 @@ mod tests {
     }
 
     /// The committed `prelude.olean` chain, byte-identical to the pinned
-    /// v4.32.0 stdlib's `Init/Prelude` exported, server and private parts
+    /// v4.36.0 stdlib's `Init/Prelude` exported, server and private parts
     /// (fln-cli's `olean_verify_rebuild_chain_fixture_is_the_pinned_init_prelude`
     /// holds that against the installed pin), read from the invoking tree.
     pub(crate) fn pinned_prelude_chain() -> [Vec<u8>; 3] {
@@ -15299,11 +15343,19 @@ mod tests {
         let decoded = super::decode_olean_module_artifacts(&exported, &server, &private, limits)
             .expect("the pinned chain still decodes");
         assert!(decoded.companion_parts_loaded);
-        assert_eq!(decoded.constants.len(), 2314);
-        assert!(matches!(
-            decoded.independent,
-            super::IndependentReading::Read(_)
-        ));
+        // Require matching membership before checking the pin's population.
+        // Equal lengths alone cannot detect swapping one name for another.
+        let budget = super::CheckerExecutionLimits::default().decode;
+        let readings = super::ArtifactReadings::for_module(&decoded, budget).unwrap();
+        for info in &decoded.constants {
+            assert!(
+                readings.objection(info, budget).is_none(),
+                "{:?}",
+                info.name()
+            );
+        }
+        assert_eq!(super::OLEAN_PIN_TAG, "v4.36.0");
+        assert_eq!(decoded.constants.len(), 2352);
     }
 
     #[test]
@@ -15341,8 +15393,21 @@ mod tests {
         };
         let public_constants = [axiom("Public", Expr::sort(Level::zero()))];
         let exported = encode(&public_constants, 1);
-        let private = encode(&public_constants, 3);
-        let server = encode(&[axiom("Server", Expr::sort(Level::zero()))], 2);
+        let server_constant = axiom("Server", Expr::sort(Level::zero()));
+        let server = encode(std::slice::from_ref(&server_constant), 2);
+        // The private part must cover both public and server declarations,
+        // even when each earlier part has just one constant.
+        let incomplete = encode(&public_constants, 3);
+        let limits = OleanDecodeLimits::new(exported.len() + server.len() + incomplete.len());
+        assert!(matches!(
+            super::decode_olean_module_artifacts(&exported, &server, &incomplete, limits),
+            Err(OleanDecodeError::CompanionDeclaration {
+                part: super::OleanCompanionPart::Server,
+                error: OleanDeclarationError::PrivatePartIncomplete { missing },
+            }) if missing == Name::from_components(["Server"])
+        ));
+        let complete = [public_constants[0].clone(), server_constant];
+        let private = encode(&complete, 3);
         let limits = OleanDecodeLimits::new(exported.len() + server.len() + private.len());
         let decode = |server: &[u8], limits| {
             super::decode_olean_module_artifacts(&exported, server, &private, limits)
@@ -15351,7 +15416,7 @@ mod tests {
             decode(&server, limits)
                 .expect("valid unshared server")
                 .constants,
-            public_constants
+            complete
         );
 
         // Bind either one of the server's arrays to the exported array. Both
@@ -15395,19 +15460,49 @@ mod tests {
                 BinderInfo::Default,
             );
         }
-        let larger_server = encode(&[axiom("Server", type_)], 2);
+        let larger = axiom("Server", type_);
+        let larger_server = encode(std::slice::from_ref(&larger), 2);
+        let larger_private = encode(&[public_constants[0].clone(), larger], 3);
         let mut limits =
-            OleanDecodeLimits::new(exported.len() + larger_server.len() + private.len());
-        assert!(decode(&larger_server, limits).is_ok());
-        limits.declarations.max_objects = 16;
-        let error = decode(&larger_server, limits).expect_err("unshared server exceeds its budget");
+            OleanDecodeLimits::new(exported.len() + larger_server.len() + larger_private.len());
+        let decode_larger = |limits| {
+            super::decode_olean_module_artifacts(&exported, &larger_server, &larger_private, limits)
+        };
+        assert!(decode_larger(limits).is_ok());
+        // The private superset is decoded before checking an unshared
+        // server. Pair the large server with the small private part too,
+        // so a private budget stop cannot mask a skipped server decode.
         assert!(matches!(
-            error,
-            OleanDecodeError::CompanionDeclaration {
+            decode(&larger_server, limits),
+            Err(OleanDecodeError::CompanionDeclaration {
                 part: super::OleanCompanionPart::Server,
-                error: OleanDeclarationError::Budget { .. },
-            }
+                error: OleanDeclarationError::CompanionDeclarationMismatch { name },
+            }) if name == Name::from_components(["Server"])
         ));
+        limits.declarations.max_objects = 16;
+        let private_error = decode_larger(limits).expect_err("large private exceeds its budget");
+        assert!(
+            matches!(
+                private_error,
+                OleanDecodeError::CompanionDeclaration {
+                    part: super::OleanCompanionPart::Private,
+                    error: OleanDeclarationError::Budget { .. },
+                }
+            ),
+            "{private_error:?}"
+        );
+        assert!(private_error.is_resource_exhaustion());
+        let error = decode(&larger_server, limits).expect_err("unshared server exceeds its budget");
+        assert!(
+            matches!(
+                error,
+                OleanDecodeError::CompanionDeclaration {
+                    part: super::OleanCompanionPart::Server,
+                    error: OleanDeclarationError::Budget { .. },
+                }
+            ),
+            "{error:?}"
+        );
         assert!(error.is_resource_exhaustion());
         limits.declarations.max_objects = 0;
         assert!(matches!(
