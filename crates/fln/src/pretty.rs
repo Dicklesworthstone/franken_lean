@@ -472,7 +472,17 @@ fn level(level: &Level, argument: bool, mvars: bool) -> Printed {
             }
             format!("_ + {offset}")
         }
-        LevelView::MVar(_) => return Err(Unsupported("a universe metavariable")),
+        LevelView::MVar(id) => {
+            let name = match id.0.leaf_view() {
+                LeafView::Num(n) => format!("?u.{n}"),
+                LeafView::Str(s) => format!("?{s}"),
+                LeafView::Anonymous => "?u".to_owned(),
+            };
+            if offset == 0 {
+                return Ok(name);
+            }
+            format!("{name} + {offset}")
+        }
         LevelView::Succ(_) => unreachable!("offsets were peeled"),
     };
     Ok(if argument { format!("({text})") } else { text })

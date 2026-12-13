@@ -87,6 +87,18 @@ pub struct FieldReceiverRefusal {
     pub locals: crate::lctx::LocalContext,
 }
 
+/// What the pin's `lean.invalidField` diagnostic prints when field projection
+/// is applied to a receiver whose type is not of the form `C ...` (`resolveLValAux`,
+/// vendored `Lean/Elab/App.lean`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvalidFieldTypeRefusal {
+    pub receiver: Expr,
+    pub receiver_type: Expr,
+    pub locals: crate::lctx::LocalContext,
+    pub offset: Option<BytePos>,
+    pub lean_message: Option<String>,
+}
+
 /// What the pin's `lean.synthInstanceFailed` diagnostic prints when native
 /// instance search at `.instances` transparency (vendored
 /// `Lean/Meta/SynthInstance.lean:356, 879`) cannot solve a synthetic instance
@@ -198,6 +210,7 @@ pub enum SourceInferenceError {
     /// (vendored `Lean/Elab/App.lean:1786-1794`). The pin's message names the
     /// function, that head and the receiver, so the refusal keeps all three.
     InvalidFieldReceiver(Box<FieldReceiverRefusal>),
+    InvalidFieldType(Box<InvalidFieldTypeRefusal>),
     /// Field notation's parameter can be passed neither by position nor by name.
     UnusableFieldParameter(Name),
     LevelSyntax(LevelSyntaxError),
@@ -553,6 +566,16 @@ impl std::fmt::Display for SourceInferenceError {
                      parameter of type `{}` for which to substitute the receiver",
                     refusal.base.to_display_string()
                 )
+            }
+            Self::InvalidFieldType(refusal) => {
+                if let Some(message) = &refusal.lean_message {
+                    f.write_str(message)
+                } else {
+                    f.write_str(
+                        "Invalid field notation: Field projection operates on types of the form \
+                         `C ...` where C is a constant.",
+                    )
+                }
             }
             Self::UnusableFieldParameter(name) => write!(
                 f,
@@ -1483,6 +1506,14 @@ impl Context {
             NatDefinitionElabError::Inference(SourceInferenceError::UnknownMemberConstant(
                 name,
             )) => failure(SourceInferenceError::UnknownMemberConstantAt { name, offset }),
+            NatDefinitionElabError::Inference(SourceInferenceError::InvalidFieldType(
+                mut refusal,
+            )) => {
+                if refusal.offset.is_none() {
+                    refusal.offset = Some(offset);
+                }
+                failure(SourceInferenceError::InvalidFieldType(refusal))
+            }
             other => other,
         }
     }
@@ -4191,7 +4222,7 @@ impl Context {
                                         let field = record_terms::projection_field(&parts[2])?;
                                         tasks.push(Task::Projection(
                                             field,
-                                            &parts[2],
+                                            syntax,
                                             &[],
                                             expected,
                                             false,

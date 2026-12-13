@@ -3556,3 +3556,149 @@ fn lean_door_positions_unknown_identifier_refusals_at_offending_syntax() {
         assert_eq!(ours_stdout, pin_stdout, "{label}: stdout diverged from pin");
     }
 }
+
+#[test]
+fn lean_door_elaborates_autobound_head_as_field_notation_and_reports_invalid_field() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+
+    // Normalize only internal `?u.<digits>` level-mvar counters whose indices depend on
+    // each elaborator's internal metavariable allocation count.
+    let normalize_level_mvars = |text: &str| -> String {
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"?u.") {
+                out.push_str("?u.<N>");
+                i += 3;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    };
+
+    // 1. Auto-bound local heads whose type is not `C ...` produce `lean.invalidField`.
+    for (label, source, normalize_mvar) in [
+        (
+            "autobound-marker-token",
+            "prelude\ndef marker : Marker := Marker.token\n",
+            true,
+        ),
+        (
+            "autobound-marker-pp-mvars-false",
+            "prelude\nset_option pp.mvars false in\ndef marker : Marker := Marker.token\n",
+            false,
+        ),
+        (
+            "autobound-marker-app",
+            "prelude\ndef marker : Marker := Marker.token Marker\n",
+            true,
+        ),
+        (
+            "explicit-local-type-field",
+            "prelude\ndef f (T : Type) := T.nope\n",
+            false,
+        ),
+        (
+            "explicit-local-prop-field",
+            "prelude\ndef f (x : Prop) := x.nope\n",
+            false,
+        ),
+        (
+            "explicit-local-sort-u-field",
+            "prelude\nuniverse u\ndef f (T : Sort u) := T.nope\n",
+            false,
+        ),
+        (
+            "explicit-local-fvar-type-field",
+            "prelude\ndef f (T : Type) (x : T) := x.nope\n",
+            false,
+        ),
+        (
+            "parens-local-type-field",
+            "prelude\ndef f (T : Type) := (T).nope\n",
+            false,
+        ),
+        (
+            "parens-global-inductive-field",
+            "prelude\ninductive T where | a\ndef f := (T).nope\n",
+            false,
+        ),
+    ] {
+        let path = root.join(format!("InvalidField_{label}.lean"));
+        std::fs::write(&path, source).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&path)
+            .env("LEAN_PATH", &empty_lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&path)
+            .env("LEAN_PATH", &empty_lib)
+            .env("FLN_IMPORT_REUSE_DIR", root.join("records"))
+            .output()
+            .unwrap();
+        assert_eq!(pin.status.code(), Some(1), "{label} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(1), "{label} ours: {ours:?}");
+        assert!(pin.stderr.is_empty(), "{label} pin stderr: {pin:?}");
+        assert!(ours.stderr.is_empty(), "{label} ours stderr: {ours:?}");
+        let pin_stdout = String::from_utf8_lossy(&pin.stdout);
+        let ours_stdout = String::from_utf8_lossy(&ours.stdout);
+        if normalize_mvar {
+            assert_eq!(
+                normalize_level_mvars(&ours_stdout),
+                normalize_level_mvars(&pin_stdout),
+                "{label}: stdout diverged from pin\nours: {ours_stdout}\npin:  {pin_stdout}"
+            );
+        } else {
+            assert_eq!(ours_stdout, pin_stdout, "{label}: stdout diverged from pin");
+        }
+    }
+
+    // 2. Positive control: a dotted name whose head is an auto-bound local of structure type
+    // elaborates as valid field notation on that local in both the pin and our door.
+    let valid = root.join("AutoBoundFieldValid.lean");
+    std::fs::write(
+        &valid,
+        "prelude\ninductive Tok where | mk\nstructure Box where\n  val : Tok\nnoncomputable def get (h : Box → Prop) (_ : h b) : Tok := b.val\n",
+    )
+    .unwrap();
+    for (who, bin) in [
+        ("pin", pinned.as_os_str()),
+        ("ours", std::ffi::OsStr::new(env!("CARGO_BIN_EXE_lean"))),
+    ] {
+        let out = Command::new(bin)
+            .arg(&valid)
+            .env("LEAN_PATH", &empty_lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{who}: {out:?}");
+        assert!(out.stdout.is_empty(), "{who} stdout: {out:?}");
+        assert!(out.stderr.is_empty(), "{who} stderr: {out:?}");
+    }
+}

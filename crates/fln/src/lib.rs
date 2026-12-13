@@ -9605,6 +9605,13 @@ fn guarded_elaboration_error(
             {
                 return Some(message);
             }
+            if let fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::InvalidFieldType(refusal),
+            ) = error
+                && let Some(message) = invalid_field_type_message(env, scope, refusal, notations)
+            {
+                return Some(message);
+            }
             // `elabNativeDecideCore` and `diagnose` print the proposition on
             // separate indented lines (`Lean/Elab/Tactic/Decide.lean`).
             use fln_elab::NatDefinitionElabError::Inference;
@@ -9705,6 +9712,13 @@ pub(crate) fn attach_lean_elaboration_diagnostics_with_notations(
             ),
         )) if failure.lean_message.is_none() => {
             failure.lean_message = instance_synthesis_message(env, scope, failure, notations);
+        }
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::InvalidFieldType(refusal),
+            ),
+        )) if refusal.lean_message.is_none() => {
+            refusal.lean_message = invalid_field_type_message(env, scope, refusal, notations);
         }
         EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
             fln_elab::NatDefinitionElabError::Inference(
@@ -9812,6 +9826,47 @@ fn field_receiver_message(
         "Invalid field notation: Function `{function}` does not have a usable parameter of \
          type `{base}{dots}` for which to substitute{receiver}\n\nNote: Such a parameter \
          must be explicit, or implicit with a unique name, to be used by field notation"
+    ))
+}
+
+/// The pin's `lean.invalidField` diagnostic when a field-projection receiver's
+/// type is not of the form `C ...` (`resolveLValAux`, vendored `Lean/Elab/App.lean`).
+fn invalid_field_type_message(
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    refusal: &fln_elab::source::InvalidFieldTypeRefusal,
+    notations: Option<&fln_parse::extensions::Notations>,
+) -> Option<String> {
+    if let Some(existing) = &refusal.lean_message {
+        return Some(existing.clone());
+    }
+    let locals = refusal.locals.decls();
+    let receiver = pretty::goals::term_in_locals_with_notations(
+        env,
+        scope,
+        locals,
+        &refusal.receiver,
+        notations,
+    )
+    .ok()?;
+    let receiver_type = pretty::goals::term_in_locals_with_notations(
+        env,
+        scope,
+        locals,
+        &refusal.receiver_type,
+        notations,
+    )
+    .ok()?;
+    let receiver_type = if receiver_type.chars().count() > 30 || receiver_type.contains('\n') {
+        format!("\n  {}\n", receiver_type.replace('\n', "\n  "))
+    } else {
+        format!(" `{receiver_type}` ")
+    };
+    Some(format!(
+        "Invalid field notation: Field projection operates on types of the form `C ...` where C \
+         is a constant. The expression\n  {}\nhas type{receiver_type}which does not have the \
+         necessary form.",
+        receiver.replace('\n', "\n  "),
     ))
 }
 
@@ -11111,6 +11166,14 @@ impl EngineExecutionError {
                 .lean_message
                 .as_deref()
                 .map(|msg| ("error(lean.synthInstanceFailed)", msg)),
+            Self::Frontend(NatDefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::InvalidFieldType(refusal),
+                ),
+            )) => refusal
+                .lean_message
+                .as_deref()
+                .map(|msg| ("error(lean.invalidField)", msg)),
             Self::Frontend(NatDefinitionFrontendError::Elaborate(
                 fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::Tactic(

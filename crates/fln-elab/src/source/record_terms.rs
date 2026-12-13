@@ -961,7 +961,7 @@ impl Context {
             return Ok(Some(FieldReceiver::Syntax(
                 &parts[0],
                 projection_field(&parts[2])?,
-                &parts[2],
+                syntax,
             )));
         }
         if let Syntax::Ident { val: name, .. } = syntax
@@ -1108,7 +1108,7 @@ impl Context {
             if prefix.is_anonymous() {
                 break;
             }
-            let receiver = if let Some(local) = self
+            let (receiver, is_local) = if let Some(local) = self
                 .txn
                 .lctx
                 .decls()
@@ -1116,14 +1116,17 @@ impl Context {
                 .rev()
                 .find(|local| local.user_name == prefix)
             {
-                Some(Typed {
-                    value: self
-                        .matrix_aliases
-                        .get(&local.id)
-                        .cloned()
-                        .unwrap_or_else(|| Expr::fvar(local.id.clone())),
-                    type_: local.type_.clone(),
-                })
+                (
+                    Some(Typed {
+                        value: self
+                            .matrix_aliases
+                            .get(&local.id)
+                            .cloned()
+                            .unwrap_or_else(|| Expr::fvar(local.id.clone())),
+                        type_: local.type_.clone(),
+                    }),
+                    true,
+                )
             } else if let Some(resolved) = self.resolve_source_name(&prefix)?
                 && self.txn.env.contains(&resolved)
             {
@@ -1134,14 +1137,16 @@ impl Context {
                     .and_then(|last| spans.first().copied().flatten().zip(spans[last]))
                     .map(|((start, _), (_, end))| (start, end));
                 self.note_deprecated(&resolved, head)?;
-                Some(self.constant(&resolved)?)
+                (Some(self.constant(&resolved)?), false)
             } else {
-                None
+                (None, false)
             };
             if let Some(receiver) = receiver {
                 let type_ = self.whnf(&receiver.type_)?;
-                if matches!(type_.node(), ExprNode::Sort { .. }) {
-                    // A namespace prefix such as Nat is not a receiver.
+                if !is_local && matches!(type_.node(), ExprNode::Sort { .. }) {
+                    // A global namespace prefix such as `Nat` or `T` is not a receiver,
+                    // whereas a local variable (including an auto-bound implicit of type
+                    // `Sort ?u`) elaborates as field notation on that local.
                     return Ok(None);
                 }
                 let path = suffix
@@ -1207,6 +1212,7 @@ impl Context {
                 false,
                 spans.get(index).copied().flatten(),
                 (from_ident && index == 0).then_some(path),
+                at,
             )?;
             receiver = self.field_value(field, None)?;
         }
@@ -1216,6 +1222,7 @@ impl Context {
             has_arguments,
             spans.last().copied().flatten(),
             (from_ident && prefix.is_empty()).then_some(path),
+            at,
         )
     }
 
@@ -1231,6 +1238,7 @@ impl Context {
         has_arguments: bool,
         span: Option<(usize, usize)>,
         suffix: Option<&Name>,
+        at: Option<&Syntax>,
     ) -> Result<FieldResolution, NatDefinitionElabError> {
         self.flush(false)?;
         self.resolve_instances(false)?;
@@ -1321,7 +1329,17 @@ impl Context {
                             constant.append_core(suffix),
                         )));
                     }
-                    return Err(error(RecordTermError::ExpectedRecordType));
+                    let receiver_value = self.instantiate(&receiver.value)?;
+                    let receiver_type = self.instantiate(&receiver.type_)?;
+                    return Err(failure(SourceInferenceError::InvalidFieldType(Box::new(
+                        super::InvalidFieldTypeRefusal {
+                            receiver: receiver_value,
+                            receiver_type,
+                            locals: self.txn.lctx.clone(),
+                            offset: at.and_then(|syntax| self.syntax_original_offset(syntax)),
+                            lean_message: None,
+                        },
+                    ))));
                 }
             };
             let definition = self.txn.env.find(&base).cloned();
@@ -1564,7 +1582,7 @@ impl Context {
                 .fields
                 .get(position as usize)
                 .ok_or_else(|| failure(SourceInferenceError::Scope))?;
-            return self.resolve_field(receiver, &field.name, has_arguments, None, None);
+            return self.resolve_field(receiver, &field.name, has_arguments, None, None, None);
         }
         let type_ = self
             .projection_type(&name, position, &receiver.value, &target)?

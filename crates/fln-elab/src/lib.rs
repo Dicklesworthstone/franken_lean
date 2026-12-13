@@ -171,6 +171,9 @@ impl NatDefinitionFrontendError {
                 source::SourceInferenceError::InvalidMainType { offset },
             )) => *offset,
             Self::Elaborate(NatDefinitionElabError::Inference(
+                source::SourceInferenceError::InvalidFieldType(refusal),
+            )) => refusal.offset,
+            Self::Elaborate(NatDefinitionElabError::Inference(
                 source::SourceInferenceError::UnknownConstantAt { offset, .. },
             )) => *offset,
             Self::Elaborate(NatDefinitionElabError::Inference(
