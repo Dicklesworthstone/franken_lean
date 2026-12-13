@@ -14,18 +14,302 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use fln::{
     Budget, Declaration, Engine, EngineAdmissionLimits, Environment, KVMap, OleanCheckLimits,
     Outcome,
 };
+use fln_core::name::Name;
 use fln_env::constants::ConstantInfo;
 use fln_olean::decl::DeclDecoder;
 use fln_olean::region::{OleanView, WalkBudget};
 
 /// A module name with its exported, server and private `.olean` parts.
 type RawModule = (fln_core::name::Name, Vec<u8>, Vec<u8>, Vec<u8>);
+
+// Recorded by scripts/tribunal/council_inventory.lean from the 63 original
+// roots, followed by their additional imports in first-seen order. Never
+// derive expected membership from the decoder under test.
+struct Inventory {
+    path: &'static str,
+    imports: Vec<Name>,
+    declarations: BTreeMap<Name, &'static str>,
+}
+
+fn module_name(path: &str) -> Name {
+    Name::from_components(path.split('/'))
+}
+
+const ARCHIVE: &str = include_str!("../fixtures/council-v4.32.0.tsv");
+const CURRENT: &str = include_str!("../fixtures/council-v4.36.0.tsv");
+
+fn read_inventory(
+    text: &'static str,
+    commit: &str,
+    expected_modules: usize,
+) -> Result<BTreeMap<Name, Inventory>, &'static str> {
+    let mut lines = text.lines().peekable();
+    let reference = lines
+        .next()
+        .and_then(|line| line.strip_prefix("reference\t"));
+    if reference != Some(commit) {
+        return Err("wrong Reference commit");
+    }
+    let mut modules = BTreeMap::new();
+    while let Some(header) = lines.next() {
+        let (path, count) = header
+            .strip_prefix("module\t")
+            .and_then(|line| line.split_once('\t'))
+            .ok_or("invalid module header")?;
+        let mut row = Inventory {
+            path,
+            imports: Vec::new(),
+            declarations: BTreeMap::new(),
+        };
+        while let Some(line) = lines.next_if(|line| line.starts_with("import\t")) {
+            row.imports
+                .push(module_name(line.strip_prefix("import\t").unwrap()));
+        }
+        for _ in 0..count.parse::<usize>().map_err(|_| "invalid count")? {
+            let (kind, key) = lines
+                .next()
+                .ok_or("incomplete declaration list")?
+                .split_once('\t')
+                .ok_or("invalid declaration")?;
+            let name = fln_olean::ir_archive::parse_name_key(key, 65536, 256)
+                .map_err(|_| "invalid declaration key")?;
+            if row.declarations.insert(name, kind).is_some() {
+                return Err("duplicate declaration");
+            }
+        }
+        if modules.insert(module_name(path), row).is_some() {
+            return Err("duplicate module");
+        }
+    }
+    if modules.len() != expected_modules {
+        return Err("wrong module count");
+    }
+    Ok(modules)
+}
+
+fn inventory() -> &'static BTreeMap<Name, Inventory> {
+    static TABLE: std::sync::OnceLock<BTreeMap<Name, Inventory>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        read_inventory(CURRENT, fln_olean::format::PIN_COMMIT, 78).expect("pinned inventory")
+    })
+}
+
+fn historical_inventory() -> &'static BTreeMap<Name, Inventory> {
+    static TABLE: std::sync::OnceLock<BTreeMap<Name, Inventory>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        read_inventory(ARCHIVE, "8c9756b28d64dab099da31a4c09229a9e6a2ef35", 63)
+            .expect("archived inventory")
+    })
+}
+
+fn historical_total(specs: &[(&str, usize)]) -> usize {
+    specs
+        .iter()
+        .map(|&(path, expected)| {
+            let original = &historical_inventory()[&module_name(path)];
+            assert_eq!(original.declarations.len(), expected, "v4.32.0 {path}");
+            original.declarations.len()
+        })
+        .sum()
+}
+
+fn verify_decoded(name: &Name, decoded: &fln::DecodedOlean) {
+    let expected = &inventory()[name];
+    assert_eq!(decoded.header.githash, fln_olean::format::PIN_COMMIT);
+    assert!(decoded.companion_parts_loaded);
+    assert!(
+        decoded
+            .module
+            .imports
+            .iter()
+            .map(|dep| &dep.module)
+            .eq(&expected.imports),
+        "ordered imports differ for {}",
+        expected.path
+    );
+    let mut seen = BTreeSet::new();
+    for declaration in &decoded.constants {
+        let key = declaration.name();
+        assert!(seen.insert(key), "duplicate declaration {key:?}");
+        assert_eq!(
+            expected.declarations.get(key),
+            Some(&declaration.kind_name()),
+            "wrong name or kind in {}: {key:?}",
+            expected.path
+        );
+    }
+    assert_eq!(
+        seen.len(),
+        expected.declarations.len(),
+        "incomplete inventory for {}",
+        expected.path
+    );
+}
+
+fn verify_checked(
+    name: &Name,
+    decoded: &fln::DecodedOlean,
+    checked: &[fln::OleanCheckedDeclaration],
+) {
+    verify_decoded(name, decoded);
+    assert!(
+        same_members(&inventory()[name], checked.iter().map(|entry| &entry.name)),
+        "checked membership differs for {name:?}"
+    );
+}
+
+fn same_members<'a>(expected: &Inventory, names: impl Iterator<Item = &'a Name>) -> bool {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !expected.declarations.contains_key(name) || !seen.insert(name) {
+            return false;
+        }
+    }
+    seen.len() == expected.declarations.len()
+}
+
+#[test]
+fn council_inventory_refuses_wrong_epochs_and_interrupted_enumeration() {
+    let pin = fln_olean::format::PIN_COMMIT;
+    assert_eq!(
+        read_inventory(ARCHIVE, pin, 63).err(),
+        Some("wrong Reference commit")
+    );
+    let cut = CURRENT.trim_end().rsplit_once('\n').unwrap().0;
+    assert_eq!(
+        read_inventory(cut, pin, 78).err(),
+        Some("incomplete declaration list")
+    );
+    let first_only = CURRENT.split_once("\nmodule\tInit/Coe\t").unwrap().0;
+    assert_eq!(
+        read_inventory(first_only, pin, 78).err(),
+        Some("wrong module count")
+    );
+    assert_eq!(read_inventory(CURRENT, pin, 78).unwrap().len(), 78);
+}
+
+#[test]
+fn council_reference_delta_is_scoped_to_the_original_roots() {
+    let mut added = 0;
+    let mut removed = 0;
+    let mut changed = 0;
+    let mut changed_imports = BTreeSet::new();
+    for (name, old) in historical_inventory() {
+        let new = &inventory()[name];
+        if old.imports != new.imports {
+            changed_imports.insert(old.path);
+        }
+        for (key, kind) in &old.declarations {
+            match new.declarations.get(key) {
+                None => removed += 1,
+                Some(new_kind) if kind != new_kind => changed += 1,
+                Some(_) => {}
+            }
+        }
+        added += new
+            .declarations
+            .keys()
+            .filter(|key| !old.declarations.contains_key(*key))
+            .count();
+    }
+    assert_eq!((added, removed, changed), (196, 175, 3));
+    assert_eq!(
+        changed_imports,
+        BTreeSet::from(["Init/Data/BitVec/BasicAux", "Init/Data/Function"])
+    );
+}
+
+#[test]
+fn council_inventory_distinguishes_replacements_duplicates_and_structural_names() {
+    let row = &inventory()[&module_name("Init/Notation")];
+    // There are 284 rows at both epochs. The old name was replaced at
+    // constant cardinality, which a numerical assertion alone cannot see.
+    let mut keys: Vec<_> = row.declarations.keys().cloned().collect();
+    assert_eq!(keys.len(), 284);
+    assert!(same_members(row, keys.iter().rev()));
+    let changed = keys
+        .iter()
+        .position(|n| n == &module_name("Lean/deprecatedTypeChanged"))
+        .unwrap();
+    keys[changed] = module_name("Lean/Parser/Category/toCtorIdx");
+    assert!(!same_members(row, keys.iter()));
+    keys[changed] = Name::from_components(["Lean.deprecatedTypeChanged"]);
+    assert!(!same_members(row, keys.iter()));
+    assert!(!same_members(
+        row,
+        row.declarations
+            .keys()
+            .chain(row.declarations.keys().take(1))
+    ));
+    assert!(!same_members(row, row.declarations.keys().skip(1)));
+}
+
+fn verify_modules(inputs: &[fln::OleanModuleInput<'_>], checked: &[fln::CheckedOleanModule]) {
+    let mut expected: BTreeSet<_> = inputs.iter().map(|input| input.name).collect();
+    assert_eq!(expected.len(), inputs.len(), "duplicate module input");
+    for module in checked {
+        assert!(
+            expected.remove(&module.name),
+            "unexpected module {:?}",
+            module.name
+        );
+        verify_checked(&module.name, &module.decoded, &module.declarations);
+    }
+    assert!(expected.is_empty(), "missing checked modules: {expected:?}");
+}
+
+fn verify_candidate(path: &str, checked: &fln::CheckedOlean) {
+    verify_checked(&module_name(path), &checked.decoded, &checked.declarations);
+}
+
+fn complete_base(base: &[&str], candidates: &[&str]) -> Vec<&'static str> {
+    let mut roots = base.to_vec();
+    roots.extend_from_slice(candidates);
+    let mut modules = closure(&roots);
+    modules.retain(|module| !candidates.contains(module));
+    modules
+}
+
+/// Imports before importers, each exactly once. Keep the seed list separate
+/// so the historical 63-module question cannot silently lose a root.
+fn closure(roots: &[&str]) -> Vec<&'static str> {
+    fn visit(
+        name: &Name,
+        active: &mut BTreeSet<Name>,
+        seen: &mut BTreeSet<Name>,
+        out: &mut Vec<&'static str>,
+    ) {
+        if seen.contains(name) {
+            return;
+        }
+        assert!(active.insert(name.clone()), "cycle at {name:?}");
+        let row = inventory()
+            .get(name)
+            .unwrap_or_else(|| panic!("missing module {name:?}"));
+        for import in &row.imports {
+            visit(import, active, seen, out);
+        }
+        active.remove(name);
+        seen.insert(name.clone());
+        out.push(row.path);
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut seeds = BTreeSet::new();
+    for root in roots {
+        assert!(seeds.insert(root), "duplicate root {root}");
+        visit(&module_name(root), &mut active, &mut seen, &mut out);
+    }
+    out
+}
 
 fn reference_lib() -> Option<PathBuf> {
     let tag = fln_olean::format::PIN_TAG;
@@ -173,6 +457,27 @@ fn pinned_init_prelude_reaches_two_checker_council_frontier() {
 
     let engine = Engine::from_environment(Environment::new());
     let limits = OleanCheckLimits::new(64 * 1024 * 1024, Budget::for_stack_bytes(2 * 1024 * 1024));
+    let name = module_name("Init/Prelude");
+    let input = fln::OleanModuleInput {
+        name: &name,
+        artifact: &exported,
+        server_artifact: Some(&server),
+        private_artifact: Some(&private),
+    };
+    let check = |inputs: &[fln::OleanModuleInput<'_>]| {
+        engine.check_olean_modules(inputs, &KVMap::new(), limits)
+    };
+    assert!(
+        matches!(check(&[input, input]), Err(fln::OleanCheckError::DuplicateModule { module }) if module == name)
+    );
+    assert!(matches!(
+        check(&[fln::OleanModuleInput { private_artifact: None, ..input }]),
+        Err(fln::OleanCheckError::MissingCompanionParts { module: Some(module), missing_private: true, missing_server: false }) if module == name
+    ));
+    assert!(matches!(
+        check(&[fln::OleanModuleInput { server_artifact: Some(&private), private_artifact: Some(&server), ..input }]),
+        Err(fln::OleanCheckError::ModuleDecode { module, .. }) if module == name
+    ));
     let result = engine.check_olean_artifact_parts(
         &exported,
         Some(&server),
@@ -186,7 +491,12 @@ fn pinned_init_prelude_reaches_two_checker_council_frontier() {
                 "COMPLETE: checked {} declarations!",
                 checked.declarations.len()
             );
-            assert_eq!(checked.declarations.len(), 2314);
+            verify_checked(
+                &module_name("Init/Prelude"),
+                &checked.decoded,
+                &checked.declarations,
+            );
+            assert_eq!(checked.declarations.len(), 2352);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -280,8 +590,15 @@ fn inspect_decl_closure(
                                 stack.push(value.clone());
                                 stack.push(body.clone());
                             }
-                            fln_core::expr::ExprNode::MData { expr, .. }
-                            | fln_core::expr::ExprNode::Proj { expr, .. } => {
+                            fln_core::expr::ExprNode::MData { expr, .. } => {
+                                stack.push(expr.clone());
+                            }
+                            fln_core::expr::ExprNode::Proj {
+                                struct_name, expr, ..
+                            } => {
+                                if !needed.contains(struct_name) {
+                                    queue.push(struct_name.clone());
+                                }
                                 stack.push(expr.clone());
                             }
                             _ => {}
@@ -291,6 +608,11 @@ fn inspect_decl_closure(
             }
         }
         for info in &infos {
+            let mut enqueue_group = |members: &[Name]| {
+                if needed.contains(info.name()) || members.iter().any(|m| needed.contains(m)) {
+                    queue.extend(members.iter().filter(|m| !needed.contains(*m)).cloned());
+                }
+            };
             match info {
                 ConstantInfo::Induct(ind) => {
                     if needed.contains(&ind.base.name) || ind.all.iter().any(|m| needed.contains(m))
@@ -330,15 +652,9 @@ fn inspect_decl_closure(
                         }
                     }
                 }
-                ConstantInfo::Defn(defn) => {
-                    if defn.all.iter().any(|m| needed.contains(m)) {
-                        for m in &defn.all {
-                            if !needed.contains(m) {
-                                queue.push(m.clone());
-                            }
-                        }
-                    }
-                }
+                ConstantInfo::Defn(d) => enqueue_group(&d.all),
+                ConstantInfo::Thm(t) => enqueue_group(&t.all),
+                ConstantInfo::Opaque(o) => enqueue_group(&o.all),
                 ConstantInfo::Quot(_) if needed.contains(info.name()) => {
                     for q in [
                         fln_core::name::Name::from_components(["Quot"]),
@@ -391,6 +707,7 @@ fn inspect_decl_closure(
         .check_decoded_olean(decoded, &KVMap::new(), limits)
         .expect("check the intact Prelude against the independent reading");
     if let Outcome::Complete(checked) = &outcome {
+        verify_candidate("Init/Prelude", checked);
         let reviewed: std::collections::BTreeSet<_> = checked
             .declarations
             .iter()
@@ -532,8 +849,7 @@ fn pinned_init_coe_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 2);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -772,9 +1088,7 @@ fn pinned_init_prelude_coe_notation_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 3);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -1024,10 +1338,7 @@ fn pinned_init_prelude_coe_notation_tactics_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 4);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
-            assert_eq!(checked.modules[3].declarations.len(), 360);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -1411,7 +1722,7 @@ fn preflight_init_control_council_fast_admission() {
                 "SUCCESS! Checked MonadAttach with {} declarations!",
                 checked.declarations.len()
             );
-            assert_eq!(checked.declarations.len(), 30);
+            verify_candidate("Init/Control/MonadAttach", &checked);
             checked.engine
         }
         Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
@@ -1432,7 +1743,7 @@ fn preflight_init_control_council_fast_admission() {
                 "SUCCESS! Checked Basic with {} declarations!",
                 checked.declarations.len()
             );
-            assert_eq!(checked.declarations.len(), 108);
+            verify_candidate("Init/Control/Basic", &checked);
             checked.engine
         }
         Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
@@ -1453,7 +1764,7 @@ fn preflight_init_control_council_fast_admission() {
                 "SUCCESS! Checked Id with {} declarations!",
                 checked.declarations.len()
             );
-            assert_eq!(checked.declarations.len(), 12);
+            verify_candidate("Init/Control/Id", &checked);
             checked.engine
         }
         Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
@@ -1474,7 +1785,7 @@ fn preflight_init_control_council_fast_admission() {
                 "SUCCESS! Checked Except with {} declarations!",
                 checked.declarations.len()
             );
-            assert_eq!(checked.declarations.len(), 62);
+            verify_candidate("Init/Control/Except", &checked);
             checked.engine
         }
         Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
@@ -1495,7 +1806,7 @@ fn preflight_init_control_council_fast_admission() {
                 "SUCCESS! Checked Reader with {} declarations!",
                 checked.declarations.len()
             );
-            assert_eq!(checked.declarations.len(), 9);
+            verify_candidate("Init/Control/Reader", &checked);
             checked.engine
         }
         Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
@@ -1516,13 +1827,13 @@ fn preflight_init_control_council_fast_admission() {
                 "SUCCESS! Checked State with {} declarations!",
                 checked.declarations.len()
             );
-            assert_eq!(checked.declarations.len(), 33);
+            verify_candidate("Init/Control/State", &checked);
         }
         Outcome::Inconclusive(reason) => panic!("INCONCLUSIVE: {reason:?}"),
         Outcome::InternalFault(fault) => panic!("FAULT: {fault:?}"),
     }
 
-    eprintln!("ALL 6 CONTROL MODULES (254 DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!");
+    eprintln!("Checked all six control modules against their Reference inventories.");
 }
 
 #[test]
@@ -1589,7 +1900,9 @@ fn preflight_extended_12_modules_council_fast_admission() {
     ];
 
     let mut total_new_decls = 0;
-    for (name, expected_count) in candidates {
+    // The seed counts document the original v4.32.0 population.
+    assert_eq!(historical_total(&candidates), 276);
+    for (name, _) in candidates {
         let start = std::time::Instant::now();
         let m = load(name);
         eprintln!(
@@ -1607,7 +1920,7 @@ fn preflight_extended_12_modules_council_fast_admission() {
                     checked.declarations.len(),
                     elapsed
                 );
-                assert_eq!(checked.declarations.len(), expected_count);
+                verify_candidate(name, &checked);
                 total_new_decls += checked.declarations.len();
                 engine = checked.engine;
             }
@@ -1705,7 +2018,8 @@ fn preflight_extended_13_modules_council_fast_admission() {
     ];
 
     let mut total_new_decls = 0;
-    for (name, expected_count) in candidates {
+    assert_eq!(historical_total(&candidates), 1008);
+    for (name, _) in candidates {
         let start = std::time::Instant::now();
         let m = load(name);
         let num_decls = m.constants.len();
@@ -1791,7 +2105,7 @@ fn preflight_extended_13_modules_council_fast_admission() {
                     checked.declarations.len(),
                     elapsed
                 );
-                assert_eq!(checked.declarations.len(), expected_count);
+                verify_candidate(name, &checked);
                 total_new_decls += checked.declarations.len();
                 set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
                 for c in &checked.declarations {
@@ -1808,7 +2122,7 @@ fn preflight_extended_13_modules_council_fast_admission() {
         }
     }
 
-    assert_eq!(total_new_decls, 1008);
+    assert_eq!(total_new_decls, 1023);
     eprintln!(
         "ALL 13 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
     );
@@ -1915,7 +2229,8 @@ fn preflight_extended_18_modules_council_fast_admission() {
     ];
 
     let mut total_new_decls = 0;
-    for (name, expected_count) in candidates {
+    assert_eq!(historical_total(&candidates), 1840);
+    for (name, _) in candidates {
         let start = std::time::Instant::now();
         let m = load(name);
         let num_decls = m.constants.len();
@@ -2001,7 +2316,7 @@ fn preflight_extended_18_modules_council_fast_admission() {
                     checked.declarations.len(),
                     elapsed
                 );
-                assert_eq!(checked.declarations.len(), expected_count);
+                verify_candidate(name, &checked);
                 total_new_decls += checked.declarations.len();
                 set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
                 for c in &checked.declarations {
@@ -2018,7 +2333,7 @@ fn preflight_extended_18_modules_council_fast_admission() {
         }
     }
 
-    assert_eq!(total_new_decls, 1840);
+    assert_eq!(total_new_decls, 1780);
     eprintln!(
         "ALL 18 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
     );
@@ -2128,7 +2443,8 @@ fn preflight_extended_3_modules_council_fast_admission() {
     ];
 
     let mut total_new_decls = 0;
-    for (name, expected_count) in candidates {
+    assert_eq!(historical_total(&candidates), 574);
+    for (name, _) in candidates {
         let start = std::time::Instant::now();
         let m = load(name);
         let num_decls = m.constants.len();
@@ -2214,7 +2530,7 @@ fn preflight_extended_3_modules_council_fast_admission() {
                     checked.declarations.len(),
                     elapsed
                 );
-                assert_eq!(checked.declarations.len(), expected_count);
+                verify_candidate(name, &checked);
                 total_new_decls += checked.declarations.len();
                 set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
                 for c in &checked.declarations {
@@ -2231,7 +2547,7 @@ fn preflight_extended_3_modules_council_fast_admission() {
         }
     }
 
-    assert_eq!(total_new_decls, 574);
+    assert_eq!(total_new_decls, 596);
     eprintln!(
         "ALL 3 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
     );
@@ -2354,8 +2670,11 @@ fn preflight_extended_1_module_council_fast_admission() {
         .expect("check_decoded_olean");
     match outcome {
         Outcome::Complete(checked) => {
-            assert_eq!(checked.declarations.len(), 89);
-            eprintln!("Init/Data/UInt/BasicAux (89 declarations) ADMITTED IN TWO-CHECKER COUNCIL!");
+            verify_candidate("Init/Data/UInt/BasicAux", &checked);
+            eprintln!(
+                "Checked {} declarations in Init/Data/UInt/BasicAux.",
+                checked.declarations.len()
+            );
         }
         Outcome::Inconclusive(reason) => {
             panic!("INCONCLUSIVE for Init/Data/UInt/BasicAux: {reason:?}");
@@ -2446,7 +2765,15 @@ fn preflight_extended_3_modules_to_63_council_fast_admission() {
         "Init/Data/UInt/BasicAux",
     ];
 
+    let candidates = [
+        ("Init/ByCases", 12),
+        ("Init/Data/Function", 33),
+        ("Init/MethodSpecsSimp", 16),
+    ];
+    let base_modules = complete_base(&base_modules, &candidates.map(|(path, _)| path));
+    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
     let mut env = Environment::new();
+    let mut repeated = Vec::new();
     let mut set_of_all: std::collections::BTreeSet<fln_core::name::Name> =
         std::collections::BTreeSet::new();
     let mut available_consts: std::collections::BTreeSet<fln_core::name::Name> =
@@ -2454,27 +2781,42 @@ fn preflight_extended_3_modules_to_63_council_fast_admission() {
     for name in &base_modules {
         set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
         let m = load(name);
-        for c in m.constants {
-            available_consts.insert(c.name().clone());
-            env = env.add_decl(c).expect("add decl to env");
+        verify_decoded(&module_name(name), &m);
+        let mut overlaps = false;
+        for c in &m.constants {
+            if !available_consts.insert(c.name().clone()) {
+                repeated.push(c.name().clone());
+                overlaps = true;
+            }
+        }
+        if overlaps {
+            // GetElem and Nat.Div.Basic both supply a congruence theorem.
+            // Let the real importer check the complete overlapping module.
+            let checked = Engine::from_environment(env)
+                .check_decoded_olean(m, &KVMap::new(), limits)
+                .expect("overlapping module must agree with the base")
+                .into_complete()
+                .expect("complete overlapping module check");
+            verify_candidate(name, &checked);
+            env = checked.engine.environment().clone();
+        } else {
+            for c in m.constants {
+                env = env.add_decl(c).expect("add decl to env");
+            }
         }
     }
+    assert_eq!(repeated, [module_name("dite/congr_simp")]);
     eprintln!(
-        "Preloaded 60-module base environment has {} constants",
+        "Preloaded {} modules with {} constants",
+        base_modules.len(),
         env.len()
     );
 
     let mut engine = Engine::from_environment(env);
-    let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
-
-    let candidates = [
-        ("Init/ByCases", 12),
-        ("Init/Data/Function", 33),
-        ("Init/MethodSpecsSimp", 16),
-    ];
 
     let mut total_new_decls = 0;
-    for (name, expected_count) in candidates {
+    assert_eq!(historical_total(&candidates), 61);
+    for (name, _) in candidates {
         let start = std::time::Instant::now();
         let m = load(name);
         let num_decls = m.constants.len();
@@ -2502,7 +2844,7 @@ fn preflight_extended_3_modules_to_63_council_fast_admission() {
                     checked.declarations.len(),
                     elapsed
                 );
-                assert_eq!(checked.declarations.len(), expected_count);
+                verify_candidate(name, &checked);
                 total_new_decls += checked.declarations.len();
                 set_of_all.insert(fln_core::name::Name::from_components(name.split('/')));
                 for c in &checked.declarations {
@@ -2519,7 +2861,7 @@ fn preflight_extended_3_modules_to_63_council_fast_admission() {
         }
     }
 
-    assert_eq!(total_new_decls, 61);
+    assert_eq!(total_new_decls, 63);
     eprintln!(
         "ALL 3 EXTENDED MODULES ({total_new_decls} DECLARATIONS) VERIFIED THROUGH TWO-CHECKER COUNCIL!"
     );
@@ -3092,6 +3434,7 @@ fn preflight_candidate_25_modules() {
     let mut total_decls = 0;
     for name in &base_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         for c in &m.constants {
             available_consts.insert(c.name().clone());
@@ -3100,6 +3443,7 @@ fn preflight_candidate_25_modules() {
 
     for name in &candidate_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         eprintln!(
             "Checking candidate {}: {} declarations",
@@ -3195,7 +3539,7 @@ fn preflight_candidate_25_modules() {
         "No candidates should have missing constant references!"
     );
 
-    assert_eq!(total_decls, 4974);
+    assert_eq!(total_decls, 5021);
     eprintln!(
         "ALL 25 MODULES ({total_decls} TOTAL DECLARATIONS) HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS!"
     );
@@ -3272,6 +3616,7 @@ fn preflight_candidate_38_modules() {
     let mut total_decls = 0;
     for name in &base_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         for c in &m.constants {
             available_consts.insert(c.name().clone());
@@ -3280,6 +3625,7 @@ fn preflight_candidate_38_modules() {
 
     for name in &candidate_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         eprintln!(
             "Checking candidate {}: {} declarations",
@@ -3375,7 +3721,7 @@ fn preflight_candidate_38_modules() {
         "No candidates should have missing constant references!"
     );
 
-    assert_eq!(total_decls, 5982);
+    assert_eq!(total_decls, 6044);
     eprintln!(
         "ALL 38 MODULES ({total_decls} TOTAL DECLARATIONS) HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS!"
     );
@@ -3471,6 +3817,7 @@ fn preflight_candidate_56_modules() {
     let mut total_decls = 0;
     for name in &base_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         for c in &m.constants {
             available_consts.insert(c.name().clone(), *name);
@@ -3481,6 +3828,7 @@ fn preflight_candidate_56_modules() {
     let mut duplicates = Vec::new();
     for name in &candidate_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         candidate_decl_counts.push((*name, m.constants.len()));
         eprintln!(
@@ -3593,7 +3941,7 @@ fn preflight_candidate_56_modules() {
     for (name, count) in candidate_decl_counts {
         eprintln!("  {name}: {count}");
     }
-    assert_eq!(total_decls, 7822);
+    assert_eq!(total_decls, 7824);
     eprintln!(
         "ALL 18 CANDIDATE MODULES HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS! (Total declarations: {total_decls})"
     );
@@ -3692,6 +4040,7 @@ fn preflight_candidate_59_modules() {
     let mut total_decls = 0;
     for name in &base_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         for c in &m.constants {
             available_consts.insert(c.name().clone(), *name);
@@ -3702,6 +4051,7 @@ fn preflight_candidate_59_modules() {
     let mut duplicates = Vec::new();
     for name in &candidate_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         candidate_decl_counts.push((*name, m.constants.len()));
         eprintln!(
@@ -3814,7 +4164,7 @@ fn preflight_candidate_59_modules() {
     for (name, count) in candidate_decl_counts {
         eprintln!("  {name}: {count}");
     }
-    assert_eq!(total_decls, 8396);
+    assert_eq!(total_decls, 8420);
     eprintln!(
         "ALL CANDIDATE MODULES HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS! (Total declarations: {total_decls})"
     );
@@ -3912,6 +4262,7 @@ fn preflight_candidate_60_modules() {
     let mut total_decls = 0;
     for name in &base_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         for c in &m.constants {
             available_consts.insert(c.name().clone(), *name);
@@ -3922,6 +4273,7 @@ fn preflight_candidate_60_modules() {
     let mut duplicates = Vec::new();
     for name in &candidate_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         candidate_decl_counts.push((*name, m.constants.len()));
         eprintln!(
@@ -4019,7 +4371,7 @@ fn preflight_candidate_60_modules() {
     for (name, count) in candidate_decl_counts {
         eprintln!("  {name}: {count}");
     }
-    assert_eq!(total_decls, 8485);
+    assert_eq!(total_decls, 8504);
     eprintln!(
         "ALL 60 CANDIDATE MODULES HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS! (Total declarations: {total_decls})"
     );
@@ -4106,6 +4458,7 @@ fn preflight_candidate_63_modules() {
     ];
 
     let candidate_modules = ["Init/ByCases", "Init/Data/Function", "Init/MethodSpecsSimp"];
+    let base_modules = complete_base(&base_modules, &candidate_modules);
 
     let mut set_of_all = std::collections::BTreeSet::new();
     for name in base_modules.iter().chain(candidate_modules.iter()) {
@@ -4118,6 +4471,7 @@ fn preflight_candidate_63_modules() {
     let mut total_decls = 0;
     for name in &base_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         for c in &m.constants {
             available_consts.insert(c.name().clone(), *name);
@@ -4128,6 +4482,7 @@ fn preflight_candidate_63_modules() {
     let mut duplicates = Vec::new();
     for name in &candidate_modules {
         let m = load(name);
+        verify_decoded(&module_name(name), &m);
         total_decls += m.constants.len();
         candidate_decl_counts.push((*name, m.constants.len()));
         eprintln!(
@@ -4229,9 +4584,10 @@ fn preflight_candidate_63_modules() {
     for (name, count) in candidate_decl_counts {
         eprintln!("  {name}: {count}");
     }
-    assert_eq!(total_decls, 8546);
+    assert_eq!(set_of_all.len(), 78);
+    assert_eq!(total_decls, 10900);
     eprintln!(
-        "ALL 63 CANDIDATE MODULES HAVE STRICTLY SATISFIED IMPORTS AND ZERO MISSING CONSTANTS! (Total declarations: {total_decls})"
+        "Checked imports and references for 63 seeds plus 15 additional modules ({total_decls} declarations)"
     );
 }
 
@@ -4471,11 +4827,7 @@ fn pinned_init_prelude_coe_notation_tactics_sizeof_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 5);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
-            assert_eq!(checked.modules[3].declarations.len(), 360);
-            assert_eq!(checked.modules[4].declarations.len(), 174);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -4597,12 +4949,7 @@ fn pinned_init_prelude_coe_notation_tactics_sizeof_core_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 6);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
-            assert_eq!(checked.modules[3].declarations.len(), 360);
-            assert_eq!(checked.modules[4].declarations.len(), 174);
-            assert_eq!(checked.modules[5].declarations.len(), 1152);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -4710,11 +5057,7 @@ fn pinned_init_prelude_coe_notation_tactics_bindernamehint_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 5);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
-            assert_eq!(checked.modules[3].declarations.len(), 360);
-            assert_eq!(checked.modules[4].declarations.len(), 2);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -4850,13 +5193,7 @@ fn pinned_init_prelude_coe_notation_tactics_sizeof_core_bindernamehint_council_r
                 );
             }
             assert_eq!(checked.modules.len(), 7);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
-            assert_eq!(checked.modules[3].declarations.len(), 360);
-            assert_eq!(checked.modules[4].declarations.len(), 2);
-            assert_eq!(checked.modules[5].declarations.len(), 174);
-            assert_eq!(checked.modules[6].declarations.len(), 1152);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -5007,19 +5344,7 @@ fn pinned_init_control_companion_chain_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 13);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
-            assert_eq!(checked.modules[3].declarations.len(), 360);
-            assert_eq!(checked.modules[4].declarations.len(), 2);
-            assert_eq!(checked.modules[5].declarations.len(), 174);
-            assert_eq!(checked.modules[6].declarations.len(), 1152);
-            assert_eq!(checked.modules[7].declarations.len(), 108);
-            assert_eq!(checked.modules[8].declarations.len(), 30);
-            assert_eq!(checked.modules[9].declarations.len(), 12);
-            assert_eq!(checked.modules[10].declarations.len(), 62);
-            assert_eq!(checked.modules[11].declarations.len(), 9);
-            assert_eq!(checked.modules[12].declarations.len(), 33);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -5267,31 +5592,7 @@ fn pinned_extended_25_module_companion_chain_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 25);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
-            assert_eq!(checked.modules[3].declarations.len(), 360);
-            assert_eq!(checked.modules[4].declarations.len(), 2);
-            assert_eq!(checked.modules[5].declarations.len(), 174);
-            assert_eq!(checked.modules[6].declarations.len(), 1152);
-            assert_eq!(checked.modules[7].declarations.len(), 28);
-            assert_eq!(checked.modules[8].declarations.len(), 43);
-            assert_eq!(checked.modules[9].declarations.len(), 108);
-            assert_eq!(checked.modules[10].declarations.len(), 30);
-            assert_eq!(checked.modules[11].declarations.len(), 12);
-            assert_eq!(checked.modules[12].declarations.len(), 62);
-            assert_eq!(checked.modules[13].declarations.len(), 9);
-            assert_eq!(checked.modules[14].declarations.len(), 33);
-            assert_eq!(checked.modules[15].declarations.len(), 15);
-            assert_eq!(checked.modules[16].declarations.len(), 9);
-            assert_eq!(checked.modules[17].declarations.len(), 7);
-            assert_eq!(checked.modules[18].declarations.len(), 7);
-            assert_eq!(checked.modules[19].declarations.len(), 13);
-            assert_eq!(checked.modules[20].declarations.len(), 4);
-            assert_eq!(checked.modules[21].declarations.len(), 1);
-            assert_eq!(checked.modules[22].declarations.len(), 109);
-            assert_eq!(checked.modules[23].declarations.len(), 24);
-            assert_eq!(checked.modules[24].declarations.len(), 16);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -5643,44 +5944,7 @@ fn pinned_extended_38_module_companion_chain_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 38);
-            assert_eq!(checked.modules[0].declarations.len(), 2314);
-            assert_eq!(checked.modules[1].declarations.len(), 158);
-            assert_eq!(checked.modules[2].declarations.len(), 284);
-            assert_eq!(checked.modules[3].declarations.len(), 360);
-            assert_eq!(checked.modules[4].declarations.len(), 2);
-            assert_eq!(checked.modules[5].declarations.len(), 174);
-            assert_eq!(checked.modules[6].declarations.len(), 1152);
-            assert_eq!(checked.modules[7].declarations.len(), 28);
-            assert_eq!(checked.modules[8].declarations.len(), 199);
-            assert_eq!(checked.modules[9].declarations.len(), 43);
-            assert_eq!(checked.modules[10].declarations.len(), 108);
-            assert_eq!(checked.modules[11].declarations.len(), 30);
-            assert_eq!(checked.modules[12].declarations.len(), 12);
-            assert_eq!(checked.modules[13].declarations.len(), 62);
-            assert_eq!(checked.modules[14].declarations.len(), 9);
-            assert_eq!(checked.modules[15].declarations.len(), 33);
-            assert_eq!(checked.modules[16].declarations.len(), 15);
-            assert_eq!(checked.modules[17].declarations.len(), 9);
-            assert_eq!(checked.modules[18].declarations.len(), 7);
-            assert_eq!(checked.modules[19].declarations.len(), 7);
-            assert_eq!(checked.modules[20].declarations.len(), 13);
-            assert_eq!(checked.modules[21].declarations.len(), 24);
-            assert_eq!(checked.modules[22].declarations.len(), 1);
-            assert_eq!(checked.modules[23].declarations.len(), 28);
-            assert_eq!(checked.modules[24].declarations.len(), 100);
-            assert_eq!(checked.modules[25].declarations.len(), 4);
-            assert_eq!(checked.modules[26].declarations.len(), 8);
-            assert_eq!(checked.modules[27].declarations.len(), 4);
-            assert_eq!(checked.modules[28].declarations.len(), 3);
-            assert_eq!(checked.modules[29].declarations.len(), 477);
-            assert_eq!(checked.modules[30].declarations.len(), 120);
-            assert_eq!(checked.modules[31].declarations.len(), 1);
-            assert_eq!(checked.modules[32].declarations.len(), 109);
-            assert_eq!(checked.modules[33].declarations.len(), 24);
-            assert_eq!(checked.modules[34].declarations.len(), 1);
-            assert_eq!(checked.modules[35].declarations.len(), 18);
-            assert_eq!(checked.modules[36].declarations.len(), 25);
-            assert_eq!(checked.modules[37].declarations.len(), 16);
+            verify_modules(&modules, &checked.modules);
         }
         Ok(Outcome::Inconclusive(reason)) => {
             panic!("INCONCLUSIVE: {reason:?}");
@@ -5708,6 +5972,8 @@ fn pinned_extended_60_module_companion_chain_council_run() {
         (exported, server, private)
     };
 
+    // The counts in this seed list record v4.32.0. At the current pin
+    // verify exact identities, including modules whose counts stayed equal.
     let module_specs: [(&str, usize); 60] = [
         ("Init/Prelude", 2314),
         ("Init/Coe", 158),
@@ -5804,24 +6070,10 @@ fn pinned_extended_60_module_companion_chain_council_run() {
                 );
             }
             assert_eq!(checked.modules.len(), 60);
-            let mut total_verified = 0;
-            let checked_map: std::collections::BTreeMap<fln_core::name::Name, usize> = checked
-                .modules
-                .iter()
-                .map(|m| (m.name.clone(), m.declarations.len()))
-                .collect();
-            for (expected_path, expected_count) in &module_specs {
-                let expected_name = fln_core::name::Name::from_components(expected_path.split('/'));
-                let actual_count = checked_map.get(&expected_name).unwrap_or_else(|| {
-                    panic!("Missing checked module {expected_path}");
-                });
-                assert_eq!(
-                    *actual_count, *expected_count,
-                    "Mismatch for module {expected_path}"
-                );
-                total_verified += *actual_count;
-            }
-            assert_eq!(total_verified, 8485);
+            verify_modules(&modules, &checked.modules);
+            assert_eq!(historical_total(&module_specs), 8485);
+            let total_verified: usize = checked.modules.iter().map(|m| m.declarations.len()).sum();
+            assert_eq!(total_verified, 8504);
             eprintln!(
                 "ALL 60 MODULES ({total_verified} DECLARATIONS) FULLY VERIFIED IN PARALLEL COUNCIL!"
             );
@@ -5852,6 +6104,7 @@ fn pinned_extended_63_module_companion_chain_council_run() {
         (exported, server, private)
     };
 
+    // Preserve every original seed and its v4.32.0 denominator.
     let module_specs: [(&str, usize); 63] = [
         ("Init/Prelude", 2314),
         ("Init/Coe", 158),
@@ -5918,9 +6171,13 @@ fn pinned_extended_63_module_companion_chain_council_run() {
         ("Init/MethodSpecsSimp", 16),
     ];
 
-    let raw_modules: Vec<RawModule> = module_specs
+    let roots = module_specs.map(|(path, _)| path);
+    let paths = closure(&roots);
+    assert_eq!(paths.len(), 78);
+    let seeds: BTreeSet<_> = roots.map(module_name).into_iter().collect();
+    let raw_modules: Vec<RawModule> = paths
         .iter()
-        .map(|(path, _)| {
+        .map(|path| {
             let name = fln_core::name::Name::from_components(path.split('/'));
             let (exp, srv, prv) = load_module(path);
             (name, exp, srv, prv)
@@ -5939,6 +6196,20 @@ fn pinned_extended_63_module_companion_chain_council_run() {
 
     let engine = Engine::from_environment(Environment::new());
     let limits = OleanCheckLimits::new(128 * 1024 * 1024, Budget::for_stack_bytes(4 * 1024 * 1024));
+    // Keep the original incomplete tier as a failure control. In particular,
+    // the host must not silently fetch a missing module from the installation.
+    let original: Vec<_> = modules
+        .iter()
+        .copied()
+        .filter(|m| seeds.contains(m.name))
+        .collect();
+    assert_eq!(original.len(), 63);
+    assert!(matches!(
+        engine.check_olean_modules(&original, &KVMap::new(), limits),
+        Err(fln::OleanCheckError::MissingModuleImports { module, imports })
+            if module == module_name("Init/Data/Function")
+                && imports == [module_name("Init/Classical"), module_name("Init/NotationExtra")]
+    ));
     let result = engine.check_olean_modules(&modules, &KVMap::new(), limits);
     match result {
         Ok(Outcome::Complete(checked)) => {
@@ -5950,27 +6221,18 @@ fn pinned_extended_63_module_companion_chain_council_run() {
                     m.declarations.len()
                 );
             }
-            assert_eq!(checked.modules.len(), 63);
-            let mut total_verified = 0;
-            let checked_map: std::collections::BTreeMap<fln_core::name::Name, usize> = checked
-                .modules
-                .iter()
-                .map(|m| (m.name.clone(), m.declarations.len()))
-                .collect();
-            for (expected_path, expected_count) in &module_specs {
-                let expected_name = fln_core::name::Name::from_components(expected_path.split('/'));
-                let actual_count = checked_map.get(&expected_name).unwrap_or_else(|| {
-                    panic!("Missing checked module {expected_path}");
-                });
-                assert_eq!(
-                    *actual_count, *expected_count,
-                    "Mismatch for module {expected_path}"
-                );
-                total_verified += *actual_count;
-            }
-            assert_eq!(total_verified, 8546);
+            verify_modules(&modules, &checked.modules);
+            assert_eq!(historical_total(&module_specs), 8546);
+            let (seed_rows, imported_rows) = checked.modules.iter().fold((0, 0), |(a, b), m| {
+                if seeds.contains(&m.name) {
+                    (a + m.declarations.len(), b)
+                } else {
+                    (a, b + m.declarations.len())
+                }
+            });
+            assert_eq!((seed_rows, imported_rows), (8567, 2333));
             eprintln!(
-                "ALL 63 MODULES ({total_verified} DECLARATIONS) FULLY VERIFIED IN PARALLEL COUNCIL!"
+                "Checked {seed_rows} declarations from 63 roots and {imported_rows} from 15 additional imports."
             );
         }
         Ok(Outcome::Inconclusive(reason)) => {
