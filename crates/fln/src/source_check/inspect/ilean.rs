@@ -615,8 +615,8 @@ fn location(
     })
 }
 
-// These forms resolve their original global identifiers through the atom door,
-// including terms elaborated by the checked proof driver. Tactic-selected lemmas,
+// These forms resolve their original global identifiers through the term
+// collector or grind's explicit global-parameter observations. Other tactic-selected lemmas,
 // unsupported tactic controls, patterns, record fields, nested declarations and user
 // macros need their own source observations before they can join this artifact.
 fn supported_syntax(
@@ -719,8 +719,17 @@ fn supported_syntax(
                                 | "assumption"
                                 | "first"
                                 | "tacticTry_"
+                                | "grind"
+                                | "grindParam"
+                                | "grindLemma"
                         )
                     })
+                || (kind == "Lean.Parser.Tactic.optConfig"
+                    && matches!(args.as_slice(), [items] if empty(items)))
+                || matches!(
+                    kind.as_str(),
+                    "Lean.Parser.Attr.grindMod" | "Lean.Parser.Attr.grindFunCC"
+                )
                 || (kind == "Lean.Parser.Attr.simple"
                     && matches!(args.as_slice(), [Syntax::Ident { val, .. }, argument]
                         if (val == &Name::from_components(["expose"]) || val == &Name::from_components(["no_expose"]))
@@ -729,7 +738,7 @@ fn supported_syntax(
                 || kind == "Lean.Parser.Termination.suffix"
                 || matches!(
                     kind.as_str(),
-                    "term_+_" | "term_-_" | "term_*_" | "term_=_" | "term_≠_"
+                    "term_+_" | "term_-_" | "term_*_" | "term_=_" | "term_≠_" | "term_∨_"
                 );
             if !allowed {
                 return Ok(false);

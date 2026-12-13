@@ -179,6 +179,26 @@ pub struct SourceReference {
     pub range: Range<usize>,
 }
 
+/// Original identifier or parenthesis delimiters. Inspect one layer so
+/// arbitrarily deep groups cost constant work per completed visit.
+fn constant_span(syntax: &Syntax) -> Option<Range<usize>> {
+    use fln_syntax::source::SourceInfo::Original;
+    let (first, last) = match syntax {
+        Syntax::Ident { .. } => (syntax, syntax),
+        Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Term", "paren"]) => {
+            let [Syntax::Node { args: opener, .. }, _, closer] = args.as_slice() else {
+                return None;
+            };
+            (opener.first()?, closer)
+        }
+        _ => return None,
+    };
+    let (Original { pos, .. }, Original { end_pos, .. }) = (first.info(), last.info()) else {
+        return None;
+    };
+    Some(pos.0..end_pos.0)
+}
+
 /// Term speculation clones and restores this log with elaborator state. Tactic
 /// alternatives retain it across their semantic rollback, matching the pin's
 /// `restoreInfo := false`: even a failed proof branch has editor references.
@@ -267,10 +287,12 @@ impl Context {
             }
             _ => return Ok(()),
         };
-        let fln_syntax::source::SourceInfo::Original { pos, end_pos, .. } = identifier.info()
-        else {
+        if !matches!(
+            identifier.info(),
+            fln_syntax::source::SourceInfo::Original { .. }
+        ) {
             return Ok(());
-        };
+        }
         let name = match term.value.node() {
             ExprNode::Const { name, .. } => name,
             ExprNode::FVar { .. } => return Ok(()),
@@ -281,12 +303,37 @@ impl Context {
                 return Ok(());
             }
         };
+        self.record_constant_use(identifier, name)
+    }
+
+    /// Parentheses around a constant contribute an additional TermInfo.
+    /// A proof block such as `(by exact h)` may yield the very same value,
+    /// but its inner term is a proof block and contributes no wrapper use.
+    pub(super) fn record_constant_use(
+        &mut self,
+        syntax: &Syntax,
+        name: &Name,
+    ) -> Result<(), NatDefinitionElabError> {
+        let Some(collector) = &mut self.references else {
+            return Ok(());
+        };
+        let Some(range) = constant_span(syntax) else {
+            return Ok(());
+        };
+        if let Syntax::Node { args, .. } = syntax
+            && !collector.references.last().is_some_and(|last| {
+                last.name == *name
+                    && args.get(1).and_then(constant_span).as_ref() == Some(&last.range)
+            })
+        {
+            return Ok(());
+        }
         if collector.references.len() >= collector.limit {
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
         collector.references.push(SourceReference {
             name: name.clone(),
-            range: pos.0..end_pos.0,
+            range,
         });
         Ok(())
     }

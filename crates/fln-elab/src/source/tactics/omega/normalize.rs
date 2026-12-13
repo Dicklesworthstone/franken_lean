@@ -90,7 +90,7 @@ impl Affine {
 }
 
 #[derive(Clone, Copy)]
-enum Binary {
+pub(in crate::source::tactics) enum Binary {
     Add,
     Sub,
     Mul,
@@ -898,6 +898,56 @@ fn cast_argument(expression: &Expr) -> Option<Expr> {
     } else {
         None
     }
+}
+
+pub(in crate::source::tactics) fn small_numeral(expression: &Expr) -> Option<u64> {
+    if let ExprNode::Lit {
+        literal: Literal::Nat(value),
+    } = expression.node()
+    {
+        return value.to_u64();
+    }
+    if named_constant(expression, "Nat.zero") {
+        return Some(0);
+    }
+    let (head, args) = named_application(expression)?;
+    let [domain, value, instance] = args.as_slice() else {
+        return None;
+    };
+    if head == Name::from_components(["OfNat", "ofNat"])
+        && ((named_constant(domain, "Nat")
+            && standard_numeral_instance(instance, value, "instOfNatNat"))
+            || (named_constant(domain, "Int")
+                && standard_numeral_instance(instance, value, "instOfNat")))
+        && let ExprNode::Lit {
+            literal: Literal::Nat(value),
+        } = value.node()
+    {
+        return value.to_u64();
+    }
+    None
+}
+
+/// The same dictionary checks as proof reification, for grind's small
+/// counterexamples. Never assign arithmetic semantics to a custom instance.
+pub(in crate::source::tactics) fn small_arithmetic(
+    expression: &Expr,
+) -> Option<(Binary, Expr, Expr)> {
+    binary_expression(expression, "Nat").or_else(|| binary_expression(expression, "Int"))
+}
+
+pub(in crate::source::tactics) fn custom_operation(term: &Expr) -> bool {
+    let Some((head, args)) = named_application(term) else {
+        return false;
+    };
+    args.len() == 6
+        && ["HAdd.hAdd", "HMul.hMul", "HSub.hSub"]
+            .iter()
+            .any(|s| head == Name::from_components(s.split('.')))
+        && ["Nat", "Int"]
+            .iter()
+            .any(|s| args[..3].iter().all(|arg| named_constant(arg, s)))
+        && small_arithmetic(term).is_none()
 }
 
 fn binary_expression(expression: &Expr, domain: &str) -> Option<(Binary, Expr, Expr)> {

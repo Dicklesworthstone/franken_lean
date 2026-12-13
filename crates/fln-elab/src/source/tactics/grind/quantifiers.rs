@@ -41,6 +41,8 @@ pub(super) enum PatternKind {
     RightLeft,
     /// Select registered user patterns; never run inferred-pattern preparation.
     User,
+    /// Enable higher-order congruence for a global function, without adding a theorem.
+    FunCC,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -173,27 +175,28 @@ fn folded_projection(context: &mut Context, expression: &Expr) -> Result<Expr, E
     Ok(expression.clone())
 }
 
+fn head(context: &mut Context, expression: &Expr) -> Result<(Expr, usize), Error> {
+    let mut term = expression;
+    let mut arity = 0;
+    loop {
+        context.tick()?;
+        match term.node() {
+            ExprNode::App { f, .. } => {
+                arity += 1;
+                term = f;
+            }
+            ExprNode::MData { expr, .. } => term = expr,
+            _ => return Ok((term.clone(), arity)),
+        }
+    }
+}
+
 fn matching_heads(
     context: &mut Context,
     graph: &Equalities,
     pattern: &Expr,
     ground: &Expr,
 ) -> Result<bool, Error> {
-    let head = |context: &mut Context, expression: &Expr| -> Result<(Expr, usize), Error> {
-        let mut term = expression;
-        let mut arity = 0;
-        loop {
-            context.tick()?;
-            match term.node() {
-                ExprNode::App { f, .. } => {
-                    arity += 1;
-                    term = f;
-                }
-                ExprNode::MData { expr, .. } => term = expr,
-                _ => return Ok((term.clone(), arity)),
-            }
-        }
-    };
     let pattern = folded_projection(context, pattern)?;
     let ground = folded_projection(context, ground)?;
     let (left, a) = head(context, &pattern)?;
@@ -593,7 +596,16 @@ impl Theorem {
                 let opened = context.substitute(body, &Expr::fvar(local.id))?;
                 type_ = normalize(context, &opened)?;
             }
-            if parameters.is_empty() && kind != PatternKind::Definition {
+            if parameters.is_empty()
+                && kind != PatternKind::Definition
+                && (matches!(type_.node(), ExprNode::ForallE { .. })
+                    || !matches!(
+                        kind,
+                        PatternKind::EqualityLeft
+                            | PatternKind::EqualityRight
+                            | PatternKind::EqualityBoth
+                    ))
+            {
                 return Ok(None);
             }
             let mut conclusion = type_.clone();
@@ -647,8 +659,17 @@ impl Theorem {
                     | PatternKind::EqualityBoth => {
                         let sides = equality_target(&conclusion)
                             .map(|(_, _, left, right)| (left, right))
+                            .or_else(|| {
+                                equality::heterogeneous_target(&conclusion)
+                                    .map(|(_, _, left, _, right)| (left, right))
+                            })
                             .or_else(|| binary(&conclusion, "Iff"));
                         let Some((left, right)) = sides else {
+                            if complete && kind != PatternKind::Definition {
+                                return Err(invalid_parameter(
+                                    "invalid E-matching equality theorem, conclusion must be an equality",
+                                ));
+                            }
                             return Ok(None);
                         };
                         for (side, selected) in [
@@ -721,7 +742,7 @@ impl Theorem {
                         places
                     }
                     PatternKind::Local => unreachable!("local patterns selected above"),
-                    PatternKind::User => return Err(unsupported()),
+                    PatternKind::User | PatternKind::FunCC => return Err(unsupported()),
                 }
             };
             if let Some(group) = collect_group(
@@ -940,7 +961,135 @@ impl Theorem {
     }
 }
 
+impl Theorem {
+    /// A group is simultaneous. An absent opaque head rules out just
+    /// that group, and only until another theorem introduces the symbol.
+    /// Keep all other heads, including projections and reducible aliases.
+    fn may_trigger(
+        &self,
+        context: &mut Context,
+        symbols: &std::collections::BTreeSet<Name>,
+    ) -> Result<bool, Error> {
+        if self.captured {
+            return Ok(self.symbols.iter().all(|s| symbols.contains(s)));
+        }
+        'group: for group in &self.patterns {
+            for term in group {
+                let (function, _) = head(context, term)?;
+                if let ExprNode::Const { name, .. } = function.node()
+                    && !symbols.contains(name)
+                    && matches!(
+                        context.txn.env.find(name),
+                        Some(fln_env::constants::ConstantInfo::Opaque(_))
+                    )
+                {
+                    continue 'group;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 impl Quantifiers {
+    /// A zero-binder global is instantiated once, but explicit modifiers
+    /// must still pass pattern selection *before* the fact can be asserted.
+    pub(super) fn check_ground_modifier(
+        context: &mut Context,
+        evidence: &Typed,
+        kind: PatternKind,
+    ) -> Result<(), Error> {
+        match kind {
+            PatternKind::EqualityLeft | PatternKind::EqualityRight | PatternKind::EqualityBoth => {
+                Theorem::prepare(context, evidence, &[], kind)?.ok_or_else(unsupported)?;
+                Ok(())
+            }
+            PatternKind::Forward => Err(invalid_parameter(
+                "invalid `grind` forward theorem, no propositional hypotheses",
+            )),
+            PatternKind::Default | PatternKind::Backward
+                if matches!(evidence.type_.node(), ExprNode::App { .. })
+                    && pattern_head(context, &[], &evidence.type_)? =>
+            {
+                Ok(())
+            }
+            _ => Err(unsupported()),
+        }
+    }
+
+    /// The prefix registered before saturation comes from parameters and
+    /// the imported registry. Later entries are derived or local.
+    pub(super) fn len(&self) -> usize {
+        self.theorems.len()
+    }
+
+    /// Overestimate which external hypotheses can participate. Start with
+    /// all observed symbols, then close under *whole* active statements,
+    /// including conclusions whose instances have not been generated yet.
+    pub(super) fn external_hypotheses(
+        &self,
+        context: &mut Context,
+        count: usize,
+        graph: &Equalities,
+        hypotheses: &mut Vec<Expr>,
+    ) -> Result<std::collections::BTreeSet<Name>, Error> {
+        let mut terms: Vec<_> = graph.nodes.iter().map(|node| node.term.clone()).collect();
+        let mut symbols = std::collections::BTreeSet::new();
+        let mut seen = HashSet::new();
+        let mut pending: Vec<_> = self.theorems[..count].iter().collect();
+        loop {
+            while let Some(term) = terms.pop() {
+                context.tick()?;
+                if !seen.insert(term.clone()) {
+                    continue;
+                }
+                match term.node() {
+                    ExprNode::Const { name, .. } => {
+                        symbols.insert(name.clone());
+                    }
+                    ExprNode::App { f, a } => terms.extend([f.clone(), a.clone()]),
+                    ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        terms.extend([binder_type.clone(), body.clone()]);
+                    }
+                    ExprNode::MData { expr, .. } => terms.push(expr.clone()),
+                    ExprNode::Proj { .. } => {
+                        let folded = folded_projection(context, &term)?;
+                        if folded == term {
+                            return Err(unsupported());
+                        }
+                        terms.push(folded);
+                    }
+                    ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        terms.extend([type_.clone(), value.clone(), body.clone()]);
+                    }
+                    _ => {}
+                }
+            }
+            let mut inactive = Vec::new();
+            for theorem in pending {
+                context.tick()?;
+                if theorem.may_trigger(context, &symbols)? {
+                    terms.push(theorem.evidence.type_.clone());
+                    hypotheses.push(theorem.evidence.type_.clone());
+                } else {
+                    inactive.push(theorem);
+                }
+            }
+            if terms.is_empty() {
+                return Ok(symbols);
+            }
+            pending = inactive;
+        }
+    }
+
     pub fn register(
         &mut self,
         context: &mut Context,

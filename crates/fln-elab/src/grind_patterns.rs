@@ -113,6 +113,71 @@ pub fn supports(candidate: &ExtensionDescriptor) -> bool {
     *candidate == descriptor()
 }
 
+// A funCC tag selects an application congruence rule, never a proof. Keep
+// it out of the theorem journal. Ordinary source replay preserves this
+// extension and require_artifact_support refuses to silently drop it on
+// export until the corresponding wire entry is supported.
+fn fun_cc_descriptor() -> ExtensionDescriptor {
+    ExtensionDescriptor {
+        name: Name::from_components(["FrankenLean", "grindFunCC", "v1"]),
+        ..descriptor()
+    }
+}
+
+pub(crate) fn fun_cc(env: &Environment) -> Result<HashSet<Name>, Error> {
+    let descriptor = fun_cc_descriptor();
+    let mut names = HashSet::new();
+    let Some(state) = env.extension(&descriptor.name) else {
+        return Ok(names);
+    };
+    if state.descriptor != descriptor {
+        return Err(Error::Malformed);
+    }
+    if state.len() > MAX_ROWS {
+        return Err(Error::Limit);
+    }
+    let mut total = 0usize;
+    for (entry, validation) in env.metadata_validation_entries(&descriptor.name) {
+        let mut bytes = entry.payload.as_ref();
+        total = total.checked_add(bytes.len()).ok_or(Error::Limit)?;
+        if bytes.len() > MAX_ENTRY_BYTES || total > MAX_JOURNAL_BYTES {
+            return Err(Error::Limit);
+        }
+        let name = crate::instances::read_name(&mut bytes).map_err(codec_error)?;
+        if name.is_anonymous() || !bytes.is_empty() {
+            return Err(Error::Malformed);
+        }
+        if !validation.contains(&name) {
+            return Err(Error::UnknownDeclaration(name));
+        }
+        if env.contains(&name) {
+            names.insert(name);
+        }
+    }
+    Ok(names)
+}
+
+pub(crate) fn register_fun_cc(env: &Environment, name: &Name) -> Result<Environment, Error> {
+    if fun_cc(env)?.contains(name) {
+        return Ok(env.clone());
+    }
+    let mut payload = Vec::new();
+    crate::instances::write_name(name, &mut payload).map_err(codec_error)?;
+    let descriptor = fun_cc_descriptor();
+    let key = descriptor.name.clone();
+    let env = if env.extension(&key).is_none() {
+        env.register_extension(descriptor)
+            .map_err(|_| Error::Malformed)?
+    } else {
+        env.clone()
+    };
+    let next = env
+        .push_extension_entry(&key, payload)
+        .map_err(|_| Error::Malformed)?;
+    fun_cc(&next)?;
+    Ok(next)
+}
+
 fn spend(remaining: &mut usize) -> Result<(), Error> {
     *remaining = remaining.checked_sub(1).ok_or(Error::Limit)?;
     Ok(())

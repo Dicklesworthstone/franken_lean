@@ -3,7 +3,8 @@
 
 use fln::source_check::modules::imported::{SourceOleanImport, SourceOleanImportLimits};
 use fln::source_check::modules::{
-    SourceModuleBuild, SourceModuleCheck, SourceModuleCheckError, SourceModuleCheckLimits,
+    SourceModuleBuild, SourceModuleBuildError, SourceModuleCheck, SourceModuleCheckError,
+    SourceModuleCheckLimits,
 };
 use fln::{
     Budget, Engine, EngineAdmissionLimits, Expr, KVMap, Name, OleanCheckLimits, OleanModuleInput,
@@ -113,6 +114,50 @@ fn import(base: &Engine, built: &SourceModuleBuild) -> SourceOleanImport {
 }
 
 const CORE: &str = "prelude\naxiom A : Type\naxiom p : A -> Prop\naxiom trigger : A -> A\naxiom other : A -> A\ntheorem rule (x : A) (h : p x) : p x := h\n";
+
+#[test]
+fn source_congruence_tags_replay_but_cannot_disappear_on_artifact_export() {
+    let base = Engine::builder().build_empty();
+    let library =
+        "prelude\naxiom A : Type\naxiom operation : A → A → A\nattribute [grind funCC] operation\n";
+    let root = "prelude\nimport Library\n";
+    let checked = complete(&base, &[("Main", root), ("Library", library)]);
+    let key = n("FrankenLean.grindFunCC.v1");
+    assert_eq!(
+        checked
+            .checked
+            .engine
+            .environment()
+            .extension(&key)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(base.environment().extension(&key).is_none());
+    let main = n("Main");
+    let library_name = n("Library");
+    let result = base.compile_source_modules(
+        &[
+            SourceModuleInput {
+                name: &main,
+                source: root.as_bytes(),
+            },
+            SourceModuleInput {
+                name: &library_name,
+                source: library.as_bytes(),
+            },
+        ],
+        &main,
+        &KVMap::new(),
+        limits(),
+        OleanWriteBudget::default(),
+    );
+    assert!(
+        matches!(result, Err(SourceModuleBuildError::Check(SourceModuleCheckError::Extension { module, extension, .. }))
+        if module == library_name && extension == key)
+    );
+    assert!(base.environment().extension(&key).is_none());
+}
 
 #[test]
 fn global_grind_rows_cross_a_diamond_once_with_their_full_binder_offsets() {

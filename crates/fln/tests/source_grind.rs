@@ -1,6 +1,6 @@
 //! Real pinned grind programs, admitted natively through both checker seats.
 #![forbid(unsafe_code)]
-use fln::source_check::modules::imported::SourceOleanImportLimits;
+use fln::source_check::modules::imported::{SourceOleanImport, SourceOleanImportLimits};
 use fln::{
     Budget, Engine, EngineAdmissionLimits, KVMap, Name, OleanCheckLimits, OleanDecodeLimits,
     OleanModuleInput, Outcome, SourceCheckLimits, olean_module_imports,
@@ -30,10 +30,11 @@ const ROOTS: &[&str] = &[
     "Init.Grind.ToInt",
     "Init.Grind.Norm",
     "Init.Grind.Cases",
+    "Init.Grind.Order",
     "Init.Data.Int.OfNat",
     "Init.Data.Ord.Basic",
 ];
-const HEADER: &str = "prelude\nimport Init.Grind.Tactics\nimport Init.Grind.Lemmas\nimport Init.Grind.ToInt\nimport Init.Grind.Norm\nimport Init.Grind.Cases\nimport Init.Data.Int.OfNat\nimport Init.Data.Ord.Basic\n";
+const HEADER: &str = "prelude\nimport Init.Grind.Tactics\nimport Init.Grind.Lemmas\nimport Init.Grind.ToInt\nimport Init.Grind.Norm\nimport Init.Grind.Cases\nimport Init.Grind.Order\nimport Init.Data.Int.OfNat\nimport Init.Data.Ord.Basic\n";
 fn name(text: &str) -> Name {
     Name::from_components(text.split('.'))
 }
@@ -47,11 +48,11 @@ fn record_failure(failures: &mut Vec<String>, label: &str, detail: String) {
     );
     failures.push(label.to_owned());
 }
-fn base(library: &Path) -> Engine {
-    base_with_roots(library, ROOTS, 4)
+fn base_with_roots(library: &Path, modules: &[&str], threads: usize) -> Engine {
+    import_roots(library, modules, threads).engine
 }
 
-fn base_with_roots(library: &Path, modules: &[&str], threads: usize) -> Engine {
+fn import_roots(library: &Path, modules: &[&str], threads: usize) -> SourceOleanImport {
     let roots: Vec<_> = modules.iter().map(|text| name(text)).collect();
     let mut pending = roots.clone();
     let mut seen = BTreeSet::new();
@@ -116,10 +117,83 @@ fn base_with_roots(library: &Path, modules: &[&str], threads: usize) -> Engine {
     };
     assert_eq!(imported.checked.modules.len(), inputs.len());
     eprintln!(
-        "grind: import complete ({} modules)",
-        imported.checked.modules.len()
+        "grind: import complete ({} modules, {} registered patterns)",
+        imported.checked.modules.len(),
+        fln_elab::grind_patterns::read(imported.engine.environment())
+            .unwrap()
+            .len()
     );
-    imported.engine
+    imported
+}
+
+fn assert_grind_references(imported: SourceOleanImport, compiler: &Path, directory: &Path) {
+    use fln::source_check::inspect::SourceIleanLimits;
+    use fln::source_check::modules::{
+        SourceModuleCacheLimits, SourceModuleCheckLimits, SourceModuleSession,
+    };
+    use fln::{IleanBudget, IleanRefIdent, SourceModuleInput};
+
+    let source = format!(
+        "{HEADER}{}",
+        r#"theorem chosen : True := True.intro
+theorem tried (P : Prop) : P ∨ True := by
+  first | (apply Or.inl; grind only [(chosen)]) | (apply Or.inr; exact True.intro)
+theorem direct (P : Prop) : P ∨ True := by
+  first | (apply Or.inl; grind only [chosen]) | (apply Or.inr; exact True.intro)
+theorem used : True := by grind only [chosen]
+theorem usedTerm : True := by grind only [(chosen)]
+theorem nested : True := by grind only [((chosen))]
+theorem bare : True := by exact (chosen)
+theorem useFunction : True := by grind only [funCC Nat.succ]
+"#
+    );
+    std::fs::write(directory.join("GrindRefs.lean"), &source).unwrap();
+    let result = Command::new(compiler)
+        .current_dir(directory)
+        .args(["-j1", "-i", "GrindRefs.ilean", "GrindRefs.lean"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "grind .ilean oracle: {result:?}");
+    let oracle = fln::decode_ilean(
+        &std::fs::read(directory.join("GrindRefs.ilean")).unwrap(),
+        IleanBudget::default(),
+    )
+    .unwrap();
+    let mut session = SourceModuleSession::from_lean_imports(
+        imported,
+        KVMap::new(),
+        SourceModuleCheckLimits::new(limits()),
+        SourceModuleCacheLimits::default(),
+    );
+    let module = name("GrindRefs");
+    let inputs = [SourceModuleInput {
+        name: &module,
+        source: source.as_bytes(),
+    }];
+    let actual = session
+        .ilean(&inputs, &module, SourceIleanLimits::default())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let key = IleanRefIdent::Const {
+        module: "GrindRefs".into(),
+        name: "chosen".into(),
+    };
+    let usages = &actual.references[&key].usages;
+    assert_eq!(
+        usages
+            .iter()
+            .map(|u| u.parent_decl.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "tried", "tried", "direct", "used", "usedTerm", "usedTerm", "nested", "nested",
+            "nested", "bare", "bare"
+        ]
+    );
+    assert_eq!(
+        actual, oracle,
+        "visited grind parameters must keep their original ranges"
+    );
 }
 
 const ACCEPT: &[(&str, &str)] = &[
@@ -356,6 +430,50 @@ const ACCEPT: &[(&str, &str)] = &[
         "axiom Flag : Prop\naxiom flag : Flag\ntheorem witnessFlag : Flag := flag\nexample : Flag := by grind [witnessFlag]\ninductive Done : Prop where\n  | ok\nexample : Done := by grind only [Done.ok]",
     ),
     (
+        "ground_predicate_directions",
+        "opaque d : Nat := 1\nopaque R : Nat → Prop := fun _ => False\naxiom rd : R d\nexample : R d := by grind only [. rd]\nexample : R d := by grind only [← rd]",
+    ),
+    (
+        "ground_equation_directions",
+        "opaque d : Nat := 1\nopaque e : Nat := 0\naxiom de : d = e\nexample : d = e := by grind only [= de]\nexample : d = e := by grind only [=_ de]\nexample : d = e := by grind only [_=_ de]",
+    ),
+    (
+        "ground_modifier_checks_precede_success",
+        "opaque d : Nat := 1\nopaque R : Nat → Prop := fun _ => False\naxiom rd : R d\nexample : True := by\n  try grind only [= rd]\n  try grind only [→ rd]\n  exact True.intro",
+    ),
+    (
+        "ground_parameter_activates_without_an_observed_application",
+        "opaque P : Nat → Prop := fun _ => True\nopaque a : Nat := 0\naxiom pa : P a\naxiom bad (x : Nat) : P x → False\nexample : False := by grind only [pa, → bad]",
+    ),
+    (
+        "ground_parameter_feeds_congruence",
+        "opaque P : Nat → Prop := fun _ => True\nopaque a : Nat := 0\nopaque b : Nat := 1\naxiom pa : P a\naxiom ab : a = b\nexample : P b := by grind only [pa, ab]",
+    ),
+    (
+        "invalid_global_parameters_restore_the_goal",
+        "opaque P : Nat → Prop := fun _ => True\nopaque Q : Nat → Prop := fun _ => True\naxiom pq (x : Nat) : P x → Q x\ndef proof : True := True.intro\nexample : True := by\n  try grind only [P]\n  try grind only [proof]\n  try grind only [= pq]\n  exact True.intro",
+    ),
+    (
+        "only_keeps_unselected_definitions_folded",
+        "def token : Nat := 137\ndef mark (a : Nat) := a\nexample : token = 137 := by\n  try grind only\n  rfl\nexample : mark 137 = 137 := by\n  try grind only\n  rfl\nexample : token = 137 := by grind only [token]\nexample : mark 137 = 137 := by grind only [mark]",
+    ),
+    (
+        "failed_local_only_search_restores_the_goal",
+        "example (P Q : Prop) (h : P) : Q ∨ P := by\n  first | (apply Or.inl; grind only) | (apply Or.inr; exact h)",
+    ),
+    (
+        "failed_proposition_rolls_back_before_the_next_branch",
+        "example (P Q : Prop) (h : P) : Q ∨ P := by\n  first | (apply Or.inl; grind) | (apply Or.inr; exact h)",
+    ),
+    (
+        "failed_existential_rolls_back_before_the_next_branch",
+        "example (P : Nat → Prop) (a : Nat) (h : ∃ x, P x) : P a ∨ (∃ x, P x) := by\n  first | (apply Or.inl; grind) | (apply Or.inr; exact h)",
+    ),
+    (
+        "failed_arithmetic_rolls_back_before_the_next_branch",
+        "example (n : Nat) (h : n ≤ 3) : n < 3 ∨ n ≤ 3 := by\n  first | (apply Or.inl; grind) | (apply Or.inr; exact h)",
+    ),
+    (
         "arithmetic_identity",
         "example (a : Nat) : a + 0 = a := by grind only []",
     ),
@@ -440,6 +558,26 @@ const ACCEPT: &[(&str, &str)] = &[
         "example (P Q : Nat → Prop) (n : Nat) (h : P (1 + n)) (step : ∀ x, P (x + 1) → Q x) : Q n := by grind",
     ),
     (
+        "named_function_congruence_requires_both_heads",
+        "opaque fixed : Nat → Nat → Nat := fun _ _ => 0\nopaque other : Nat → Nat := fun _ => 0\nexample (a b : Nat) (h : fixed a = other) : fixed a b = other b := by grind only [funCC fixed, funCC other]",
+    ),
+    (
+        "named_function_congruence_same_head",
+        "opaque fixed : Nat → Nat → Nat := fun _ _ => 0\nexample (a b c : Nat) (h : fixed a = fixed b) : fixed a c = fixed b c := by grind only [funCC fixed]",
+    ),
+    (
+        "global_function_congruence_survives_only",
+        "opaque fixed : Nat → Nat → Nat := fun _ _ => 0\nattribute [grind funCC] fixed\nattribute [grind funCC] fixed\nexample (a b c : Nat) (h : fixed a = fixed b) : fixed a c = fixed b c := by grind only",
+    ),
+    (
+        "partial_application_failure_restores_the_next_branch",
+        "opaque fixed : Nat → Nat → Nat := fun _ _ => 0\nexample (a b c : Nat) (h : fixed a = fixed b) : fixed a c = fixed b c := by\n  first | grind | grind [funCC fixed]",
+    ),
+    (
+        "custom_addition_failure_restores_the_next_branch",
+        "def customAdd : Add Nat := ⟨fun left _ => left⟩\nexample (P : Nat → Prop) (n : Nat) (h : P (@HAdd.hAdd Nat Nat Nat (@instHAdd Nat customAdd) n 1)) : P (@HAdd.hAdd Nat Nat Nat (@instHAdd Nat customAdd) 1 n) ∨ P n := by\n  first | (apply Or.inl; grind) | (apply Or.inr; exact h)",
+    ),
+    (
         "arithmetic_custom_add_control",
         "def customAdd : Add Nat := ⟨fun left _ => left⟩\nexample (n : Nat) : @HAdd.hAdd Nat Nat Nat (@instHAdd Nat customAdd) n 1 = n := rfl",
     ),
@@ -490,6 +628,10 @@ const REFUSE: &[(&str, &str)] = &[
     (
         "constant_partial_function",
         "opaque fixed : Nat → Nat → Nat := fun _ _ => 0\nopaque other : Nat → Nat := fun _ => 0\nexample (a b : Nat) (h : fixed a = other) : fixed a b = other b := by grind",
+    ),
+    (
+        "only_one_function_congruence_head",
+        "opaque fixed : Nat → Nat → Nat := fun _ _ => 0\nopaque other : Nat → Nat := fun _ => 0\nexample (a b : Nat) (h : fixed a = other) : fixed a b = other b := by grind [funCC fixed]",
     ),
     (
         "constant_partial_equality",
@@ -713,11 +855,11 @@ fn ground_and_quantified_grind_proofs_and_refusals_match_the_live_pin() {
             );
             let directory = std::env::temp_dir().join(format!("fln-grind-{}", std::process::id()));
             std::fs::create_dir_all(&directory).unwrap();
-            for (accepted, cases) in [
-                (true, ACCEPT),
-                (false, REFUSE),
-                (true, UNSUPPORTED),
-                (false, EXHAUST_CASES),
+            for (accepted, check_diagnostic, cases) in [
+                (true, false, ACCEPT),
+                (false, true, REFUSE),
+                (true, false, UNSUPPORTED),
+                (false, false, EXHAUST_CASES),
             ] {
                 for (label, source) in cases {
                     let path = directory.join(format!("{label}.lean"));
@@ -734,6 +876,23 @@ fn ground_and_quantified_grind_proofs_and_refusals_match_the_live_pin() {
                         String::from_utf8_lossy(&result.stdout),
                         String::from_utf8_lossy(&result.stderr)
                     );
+                    if check_diagnostic {
+                        // A missing imported lemma (e.g. Lean.Grind.Order.nat_eq)
+                        // also exits 1. Require the actual tactic or script error.
+                        let expected = match *label {
+                            "after_success" => "No goals to be solved",
+                            "try_must_not_skip" => "unsolved goals",
+                            "explicit_redundant_local" => "redundant parameter",
+                            "explicit_nonproof" => "proof term expected",
+                            _ => "`grind` failed",
+                        };
+                        let output = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&result.stdout),
+                            String::from_utf8_lossy(&result.stderr)
+                        );
+                        assert!(output.contains(expected), "pin {label}: {output}");
+                    }
                 }
             }
             for (label, source, diagnostic, _) in GOAL_ACCOUNTING {
@@ -754,7 +913,9 @@ fn ground_and_quantified_grind_proofs_and_refusals_match_the_live_pin() {
                     "pin {label}: expected {diagnostic:?}, got {output}"
                 );
             }
-            let engine = base(&library);
+            let imported = import_roots(&library, ROOTS, 4);
+            let engine = imported.engine.clone();
+            assert_grind_references(imported, &compiler, &directory);
             assert_arithmetic_provider_boundary(&engine);
             let options = KVMap::new();
             let before = engine.logical_root(&options);

@@ -73,6 +73,8 @@ pub enum TacticError {
     /// pin's `checkTypeIsProp`).
     InvalidSimpTheorem,
     InvalidGrindParameter(String),
+    /// A counterexample to the problem visible to grind, allowing fallback.
+    GrindFailed,
     ReverseSimpExtension,
     ReverseSimproc(Name),
     DecisionNotTrue,
@@ -345,6 +347,7 @@ impl std::fmt::Display for TacticError {
                 write!(f, "Invalid simp theorem: Expected a proposition")
             }
             Self::InvalidGrindParameter(message) => f.write_str(message),
+            Self::GrindFailed => f.write_str("`grind` failed"),
             Self::ReverseSimpExtension => {
                 write!(
                     f,

@@ -53,6 +53,32 @@ fn fixture() -> (Environment, GrindPattern) {
 }
 
 #[test]
+fn congruence_tags_are_idempotent_and_do_not_install_theorems() {
+    let (env, _) = fixture();
+    let next = register_fun_cc(&env, &n("f")).unwrap();
+    let twice = register_fun_cc(&next, &n("f")).unwrap();
+    assert!(next.has_same_extensions(&twice));
+    assert_eq!(fun_cc(&next).unwrap(), HashSet::from([n("f")]));
+    assert!(read(&next).unwrap().is_empty());
+    assert!(fun_cc(&env).unwrap().is_empty());
+    assert_eq!(
+        register_fun_cc(&next, &n("missing")).err(),
+        Some(Error::UnknownDeclaration(n("missing")))
+    );
+
+    let key = fun_cc_descriptor().name;
+    let mut invalid = vec![];
+    crate::instances::write_name(&n("g"), &mut invalid).unwrap();
+    invalid.push(0);
+    let malformed = next.push_extension_entry(&key, invalid).unwrap();
+    assert_eq!(fun_cc(&malformed), Err(Error::Malformed));
+    assert_eq!(
+        register_fun_cc(&malformed, &n("g")).err(),
+        Some(Error::Malformed)
+    );
+}
+
+#[test]
 fn rows_remain_ordered_and_a_failed_batch_publishes_nothing() {
     let (env, first) = fixture();
     let second = GrindPattern {

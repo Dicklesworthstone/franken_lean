@@ -6,22 +6,23 @@ mod replay;
 use super::*;
 use crate::arithmetic::{OmegaLimits, OmegaResource};
 use fln_bignum::int::BigInt;
+pub(super) use normalize::{Binary, custom_operation, small_arithmetic, small_numeral};
 use replay::{apply, constant, integer, resource};
 use std::collections::{HashSet, VecDeque};
 
 #[derive(Clone, Copy)]
-enum Relation {
+pub(super) enum Relation {
     Le,
     Lt,
     Eq,
     Ne,
 }
 #[derive(Clone)]
-struct Comparison {
-    relation: Relation,
+pub(super) struct Comparison {
+    pub(super) relation: Relation,
     natural: bool,
-    left: Expr,
-    right: Expr,
+    pub(super) left: Expr,
+    pub(super) right: Expr,
 }
 #[derive(Clone)]
 struct Facts {
@@ -146,7 +147,7 @@ fn relation_expression(comparison: &Comparison) -> Expr {
         )
     }
 }
-fn comparison(proposition: &Expr) -> Option<Comparison> {
+pub(super) fn comparison(proposition: &Expr) -> Option<Comparison> {
     // Grind's abbreviation reduction exposes a class field as a projection
     // even when the dictionary itself stays semireducible. Recognize only the
     // pinned arithmetic dictionaries: an arbitrary LE/LT instance need not

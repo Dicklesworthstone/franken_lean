@@ -663,11 +663,16 @@ pub fn apply(
                 }
                 continue;
             }
-            Modifier::Inj
-            | Modifier::FunCC
-            | Modifier::Unfold
-            | Modifier::Symbol
-            | Modifier::Gen => {
+            Modifier::FunCC => {
+                if request.kind != Kind::Global {
+                    return Err(registry_error(GrindPatternError::Unsupported(
+                        "local or scoped grind funCC attribute",
+                    )));
+                }
+                next = registry::register_fun_cc(&next, declaration).map_err(registry_error)?;
+                continue;
+            }
+            Modifier::Inj | Modifier::Unfold | Modifier::Symbol | Modifier::Gen => {
                 continue;
             }
             Modifier::Eq { .. } | Modifier::EqRhs { .. } | Modifier::EqBoth { .. } => {

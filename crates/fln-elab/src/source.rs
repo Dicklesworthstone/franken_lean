@@ -3419,6 +3419,7 @@ impl Context {
             VisitWithoutImplicitLambda(&'a Syntax, Option<Expr>, bool),
             RestoreImplicitLambda(usize),
             Observe(&'a Syntax, LocalContext),
+            RecordParentheses(&'a Syntax),
             Function(&'a [Syntax], Option<Expr>, bool),
             StartApplication(&'a Syntax, &'a Syntax, &'a [Syntax], Option<Expr>, bool),
             NamedNext(application::NamedApplication<'a>),
@@ -3969,6 +3970,12 @@ impl Context {
                                 let term = values.last().expect("observed term visit");
                                 self.observe_term(syntax, term.clone(), locals)?;
                             }
+                            Task::RecordParentheses(syntax) => {
+                                let term = values.last().expect("parenthesized term visit");
+                                if let ExprNode::Const { name, .. } = term.value.node() {
+                                    self.record_constant_use(syntax, name)?;
+                                }
+                            }
                             Task::CaptureRecursiveContext => {
                                 let value = values.pop().expect("contextual match visit");
                                 values.push(self.capture_recursive_context(value)?);
@@ -4068,6 +4075,9 @@ impl Context {
                                     tasks.push(Task::Observe(syntax, self.txn.lctx.clone()));
                                 }
                                 if let Some(inner) = parenthesized_inner(syntax)? {
+                                    if self.references.is_some() {
+                                        tasks.push(Task::RecordParentheses(syntax));
+                                    }
                                     tasks.push(Task::Visit(inner, expected, finish));
                                     continue;
                                 }

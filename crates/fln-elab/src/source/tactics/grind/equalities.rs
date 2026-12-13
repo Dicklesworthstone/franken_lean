@@ -15,6 +15,7 @@ pub(super) struct Node {
 #[derive(Clone, Default)]
 pub(super) struct Equalities {
     pub nodes: Vec<Node>,
+    pub(super) fun_cc: HashSet<Name>,
     indices: HashMap<Expr, usize>,
     parents: Vec<usize>,
     edges: Vec<Vec<(usize, Expr)>>,
@@ -275,9 +276,18 @@ impl Equalities {
             right_args.push(argument);
             right = head;
         }
+        // Immediate function equality suffices only when *both* applications
+        // participate in higher-order congruence. A mixed pair cannot use it.
+        let enabled = |id: usize| match self.nodes[id].term.node() {
+            ExprNode::FVar { .. } => true,
+            ExprNode::Const { name, .. } => self.fun_cc.contains(name),
+            _ => false,
+        };
+        if enabled(left) && enabled(right) {
+            return Ok(true);
+        }
         Ok(
             match (self.nodes[left].term.node(), self.nodes[right].term.node()) {
-                (ExprNode::FVar { .. }, ExprNode::FVar { .. }) => true,
                 (
                     ExprNode::Const { name: f, levels: u },
                     ExprNode::Const { name: g, levels: v },

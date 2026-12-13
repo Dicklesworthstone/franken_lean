@@ -5,11 +5,11 @@
 //! their original proofs; Nat/Int arithmetic replays the native solver's
 //! certificates through the same admitted lemmas as omega. Other theories and
 //! custom configurations remain outside this fragment.
-//! Invalid parameters are ordinary errors. Incomplete proof search is a
-//! nonrecoverable capability refusal: it must
-//! never make "try grind; ..." accept a script the pin would already have closed.
+//! Invalid parameters and witnessed failures are ordinary errors. An
+//! incomplete search alone can never make `try grind` skip a possible proof.
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
+mod counterexample;
 mod equalities;
 mod existentials;
 mod quantifiers;
@@ -312,9 +312,13 @@ fn false_elim(target: Expr, proof: Expr) -> Expr {
 fn restore(context: &mut Context, before: Context) {
     let spent = context.txn.budget.heartbeats_consumed;
     let aux_names = context.aux_names.take();
+    // As at the enclosing tactic checkpoint, visited syntax remains an
+    // editor use even when this branch fails. Keep the spent budget too.
+    let references = context.references.take();
     *context = before;
     context.txn.budget.heartbeats_consumed = spent;
     context.aux_names = aux_names;
+    context.references = references;
 }
 
 fn constructor_shape(context: &mut Context, value: &Expr) -> Result<Option<(Name, usize)>, Error> {
@@ -1037,12 +1041,17 @@ impl Context {
         let Syntax::Node { kind, args, .. } = modifier else {
             return Err(unsupported());
         };
-        if *kind == parser_kind(&["Attr", "grindUsr"]) {
-            let [keyword] = args.as_slice() else {
-                return Err(unsupported());
-            };
-            expect_atom(keyword, "usr", "registered grind patterns")?;
-            return Ok(Some(PatternKind::User));
+        for (node, text, selection) in [
+            ("grindUsr", "usr", PatternKind::User),
+            ("grindFunCC", "funCC", PatternKind::FunCC),
+        ] {
+            if *kind == parser_kind(&["Attr", node]) {
+                let [keyword] = args.as_slice() else {
+                    return Err(unsupported());
+                };
+                expect_atom(keyword, text, "grind modifier")?;
+                return Ok(Some(selection));
+            }
         }
         for (node, atoms, selection) in [
             ("grindEq", &["="][..], PatternKind::EqualityLeft),
@@ -1178,7 +1187,15 @@ impl Context {
             fln_env::constants::ConstantInfo::Defn(definition) => {
                 user_pattern && definition.safety == fln_env::constants::DefinitionSafety::Safe
             }
-            fln_env::constants::ConstantInfo::Opaque(value) => user_pattern && !value.is_unsafe,
+            fln_env::constants::ConstantInfo::Opaque(value) => {
+                if !user_pattern && !value.is_unsafe {
+                    return Err(invalid_parameter(format!(
+                        "invalid `grind` parameter, `{}` is not a theorem, definition, or inductive type",
+                        resolved.to_display_string()
+                    )));
+                }
+                user_pattern && !value.is_unsafe
+            }
             _ => false,
         };
         if !admitted {
@@ -1281,6 +1298,15 @@ impl Context {
                 resolved.to_display_string()
             )));
         }
+        // A proof defined with def has no equation theorems. In contrast,
+        // missing metadata for a data definition is still a capability gap.
+        let definition_type = definition.base.type_.clone();
+        if is_prop(self, &definition_type)? {
+            return Err(invalid_parameter(format!(
+                "failed to generate equation theorems for `{}`",
+                resolved.to_display_string()
+            )));
+        }
         let Some((owner, equations)) = self.rewrite_rule_equations(syntax)? else {
             return Err(unsupported());
         };
@@ -1373,6 +1399,9 @@ impl Context {
                 return Err(unsupported());
             }
             let mut state = State::default();
+            // The pin retains function congruence tags under `only`.
+            state.graph.fun_cc = crate::grind_patterns::fun_cc(&self.txn.env)
+                .map_err(crate::source::grind_patterns::registry_error)?;
             state.observe(self, &target)?;
             for local in goal.lctx.decls().to_vec() {
                 self.tick()?;
@@ -1388,6 +1417,7 @@ impl Context {
             }
             let registered = crate::grind_patterns::read(&self.txn.env)
                 .map_err(crate::source::grind_patterns::registry_error)?;
+            let mut extra_facts = Vec::new();
             if !only {
                 for row in &registered {
                     self.grind_registered_pattern(&mut state.quantifiers, row)?;
@@ -1395,7 +1425,11 @@ impl Context {
             }
             for (parameter, modifier) in parameters {
                 let declaration = self.grind_parameter_name(parameter)?;
-                if modifier == Some(PatternKind::User) {
+                if let Some(name) = &declaration {
+                    // Global names bypass ordinary term elaboration.
+                    self.record_constant_use(parameter, name)?;
+                }
+                if matches!(modifier, Some(PatternKind::User | PatternKind::FunCC)) {
                     // The pin uses `usr` only to restore a declaration's user
                     // patterns in `grind only`; ordinary `[thm]` infers patterns.
                     let Some(resolved) = declaration else {
@@ -1403,6 +1437,10 @@ impl Context {
                             "invalid `grind` parameter, only global declarations are allowed with this kind of modifier",
                         ));
                     };
+                    if modifier == Some(PatternKind::FunCC) {
+                        state.graph.fun_cc.insert(resolved);
+                        continue;
+                    }
                     if !only {
                         return Err(invalid_parameter(
                             "the modifier `usr` is only relevant in parameters for `grind only`",
@@ -1464,24 +1502,42 @@ impl Context {
                         return Err(unsupported());
                     }
                 } else {
-                    if modifier.is_some() || !level_params.is_empty() {
+                    if !level_params.is_empty() {
                         return Err(unsupported());
                     }
-                    // isFactDecl (Lean/Elab/Tactic/Grind/Param.lean) asserts
-                    // unindexable ground declarations directly. A nullary
-                    // proposition has no application to index. Keep bare
-                    // applications on the pattern path until we can determine
-                    // their activation, even when all arguments are ground.
-                    if matches!(parameter, Syntax::Ident { .. })
-                        && !matches!(evidence.type_.node(), ExprNode::Const { .. })
-                    {
-                        return Err(unsupported());
+                    if let Some(kind) = modifier {
+                        Quantifiers::check_ground_modifier(self, &evidence, kind)?;
                     }
+                    // Explicit global parameters are already active. The pin
+                    // asserts unindexable facts directly and instantiates an
+                    // indexed theorem with zero binders once, without waiting
+                    // for a matching term (EMatch.instantiateGroundTheorem).
+                    // Both contribute the original proof to saturation.
+                    extra_facts.push(evidence.type_.clone());
                     state.enqueue(self, evidence)?;
                 }
             }
-            let proof = state.solve(self, &target, 0)?.ok_or_else(unsupported)?;
-            self.close_proof_goal(goal, proof)
+            let external = state.quantifiers.len();
+            if let Some(proof) = state.solve(self, &target, 0)? {
+                return self.close_proof_goal(goal, proof);
+            }
+            let symbols = state.quantifiers.external_hypotheses(
+                self,
+                external,
+                &state.graph,
+                &mut extra_facts,
+            )?;
+            if counterexample::found(
+                self,
+                &target,
+                extra_facts,
+                symbols,
+                only,
+                &state.graph.fun_cc,
+            )? {
+                return Err(error(TacticError::GrindFailed));
+            }
+            Err(unsupported())
         })();
         if result.is_err() {
             restore(self, before);

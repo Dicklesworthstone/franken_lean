@@ -194,19 +194,40 @@ impl Context {
         Ok(Some(definition.clone()))
     }
 
+    // Reserve the cloned context only when a column actually needs a trial.
+    // Ordinary identifier lookup runs inside do/match lowering on small stacks.
+    // Keep the work charge even when the speculative result is discarded.
+    fn pattern_column_trial(
+        &mut self,
+        probe: impl FnOnce(&mut Self) -> Result<Expr, NatDefinitionElabError>,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut trial = self.clone();
+        let result = probe(&mut trial);
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(problem) if tactics::backtrack::recoverable(&problem) => Ok(None),
+            Err(problem) => Err(problem),
+        }
+    }
+
+    fn pattern_column_whnf(
+        &mut self,
+        type_: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.pattern_column_trial(|trial| {
+            trial.whnf_with_transparency(type_, UnificationTransparency::Default, false)
+        })
+    }
+
     /// Reduce `type_` speculatively (without mutating caller metavariables) and
     /// return its inductive head family name when it names an admitted inductive.
     pub(in crate::source) fn inductive_family_of_type(
         &mut self,
         type_: &Expr,
     ) -> Result<Option<Name>, NatDefinitionElabError> {
-        let mut trial = self.clone();
-        let reduced = trial.whnf_with_transparency(type_, UnificationTransparency::Default, false);
-        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-        let reduced = match reduced {
-            Ok(reduced) => reduced,
-            Err(problem) if !tactics::backtrack::recoverable(&problem) => return Err(problem),
-            Err(_) => return Ok(None),
+        let Some(reduced) = self.pattern_column_whnf(type_)? else {
+            return Ok(None);
         };
         let (head, _) = operators::spine(&reduced);
         let ExprNode::Const { name, .. } = head.node() else {
@@ -277,13 +298,24 @@ impl Context {
                         })
                     {
                         Some(recursion.reference.type_.clone())
-                    } else if let Ok(Some(resolved)) = self.resolve_source_name(val) {
-                        self.txn
-                            .env
-                            .find(&resolved)
-                            .map(|info| info.constant_val().type_.clone())
                     } else {
-                        None
+                        match self.resolve_source_name(val) {
+                            Ok(Some(resolved)) => self
+                                .txn
+                                .env
+                                .find(&resolved)
+                                .map(|info| info.constant_val().type_.clone()),
+                            // Generated numeric binders have no source spelling.
+                            // Overloaded names also need later type information.
+                            Ok(None)
+                            | Err(NatDefinitionElabError::Inference(
+                                SourceInferenceError::NameScope(
+                                    scope::ScopeError::InvalidName
+                                    | scope::ScopeError::Ambiguous(..),
+                                ),
+                            )) => None,
+                            Err(problem) => return Err(problem),
+                        }
                     }
                 }
                 _ => None,
@@ -293,19 +325,8 @@ impl Context {
                     let mut remaining = arguments.len();
                     while remaining > 0 {
                         self.tick()?;
-                        let mut trial = self.clone();
-                        let reduced = trial.whnf_with_transparency(
-                            &ty,
-                            UnificationTransparency::Default,
-                            false,
-                        );
-                        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-                        let reduced = match reduced {
-                            Ok(reduced) => reduced,
-                            Err(problem) if !tactics::backtrack::recoverable(&problem) => {
-                                return Err(problem);
-                            }
-                            Err(_) => break,
+                        let Some(reduced) = self.pattern_column_whnf(&ty)? else {
+                            break;
                         };
                         let ExprNode::ForallE {
                             binder_info, body, ..
@@ -327,17 +348,11 @@ impl Context {
                 && allow_speculative
                 && !tags.is_empty()
                 && alts.is_some_and(|alts| column_has_candidate_dot_tag(alts, col_idx, &tags))
+                && let Some(type_) = self.pattern_column_trial(|trial| {
+                    trial.term(&parts[1], None).map(|typed| typed.type_)
+                })?
             {
-                let mut trial = self.clone();
-                let inferred = trial.term(&parts[1], None);
-                self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-                match inferred {
-                    Ok(typed) => family = self.inductive_family_of_type(&typed.type_)?,
-                    Err(problem) if !tactics::backtrack::recoverable(&problem) => {
-                        return Err(problem);
-                    }
-                    Err(_) => {}
-                }
+                family = self.inductive_family_of_type(&type_)?;
             }
             families.push(family);
         }
@@ -1097,5 +1112,32 @@ impl Context {
             }
         }
         Ok(determined)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_discriminant_lookup_stop_is_not_an_unknown_family() {
+        let column = Syntax::node(
+            parser_kind(&["Term", "matchDiscr"]),
+            vec![null(vec![]), identifier(Name::from_components(["missing"]))],
+        );
+        let budget = Budget::for_stack_bytes(2 * 1024 * 1024);
+        let mut fresh = Context::new(&Environment::new(), budget);
+        assert_eq!(fresh.pattern_column_families(&[&column]).unwrap(), [None]);
+
+        // The column visit fits. The namespace lookup itself runs out of work.
+        let mut limited = Context::new(&Environment::new(), budget);
+        limited.txn.budget.max_heartbeats = 1;
+        assert!(matches!(
+            limited.pattern_column_families(&[&column]),
+            Err(NatDefinitionElabError::Inference(
+                SourceInferenceError::ResourceLimit
+            ))
+        ));
+        assert_eq!(limited.txn.budget.heartbeats_consumed, 2);
     }
 }
