@@ -1710,6 +1710,12 @@ impl Model<'_> {
             };
             let explicit = anonymous_ctor::explicit_fields(&ctor_info)?;
             if elements.len() > explicit && explicit >= 1 {
+                if explicit == 1
+                    && (depth >= 16
+                        || super::matching::single_explicit_field_head(&ctor_info) == Some(family))
+                {
+                    return Ok(Err(Stop::Unknown));
+                }
                 let Syntax::Node { args, .. } = syntax else {
                     return Ok(Err(Stop::Unknown));
                 };

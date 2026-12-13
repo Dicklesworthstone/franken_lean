@@ -901,7 +901,7 @@ impl Context {
         ))
     }
 
-    fn matrix_name(&mut self) -> Result<Name, NatDefinitionElabError> {
+    pub(super) fn matrix_name(&mut self) -> Result<Name, NatDefinitionElabError> {
         let id = self.next;
         self.fresh_name()?;
         // Numeric components below anonymous are not spellable source binders.

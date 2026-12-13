@@ -8,10 +8,15 @@ use super::*;
 use fln_env::constants::{ConstantInfo, ConstructorVal};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum AlternativeBody<'a> {
     Script(&'a Syntax),
     Term(&'a Syntax),
+    NestedAnonymous {
+        rest_name: Name,
+        nested: matching::NestedAnonymous<'a>,
+        generalizing: bool,
+    },
 }
 struct Alternative<'a> {
     names: Vec<Name>,
@@ -1594,7 +1599,7 @@ impl Context {
         if let EliminationSyntax::Match(parts, _) | EliminationSyntax::RecursiveMatch(parts) = input
         {
             let patterns = self.match_patterns(*parts, name, &family.ctors, &family_type)?;
-            for (ctor, (fields, syntax)) in patterns.constructors {
+            for (ctor, (fields, body)) in patterns.constructors {
                 scripts.insert(
                     ctor,
                     Alternative {
@@ -1602,7 +1607,18 @@ impl Context {
                             .into_iter()
                             .map(|name| name.unwrap_or_else(Name::anonymous))
                             .collect(),
-                        body: AlternativeBody::Term(syntax),
+                        body: match body {
+                            matching::BranchBody::Syntax(syntax) => AlternativeBody::Term(syntax),
+                            matching::BranchBody::NestedAnonymous {
+                                rest_name,
+                                nested,
+                                generalizing,
+                            } => AlternativeBody::NestedAnonymous {
+                                rest_name,
+                                nested,
+                                generalizing,
+                            },
+                        },
                         explicit_fields: false,
                         exact_fields: true,
                         whole: None,
@@ -1952,12 +1968,14 @@ impl Context {
                         super::super::trace::append_tag(parent, minor_name),
                     );
                 }
-                let body = alternative.map(|alt| alt.body);
+                let body = alternative.map(|alt| alt.body.clone());
                 proof.work.push(if let Some(syntax) = pre_tactic {
                     let body = match body {
                         Some(AlternativeBody::Script(body)) => Some(body),
                         None => None,
-                        Some(AlternativeBody::Term(_)) => {
+                        Some(
+                            AlternativeBody::Term(_) | AlternativeBody::NestedAnonymous { .. },
+                        ) => {
                             return Err(error(TacticError::MalformedScript));
                         }
                     };
@@ -1976,6 +1994,22 @@ impl Context {
                             Work::Script(branch, self.proof_instructions(syntax)?)
                         }
                         Some(AlternativeBody::Term(syntax)) => Work::Term(branch, syntax, source),
+                        Some(AlternativeBody::NestedAnonymous {
+                            rest_name,
+                            nested,
+                            generalizing,
+                        }) => {
+                            let rest_id = branch
+                                .lctx
+                                .decls()
+                                .iter()
+                                .rev()
+                                .find(|local| local.user_name == rest_name)
+                                .ok_or_else(|| error(TacticError::EliminationLocal))?
+                                .id
+                                .clone();
+                            Work::NestedAnonymous(branch, rest_id, nested, generalizing)
+                        }
                         None => Work::Goal(branch),
                     }
                 });

@@ -182,3 +182,43 @@ fn an_anonymous_constructor_pattern_on_a_many_constructor_type_is_refused() {
         "{error}"
     );
 }
+
+#[test]
+fn right_nested_anonymous_constructor_patterns_nest_excess_fields() {
+    for source in [
+        "theorem and_left_comm (a b c : Prop) : a ∧ b ∧ c ↔ b ∧ a ∧ c := Iff.intro (fun ⟨ha, hb, hc⟩ => ⟨hb, ha, hc⟩) (fun ⟨hb, ha, hc⟩ => ⟨ha, hb, hc⟩)".to_string(),
+        "theorem and_four (a b c d : Prop) (h : a ∧ b ∧ c ∧ d) : d ∧ c ∧ b ∧ a := match h with | ⟨ha, hb, hc, hd⟩ => ⟨hd, hc, hb, ha⟩".to_string(),
+        "theorem let_and_three (a b c : Prop) (h : a ∧ b ∧ c) : c := let ⟨_, _, hc⟩ := h; hc".to_string(),
+        "theorem tactic_match_three (a b c : Prop) (h : a ∧ b ∧ c) : c ∧ a := by match h with | ⟨ha, _, hc⟩ => exact ⟨hc, ha⟩".to_string(),
+        "inductive Ex {α : Type} (p : α → Prop) : Prop where | intro (w : α) (h : p w) : Ex p\ntheorem ex_two (P : Nat → Nat → Prop) (h : Ex fun x => Ex fun y => P x y) : Ex fun y => Ex fun x => P x y := match h with | ⟨x, y, hxy⟩ => ⟨y, x, hxy⟩".to_string(),
+        format!(
+            "{POINT}structure Seg where\n  a : Point\n  b : Point\ndef sumSeg : Seg → Nat\n  | ⟨⟨x1, y1⟩, x2, y2⟩ => x1 + y1 + x2 + y2\ntheorem t : sumSeg ⟨⟨1, 2⟩, 3, 4⟩ = 10 := rfl"
+        ),
+        format!(
+            "{POINT}structure Box (α : Type) where\n  val : α\ndef sumBox (b : Box Point) : Nat := match b with | ⟨x, y⟩ => x + y\ntheorem t : sumBox ⟨⟨3, 4⟩⟩ = 7 := rfl"
+        ),
+        format!(
+            "{POINT}structure Pair (α β : Type) where\n  fst : α\n  snd : β\ndef pickSecond : Pair Nat Point → Nat\n  | ⟨a, 0, y⟩ => a + y\n  | ⟨a, x + 1, y⟩ => a + x + y\ntheorem t : pickSecond ⟨1, 0, 4⟩ + pickSecond ⟨1, 2, 4⟩ = 11 := rfl"
+        ),
+        format!(
+            "{POINT}structure Box (α : Type) where\n  val : α\ndef sumBox2 (b : Box (Box Point)) : Nat := match b with | ⟨x, y⟩ => x + y\ntheorem t : sumBox2 ⟨⟨⟨3, 4⟩⟩⟩ = 7 := rfl"
+        ),
+    ] {
+        assert!(
+            matches!(check(&source), Ok(Outcome::Complete(_))),
+            "{source}: {:?}",
+            check(&source)
+        );
+    }
+    for invalid in [
+        format!("{POINT}def bad (p : Point) : Nat := match p with | ⟨a, b, c⟩ => a"),
+        "theorem bad (h : True) : True := match h with | ⟨_⟩ => h".to_string(),
+        "inductive Loop where | mk : Loop → Loop\ndef bad (l : Loop) : Nat := match l with | ⟨_, _⟩ => 0".to_string(),
+        "mutual\n  inductive CycA where | mk : CycB → CycA\n  inductive CycB where | mk : CycA → CycB\nend\ndef bad (a : CycA) : Nat := match a with | ⟨_, _⟩ => 0".to_string(),
+    ] {
+        assert!(
+            check(&invalid).is_err(),
+            "unexpectedly accepted invalid right-nested pattern:\n{invalid}"
+        );
+    }
+}

@@ -737,6 +737,7 @@ enum Work<'a> {
     Script(ProofGoal, Vec<&'a Syntax>),
     EliminationPreTactic(ProofGoal, eliminate::PreTactic<'a>),
     Term(ProofGoal, &'a Syntax, Option<matching::SourceBranchTyping>),
+    NestedAnonymous(ProofGoal, FVarId, matching::NestedAnonymous<'a>, bool),
     EndScript(Vec<&'a Syntax>, usize),
 }
 #[derive(Clone)]
@@ -1611,6 +1612,20 @@ impl Context {
                         goal,
                         source,
                     });
+                }
+                Work::NestedAnonymous(mut goal, rest_id, nested, generalizing) => {
+                    self.txn.lctx = goal.lctx.clone();
+                    goal.target = self.instantiate(&goal.target)?;
+                    let nested_parts = matching::MatchParts::nested_anonymous(nested, generalizing);
+                    self.eliminate_proof_goal_with_indices(
+                        proof,
+                        goal,
+                        &eliminate::EliminationSyntax::Match(nested_parts, None),
+                        false,
+                        Some(&rest_id),
+                        None,
+                    )?;
+                    continue;
                 }
                 Work::Script(goal, instructions) => {
                     let parent = std::mem::replace(&mut proof.instructions, instructions);

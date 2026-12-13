@@ -97,6 +97,23 @@ fn error(reason: MatchError) -> NatDefinitionElabError {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct NestedAnonymous<'a> {
+    pub(super) fields: &'a [Syntax],
+    pub(super) body: &'a Syntax,
+    pub(super) depth: u8,
+}
+
+#[derive(Clone)]
+pub(super) enum BranchBody<'a> {
+    Syntax(&'a Syntax),
+    NestedAnonymous {
+        rest_name: Name,
+        nested: NestedAnonymous<'a>,
+        generalizing: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct MatchParts<'a> {
     pub(super) discriminant: &'a Syntax,
     /// The pin accepts a function *type*, not a type-valued lambda, here.
@@ -104,6 +121,8 @@ pub(super) struct MatchParts<'a> {
     pub(super) motive: Option<&'a Syntax>,
     pub(super) equation: Option<&'a Syntax>,
     alternatives: &'a [Syntax],
+    /// Single-branch right-nested anonymous constructor pattern `⟨p₁, …, pₖ⟩ => body`.
+    pub(super) nested_anonymous: Option<NestedAnonymous<'a>>,
     pub(super) generated: bool,
     /// A `match` as written in the source, not one a sugar or the compiler produced.
     written: bool,
@@ -179,13 +198,27 @@ pub(super) fn conditional_binding(
         _ => Err(error(MatchError::InvalidPattern)),
     }
 }
-impl MatchParts<'_> {
+impl<'a> MatchParts<'a> {
     pub(in crate::source) fn is_conditional(&self) -> bool {
         self.conditional.is_some()
     }
+
+    pub(super) fn nested_anonymous(nested: NestedAnonymous<'a>, generalizing: bool) -> Self {
+        Self {
+            discriminant: nested.body,
+            motive: None,
+            equation: None,
+            alternatives: &[],
+            nested_anonymous: Some(nested),
+            generated: true,
+            written: false,
+            conditional: None,
+            generalizing,
+        }
+    }
 }
 pub(super) struct MatchPatterns<'a> {
-    pub(super) constructors: HashMap<Name, (Vec<Option<Name>>, &'a Syntax)>,
+    pub(super) constructors: HashMap<Name, (Vec<Option<Name>>, BranchBody<'a>)>,
     pub(super) fallback: Option<(Option<Name>, &'a Syntax)>,
     order: Vec<Name>,
     /// Written constructor order and field names, which recursor argument order loses.
@@ -200,12 +233,12 @@ struct Branch<'a> {
     constructor: fln_env::constants::ConstructorVal,
     fields: Option<Vec<Option<Name>>>,
     whole: Option<Name>,
-    syntax: &'a Syntax,
+    body: BranchBody<'a>,
     minor: usize,
     minor_type: Expr,
 }
 struct DirectMatch<'a> {
-    syntax: Option<&'a Syntax>,
+    body: Option<BranchBody<'a>>,
     whole: Option<Name>,
     fields: Vec<(Name, Typed)>,
 }
@@ -265,6 +298,13 @@ pub(super) struct SourceBranchTyping {
 pub(super) enum MatchStep<'a> {
     Branch {
         syntax: &'a Syntax,
+        expected: Expr,
+        binders: BranchBinders,
+    },
+    NestedAnonymous {
+        major: Typed,
+        nested: NestedAnonymous<'a>,
+        generalizing: bool,
         expected: Expr,
         binders: BranchBinders,
     },
@@ -375,6 +415,7 @@ impl Context {
                 motive: None,
                 equation: None,
                 alternatives: &[],
+                nested_anonymous: None,
                 generated: true,
                 written: false,
                 generalizing: true,
@@ -410,6 +451,7 @@ impl Context {
                 motive: None,
                 equation: None,
                 alternatives: &[],
+                nested_anonymous: None,
                 generated: true,
                 written: false,
                 generalizing: true,
@@ -498,6 +540,7 @@ impl Context {
             motive,
             equation,
             alternatives,
+            nested_anonymous: None,
             generated,
             written: matches!(&parts[0], Syntax::Atom { info, .. }
                 if matches!(info, fln_syntax::source::SourceInfo::Original { .. })),
@@ -864,6 +907,111 @@ impl Context {
         self.application_type_unavailable(type_)
     }
 
+    /// Mirror `elabAnonymousCtor`'s right-nesting (`Lean/Elab/BuiltinNotation.lean:62`)
+    /// for anonymous constructor patterns (`⟨a, b, c⟩` on a 2-field constructor like
+    /// `And.intro`, `Prod.mk`, or `Exists.intro`): bind the first `explicit - 1`
+    /// explicit fields plus a fresh `#rest` field, and schedule `⟨p_explicit, …, pₖ⟩`
+    /// against `#rest` directly on the heap worklist without recursive `term_prepared`
+    /// frames or owned syntax rewriting.
+    #[allow(clippy::too_many_arguments)]
+    fn match_anonymous_pattern_branch<'a>(
+        &mut self,
+        constructor: &ConstructorVal,
+        induct_name: &Name,
+        arguments: &'a [Syntax],
+        alt_body: &'a Syntax,
+        depth: u8,
+        generalizing: bool,
+        generated: bool,
+    ) -> Result<(Vec<Option<Name>>, BranchBody<'a>), NatDefinitionElabError> {
+        const MAX_ANONYMOUS_PATTERN_NEST_DEPTH: u8 = 64;
+        let explicit = anonymous_ctor::explicit_fields(constructor)?;
+        if arguments.len() > explicit
+            && explicit >= 1
+            && depth < MAX_ANONYMOUS_PATTERN_NEST_DEPTH
+            && !(explicit == 1 && single_explicit_field_head(constructor) == Some(induct_name))
+        {
+            let rest_name = self.matrix_name()?;
+            let parameters = constructor.num_params as usize;
+            let mut type_ = &constructor.base.type_;
+            let mut fields = Vec::with_capacity(constructor.num_fields as usize);
+            let mut explicit_seen = 0usize;
+            for index in 0..(parameters + constructor.num_fields as usize) {
+                self.tick()?;
+                let ExprNode::ForallE {
+                    body, binder_info, ..
+                } = type_.node()
+                else {
+                    return Err(error(MatchError::UnsupportedFamily));
+                };
+                if index >= parameters {
+                    if matches!(binder_info, BinderInfo::Default) {
+                        if explicit_seen + 1 < explicit {
+                            fields.push(pattern_name(&arguments[explicit_seen])?);
+                        } else {
+                            fields.push(Some(rest_name.clone()));
+                        }
+                        explicit_seen += 1;
+                    } else {
+                        fields.push(None);
+                    }
+                }
+                type_ = body;
+            }
+            let mut names = HashSet::new();
+            if fields
+                .iter()
+                .flatten()
+                .any(|field| !names.insert(field.clone()))
+            {
+                return Err(error(MatchError::DuplicateVariable));
+            }
+            return Ok((
+                fields,
+                BranchBody::NestedAnonymous {
+                    rest_name,
+                    nested: NestedAnonymous {
+                        fields: &arguments[explicit - 1..],
+                        body: alt_body,
+                        depth: depth + 1,
+                    },
+                    generalizing,
+                },
+            ));
+        }
+        let arg_refs: Vec<_> = arguments.iter().collect();
+        let normalized = patterns::arguments::normalize(self, &arg_refs, constructor)?;
+        let parameters = constructor.num_params as usize;
+        let mut fields = Vec::with_capacity(normalized.len());
+        for argument in normalized {
+            self.tick()?;
+            fields.push(argument.map(pattern_name).transpose()?.flatten());
+        }
+        let inaccessible = |field: &Option<Name>| match field {
+            None => true,
+            Some(name) => {
+                generated
+                    && name.parent().is_anonymous()
+                    && matches!(name.leaf_view(), LeafView::Num(_))
+            }
+        };
+        if !fields[..parameters].iter().all(inaccessible) {
+            return Err(error(MatchError::InaccessibleParameter));
+        }
+        for column in fields.drain(..parameters).flatten() {
+            self.inaccessible_columns.insert(column);
+        }
+        let mut names = HashSet::new();
+        if fields
+            .iter()
+            .flatten()
+            .any(|field| !names.insert(field.clone()))
+        {
+            return Err(error(MatchError::DuplicateVariable));
+        }
+        Ok((fields, BranchBody::Syntax(alt_body)))
+    }
+
     pub(super) fn start_match<'a>(
         &mut self,
         parts: MatchParts<'a>,
@@ -1061,7 +1209,7 @@ impl Context {
             {
                 return Ok(MatchBuild {
                     direct: Some(DirectMatch {
-                        syntax: Some(&alt[3]),
+                        body: Some(BranchBody::Syntax(&alt[3])),
                         whole,
                         fields: Vec::new(),
                     }),
@@ -1283,14 +1431,13 @@ impl Context {
             {
                 return Err(error(MatchError::UnsupportedFamily));
             }
-            let (fields, whole, syntax) =
-                if let Some((fields, syntax)) = patterns.remove(&rule.ctor) {
-                    (Some(fields), None, syntax)
-                } else if let Some((whole, syntax)) = &fallback {
-                    (None, whole.clone(), *syntax)
-                } else {
-                    return Err(error(MatchError::MissingConstructor));
-                };
+            let (fields, whole, body) = if let Some((fields, body)) = patterns.remove(&rule.ctor) {
+                (Some(fields), None, body)
+            } else if let Some((whole, syntax)) = &fallback {
+                (None, whole.clone(), BranchBody::Syntax(syntax))
+            } else {
+                return Err(error(MatchError::MissingConstructor));
+            };
             // Open the checked minor telescope in recursor order. These typed
             // placeholders only determine branch expectations; completed values
             // later rebuild the original prefix without assigning proof holes.
@@ -1313,7 +1460,7 @@ impl Context {
                     constructor,
                     fields,
                     whole,
-                    syntax,
+                    body,
                     minor: minor_index,
                     minor_type: minor.type_,
                 },
@@ -1351,7 +1498,11 @@ impl Context {
         major: &Typed,
         expected: Option<&Expr>,
     ) -> Result<Option<MatchBuild<'a>>, NatDefinitionElabError> {
-        if !parts.generated || parts.equation.is_some() || parts.conditional.is_some() {
+        if !parts.generated
+            || parts.equation.is_some()
+            || parts.conditional.is_some()
+            || parts.nested_anonymous.is_some()
+        {
             return Ok(None);
         }
         let Syntax::Ident { val, .. } = parts.discriminant else {
@@ -1398,10 +1549,10 @@ impl Context {
         };
         let patterns =
             self.match_patterns(parts, &constructor.induct, &family.ctors, &major.type_)?;
-        let (names, whole, syntax) = match patterns.constructors.get(name) {
-            Some((names, syntax)) => (Some(names), None, *syntax),
+        let (names, whole, body) = match patterns.constructors.get(name) {
+            Some((names, body)) => (Some(names), None, body.clone()),
             None => match patterns.fallback {
-                Some((whole, syntax)) => (None, whole, syntax),
+                Some((whole, syntax)) => (None, whole, BranchBody::Syntax(syntax)),
                 None => return Err(error(MatchError::MissingConstructor)),
             },
         };
@@ -1442,7 +1593,7 @@ impl Context {
         };
         Ok(Some(MatchBuild {
             direct: Some(DirectMatch {
-                syntax: Some(syntax),
+                body: Some(body),
                 whole,
                 fields,
             }),
@@ -1533,12 +1684,49 @@ impl Context {
                 return Err(error(MatchError::UnsupportedFamily));
             }
             let order = vec![yes.clone(), no.clone()];
-            patterns.insert(no, (fields.clone(), conditional.no));
-            patterns.insert(yes, (fields, conditional.yes));
+            patterns.insert(no, (fields.clone(), BranchBody::Syntax(conditional.no)));
+            patterns.insert(yes, (fields, BranchBody::Syntax(conditional.yes)));
             return Ok(MatchPatterns {
                 constructors: patterns,
                 fallback: None,
                 order,
+                split_info: None,
+            });
+        }
+        if let Some(nested) = parts.nested_anonymous {
+            let only = match constructors {
+                [only] => {
+                    self.require_private_member_access(only)?;
+                    only.clone()
+                }
+                [] => {
+                    return Err(failure(SourceInferenceError::AnonymousCtor(
+                        anonymous_ctor::AnonymousCtorError::NoConstructors,
+                    )));
+                }
+                _ => {
+                    return Err(failure(SourceInferenceError::AnonymousCtor(
+                        anonymous_ctor::AnonymousCtorError::ManyConstructors,
+                    )));
+                }
+            };
+            let Some(ConstantInfo::Ctor(constructor)) = self.txn.env.find(&only).cloned() else {
+                return Err(error(MatchError::UnsupportedFamily));
+            };
+            let (fields, body) = self.match_anonymous_pattern_branch(
+                &constructor,
+                name,
+                nested.fields,
+                nested.body,
+                nested.depth,
+                parts.generalizing,
+                parts.generated,
+            )?;
+            patterns.insert(only.clone(), (fields, body));
+            return Ok(MatchPatterns {
+                constructors: patterns,
+                fallback: None,
+                order: vec![only],
                 split_info: None,
             });
         }
@@ -1653,6 +1841,29 @@ impl Context {
                 else {
                     return Err(error(MatchError::UnsupportedFamily));
                 };
+                if head == &patterns::anonymous_head() && layouts.is_none() {
+                    let explicit = anonymous_ctor::explicit_fields(&constructor)?;
+                    if arguments.len() > explicit
+                        && explicit >= 1
+                        && !(explicit == 1
+                            && single_explicit_field_head(&constructor) == Some(name))
+                    {
+                        let (fields, body) = self.match_anonymous_pattern_branch(
+                            &constructor,
+                            name,
+                            arguments,
+                            &alt[3],
+                            0,
+                            parts.generalizing,
+                            parts.generated,
+                        )?;
+                        order.push(constructor_name.clone());
+                        if patterns.insert(constructor_name, (fields, body)).is_some() {
+                            return Err(error(MatchError::DuplicateConstructor));
+                        }
+                        continue;
+                    }
+                }
                 let parameters = constructor.num_params as usize;
                 let mut fields = Vec::new();
                 let shared = layouts.is_some()
@@ -1793,7 +2004,7 @@ impl Context {
                 }
                 order.push(constructor_name.clone());
                 if patterns
-                    .insert(constructor_name, (fields, &alt[3]))
+                    .insert(constructor_name, (fields, BranchBody::Syntax(&alt[3])))
                     .is_some()
                 {
                     return Err(error(MatchError::DuplicateConstructor));
@@ -1936,7 +2147,7 @@ impl Context {
     ) -> Result<MatchStep<'a>, NatDefinitionElabError> {
         self.txn.lctx = state.saved.clone();
         if let Some(direct) = &mut state.direct {
-            let Some(syntax) = direct.syntax.take() else {
+            let Some(body) = direct.body.take() else {
                 return Ok(MatchStep::Complete(
                     self.finish_term(state.recursor.clone(), Some(&state.target))?,
                 ));
@@ -1972,18 +2183,44 @@ impl Context {
                 );
             }
             self.bind_record_matrix_projections(&mut locals)?;
-            return Ok(MatchStep::Branch {
-                syntax,
-                expected: state.target.clone(),
-                binders: BranchBinders {
-                    unrefined: HashSet::new(),
-                    hypotheses: Vec::new(),
-                    locals,
-                    type_: state.target.clone(),
-                    minor: None,
-                    source_target: None,
-                    specializations: Vec::new(),
+            let binders = BranchBinders {
+                unrefined: HashSet::new(),
+                hypotheses: Vec::new(),
+                locals,
+                type_: state.target.clone(),
+                minor: None,
+                source_target: None,
+                specializations: Vec::new(),
+            };
+            return Ok(match body {
+                BranchBody::Syntax(syntax) => MatchStep::Branch {
+                    syntax,
+                    expected: state.target.clone(),
+                    binders,
                 },
+                BranchBody::NestedAnonymous {
+                    rest_name,
+                    nested,
+                    generalizing,
+                } => {
+                    let rest = binders
+                        .locals
+                        .iter()
+                        .rev()
+                        .find(|local| local.user_name == rest_name)
+                        .ok_or_else(|| error(MatchError::InvalidPattern))?;
+                    let major = Typed {
+                        value: Expr::fvar(rest.id.clone()),
+                        type_: rest.type_.clone(),
+                    };
+                    MatchStep::NestedAnonymous {
+                        major,
+                        nested,
+                        generalizing,
+                        expected: state.target.clone(),
+                        binders,
+                    }
+                }
             });
         }
         let Some(branch) = state.branches.pop_front() else {
@@ -2242,18 +2479,45 @@ impl Context {
             self.prune_generalized_match_locals(&state.generalized, &expected)?;
         }
         self.bind_record_matrix_projections(&mut locals)?;
-        Ok(MatchStep::Branch {
-            syntax: branch.syntax,
-            expected: expected.clone(),
-            binders: BranchBinders {
-                unrefined,
-                hypotheses,
-                locals,
-                type_: minor_type.clone(),
-                minor: Some(branch.minor),
-                source_target: (state.recursive && !state.indices.is_empty()).then_some(expected),
-                specializations,
+        let binders = BranchBinders {
+            unrefined,
+            hypotheses,
+            locals,
+            type_: minor_type.clone(),
+            minor: Some(branch.minor),
+            source_target: (state.recursive && !state.indices.is_empty())
+                .then_some(expected.clone()),
+            specializations,
+        };
+        Ok(match branch.body {
+            BranchBody::Syntax(syntax) => MatchStep::Branch {
+                syntax,
+                expected,
+                binders,
             },
+            BranchBody::NestedAnonymous {
+                rest_name,
+                nested,
+                generalizing,
+            } => {
+                let rest = binders
+                    .locals
+                    .iter()
+                    .rev()
+                    .find(|local| local.user_name == rest_name)
+                    .ok_or_else(|| error(MatchError::InvalidPattern))?;
+                let major = Typed {
+                    value: Expr::fvar(rest.id.clone()),
+                    type_: rest.type_.clone(),
+                };
+                MatchStep::NestedAnonymous {
+                    major,
+                    nested,
+                    generalizing,
+                    expected,
+                    binders,
+                }
+            }
         })
     }
 
@@ -2355,4 +2619,33 @@ impl Context {
         });
         Ok(())
     }
+}
+
+pub(super) fn single_explicit_field_head(
+    info: &fln_env::constants::ConstructorVal,
+) -> Option<&Name> {
+    let mut type_ = &info.base.type_;
+    for index in 0..(info.num_params as usize + info.num_fields as usize) {
+        let ExprNode::ForallE {
+            binder_type,
+            body,
+            binder_info,
+            ..
+        } = type_.node()
+        else {
+            return None;
+        };
+        if index >= info.num_params as usize && matches!(binder_info, BinderInfo::Default) {
+            let mut head = binder_type;
+            while let ExprNode::App { f, .. } = head.node() {
+                head = f;
+            }
+            return match head.node() {
+                ExprNode::Const { name, .. } => Some(name),
+                _ => None,
+            };
+        }
+        type_ = body;
+    }
+    None
 }

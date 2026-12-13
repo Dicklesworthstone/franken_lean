@@ -5101,6 +5101,37 @@ impl Context {
                                         tasks.push(Task::MatchBranch(state, binders));
                                         tasks.push(Task::Visit(syntax, Some(expected), true));
                                     }
+                                    matching::MatchStep::NestedAnonymous {
+                                        major,
+                                        nested,
+                                        generalizing,
+                                        expected,
+                                        binders,
+                                    } => {
+                                        tasks.push(Task::MatchBranch(state, binders));
+                                        let nested_parts = matching::MatchParts::nested_anonymous(
+                                            nested,
+                                            generalizing,
+                                        );
+                                        tasks.push(
+                                            match self.start_match(
+                                                nested_parts,
+                                                major,
+                                                Some(expected),
+                                                None,
+                                            )? {
+                                                matching::MatchStart::Regular(nested) => {
+                                                    Task::MatchNext(nested)
+                                                }
+                                                matching::MatchStart::Refined(proof) => {
+                                                    Task::Proof(proof)
+                                                }
+                                                matching::MatchStart::Conditional(nested) => {
+                                                    Task::ConditionalNext(nested)
+                                                }
+                                            },
+                                        );
+                                    }
                                     matching::MatchStep::Complete(term) => values.push(term),
                                 }
                             }
