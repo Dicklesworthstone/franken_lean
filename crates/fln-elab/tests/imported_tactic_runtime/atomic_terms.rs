@@ -8,7 +8,7 @@ use fln_core::{
 };
 use fln_elab::{
     LocalContext,
-    records::{RecordBudget, RecordSpec, record_declarations},
+    records::{RecordBudget, imported},
 };
 use fln_parse::extensions::{FileGrammar, NotationRule, with_grammar};
 use fln_syntax::{
@@ -166,34 +166,55 @@ impl TacticMacroExpander for Templates {
     }
 }
 
-fn checked(source: &str, provider: Arc<Templates>) -> Result<Declaration, NatDefinitionElabError> {
+fn admitted_pair() -> (Environment, imported::StructureEntry) {
     let mut environment = environment();
-    let mut locals = LocalContext::new();
-    let fields = ["fst", "snd"]
-        .into_iter()
-        .map(|name| {
-            locals
-                .add_param(
-                    FVarId(Name::from_components(["_atomic_pair", name])),
-                    Name::from_components([name]),
-                    Expr::const_(Name::from_components(["Nat"]), vec![]),
-                    BinderInfo::Default,
-                )
-                .clone()
-        })
-        .collect();
-    let spec = RecordSpec {
-        name: Name::from_components(["AtomicPair"]),
-        level_params: vec![],
-        parameters: vec![],
-        fields,
-        result_level: Level::one(),
-        is_class: false,
-    };
-    for declaration in record_declarations(&spec, RecordBudget::default()).unwrap() {
+    let parsed =
+        fln_parse::parse_source_command(b"structure AtomicPair where\n  fst : Nat\n  snd : Nat")
+            .unwrap();
+    let record = fln_elab::source::elaborate_record(
+        parsed.syntax(),
+        &environment,
+        budget(),
+        RecordBudget::default(),
+    )
+    .unwrap();
+    for declaration in record.declarations {
         environment = publish(&environment, declaration);
     }
+    (environment, record.structure)
+}
+
+fn checked(source: &str, provider: Arc<Templates>) -> Result<Declaration, NatDefinitionElabError> {
+    let (environment, structure) = admitted_pair();
+    let environment = imported::register(&environment, &[structure]).unwrap();
     checked_in(source, provider, &environment)
+}
+
+#[test]
+fn punned_field_needs_both_the_checked_structure_and_the_term_macro() {
+    let (bare, structure) = admitted_pair();
+    let source =
+        "theorem punned (fst : Nat) : Eq (({ fst, snd := 3 } : AtomicPair).fst) 7 := Eq.refl 7";
+    let provider = || Templates::new(&["macro_rules | `(fst) => `(7)"]);
+    assert!(matches!(
+        checked_in(source, provider(), &bare),
+        Err(NatDefinitionElabError::Inference(
+            SourceInferenceError::RecordTerm(_)
+        ))
+    ));
+    let mut wrong = structure.clone();
+    wrong.fields[0].projection = wrong.fields[1].projection.clone();
+    assert!(imported::register(&bare, &[wrong]).is_err());
+    let registered = imported::register(&bare, &[structure]).unwrap();
+    assert!(checked_in(source, Templates::new(&[]), &registered).is_err());
+    let macros = provider();
+    checked_in(source, macros.clone(), &registered).unwrap();
+    assert_eq!(&*macros.expansions.lock().unwrap(), &["fst"]);
+    assert!(
+        registered
+            .find(&Name::from_components(["punned"]))
+            .is_none()
+    );
 }
 
 fn publish(environment: &Environment, declaration: Declaration) -> Environment {
