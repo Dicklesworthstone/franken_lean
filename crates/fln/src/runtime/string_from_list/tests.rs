@@ -3,6 +3,7 @@
 //! The decoded fixture is not an admitted library. Authored definitions and
 //! evaluation wrappers still cross both checkers; full Repr integration tests
 //! separately exercise the same adapter after admission of its import closure.
+#![cfg(test)]
 
 use super::*;
 use fln_comp::flbc::{self, ArgumentOwnership, Instruction, ResultOwnership};
@@ -432,14 +433,21 @@ fn string_from_list_keeps_strict_list_producers_and_vm_exhaustion() {
         let root = engine.logical_root(&options);
         let limits = EngineExecutionLimits::new(Budget::for_stack_bytes(STACK));
         for label in Root::ALL.map(Root::label) {
-            let source = |cost| {
+            // The pin removes both unused lets. Keep that case as the
+            // negative control and make the live producer select the list.
+            let unused = |cost| {
                 format!(
                     "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => Nat.succ (spend k)\n\
                  #eval let rendered := {label} (let paid : Nat := spend {cost}; ([] : List Char)); \"kept\"\n"
                 )
             };
-            let execute = |cost| {
-                let source = source(cost);
+            let source = |cost| {
+                format!(
+                    "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => Nat.succ (spend k)\n\
+                     #eval {label} (match Nat.beq (spend {cost}) 1 with | .true => ['λ'] | .false => [])\n"
+                )
+            };
+            let execute = |source: String, expected: &str| {
                 let batch = engine
                     .execute_source_definitions(&[source.as_bytes()], &options, limits)
                     .unwrap()
@@ -448,7 +456,7 @@ fn string_from_list_keeps_strict_list_producers_and_vm_exhaustion() {
                 let execution = &batch.executions[*batch.source_evaluation_indices.last().unwrap()];
                 assert_eq!(
                     closed_vm_value(&execution.exit).unwrap(),
-                    Some(ClosedVmValue::String("kept".to_owned()))
+                    Some(ClosedVmValue::String(expected.to_owned()))
                 );
                 let VmExit::Returned(result) = &execution.exit else {
                     panic!("strict list producer returns");
@@ -458,14 +466,20 @@ fn string_from_list_keeps_strict_list_producers_and_vm_exhaustion() {
                         .unwrap()
                         .into_complete()
                         .unwrap();
+                assert_eq!(
+                    closed_vm_value(&replay).unwrap(),
+                    Some(ClosedVmValue::String(expected.to_owned()))
+                );
                 let VmExit::Returned(replayed) = replay else {
                     panic!("strict list producer replays");
                 };
                 assert_eq!(result.usage.steps, replayed.usage.steps);
                 result.usage.steps
             };
-            let idle = execute(0);
-            let busy = execute(30);
+            assert_eq!(execute(unused(0), "kept"), execute(unused(30), "kept"));
+            execute(source(1), "λ");
+            let idle = execute(source(0), "");
+            let busy = execute(source(30), "");
             assert!(
                 busy > idle + 30,
                 "the actual strict source operand of {label} must execute"
@@ -481,7 +495,7 @@ fn string_from_list_keeps_strict_list_producers_and_vm_exhaustion() {
                             && usage.allowed == idle && usage.observed == idle + 1)
             ));
             assert_eq!(
-                execute(30),
+                execute(source(30), ""),
                 busy,
                 "an exhausted execution does not spoil retry"
             );

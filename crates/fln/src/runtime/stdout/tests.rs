@@ -10,6 +10,7 @@ use fln_rt::obj::Obj;
 
 #[cfg(test)]
 mod input;
+pub(in crate::runtime) use input::activate_io_instances;
 
 const STACK: usize = 256 * 1024 * 1024;
 
@@ -520,7 +521,7 @@ fn checked_stdout_sources_are_deferred_and_replayable() {
         assert_eq!(output.matches("fln-stdout-do-source-marker").count(), 1);
         return;
     }
-    let environment = register(&raw_pin_environment().unwrap(), false);
+    let environment = register(&input::source_environment().unwrap(), false);
     let engine = Engine::from_environment(environment);
     let root = engine.logical_root(&KVMap::new());
 

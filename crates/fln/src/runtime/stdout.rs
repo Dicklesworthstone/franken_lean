@@ -467,4 +467,4 @@ impl Preparation<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::runtime) mod tests;

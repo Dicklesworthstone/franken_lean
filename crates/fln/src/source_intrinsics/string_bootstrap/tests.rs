@@ -1,6 +1,7 @@
 //! Actual pinned comparison data, not admission of an imported module closure.
 //! Source examples and altered definitions still cross both ordinary checkers;
 //! the full Bootstrap integration target separately admits the library itself.
+#![cfg(test)]
 
 use super::*;
 use fln_comp::flbc::{self, ArgumentOwnership, Instruction, ResultOwnership};
@@ -225,6 +226,8 @@ fn fixture_from_modules(
             let mut prelude_classes = BTreeMap::new();
             let mut prelude_instances = Vec::new();
             let mut prelude_defaults = Vec::new();
+            let mut prelude_implementations = Vec::new();
+            let mut prelude_patterns = Vec::new();
             let mut owners = BTreeMap::new();
             for &module in modules {
                 let path = library.join(module).with_extension("olean");
@@ -260,6 +263,8 @@ fn fixture_from_modules(
                                     metadata::CLASS_EXTENSION,
                                     metadata::INSTANCE_EXTENSION,
                                     metadata::DEFAULT_EXTENSION,
+                                    metadata::IMPLEMENTED_BY_EXTENSION,
+                                    metadata::MATCH_PATTERN_EXTENSION,
                                 ]
                                 .iter()
                                 .any(|extension| block.name == name(extension)))
@@ -270,6 +275,8 @@ fn fixture_from_modules(
                 if module == "Init/Prelude" {
                     prelude_instances.extend(decoded_metadata.instances.iter().cloned());
                     prelude_defaults.extend(decoded_metadata.defaults.iter().cloned());
+                    prelude_implementations.extend(decoded_metadata.implemented_by);
+                    prelude_patterns.extend(decoded_metadata.match_patterns);
                 }
                 for row in decoded_metadata.classes {
                     let parameters = ClassParameters {
@@ -356,6 +363,29 @@ fn fixture_from_modules(
             );
             for (label, entries) in prelude_externs {
                 prelude = externs::register(&prelude, &label, entries).unwrap();
+            }
+            // The actual Prelude selects implementations used by the checked
+            // character model. Keep the same edges in both comparison worlds.
+            assert!(!prelude_implementations.is_empty());
+            for row in prelude_implementations {
+                for env in [&mut environment, &mut prelude] {
+                    *env = fln_elab::implemented_by::register(
+                        env,
+                        &row.declaration,
+                        &row.implementation,
+                    )
+                    .unwrap();
+                }
+            }
+            // v4.36 exposes the two familiar decision patterns through
+            // tagged abbreviations over a single Boolean-indexed constructor.
+            for pattern in ["Decidable.isTrue", "Decidable.isFalse"] {
+                assert!(prelude_patterns.contains(&name(pattern)));
+            }
+            for pattern in &prelude_patterns {
+                for env in [&mut environment, &mut prelude] {
+                    *env = fln_elab::match_pattern::register(env, pattern).unwrap();
+                }
             }
             Some(Fixture {
                 environment,
@@ -1394,7 +1424,7 @@ def advance (s : String) (p : String.Pos.Raw) : String.Pos.Raw := String.Interna
 
 /// The position-indexed rows on "aλ😀z" (a@0, λ@1, 😀@3, z@7, size 8): a
 /// multi-byte character, a position inside one, the end, and partial use.
-/// Each expected value is the pinned v4.32.0 runtime's own answer. A proof
+/// The final expression explicitly folds the extracted multi-byte span. A proof
 /// is a logical argument the native row never receives, so one axiom supplies
 /// every hypothesis; evaluation never inspects it.
 #[test]
@@ -1434,6 +1464,7 @@ axiom proof {p : Prop} : p
 #eval (String.getUtf8Byte "aλ😀z" (String.Pos.Raw.mk 3) proof).toNat
 #eval (String.Internal.getUTF8Byte "aλ😀z" 2 proof).toNat
 #eval let next := @String.Pos.next "aλ😀z"; (next (String.Pos.mk (String.Pos.Raw.mk 0) proof) proof).offset.byteIdx
+#eval String.Internal.foldl String.push ">" (String.Pos.Raw.extract "aλ😀z" (String.Pos.Raw.mk 1) (String.Pos.Raw.mk 7))
 "#;
         let run = || {
             engine
@@ -1473,6 +1504,7 @@ axiom proof {p : Prop} : p
             ClosedVmValue::Scalar(240),
             ClosedVmValue::Scalar(187),
             ClosedVmValue::Scalar(1),
+            text(">λ😀"),
         ];
         let first = run();
         let indices = &first.batch.source_evaluation_indices;
@@ -1845,7 +1877,7 @@ fn empty_source_fold_keeps_all_three_strict_operands_without_calling_the_callbac
         let options = KVMap::new();
         let original_root = engine.logical_root(&options);
         let limits = EngineExecutionLimits::new(Budget::for_stack_bytes(STACK));
-        let source = |callback_cost: u64, initial_cost: u64, input_cost: u64, body_cost: u64| {
+        let unused = |callback_cost: u64, initial_cost: u64, input_cost: u64, body_cost: u64| {
             format!(
                 "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n\
                  #eval String.Internal.foldl \
@@ -1854,11 +1886,21 @@ fn empty_source_fold_keeps_all_three_strict_operands_without_calling_the_callbac
                  (let prepared : Nat := spend {input_cost}; \"\")\n"
             )
         };
-        let execute = |costs: [u64; 4]| {
-            let source = source(costs[0], costs[1], costs[2], costs[3]);
+        // Keep the callback producer live by capturing its result. The
+        // callback body itself must stay dormant until the input is nonempty.
+        let source = |[callback, initial, input, body]: [u64; 4]| {
+            format!(
+                "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n\
+                 #eval String.Internal.foldl \
+                 (let prepared : Nat := spend {callback}; fun acc c => if Nat.beq prepared (spend {body}) then acc else String.push acc c) \
+                 (if Nat.beq (spend {initial}) 1 then \"changed\" else \"base\") \
+                 (if Nat.beq (spend {input}) 1 then \"x\" else \"\")\n"
+            )
+        };
+        let execute = |source: String, expected: &str| {
             let complete = engine
                 .execute_source_commands_with_checks(source.as_bytes(), &options, limits)
-                .unwrap_or_else(|error| panic!("strict native String fold {costs:?}: {error:?}"))
+                .unwrap_or_else(|error| panic!("strict native String fold {source}: {error:?}"))
                 .into_complete()
                 .unwrap();
             let index = *complete.batch.source_evaluation_indices.last().unwrap();
@@ -1869,7 +1911,7 @@ fn empty_source_fold_keeps_all_three_strict_operands_without_calling_the_callbac
             );
             assert_eq!(
                 closed_vm_value(&execution.exit).unwrap(),
-                Some(ClosedVmValue::String("base".to_owned()))
+                Some(ClosedVmValue::String(expected.to_owned()))
             );
             let VmExit::Returned(result) = &execution.exit else {
                 panic!("the empty fold must return its initialized String");
@@ -1881,25 +1923,32 @@ fn empty_source_fold_keeps_all_three_strict_operands_without_calling_the_callbac
                     .unwrap();
             assert_eq!(
                 closed_vm_value(&replay).unwrap(),
-                Some(ClosedVmValue::String("base".to_owned()))
+                Some(ClosedVmValue::String(expected.to_owned()))
             );
             result.usage.steps
         };
-        let idle = execute([0, 0, 0, 0]);
+        let dead = execute(unused(0, 0, 0, 0), "base");
+        for [a, b, c, d] in [[0, 0, 0, 30], [30, 0, 0, 0], [0, 30, 0, 0], [0, 0, 30, 0]] {
+            assert_eq!(execute(unused(a, b, c, d), "base"), dead);
+        }
+        execute(source([0, 1, 0, 0]), "changed");
+        execute(source([0, 0, 1, 1]), "basex");
+        execute(source([1, 0, 1, 1]), "base");
+        let idle = execute(source([0, 0, 0, 0]), "base");
         assert_eq!(
-            execute([0, 0, 0, 30]),
+            execute(source([0, 0, 0, 30]), "base"),
             idle,
             "an empty input never executes the callback body"
         );
         for costs in [[30, 0, 0, 0], [0, 30, 0, 0], [0, 0, 30, 0]] {
-            let busy = execute(costs);
+            let busy = execute(source(costs), "base");
             assert!(
                 busy > idle + 30,
                 "strict source operand disappeared: {costs:?}, {idle} vs {busy}"
             );
             let mut bounded = limits;
             bounded.vm.max_steps = idle;
-            let source = source(costs[0], costs[1], costs[2], costs[3]);
+            let source = source(costs);
             assert!(matches!(
                 engine
                     .execute_source_commands_with_checks(source.as_bytes(), &options, bounded)
@@ -1983,7 +2032,7 @@ fn missing_foreign_and_changed_dependencies_never_acquire_native_authority() {
             ("UInt64.ofBitVec", Operation::Hash),
             ("String.Slice.mk", Operation::SliceHash),
             ("Option.some", Operation::RawGetOption),
-            ("Decidable.isFalse", Operation::SliceLt),
+            ("Decidable.intro", Operation::SliceLt),
         ] {
             let target = name(target);
             let mut altered = fixture.environment.find(&target).unwrap().clone();
@@ -1995,6 +2044,20 @@ fn missing_foreign_and_changed_dependencies_never_acquire_native_authority() {
                 .add_decl(altered)
                 .unwrap();
             assert!(matches(&changed, operation).is_err());
+        }
+        // Both pattern definitions must still have the exact pinned bodies,
+        // even when the actual constructor above is intact.
+        for pattern in ["Decidable.isFalse", "Decidable.isTrue"] {
+            let target = name(pattern);
+            let mut altered = fixture.environment.find(&target).unwrap().clone();
+            let ConstantInfo::Defn(value) = &mut altered else {
+                panic!("expected the pinned {pattern} definition");
+            };
+            value.value = Expr::const_(name("Bool.false"), vec![]);
+            let changed = rebuild(fixture, Some(&target), None)
+                .add_decl(altered)
+                .unwrap();
+            assert!(matches(&changed, Operation::SliceLt).is_err());
         }
         for operation in [Operation::RawGetOption, Operation::GetOption] {
             assert!(
@@ -2560,37 +2623,44 @@ fn string_byte_view_preserves_strict_input_and_resource_refusal() {
         let engine = Engine::from_environment(fixture.environment.clone());
         let options = KVMap::new();
         let limits = EngineExecutionLimits::new(Budget::for_stack_bytes(STACK));
-        let source = |cost: u64| {
+        let unused = |cost: u64| {
             format!(
                 "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n\
                  #eval (let prepared : Nat := spend {cost}; \"\").toByteArray.size\n"
             )
         };
-        let run = |cost, limits| {
+        let source = |cost: u64| {
+            format!(
+                "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n\
+                 #eval (if Nat.beq (spend {cost}) 1 then \"λ\" else \"\").toByteArray.size\n"
+            )
+        };
+        let run = |source: String, limits| {
             engine
-                .execute_source_commands_with_checks(source(cost).as_bytes(), &options, limits)
+                .execute_source_commands_with_checks(source.as_bytes(), &options, limits)
                 .unwrap()
         };
-        let idle = run(0, limits).into_complete().unwrap();
-        let index = idle.batch.source_evaluation_indices[0];
-        let VmExit::Returned(result) = &idle.batch.executions[index].exit else {
-            panic!("the empty byte view must return its logical size");
+        let steps = |source, expected| {
+            let batch = run(source, limits).into_complete().unwrap().batch;
+            let exit = &batch.executions[batch.source_evaluation_indices[0]].exit;
+            assert_eq!(
+                closed_vm_value(exit).unwrap(),
+                Some(ClosedVmValue::Scalar(expected))
+            );
+            let VmExit::Returned(result) = exit else {
+                panic!("the byte view must return its logical size");
+            };
+            result.usage.steps
         };
-        let idle_steps = result.usage.steps;
-        let busy = run(30, limits).into_complete().unwrap();
-        let index = busy.batch.source_evaluation_indices[0];
-        assert_eq!(
-            closed_vm_value(&busy.batch.executions[index].exit).unwrap(),
-            Some(ClosedVmValue::Scalar(0))
-        );
-        let VmExit::Returned(result) = &busy.batch.executions[index].exit else {
-            panic!("the strict byte view must return its logical size");
-        };
-        assert!(result.usage.steps > idle_steps + 30);
+        assert_eq!(steps(unused(0), 0), steps(unused(30), 0));
+        steps(source(1), 2);
+        let idle_steps = steps(source(0), 0);
+        let busy_steps = steps(source(30), 0);
+        assert!(busy_steps > idle_steps + 30);
         let mut bounded = limits;
         bounded.vm.max_steps = idle_steps;
-        assert!(matches!(run(30, bounded), Outcome::Inconclusive(_)));
-        assert!(run(30, limits).into_complete().is_ok());
+        assert!(matches!(run(source(30), bounded), Outcome::Inconclusive(_)));
+        assert_eq!(steps(source(30), 0), busy_steps);
     });
 }
 

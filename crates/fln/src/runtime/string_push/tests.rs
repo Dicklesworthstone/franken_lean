@@ -44,7 +44,7 @@ fn raw_pin_environment() -> Option<Environment> {
                 environment = environment.add_decl(constant).unwrap();
             }
         }
-        if module == "Init/Data/ToString/Basic" {
+        if matches!(module, "Init/Prelude" | "Init/Data/ToString/Basic") {
             let view = if decoded.module.is_module {
                 fln_olean::region::OleanView::parse_with_dependencies(
                     &parts[2],
@@ -57,10 +57,19 @@ fn raw_pin_environment() -> Option<Environment> {
             let blocks = view
                 .extension_payloads(OleanWalkBudget::default(), STACK)
                 .unwrap();
-            environment = activate_to_string_metadata(
-                environment,
-                metadata::decode(&blocks, metadata::DecodeLimits::default()).unwrap(),
-            );
+            let decoded = metadata::decode(&blocks, metadata::DecodeLimits::default()).unwrap();
+            if module == "Init/Prelude" {
+                for row in decoded.implemented_by {
+                    environment = fln_elab::implemented_by::register(
+                        &environment,
+                        &row.declaration,
+                        &row.implementation,
+                    )
+                    .unwrap();
+                }
+            } else {
+                environment = activate_to_string_metadata(environment, decoded);
+            }
         }
     }
     // Raw declaration decoding does not activate the module's extern journal.
@@ -214,6 +223,8 @@ fn assert_row(execution: &DefinitionExecution) {
 // modules and activates their real journals before executing these operations.
 fn character_fixture() -> Environment {
     let mut environment = raw_pin_environment().expect("actual character model is mandatory");
+    let implementations = fln_elab::implemented_by::ImplementedByTable::read(&environment).unwrap();
+    let mut selected = Vec::new();
     for line in
         include_str!("../../source_intrinsics/string_push/char_of_nat_dependencies.txt").lines()
     {
@@ -231,14 +242,20 @@ fn character_fixture() -> Environment {
             environment.entry(&label).unwrap().digest().to_hex(),
             fields[1]
         );
-        assert_eq!(
-            fields[2], "-",
-            "the pinned character closure has no replacement"
-        );
+        if let Some(target) = implementations.get(&label) {
+            selected.push((label.clone(), target.clone()));
+            assert_eq!(fields[2], "s:Bool/s:ctorIdx/s:_impl");
+        } else {
+            assert_eq!(fields[2], "-");
+        }
         if fields[3] == "extern" {
             environment = register(&environment, &label.to_display_string(), false);
         }
     }
+    assert_eq!(
+        selected,
+        [(name("Bool.ctorIdx"), name("Bool.ctorIdx._impl"))]
+    );
     environment
 }
 
@@ -653,7 +670,7 @@ fn pinned_io_println_uses_string_push_and_writes_one_newline_per_execution() {
         assert_eq!(bytes.matches("fln-println-do-marker-☃\n").count(), 1);
         return;
     }
-    let raw = raw_pin_environment().unwrap();
+    let raw = crate::runtime::stdout::tests::activate_io_instances(raw_pin_environment().unwrap());
     let environment = register(&register(&raw, "String.push", false), "IO.getStdout", false);
     let engine = Engine::from_environment(environment);
     let deferred = run(

@@ -38,9 +38,14 @@ fn register_getter(
     .unwrap()
 }
 
-fn source_environment() -> Option<Environment> {
+pub(super) fn source_environment() -> Option<Environment> {
+    raw_pin_environment().map(activate_io_instances)
+}
+
+/// Raw fixture decoding only installs ToString. Elaborating ordinary do
+/// notation also needs the pin's class, instance and reducibility journals.
+pub(in crate::runtime) fn activate_io_instances(mut environment: Environment) -> Environment {
     use fln_elab::instances::imported;
-    let mut environment = raw_pin_environment()?;
     let library = std::path::PathBuf::from(std::env::var_os("FLN_REFERENCE_LIB").unwrap());
     for module in ["Init/Prelude", "Init/System/IO"] {
         let path = library.join(module).with_extension("olean");
@@ -159,7 +164,7 @@ fn source_environment() -> Option<Environment> {
         }
         environment = activation.finish().unwrap();
     }
-    Some(environment)
+    environment
 }
 
 fn evaluation(batch: &SourceCommandBatchExecution) -> &DefinitionExecution {
