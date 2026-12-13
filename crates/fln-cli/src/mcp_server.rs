@@ -1944,9 +1944,10 @@ mod tests {
         //    so advancing to a different valid module's root is refused (-32001) BEFORE mutating
         //    session state.
         let secret = MacaroonSecret::from_bytes(*b"fln-envoy-session-macaroon-key01");
-        let mut restricted_scope = CapabilityScope::default();
-        restricted_scope.allowed_env_roots =
-            Some(std::collections::BTreeSet::from([verified_root_bytes]));
+        let restricted_scope = CapabilityScope {
+            allowed_env_roots: Some(std::collections::BTreeSet::from([verified_root_bytes])),
+            ..CapabilityScope::default()
+        };
         session.session_token =
             CapabilityToken::mint(&secret, "restricted-session", restricted_scope);
         let mut cap_args = Map::new();
@@ -2050,8 +2051,10 @@ mod tests {
 
         // 5. Denied capability creates NO retrievable child.
         let secret = MacaroonSecret::from_bytes(*b"fln-envoy-session-macaroon-key01");
-        let mut no_fork_scope = CapabilityScope::default();
-        no_fork_scope.allowed_tools = std::collections::BTreeSet::from([McpTool::SearchLemmas]);
+        let no_fork_scope = CapabilityScope {
+            allowed_tools: std::collections::BTreeSet::from([McpTool::SearchLemmas]),
+            ..CapabilityScope::default()
+        };
         session.session_token = CapabilityToken::mint(&secret, "denied-fork", no_fork_scope);
         let mut denied_args = Map::new();
         denied_args.insert("snapshot_id".to_owned(), json!(1));
