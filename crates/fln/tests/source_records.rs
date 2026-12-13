@@ -526,3 +526,95 @@ theorem tag_no_eta (n : Nat) (x : Tag n) :
         );
     }
 }
+
+#[test]
+fn field_local_instance_binders_abbrev_outparam_and_auto_universe_congruence() {
+    let base = engine();
+    let result = check(
+        &base,
+        r#"
+class KeyEq (α : Type u) where
+  eq : α → α → Nat
+
+class KeyHash (α : Type u) where
+  hash : α → Nat
+
+structure KeyBox (α : Type u) [KeyEq α] [KeyHash α] where
+  val : α
+
+structure Builder where
+  build : ∀ {α : Type u} [KeyEq α] [KeyHash α], α → KeyBox α
+
+def Builder.mkDefault : Builder where
+  build a := ⟨a⟩
+
+instance : KeyEq Nat where
+  eq _ _ := 0
+
+instance : KeyHash Nat where
+  hash _ := 0
+
+theorem builder_roundtrip : (Builder.mkDefault.build 7).val = 7 := rfl
+
+axiom RawState : Type
+abbrev MyState : Type := RawState
+def MyState.step (_s : MyState) : Nat := 11
+
+structure Box (σ : Type) where
+  x : Nat
+
+class HasBox (σ : outParam Type) (b : Type) where
+  go : (σ → Nat) → b
+
+instance : HasBox σ (Box σ) where
+  go _ := ⟨11⟩
+
+def boxTest : Box MyState := HasBox.go fun s => s.step
+theorem box_test_val : boxTest.x = 11 := rfl
+
+def IdWrap (α : Type u) : Type u := α
+
+def Carrier (σ : Type u) (m : Type u → Type v) (α : Type u) : Type (max u v) :=
+  σ → m α
+
+abbrev CarrierT (σ : Type u) (m : Type u → Type v) := Carrier σ m
+abbrev CarrierM (σ : Type u) := CarrierT σ IdWrap
+
+def CarrierT.run {m : Type u → Type v} (x : CarrierT σ m α) (s : σ) : m α := x s
+def CarrierM.run (x : CarrierM σ α) (s : σ) : α := CarrierT.run x s
+
+theorem carrier_run_id : CarrierM.run (fun _ : Nat => 42) 0 = 42 := rfl
+"#,
+    );
+    assert_eq!(result.theorems, 3);
+    for invalid in [
+        r#"
+axiom RawState : Type
+abbrev MyState : Type := RawState
+structure Box (σ : Type) where
+  x : Nat
+class HasBox (σ : outParam Type) (b : Type) where
+  go : (σ → Nat) → b
+instance : HasBox σ (Box σ) where
+  go _ := ⟨0⟩
+def badDot : Box MyState := HasBox.go fun s => s.missing
+"#,
+        r#"
+def IdWrap (α : Type u) : Type u := α
+def Carrier (σ : Type u) (m : Type u → Type v) (α : Type u) : Type (max u v) :=
+  σ → m α
+def Carrier.run {m : Type u → Type v} (x : Carrier σ m α) (s : σ) : m α := x s
+def badResult (x : Carrier Nat IdWrap Nat) (s : Nat) : Prop := Carrier.run x s
+"#,
+    ] {
+        let outcome = base.check_source_files(
+            &[invalid.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+        assert!(
+            !matches!(outcome, Ok(Outcome::Complete(_))),
+            "unexpectedly accepted invalid ShareCommon regression case:\n{invalid}"
+        );
+    }
+}

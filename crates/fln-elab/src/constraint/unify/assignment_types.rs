@@ -185,6 +185,30 @@ impl Engine<'_> {
         value: &Expr,
         locals: &LocalContext,
     ) -> Result<Option<Expr>, UnificationError> {
+        // Mirror the pin's `withInferTypeConfig` (`Lean/Meta/InferType.lean:228-254`):
+        // type inference runs at `withAtLeastTransparency .default` so projections
+        // through semireducible structure aliases (e.g. `NonemptyType := Subtype ...`)
+        // still type-check during `Instances`-transparency unification, and never
+        // unfolds a `Const` head before reading its declared type.
+        let saved_transparency = self.budget.transparency;
+        if matches!(
+            saved_transparency,
+            UnificationTransparency::None
+                | UnificationTransparency::Abbreviations
+                | UnificationTransparency::Instances
+        ) {
+            self.budget.transparency = UnificationTransparency::Default;
+        }
+        let result = self.assignment_value_type_inner(value, locals);
+        self.budget.transparency = saved_transparency;
+        result
+    }
+
+    fn assignment_value_type_inner(
+        &mut self,
+        value: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<Expr>, UnificationError> {
         for _ in locals.decls() {
             self.meter.node()?;
         }
@@ -194,11 +218,9 @@ impl Engine<'_> {
         'infer: loop {
             self.meter.node()?;
             current = self.instantiate(&current)?;
-            // Synthesize lets and applications through their typing structure
-            // before reducing away annotations or substituting large bodies.
-            // Other heads retain the existing transparency-aware reduction.
-            if !matches!(current.node(), ExprNode::LetE { .. } | ExprNode::App { .. }) {
-                current = self.whnf(&current, &context)?;
+            while let ExprNode::MData { expr, .. } = current.node() {
+                self.meter.node()?;
+                current = expr.clone();
             }
             let mut inferred = match current.node() {
                 ExprNode::Lam {

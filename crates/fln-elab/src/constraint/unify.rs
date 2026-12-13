@@ -1164,6 +1164,27 @@ impl Engine<'_> {
         ))
     }
 
+    /// Mirror `isDefEqQuickOther`'s assigned-head instantiation
+    /// (`Lean/Meta/ExprDefEq.lean:2044-2049`): when the head of `expr` (or its
+    /// application spine) is an already-assigned metavariable, instantiate it
+    /// before `quick` so aliased holes (e.g. an instance parameter bound to an
+    /// `outParam` hole) assign without reducing the other side first.
+    fn follow_assigned_head(&mut self, expr: &Expr) -> Result<Option<Expr>, UnificationError> {
+        if !expr.has_expr_mvar() {
+            return Ok(None);
+        }
+        let mut head = expr;
+        while let ExprNode::App { f, .. } = head.node() {
+            self.meter.tick()?;
+            head = f;
+        }
+        if matches!(head.node(), ExprNode::MVar { id } if self.work.mvars.is_assigned(id)) {
+            Ok(Some(self.instantiate(expr)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// An unresolved function application must not fall through to rigid
     /// congruence after both pattern orientations fail. Its eventual function
     /// may discard arguments, so ?f a = ?g b does not require a = b.
@@ -1452,6 +1473,10 @@ impl Engine<'_> {
         if self.same_up_to_assignment(left, right)? {
             return Ok(());
         }
+        let instantiated_left = self.follow_assigned_head(left)?;
+        let instantiated_right = self.follow_assigned_head(right)?;
+        let left = instantiated_left.as_ref().unwrap_or(left);
+        let right = instantiated_right.as_ref().unwrap_or(right);
         // The pin's `isDefEqQuickOther` (vendored Meta/ExprDefEq.lean) assigns a
         // metavariable-headed side the other side as it stands, before either is
         // reduced, so it never unfolds a definition in order to assign. Reducing

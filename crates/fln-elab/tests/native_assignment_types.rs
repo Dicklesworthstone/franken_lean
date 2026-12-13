@@ -501,3 +501,125 @@ fn equal_assignment_result_types_do_not_hide_opaque_argument_conversions() {
         unchanged(&cancelled, &before);
     }
 }
+
+#[test]
+fn aliased_mvar_head_preserves_reducible_alias_at_instances_transparency() {
+    for reverse in [false, true] {
+        let mut txn = transaction();
+        let alias = carrier_alias(&mut txn, "MyAlias", nat());
+        txn.env = fln_elab::reducibility::register(
+            &txn.env,
+            &name("MyAlias"),
+            fln_elab::reducibility::Reducibility::Reducible,
+        )
+        .unwrap();
+        let out = goal(&mut txn, "out", Expr::sort(Level::one()));
+        let inst_param = goal(&mut txn, "instParam", Expr::sort(Level::one()));
+        let second = if reverse {
+            (alias.clone(), Expr::mvar(inst_param.clone()))
+        } else {
+            (Expr::mvar(inst_param.clone()), alias.clone())
+        };
+        let mut limits = budget();
+        limits.transparency = UnificationTransparency::Instances;
+        txn.unify_many_with(
+            &[
+                (Expr::mvar(inst_param.clone()), Expr::mvar(out.clone())),
+                second,
+            ],
+            limits,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            txn.mvars.get_assigned_expr(&out),
+            Some(&alias),
+            "aliased MVar head must bind the reducible alias before unfolding it"
+        );
+    }
+}
+
+#[test]
+fn assignment_value_type_checks_projection_through_semireducible_alias_at_instances_transparency() {
+    use fln_elab::records::{RecordBudget, RecordSpec, record_declarations};
+    use fln_env::constants::{
+        ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
+    };
+    use fln_env::environment::{DeclarationBudget, DeclarationCommitted};
+    use fln_env::pmap::CollisionBudget;
+    use fln_kernel::capability::{Published, admit};
+    use fln_kernel::council::{Council, CouncilOutcome, convene};
+
+    let mut txn = transaction();
+    let mut field_locals = fln_elab::LocalContext::new();
+    let type_fvar = FVarId(name("_boxed_type_field"));
+    let type_decl = field_locals
+        .add_param(
+            type_fvar,
+            name("type"),
+            Expr::sort(Level::one()),
+            BinderInfo::Default,
+        )
+        .clone();
+    let spec = RecordSpec {
+        name: name("BoxedType"),
+        level_params: vec![],
+        parameters: vec![],
+        fields: vec![type_decl],
+        result_level: Level::succ(Level::one()).unwrap(),
+        is_class: false,
+    };
+    for decl in record_declarations(&spec, RecordBudget::default()).unwrap() {
+        let Outcome::Complete(admitted) = admit(&txn.env, decl, budget().kernel) else {
+            panic!("BoxedType declaration must admit");
+        };
+        let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted)
+        else {
+            panic!("BoxedType declaration must be kernel accepted");
+        };
+        txn.env = match checked.publish(
+            DeclarationBudget::default(),
+            CollisionBudget::default(),
+            None,
+        ) {
+            Outcome::Complete(Published::Committed(DeclarationCommitted::Published(r))) => {
+                r.environment
+            }
+            Outcome::Complete(Published::BlockCommitted(r)) => r.environment,
+            other => panic!("unexpected publish outcome: {other:?}"),
+        };
+    }
+    let boxed_alias = DefinitionVal {
+        base: ConstantVal {
+            name: name("BoxedAlias"),
+            level_params: vec![],
+            type_: Expr::sort(Level::succ(Level::one()).unwrap()),
+        },
+        value: Expr::const_(name("BoxedType"), vec![]),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![name("BoxedAlias")],
+    };
+    assert!(matches!(
+        fln_kernel::check(
+            &txn.env,
+            &fln_kernel::Declaration::Defn(boxed_alias.clone()),
+            budget().kernel
+        ),
+        Outcome::Complete(Verdict::Accepted { .. })
+    ));
+    txn.env = txn.env.add_decl(ConstantInfo::Defn(boxed_alias)).unwrap();
+    let boxed = local(&mut txn, "bp", Expr::const_(name("BoxedAlias"), vec![]));
+    let proj = Expr::proj(name("BoxedType"), 0, boxed);
+    let u = LMVarId(name("u"));
+    let target = goal(&mut txn, "carrier", Expr::sort(Level::mvar(u.clone())));
+    let mut limits = budget();
+    limits.transparency = UnificationTransparency::Instances;
+    txn.unify(&Expr::mvar(target.clone()), &proj, limits)
+        .unwrap();
+    assert_eq!(txn.mvars.get_assigned_expr(&target), Some(&proj));
+    assert_eq!(
+        txn.universes.instantiate(&Level::mvar(u)).unwrap(),
+        Level::one()
+    );
+}

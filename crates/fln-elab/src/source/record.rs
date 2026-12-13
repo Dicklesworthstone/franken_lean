@@ -688,10 +688,21 @@ fn elaborate_record_in_world(
         if auto_count > 0 {
             context.resolve_instances(true)?;
             context.flush(true)?;
+        } else if !arguments.is_empty() {
+            context.resolve_instances(false)?;
+            context.flush(false)?;
         }
         context.refuse_auto_bound_dependencies(&autos, &arguments)?;
         let mut arguments = arguments;
         arguments.splice(0..0, autos);
+        let domain = if !arguments.is_empty() {
+            for argument in &mut arguments {
+                argument.type_ = context.instantiate(&argument.type_)?;
+            }
+            context.instantiate(&domain)?
+        } else {
+            domain
+        };
         // The physical field type needs projections. Its default, however,
         // must still distinguish a leaf alias from a projected parent.
         let default_domain = domain.clone();
@@ -780,6 +791,18 @@ fn elaborate_record_in_world(
                     .map_err(|_| failure(SourceInferenceError::ResourceLimit))?,
                 helper,
             });
+        }
+        if !arguments.is_empty() {
+            // Resolve instances and postponed terms while this field's own
+            // binders (including local `[Class]` instances) are still in `lctx`,
+            // then instantiate before abstracting those binders away.
+            context.resolve_instances(true)?;
+            context.resume_postponed_eliminators(true)?;
+            context.flush(true)?;
+            domain = context.instantiate(&domain)?;
+            for arg in &mut arguments {
+                arg.type_ = context.instantiate(&arg.type_)?;
+            }
         }
         for arg in arguments.iter().rev() {
             context.tick()?;

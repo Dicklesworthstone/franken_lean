@@ -994,14 +994,11 @@ impl Context {
                 match result {
                     Ok(SearchResult::Solved) => {
                         trial.txn.lctx = saved;
-                        // Resume with the now-available dictionary projections,
-                        // without widening class-head matching transparency.
-                        for mut equation in suspended {
-                            let left = trial.whnf(&equation.sides.0)?;
-                            let right = trial.whnf(&equation.sides.1)?;
-                            equation.sides = (left, right);
-                            trial.equations.push(equation);
-                        }
+                        // Restore suspended equations without eagerly WHNF-unfolding
+                        // their sides: `flush` invokes the unifier, whose quick bare-hole
+                        // assignments preserve reducible type aliases (e.g. `ShareCommon.State`)
+                        // while still reducing newly available dictionary projections.
+                        trial.equations.extend(suspended);
                         *self = trial;
                         if !self.bound_metavars.is_empty() {
                             self.settle_bound_metavars()?;

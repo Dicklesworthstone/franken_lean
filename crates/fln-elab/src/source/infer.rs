@@ -347,8 +347,21 @@ impl Context {
         {
             return Ok(());
         }
+        let left = self.instantiate(actual)?;
+        let right = self.instantiate(expected)?;
+        // Only decompose syntactic Pi telescopes (`ForallE` on both sides).
+        // Emitting a bare aggregate sort equality for a definition application
+        // such as `StateT.{?u, ?v} ?σ ?m ?α =?= StateT.{?w, ?w} σ Id α` before
+        // `constrain_type` poisons `?w := max ?u ?v` and forces a cyclic
+        // universe error when same-head congruence checks `?u =?= ?w`.
+        if !matches!(
+            (left.node(), right.node()),
+            (ExprNode::ForallE { .. }, ExprNode::ForallE { .. })
+        ) {
+            return Ok(());
+        }
         let saved = self.txn.lctx.clone();
-        let result = self.telescope_universe_constraints(actual, expected);
+        let result = self.telescope_universe_constraints(&left, &right);
         self.txn.lctx = saved;
         result
     }

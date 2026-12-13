@@ -2081,15 +2081,14 @@ impl Context {
             }
             matches!(head.node(), ExprNode::MVar { .. })
         };
-        // Two applications of one definition, with a hole on either side, also go to the
-        // unifier as written. It compares their arguments before unfolding either
-        // (`try_definition_congruence`, the pin's `tryHeuristic` in `isDefEqDeltaStep`,
-        // vendored `Lean/Meta/ExprDefEq.lean:1456-1513,2042-2047`). Reduced first, the
-        // `h : a < 4` of `calc _ < 4 := h` met its step's `@LT.lt ?α ?inst ?x 4` as
-        // `Nat.le (a + 1) 4`, which the open `?inst` cannot match, so `?α` stayed a hole
-        // and every later instance pass searched for its `OfNat ?α 4` and `LT ?α` again.
+        // Two definition applications, with a hole on either side, go to the
+        // unifier as written. Its `lazy_delta` unfolds one step at a time and
+        // `try_definition_congruence` compares arguments once heads align
+        // (e.g. `ShareCommonM σ α` unfolds to `ShareCommonT σ Id α` / `StateT`
+        // to meet `ShareCommonT ?σ ?m ?α` without unfolding `StateT` and `Id`,
+        // and `h : a < 4` meets `@LT.lt ?α ?inst ?x 4` before unfolding `<`).
         let unreduced = (actual.has_expr_mvar() || expected.has_expr_mvar())
-            && self.same_definition_head(&actual, &expected);
+            && self.both_definition_applications(&actual, &expected);
         // Assign an unknown expected type before reducing the actual carrier.
         // This includes dependent projection applications: unfolding their
         // semireducible receiver here can change later instance selection.
@@ -2107,32 +2106,28 @@ impl Context {
         self.constrain(&actual, &expected)
     }
 
-    /// Whether `left` and `right` are applications headed by the same definition
-    /// (`tryHeuristic`'s `isApp` and `.defnInfo` conditions).
-    fn same_definition_head(&self, left: &Expr, right: &Expr) -> bool {
-        let head = |expr: &Expr| {
+    /// Whether `left` and `right` are both applications headed by definitions,
+    /// so the unifier's `lazy_delta` + `try_definition_congruence` can align
+    /// them before unfolding their shared carrier (`StateT`, `LT.lt`, …).
+    fn both_definition_applications(&self, left: &Expr, right: &Expr) -> bool {
+        let is_def_app = |expr: &Expr| {
             let ExprNode::App { f, .. } = expr.node() else {
-                return None;
+                return false;
             };
             let mut head = f;
             while let ExprNode::App { f, .. } = head.node() {
                 head = f;
             }
-            match head.node() {
-                ExprNode::Const { name, .. } => Some(name.clone()),
-                _ => None,
-            }
-        };
-        match (head(left), head(right)) {
-            (Some(left), Some(right)) => {
-                left == right
-                    && matches!(
-                        self.txn.env.find(&left),
+            matches!(
+                head.node(),
+                ExprNode::Const { name, .. }
+                    if matches!(
+                        self.txn.env.find(name),
                         Some(fln_env::constants::ConstantInfo::Defn(_))
                     )
-            }
-            _ => false,
-        }
+            )
+        };
+        is_def_app(left) && is_def_app(right)
     }
 
     fn check_scoped_equation(
@@ -2182,20 +2177,24 @@ impl Context {
             // the kernel's ordinary, unrestricted conversion policy.
             return Ok(());
         }
+        self.equations
+            .push(SourceEquation::inference(actual.clone(), expected.clone()));
         if let (Some(left), Some(right)) = (self.known_type(&actual)?, self.known_type(&expected)?)
         {
             // A local's declared type may still be an expression hole already
             // assigned to `Sort ?u`. Expose that assignment before deciding
             // whether its universe needs an inference equation (HEq.refl's
-            // auto-bound carrier is such a local).
+            // auto-bound carrier is such a local). Queue it *after* `(actual,
+            // expected)` so structural carrier alignment (e.g.
+            // `StateT.{?u, ?u} =?= StateT.{?u1, ?u2}`) equates component levels
+            // directly instead of prematurely assigning `?u := max ?u1 ?u2`
+            // from aggregate result sorts (`Type (max ?u1 ?u2)`).
             let left = self.instantiate(&left)?;
             let right = self.instantiate(&right)?;
             if left.has_level_mvar() || right.has_level_mvar() {
                 self.equations.push(SourceEquation::inference(left, right));
             }
         }
-        self.equations
-            .push(SourceEquation::inference(actual, expected));
         self.flush(false)
     }
 
