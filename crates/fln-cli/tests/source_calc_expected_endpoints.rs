@@ -403,6 +403,52 @@ def one : Nat := Nat.succ Nat.zero
         "A1_check_decls rolled back admitted declarations: {ours_stdout}"
     );
 
+    // Positive controls: computationally erased proof positions (polymorphic `let`,
+    // beta redex, local function parameter, and `Prop`-motive `Nat.casesOn`) never
+    // trigger `Nat.add`/`Nat.decEq` lowering errors, matching the pin (exit 0).
+    let erased_preamble = "\
+prelude
+universe u
+unsafe axiom lcErased : Type
+unsafe axiom lcAny : Type
+unsafe axiom lcVoid : Type
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort u where
+  | unit : PUnit
+set_option genCtorIdx false in
+inductive Nat where
+  | zero : Nat
+  | succ : Nat → Nat
+";
+    for (name, suffix) in [
+        (
+            "Poly_prop_let",
+            "def f (P : Prop) (h : P) : Nat :=\n  let _q : P := (fun (_ : Nat) => h) (Nat.succ Nat.zero)\n  Nat.zero\n",
+        ),
+        (
+            "Poly_prop_beta",
+            "def f (P : Prop) (h : P) : Nat :=\n  (fun (_ : P) => Nat.zero) ((fun (_ : Nat) => h) (Nat.succ Nat.zero))\n",
+        ),
+        (
+            "Poly_prop_fn_arg",
+            "def f (P : Prop) (g : P → Nat) (h : P) : Nat :=\n  g ((fun (_ : Nat) => h) (Nat.succ Nat.zero))\n",
+        ),
+        (
+            "Nat_cases_prop",
+            "inductive True : Prop where\n  | intro : True\ndef f (n : Nat) : Nat :=\n  (fun (_ : True) => n) (Nat.casesOn (motive := fun _ => True) n True.intro (fun _ => True.intro))\n",
+        ),
+    ] {
+        let entry = root.join(format!("{name}.lean"));
+        std::fs::write(&entry, format!("{erased_preamble}{suffix}")).unwrap();
+        let (pin_code, pin_stdout) =
+            pinned(&lib, &entry).expect("pinned Reference lean executable must exist");
+        let (ours_code, ours_stdout, ours_stderr) = ours(&empty_lib, &root, &entry);
+        assert_eq!(pin_code, 0, "{name} pin: {pin_stdout}");
+        assert_eq!(ours_code, 0, "{name} ours: {ours_stdout}{ours_stderr}");
+        assert!(ours_stderr.is_empty(), "{name} ours stderr: {ours_stderr}");
+        assert_eq!(ours_stdout, pin_stdout, "{name}: stdout diverged from pin");
+    }
+
     // Negative control: `-o` on A1 must fail and publish no `.olean` artifact.
     let a1_path = root.join("A1.lean");
     let olean_out = root.join("A1.olean");

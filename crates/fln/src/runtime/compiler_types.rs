@@ -346,96 +346,246 @@ impl Preparation<'_> {
         has_nat_add: bool,
         has_nat_dec_eq: bool,
     ) -> Result<Option<Name>, IngressError> {
+        enum WalkFrame {
+            Visit(Expr),
+            PushLocal(Expr),
+            PopLocal,
+        }
+
         let nat_succ = name("Nat.succ");
         let nat_cases_on = name("Nat.casesOn");
-        let mut stack = vec![value.clone()];
-        while let Some(expr) = stack.pop() {
+        let mut context: Vec<Expr> = Vec::new();
+        let mut stack = vec![WalkFrame::Visit(value.clone())];
+        while let Some(frame) = stack.pop() {
             self.tick()?;
+            let expr = match frame {
+                WalkFrame::PushLocal(binder_type) => {
+                    self.proof_context_depth(context.len().saturating_add(1))?;
+                    reserve(&mut context, self.limits.max_context_depth)?;
+                    context.push(binder_type);
+                    continue;
+                }
+                WalkFrame::PopLocal => {
+                    context.pop();
+                    continue;
+                }
+                WalkFrame::Visit(expr) => expr,
+            };
             match expr.node() {
                 ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
                     reserve(&mut stack, self.limits.max_nodes)?;
-                    stack.push(expr.clone());
+                    stack.push(WalkFrame::Visit(expr.clone()));
                 }
-                ExprNode::Lam { body, .. } => {
+                ExprNode::Lam {
+                    binder_type, body, ..
+                } => {
                     reserve(&mut stack, self.limits.max_nodes)?;
-                    stack.push(body.clone());
+                    stack.push(WalkFrame::PopLocal);
+                    reserve(&mut stack, self.limits.max_nodes)?;
+                    stack.push(WalkFrame::Visit(body.clone()));
+                    reserve(&mut stack, self.limits.max_nodes)?;
+                    stack.push(WalkFrame::PushLocal(binder_type.clone()));
                 }
                 ExprNode::LetE {
                     type_, value, body, ..
                 } => {
+                    let relevant_value = !self.compiler_irrelevant_type_in(type_, &context)?;
                     reserve(&mut stack, self.limits.max_nodes)?;
-                    stack.push(body.clone());
-                    if !self.compiler_irrelevant_type(type_)? {
+                    stack.push(WalkFrame::PopLocal);
+                    reserve(&mut stack, self.limits.max_nodes)?;
+                    stack.push(WalkFrame::Visit(body.clone()));
+                    reserve(&mut stack, self.limits.max_nodes)?;
+                    stack.push(WalkFrame::PushLocal(type_.clone()));
+                    if relevant_value {
                         reserve(&mut stack, self.limits.max_nodes)?;
-                        stack.push(value.clone());
+                        stack.push(WalkFrame::Visit(value.clone()));
                     }
                 }
-                ExprNode::Const { name: constant, .. } => {
+                ExprNode::Const {
+                    name: constant,
+                    levels,
+                } => {
                     if !has_nat_add && constant == &nat_succ {
                         return Ok(Some(name("Nat.add")));
                     }
-                    if !has_nat_dec_eq && constant == &nat_cases_on {
+                    if !has_nat_dec_eq
+                        && constant == &nat_cases_on
+                        && !levels.first().is_some_and(Level::is_always_zero)
+                    {
                         return Ok(Some(name("Nat.decEq")));
                     }
                 }
                 ExprNode::App { .. } => {
                     let mut head = &expr;
                     let mut args = Vec::new();
-                    while let ExprNode::App { f, a } = head.node() {
+                    loop {
                         self.tick()?;
-                        args.push(a);
-                        head = f;
+                        match head.node() {
+                            ExprNode::App { f, a } => {
+                                args.push(a);
+                                head = f;
+                            }
+                            ExprNode::MData { expr, .. } => {
+                                head = expr;
+                            }
+                            _ => break,
+                        }
                     }
                     args.reverse();
-                    if let ExprNode::Const {
-                        name: constant,
-                        levels,
-                    } = head.node()
-                    {
-                        if !has_nat_add && constant == &nat_succ {
-                            return Ok(Some(name("Nat.add")));
-                        }
-                        if !has_nat_dec_eq && constant == &nat_cases_on {
-                            return Ok(Some(name("Nat.decEq")));
-                        }
-                        if let Some(info) = self.environment.find(constant) {
-                            let const_val = info.constant_val();
-                            let const_type = const_val.type_.clone();
-                            let level_params = const_val.level_params.clone();
-                            if self.compiler_irrelevant_type(&const_type)? {
-                                continue;
-                            }
-                            let mut current_ty =
-                                self.universe_instance(&const_type, &level_params, levels)?;
-                            let mut relevant_args = Vec::new();
-                            for arg in args {
-                                self.tick()?;
-                                let normal = self.type_head(&current_ty)?;
-                                if let ExprNode::ForallE {
-                                    binder_type, body, ..
-                                } = normal.node()
-                                {
-                                    if !self.compiler_irrelevant_type(binder_type)? {
+                    match head.node() {
+                        ExprNode::Const {
+                            name: constant,
+                            levels,
+                        } => {
+                            if let Some(info) = self.environment.find(constant) {
+                                let const_val = info.constant_val();
+                                let const_type = const_val.type_.clone();
+                                let level_params = const_val.level_params.clone();
+                                let mut current_ty =
+                                    self.universe_instance(&const_type, &level_params, levels)?;
+                                if self.compiler_irrelevant_type_in(&current_ty, &context)? {
+                                    continue;
+                                }
+                                let mut relevant_args = Vec::new();
+                                let mut all_typed = true;
+                                for arg in &args {
+                                    self.tick()?;
+                                    let normal = self.type_head(&current_ty)?;
+                                    if let ExprNode::ForallE {
+                                        binder_type, body, ..
+                                    } = normal.node()
+                                    {
+                                        if !self
+                                            .compiler_irrelevant_type_in(binder_type, &context)?
+                                        {
+                                            relevant_args.push((*arg).clone());
+                                        }
+                                        current_ty = self.substitution(body, arg)?;
+                                    } else {
+                                        all_typed = false;
                                         relevant_args.push((*arg).clone());
                                     }
-                                    current_ty = self.substitution(body, arg)?;
-                                } else {
-                                    relevant_args.push((*arg).clone());
                                 }
+                                if all_typed
+                                    && self.compiler_irrelevant_type_in(&current_ty, &context)?
+                                {
+                                    continue;
+                                }
+                                if !has_nat_add && constant == &nat_succ {
+                                    return Ok(Some(name("Nat.add")));
+                                }
+                                if !has_nat_dec_eq && constant == &nat_cases_on {
+                                    return Ok(Some(name("Nat.decEq")));
+                                }
+                                for arg in relevant_args.into_iter().rev() {
+                                    reserve(&mut stack, self.limits.max_nodes)?;
+                                    stack.push(WalkFrame::Visit(arg));
+                                }
+                                continue;
+                            }
+                            if !has_nat_add && constant == &nat_succ {
+                                return Ok(Some(name("Nat.add")));
+                            }
+                            if !has_nat_dec_eq
+                                && constant == &nat_cases_on
+                                && !levels.first().is_some_and(Level::is_always_zero)
+                            {
+                                return Ok(Some(name("Nat.decEq")));
+                            }
+                        }
+                        ExprNode::BVar { idx } => {
+                            if let Ok(bvar_idx) = usize::try_from(*idx)
+                                && bvar_idx < context.len()
+                                && let Ok(shift) = u32::try_from(bvar_idx + 1)
+                            {
+                                let raw_ty = context[context.len() - 1 - bvar_idx].clone();
+                                let mut current_ty = self.lift(&raw_ty, shift)?;
+                                if self.compiler_irrelevant_type_in(&current_ty, &context)? {
+                                    continue;
+                                }
+                                let mut relevant_args = Vec::new();
+                                let mut all_typed = true;
+                                for arg in &args {
+                                    self.tick()?;
+                                    let normal = self.type_head(&current_ty)?;
+                                    if let ExprNode::ForallE {
+                                        binder_type, body, ..
+                                    } = normal.node()
+                                    {
+                                        if !self
+                                            .compiler_irrelevant_type_in(binder_type, &context)?
+                                        {
+                                            relevant_args.push((*arg).clone());
+                                        }
+                                        current_ty = self.substitution(body, arg)?;
+                                    } else {
+                                        all_typed = false;
+                                        relevant_args.push((*arg).clone());
+                                    }
+                                }
+                                if all_typed
+                                    && self.compiler_irrelevant_type_in(&current_ty, &context)?
+                                {
+                                    continue;
+                                }
+                                for arg in relevant_args.into_iter().rev() {
+                                    reserve(&mut stack, self.limits.max_nodes)?;
+                                    stack.push(WalkFrame::Visit(arg));
+                                }
+                                continue;
+                            }
+                        }
+                        ExprNode::Lam { .. } => {
+                            let mut lam_body = head;
+                            let mut lam_binders = Vec::new();
+                            let mut relevant_args = Vec::new();
+                            let mut consumed = 0usize;
+                            while consumed < args.len()
+                                && let ExprNode::Lam {
+                                    binder_type, body, ..
+                                } = lam_body.node()
+                            {
+                                self.tick()?;
+                                if !self.compiler_irrelevant_type_in(binder_type, &context)? {
+                                    relevant_args.push(args[consumed].clone());
+                                }
+                                self.proof_context_depth(context.len().saturating_add(1))?;
+                                reserve(&mut context, self.limits.max_context_depth)?;
+                                context.push(binder_type.clone());
+                                lam_binders.push(binder_type.clone());
+                                lam_body = body;
+                                consumed += 1;
+                            }
+                            let outer_len = context.len() - consumed;
+                            context.truncate(outer_len);
+                            for _ in 0..consumed {
+                                reserve(&mut stack, self.limits.max_nodes)?;
+                                stack.push(WalkFrame::PopLocal);
+                            }
+                            reserve(&mut stack, self.limits.max_nodes)?;
+                            stack.push(WalkFrame::Visit(lam_body.clone()));
+                            for binder_type in lam_binders.into_iter().rev() {
+                                reserve(&mut stack, self.limits.max_nodes)?;
+                                stack.push(WalkFrame::PushLocal(binder_type));
+                            }
+                            for arg in args[consumed..].iter().rev() {
+                                reserve(&mut stack, self.limits.max_nodes)?;
+                                stack.push(WalkFrame::Visit((*arg).clone()));
                             }
                             for arg in relevant_args.into_iter().rev() {
                                 reserve(&mut stack, self.limits.max_nodes)?;
-                                stack.push(arg);
+                                stack.push(WalkFrame::Visit(arg));
                             }
                             continue;
                         }
+                        _ => {}
                     }
                     for arg in args.into_iter().rev() {
                         reserve(&mut stack, self.limits.max_nodes)?;
-                        stack.push((*arg).clone());
+                        stack.push(WalkFrame::Visit((*arg).clone()));
                     }
                     reserve(&mut stack, self.limits.max_nodes)?;
-                    stack.push(head.clone());
+                    stack.push(WalkFrame::Visit(head.clone()));
                 }
                 ExprNode::BVar { .. }
                 | ExprNode::FVar { .. }
@@ -449,7 +599,15 @@ impl Preparation<'_> {
     }
 
     fn compiler_irrelevant_type(&mut self, type_: &Expr) -> Result<bool, IngressError> {
-        Ok(self.type_parameter(type_)? || self.proposition_type(type_, &[])?)
+        self.compiler_irrelevant_type_in(type_, &[])
+    }
+
+    fn compiler_irrelevant_type_in(
+        &mut self,
+        type_: &Expr,
+        context: &[Expr],
+    ) -> Result<bool, IngressError> {
+        Ok(self.type_parameter(type_)? || self.proposition_type(type_, context)?)
     }
 
     /// Share the source checker's scheduling rule with the artifact compiler.

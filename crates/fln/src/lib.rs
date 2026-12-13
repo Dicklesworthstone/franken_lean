@@ -5859,13 +5859,29 @@ impl Engine {
                     }
                     // Matchers and header auxiliaries are dual-admitted predecessors before
                     // classifying or compiling the owner; retain receipts only after success.
+                    let recovery_fallback =
+                        |pending: &mut Option<(SourceWarning, EngineExecutionError)>,
+                         error: EngineExecutionError| {
+                            if source_check::classify(&error).2 == 1
+                                && let Some((_, original)) = pending.take()
+                            {
+                                original
+                            } else {
+                                error
+                            }
+                        };
                     let source_matchers = if !is_evaluation && !matchers.is_empty() {
                         match engine
                             .admit_matchers(&matchers, options, limits.admission())
-                            .map_err(|error| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(error),
-                                at: Some(original_offset),
+                            .map_err(|error| {
+                                recovery_fallback(
+                                    &mut pending_continuation_error,
+                                    EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error),
+                                        at: Some(original_offset),
+                                    },
+                                )
                             })? {
                             Outcome::Complete(admission) => admission,
                             Outcome::Inconclusive(reason) => {
@@ -5889,10 +5905,15 @@ impl Engine {
                                 options,
                                 limits.admission(),
                             )
-                            .map_err(|error| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(error.into()),
-                                at: Some(original_offset),
+                            .map_err(|error| {
+                                recovery_fallback(
+                                    &mut pending_continuation_error,
+                                    EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error.into()),
+                                        at: Some(original_offset),
+                                    },
+                                )
                             })? {
                             Outcome::Complete(admission) => Some(admission),
                             Outcome::Inconclusive(reason) => {
@@ -6092,15 +6113,14 @@ impl Engine {
                         let mut admission = match base
                             .admit_declarations(&[declaration], options, limits.admission())
                             .map_err(|error| {
-                                if let Some((_, original)) = pending_continuation_error.take() {
-                                    original
-                                } else {
+                                recovery_fallback(
+                                    &mut pending_continuation_error,
                                     EngineExecutionError::BatchCommand {
                                         index: command_index,
                                         error: Box::new(error.into()),
                                         at: Some(original_offset),
-                                    }
-                                }
+                                    },
+                                )
                             })? {
                             Outcome::Complete(admission) => admission,
                             Outcome::Inconclusive(reason) => {
@@ -6118,19 +6138,27 @@ impl Engine {
                             options,
                         )
                         .map_err(|error| {
-                            EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(error),
-                                at: Some(original_offset),
-                            }
+                            recovery_fallback(
+                                &mut pending_continuation_error,
+                                EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                },
+                            )
                         })?;
                         if let Some(name) = &protected {
                             admission.engine.environment =
                                 source_records::tag_protected(&admission.engine, name).map_err(
-                                    |error| EngineExecutionError::BatchCommand {
-                                        index: command_index,
-                                        error: Box::new(error),
-                                        at: Some(original_offset),
+                                    |error| {
+                                        recovery_fallback(
+                                            &mut pending_continuation_error,
+                                            EngineExecutionError::BatchCommand {
+                                                index: command_index,
+                                                error: Box::new(error),
+                                                at: Some(original_offset),
+                                            },
+                                        )
                                     },
                                 )?;
                             admission.result_logical_root = admission.engine.logical_root(options);
@@ -6149,22 +6177,31 @@ impl Engine {
                                 &scope,
                                 limits.kernel,
                             )
-                            .map_err(|error| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(error),
-                                at: Some(original_offset),
+                            .map_err(|error| {
+                                recovery_fallback(
+                                    &mut pending_continuation_error,
+                                    EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error),
+                                        at: Some(original_offset),
+                                    },
+                                )
                             })?
                         {
                             admission.engine.environment = environment;
                             admission.result_logical_root = admission.engine.logical_root(options);
                         }
-                        let mut admission = match engine.finish_local_function_batch(
-                            admission,
-                            &local_functions,
-                            &local_function_reducibilities,
-                            options,
-                            limits.admission(),
-                        )? {
+                        let mut admission = match engine
+                            .finish_local_function_batch(
+                                admission,
+                                &local_functions,
+                                &local_function_reducibilities,
+                                options,
+                                limits.admission(),
+                            )
+                            .map_err(|error| {
+                                recovery_fallback(&mut pending_continuation_error, error)
+                            })? {
                             Outcome::Complete(admission) => admission,
                             Outcome::Inconclusive(reason) => {
                                 return Ok(Outcome::Inconclusive(reason));
@@ -6177,19 +6214,28 @@ impl Engine {
                             .for_declaration(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
                             .map_err(EngineExecutionError::Frontend)
-                            .map_err(|error| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(error),
-                                at: Some(original_offset),
+                            .map_err(|error| {
+                                recovery_fallback(
+                                    &mut pending_continuation_error,
+                                    EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error),
+                                        at: Some(original_offset),
+                                    },
+                                )
                             })?;
-                        admission = match engine.finish_source_simp_batch(
-                            admission,
-                            None,
-                            &[],
-                            &equation_scope,
-                            options,
-                            limits.admission(),
-                        )? {
+                        admission = match engine
+                            .finish_source_simp_batch(
+                                admission,
+                                None,
+                                &[],
+                                &equation_scope,
+                                options,
+                                limits.admission(),
+                            )
+                            .map_err(|error| {
+                                recovery_fallback(&mut pending_continuation_error, error)
+                            })? {
                             Outcome::Complete(admission) => admission,
                             Outcome::Inconclusive(reason) => {
                                 return Ok(Outcome::Inconclusive(reason));
@@ -6213,17 +6259,28 @@ impl Engine {
                             command_index,
                             original_offset,
                             &scope,
-                        )?;
+                        )
+                        .map_err(|error| {
+                            recovery_fallback(&mut pending_continuation_error, error)
+                        })?;
                         retain_noncomputable(
                             &mut admission,
                             &noncomputable,
                             command_index,
                             original_offset,
                             &scope,
-                        )?;
+                        )
+                        .map_err(|error| {
+                            recovery_fallback(&mut pending_continuation_error, error)
+                        })?;
                         scopes
                             .admitted_batch(&admission, admission.engine.environment(), None)
-                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                            .map_err(|error| {
+                                recovery_fallback(
+                                    &mut pending_continuation_error,
+                                    error.into_command(command_index, original_offset),
+                                )
+                            })?;
                         engine = admission.engine.clone();
                         source_records::push_command_admission(
                             &mut source_admissions,
@@ -6232,6 +6289,9 @@ impl Engine {
                                 admission,
                             },
                         );
+                        if let Some((warning, _)) = pending_continuation_error {
+                            command_errors.push(warning);
+                        }
                         let guarded = guards
                             .last()
                             .is_some_and(|guard| guard.command_index == command_index);
@@ -6243,9 +6303,6 @@ impl Engine {
                             original_offset,
                             guarded,
                         )?;
-                        if let Some((warning, _)) = pending_continuation_error {
-                            command_errors.push(warning);
-                        }
                         return Ok(Outcome::Complete(()));
                     }
                     if is_evaluation && !auxiliary_declarations.is_empty() {

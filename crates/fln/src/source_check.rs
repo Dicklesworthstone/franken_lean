@@ -289,6 +289,8 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
             )
             | SourceInferenceError::Match(
                 fln_elab::source::MatchError::UnsupportedFamily
+                | fln_elab::source::MatchError::UnrefinedIndices
+                | fln_elab::source::MatchError::UnrefinedIndexPattern
                 | fln_elab::source::MatchError::UnsupportedGeneralization
                 | fln_elab::source::MatchError::UnsupportedExplicitMotive
                 | fln_elab::source::MatchError::UnsupportedDefinitionPattern(_),
@@ -2557,6 +2559,8 @@ mod classify_tests {
             SourceInferenceError::Recursion(RecursionError::WellFoundedMeasureOrderUnsupported),
             SourceInferenceError::Recursion(RecursionError::FixedArgumentConversionUnsupported),
             SourceInferenceError::Match(MatchError::UnsupportedFamily),
+            SourceInferenceError::Match(MatchError::UnrefinedIndices),
+            SourceInferenceError::Match(MatchError::UnrefinedIndexPattern),
             SourceInferenceError::Match(MatchError::UnsupportedGeneralization),
             SourceInferenceError::Match(MatchError::UnsupportedExplicitMotive),
             SourceInferenceError::Match(MatchError::UnsupportedDefinitionPattern("test")),
