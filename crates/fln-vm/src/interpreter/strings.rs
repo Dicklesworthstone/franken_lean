@@ -44,6 +44,8 @@ pub(super) enum Intrinsic {
     Utf8Set,
     /// `lean_string_data`: the string's scalars, in order, as a list.
     Data,
+    /// Compiled Lean uses a tagged List.nil and a raw object result.
+    ToListImpl,
     /// `lean_string_mk`: encode a list of Unicode scalar values in order.
     FromList,
     Front,
@@ -96,6 +98,7 @@ impl Intrinsic {
                 Self::Utf8Set
             }
             "extern:String.toList" | "extern:String.data" => Self::Data,
+            "mirror:String.toListImpl" => Self::ToListImpl,
             "extern:String.ofList" | "extern:String.mk" => Self::FromList,
             "extern:String.Internal.front" => Self::Front,
             "extern:String.Pos.Raw.Internal.min" => Self::PosMin,
@@ -131,6 +134,7 @@ impl Intrinsic {
             Self::Utf8NextFast => "String.Pos.Raw.next'",
             Self::Utf8Set => "String.Pos.Raw.set",
             Self::Data => "String.toList",
+            Self::ToListImpl => "String.toListImpl",
             Self::FromList => "String.ofList",
             Self::Front => "String.Internal.front",
             Self::PosMin => "String.Pos.Raw.Internal.min",
@@ -173,6 +177,7 @@ impl Intrinsic {
                 Self::Memcmp => 5,
                 Self::Pushn | Self::Utf8Set | Self::SubstringExtract => 3,
                 Self::Data
+                | Self::ToListImpl
                 | Self::FromList
                 | Self::Front
                 | Self::Hash
@@ -197,7 +202,30 @@ impl Intrinsic {
             }
             Self::Memcmp => return memcmp(args),
             Self::Intercalate => return intercalate(args),
-            Self::Data => return data(&args[0], operation),
+            Self::Data | Self::ToListImpl => {
+                let bytes = string_buffer(&args[0], operation, 0)?;
+                let text = std::str::from_utf8(&bytes[..bytes.len() - 1])
+                    .map_err(|_| VmRefusal::InvalidStringObject)?;
+                // A single FLBC call can otherwise allocate an entire spine
+                // before the interpreter next checks its execution budget.
+                if text.len() > MAX_STRING_LIST_NODES
+                    && text.chars().nth(MAX_STRING_LIST_NODES).is_some()
+                {
+                    return Err(IntrinsicFailure::StringBytesResource {
+                        operation,
+                        error: ResourceError::TraversalLimit {
+                            allowed: MAX_STRING_LIST_NODES as u64,
+                            observed: MAX_STRING_LIST_NODES as u64 + 1,
+                        },
+                    });
+                }
+                let nil = fln_rt::syntax_abi_generated::LIST_NIL_TAG;
+                return Ok(if self == Self::ToListImpl {
+                    IntrinsicResult::raw_object(scalar_list(text, Obj::mk_nat(nil)))
+                } else {
+                    IntrinsicResult::owned(scalar_list(text, Obj::mk_ctor(0, Vec::new(), &[])))
+                });
+            }
             Self::FromList => return from_list(&args[0], operation),
             Self::Front => {
                 let buffer = string_buffer(&args[0], operation, 0)?;
@@ -283,6 +311,7 @@ impl Intrinsic {
             | Self::Utf8NextFast
             | Self::Utf8Set
             | Self::Data
+            | Self::ToListImpl
             | Self::FromList
             | Self::Front
             | Self::PosMin
@@ -774,17 +803,16 @@ impl Substring {
     }
 }
 
-/// `lean_string_data` (`object.cpp:2171`): every scalar in order, each a
-/// `List.cons` (tag 1, head and tail) ending in the fieldless tag-0
-/// `List.nil` that compiled code builds. Heads are Nat scalars; the checked
-/// adapter rebuilds each Char record around them.
-fn data(value: &Obj, operation: &'static str) -> Result<IntrinsicResult, IntrinsicFailure> {
-    let text = string_value(value, operation, 0)?;
-    let mut list = Obj::mk_ctor(0, Vec::new(), &[]);
+/// Prepend Unicode scalars to the caller's representation of List.nil.
+fn scalar_list(text: &str, mut list: Obj) -> Obj {
     for character in text.chars().rev() {
-        list = Obj::mk_ctor(1, vec![Obj::mk_nat(character as usize), list], &[]);
+        list = Obj::mk_ctor(
+            fln_rt::syntax_abi_generated::LIST_CONS.tag,
+            vec![Obj::mk_nat(character as usize), list],
+            &[],
+        );
     }
-    Ok(IntrinsicResult::owned(list))
+    list
 }
 
 /// `lean_string_mk` (`object.cpp:2158`): traverse the complete list before

@@ -462,6 +462,15 @@ pub const ROWS: &[MirrorRow] = &[
         parameters: generated::NAT_REPR_FAST_PARAMETERS,
         result_type: generated::NAT_REPR_FAST_RESULT,
     },
+    // The pin rewrites String.toList to this Lean definition via csimp.
+    // Its runtime interface comes from that forwarding call, not an extern.
+    MirrorRow {
+        id: "mirror:String.toListImpl",
+        name: "String.toListImpl",
+        borrowed: generated::STRING_TO_LIST_IMPL_BORROWED,
+        parameters: generated::STRING_TO_LIST_IMPL_PARAMETERS,
+        result_type: generated::STRING_TO_LIST_IMPL_RESULT,
+    },
     MirrorRow {
         id: "mirror:Lean.Syntax.isOfKind",
         name: "Lean.Syntax.isOfKind",

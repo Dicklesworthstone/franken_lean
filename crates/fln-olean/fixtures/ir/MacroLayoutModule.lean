@@ -225,6 +225,9 @@ def optionNone (_ : Unit) : Option Lean.Syntax := none
 
 @[noinline] def natReprFast (value : Nat) : String := Nat.reprFast value
 
+-- Exercise the csimp replacement selected by the compiler for ordinary source.
+@[noinline] def stringToList (value : String) : List Char := value.toList
+
 @[noinline] def syntaxGetKind (value : Lean.Syntax) : Lean.Name := value.getKind
 
 @[noinline] def syntaxSetKind (value : Lean.Syntax) (kind : Lean.Name) : Lean.Syntax :=

@@ -143,10 +143,7 @@ fn validate_initializer(
     initializer: &Name,
     declarations: &BTreeMap<Name, &IrDecl>,
 ) -> Result<(), IrExecutionError> {
-    if native_row(initializer).is_some()
-        || native_signature::boxed_row(initializer).is_some()
-        || fln_vm::macro_native::row_for_name(initializer).is_some()
-    {
+    if reserved_native_name(initializer) {
         return Err(contract(
             name,
             "initializer must have an interpreted IO body",

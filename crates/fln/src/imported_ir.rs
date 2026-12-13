@@ -536,6 +536,16 @@ fn native_row(name: &Name) -> Option<&'static GeneratedExternRow> {
         .find(|row| Name::from_components(row.name.split('.')) == *name)
 }
 
+// Compiler wrappers share the native owner's namespace even when no boxed
+// implementation is registered. Reserving a name never authorizes a call.
+fn reserved_native_name(name: &Name) -> bool {
+    native_row(name).is_some()
+        || native_signature::boxed_row(name).is_some()
+        || fln_vm::macro_native::row_for_name(name).is_some()
+        || (matches!(name.leaf_view(), fln_core::name::LeafView::Str("_boxed"))
+            && fln_vm::macro_native::row_for_name(&name.parent()).is_some())
+}
+
 fn classified_ancestor(partition: &VerifiedPartition, name: &Name) -> Option<GraphClass> {
     let mut current = name.clone();
     loop {
@@ -599,9 +609,7 @@ fn library_forwarding_origin(
     };
     if !(reduced || closed || boxed)
         || partition.classify(&census_owner) != Some(GraphClass::LibraryCode)
-        || native_row(&origin).is_some()
-        || native_signature::boxed_row(&origin).is_some()
-        || fln_vm::macro_native::row_for_name(&origin).is_some()
+        || reserved_native_name(&origin)
     {
         return None;
     }
@@ -953,11 +961,7 @@ fn compile_with_policy(
         globals::validate_actions(&initializer_index, &declarations)?;
     }
     for name in user_declarations {
-        if native_row(name).is_some()
-            || native_signature::boxed_row(name).is_some()
-            || fln_vm::macro_native::row_for_name(name).is_some()
-            || classified_ancestor(partition, name).is_some()
-        {
+        if reserved_native_name(name) || classified_ancestor(partition, name).is_some() {
             return Err(IrExecutionError::UserOverridesCensus(name.clone()));
         }
         if !declarations.contains_key(name) {

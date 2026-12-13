@@ -1655,10 +1655,9 @@ fn assert_native_string_replay(compiled: &CompiledIr, expected: &str) {
         bytes
     );
     for program in [compiled.program.program(), &replay] {
-        let Outcome::Complete(exit @ VmExit::Returned(_)) =
-            fln_vm::interpreter::execute(program, ExecutionLimits::default(), None)
-        else {
-            panic!("native String/List bridge did not return");
+        let outcome = fln_vm::interpreter::execute(program, ExecutionLimits::default(), None);
+        let Outcome::Complete(exit @ VmExit::Returned(_)) = outcome else {
+            panic!("native String/List bridge did not return: {outcome:?}");
         };
         assert_eq!(
             crate::closed_vm_value(&exit).unwrap(),
@@ -1789,6 +1788,88 @@ fn imported_string_from_list_refuses_non_list_operands() {
 }
 
 #[test]
+fn imported_string_to_list_impl_preserves_scalars_and_bounds_native_work() {
+    use fln_core::diag::ResourceReason;
+    use fln_core::outcome::InconclusiveCause;
+    let run = |text: &str| {
+        let entry = function(
+            "NativeStrings.chars",
+            1,
+            vec![call(2, "String.toListImpl", &[1])],
+            IrArg::Var(2),
+        );
+        compile_users(
+            vec![entry],
+            "NativeStrings.chars",
+            &[EntryArgument::String(text.to_owned())],
+            IrExecutionLimits::default(),
+        )
+        .unwrap()
+        .execute(ExecutionLimits::default(), None)
+        .outcome
+    };
+    for text in ["", "λ\0e\u{301}😀", &"🦀".repeat(65_536)] {
+        let Outcome::Complete(VmExit::Returned(value)) = run(text) else {
+            panic!("expected one list node per scalar");
+        };
+        let mut list = value.value;
+        for character in text.chars() {
+            let head = list.try_ctor_child(0).unwrap();
+            assert!(head.is_scalar());
+            assert_eq!(head.unbox(), character as usize);
+            list = list.try_ctor_child(1).unwrap();
+        }
+        assert!(list.is_scalar());
+        assert_eq!(list.unbox(), 0);
+    }
+    assert!(
+        matches!(run(&"x".repeat(65_537)), Outcome::Inconclusive(stop)
+        if matches!(&stop.cause, InconclusiveCause::ResourceExhausted { usage }
+            if usage.reason == ResourceReason::ExecutionSteps
+                && usage.allowed == 65_536 && usage.observed == 65_537))
+    );
+}
+
+#[test]
+fn imported_string_to_list_impl_rejects_overrides_and_non_strings() {
+    for target in ["String.toListImpl", "String.toListImpl._boxed"] {
+        let forged = function(target, 1, vec![], IrArg::Var(1));
+        assert!(matches!(
+            compile_users(
+                vec![forged],
+                target,
+                &[nat(1)],
+                IrExecutionLimits::default()
+            ),
+            Err(IrExecutionError::UserOverridesCensus(_))
+        ));
+    }
+    let entry = function(
+        "NativeStrings.invalid",
+        1,
+        vec![call(2, "String.toListImpl", &[1])],
+        IrArg::Var(2),
+    );
+    let compiled = compile_users(
+        vec![entry],
+        "NativeStrings.invalid",
+        &[nat(1)],
+        IrExecutionLimits::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        compiled.execute(ExecutionLimits::default(), None).outcome,
+        Outcome::Complete(VmExit::Refused {
+            refusal: fln_vm::interpreter::VmRefusal::TypeMismatch {
+                expected: "String",
+                ..
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
 fn pinned_string_list_ir_executes_native_conversions_and_replays() {
     use std::path::PathBuf;
     use std::process::Command;
@@ -1868,12 +1949,42 @@ set_option linter.deprecated false in
         32 * 1024 * 1024,
     )
     .unwrap();
+    // Check the actual definition independently of the forwarding wrapper
+    // used by the contract generator. Its body must never run on Golem.
+    let library = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            reference
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("lib/lean")
+        });
+    let path = library.join("Init/Data/String/Csimp.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    fln_olean::pin::check_pinned_header(&bytes).unwrap();
+    let csimp = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
+    let replacement = name("String.toListImpl");
+    let definitions: Vec<_> = csimp
+        .decls
+        .iter()
+        .filter(|decl| decl.name() == &replacement)
+        .collect();
+    let [IrDecl::Function { params, result, .. }] = definitions.as_slice() else {
+        panic!("expected one String.toListImpl in {path:?}");
+    };
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].ty, IrType::Object);
+    assert!(!params[0].borrow);
+    assert_eq!(*result, IrType::TObject);
+    let modules = [module, csimp];
     let entries = ["listStringRoundTrip", "listStringLegacy", "listStringTwice"];
     let users = entries.map(name).into_iter().collect();
     for entry in entries {
         for input in ["", "aλ😀", "a\0b", "e\u{301}\u{10ffff}"] {
             let compiled = compile(
-                std::slice::from_ref(&module),
+                &modules,
                 &name(entry),
                 &[EntryArgument::String(input.to_owned())],
                 &bounded_partition(&[]),
@@ -1887,6 +1998,19 @@ set_option linter.deprecated false in
                 input.to_owned()
             };
             assert_native_string_replay(&compiled, &expected);
+            assert!(
+                compiled
+                    .reference_functions()
+                    .iter()
+                    .all(|f| f.name != replacement)
+            );
+            assert!(
+                compiled
+                    .native_externs()
+                    .iter()
+                    .any(|row| row == "mirror:String.toListImpl"),
+                "{entry} must use the pinned compiler replacement"
+            );
             assert!(
                 compiled
                     .native_externs()
