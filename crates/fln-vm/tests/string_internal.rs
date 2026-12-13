@@ -752,11 +752,15 @@ fn string_execution_stops_and_retries_without_publishing_or_leaking_outputs() {
 }
 
 fn substring_program(row: &str, begin: u64, end: u64, operands: Vec<I>) -> ValidatedProgram {
+    substring_program_at(row, nat(1, begin), nat(2, end), operands)
+}
+
+fn substring_program_at(row: &str, begin: I, end: I, operands: Vec<I>) -> ValidatedProgram {
     let count = u16::try_from(operands.len()).unwrap();
     let mut code = vec![
         string(0, "aλ😀z"),
-        nat(1, begin),
-        nat(2, end),
+        begin,
+        end,
         I::Ctor {
             dst: r(3),
             tag: 0,
@@ -982,7 +986,15 @@ fn substring_copy_uses_the_pin_scalar_tag_boundary_for_each_endpoint() {
     // v4.36.0 Substring.Raw.Internal.toString and String.Pos.Raw.extract
     // agree on these byte ranges. A heap stop clamps to the end without
     // discarding the start. A heap start is already outside the string.
-    let heap = 1u64 << 63;
+    let heap = 1u128 << 63;
+    let wide = 1u128 << 64;
+    let position = |dst, offset: u128| match u64::try_from(offset) {
+        Ok(value) => nat(dst, value),
+        Err(_) => I::NatBig {
+            dst: r(dst),
+            limbs_le: vec![offset as u64, (offset >> 64) as u64],
+        },
+    };
     for (begin, end, expected) in [
         (heap, heap + 1, ""),
         (1, heap, "λ😀z"),
@@ -993,16 +1005,29 @@ fn substring_copy_uses_the_pin_scalar_tag_boundary_for_each_endpoint() {
         (heap, 7, ""),
         (3, 7, "😀"),
         (1, 0, ""),
+        (1, wide, "λ😀z"),
+        (wide, 7, ""),
     ] {
         assert_eq!(
-            text(&substring(
+            text(&returned(&substring_program_at(
                 "extern:Substring.Raw.Internal.toString",
-                begin,
-                end,
-                &[]
-            )),
+                position(1, begin),
+                position(2, end),
+                vec![],
+            ))),
             expected,
             "substring bytes {begin}..{end}"
+        );
+        assert_eq!(
+            text(&returned(&replay(vec![
+                string(0, "aλ😀z"),
+                position(1, begin),
+                position(2, end),
+                call(3, "extern:String.Pos.Raw.extract", &[0, 1, 2]),
+                I::Return { src: r(3) },
+            ]))),
+            expected,
+            "extract bytes {begin}..{end}"
         );
     }
 }

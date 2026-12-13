@@ -5,6 +5,8 @@
 
 use super::*;
 use fln_comp::flbc::{self, ArgumentOwnership, Instruction, ResultOwnership};
+use fln_core::diag::ResourceReason;
+use fln_core::outcome::InconclusiveCause;
 use fln_elab::externs::{self, ExternEntry};
 use fln_elab::instances::imported::{ClassParameters, ImportActivation};
 use fln_olean::source_extensions as metadata;
@@ -378,7 +380,7 @@ fn fixture_from_modules(
                 }
             }
             // v4.36 exposes the two familiar decision patterns through
-            // tagged abbreviations over a single Boolean-indexed constructor.
+            // abbreviations over one constructor with a Boolean field.
             for pattern in ["Decidable.isTrue", "Decidable.isFalse"] {
                 assert!(prelude_patterns.contains(&name(pattern)));
             }
@@ -1925,6 +1927,10 @@ fn empty_source_fold_keeps_all_three_strict_operands_without_calling_the_callbac
                 closed_vm_value(&replay).unwrap(),
                 Some(ClosedVmValue::String(expected.to_owned()))
             );
+            let VmExit::Returned(replayed) = replay else {
+                panic!("the fold artifact must return a String");
+            };
+            assert_eq!(result.usage.steps, replayed.usage.steps);
             result.usage.steps
         };
         let dead = execute(unused(0, 0, 0, 0), "base");
@@ -1953,7 +1959,10 @@ fn empty_source_fold_keeps_all_three_strict_operands_without_calling_the_callbac
                 engine
                     .execute_source_commands_with_checks(source.as_bytes(), &options, bounded)
                     .unwrap(),
-                Outcome::Inconclusive(_)
+                Outcome::Inconclusive(stop) if matches!(&stop.cause,
+                    InconclusiveCause::ResourceExhausted { usage }
+                        if usage.reason == ResourceReason::ExecutionSteps
+                            && usage.allowed == idle && usage.observed == idle + 1)
             ));
         }
         assert_eq!(engine.logical_root(&options), original_root);
@@ -2642,7 +2651,8 @@ fn string_byte_view_preserves_strict_input_and_resource_refusal() {
         };
         let steps = |source, expected| {
             let batch = run(source, limits).into_complete().unwrap().batch;
-            let exit = &batch.executions[batch.source_evaluation_indices[0]].exit;
+            let execution = &batch.executions[batch.source_evaluation_indices[0]];
+            let exit = &execution.exit;
             assert_eq!(
                 closed_vm_value(exit).unwrap(),
                 Some(ClosedVmValue::Scalar(expected))
@@ -2650,6 +2660,19 @@ fn string_byte_view_preserves_strict_input_and_resource_refusal() {
             let VmExit::Returned(result) = exit else {
                 panic!("the byte view must return its logical size");
             };
+            let replay =
+                execute_flbc_artifact(&execution.flbc_artifact, &options, Default::default())
+                    .unwrap()
+                    .into_complete()
+                    .unwrap();
+            assert_eq!(
+                closed_vm_value(&replay).unwrap(),
+                Some(ClosedVmValue::Scalar(expected))
+            );
+            let VmExit::Returned(replayed) = replay else {
+                panic!("the byte view artifact must return its logical size");
+            };
+            assert_eq!(result.usage.steps, replayed.usage.steps);
             result.usage.steps
         };
         assert_eq!(steps(unused(0), 0), steps(unused(30), 0));
@@ -2659,7 +2682,13 @@ fn string_byte_view_preserves_strict_input_and_resource_refusal() {
         assert!(busy_steps > idle_steps + 30);
         let mut bounded = limits;
         bounded.vm.max_steps = idle_steps;
-        assert!(matches!(run(source(30), bounded), Outcome::Inconclusive(_)));
+        assert!(matches!(
+            run(source(30), bounded),
+            Outcome::Inconclusive(stop) if matches!(&stop.cause,
+                InconclusiveCause::ResourceExhausted { usage }
+                    if usage.reason == ResourceReason::ExecutionSteps
+                        && usage.allowed == idle_steps && usage.observed == idle_steps + 1)
+        ));
         assert_eq!(steps(source(30), 0), busy_steps);
     });
 }
