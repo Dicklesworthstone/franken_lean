@@ -1359,13 +1359,13 @@ attribute [implemented_by Nat.succ] late
     }).unwrap().join().unwrap();
 }
 
-fn executable_ir_limits() -> fln::source_check::modules::SourceModuleIrLimits {
+pub(super) fn executable_ir_limits() -> fln::source_check::modules::SourceModuleIrLimits {
     fln::source_check::modules::SourceModuleIrLimits::new(fln::EngineExecutionLimits::new(
         limits().source.admission.kernel,
     ))
 }
 
-fn decode_executable_ir(bytes: &[u8]) -> fln_olean::ir::IrModule {
+pub(super) fn decode_executable_ir(bytes: &[u8]) -> fln_olean::ir::IrModule {
     let view = fln_olean::region::OleanView::parse(bytes).unwrap();
     let blocks = view
         .extension_payloads(fln::OleanWalkBudget::default(), 16 << 20)
@@ -1392,7 +1392,7 @@ fn executable_companions(
     )
 }
 
-fn execute_native_ir(
+pub(super) fn execute_native_ir(
     module: &fln_olean::ir::IrModule,
     entry: &Name,
     arguments: &[u64],

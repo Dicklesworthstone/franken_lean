@@ -78,8 +78,15 @@ pub(crate) fn check(
     let auxiliaries = preparation
         .compiler_aux_recursors()
         .map_err(EngineExecutionError::Ingress)?;
+    let families = admission
+        .admissions
+        .iter()
+        .flat_map(|admitted| match &admitted.declaration {
+            Declaration::Inductive(block) => block.types.as_slice(),
+            _ => &[],
+        });
     let uncompiled_structure_helpers = preparation
-        .uncompiled_structure_helpers(admission)
+        .uncompiled_structure_helpers(families)
         .map_err(EngineExecutionError::Ingress)?;
     for (index, admitted) in admission.admissions.iter().enumerate() {
         if let Declaration::Inductive(block) = &admitted.declaration {
@@ -157,16 +164,29 @@ impl Preparation<'_> {
         Ok(self.type_parameter(type_)? || self.proposition_type(type_, &[])?)
     }
 
-    fn uncompiled_structure_helpers(
+    /// Share the source checker's scheduling rule with the artifact compiler.
+    /// Only structures owned by this module may contribute generated helpers.
+    pub(crate) fn module_structure_helpers(
+        environment: &Environment,
+        constants: &[ConstantInfo],
+        limits: IngressLimits,
+    ) -> Result<(BTreeSet<Name>, usize), IngressError> {
+        let mut preparation = Preparation::new(environment, limits);
+        let families = constants.iter().filter_map(|constant| match constant {
+            ConstantInfo::Induct(family) => Some(family),
+            _ => None,
+        });
+        let helpers = preparation.uncompiled_structure_helpers(families)?;
+        Ok((helpers, preparation.visited))
+    }
+
+    fn uncompiled_structure_helpers<'b>(
         &mut self,
-        admission: &DeclarationBatchAdmission,
+        families: impl Iterator<Item = &'b fln_env::constants::InductiveVal>,
     ) -> Result<BTreeSet<Name>, IngressError> {
         let mut helpers = BTreeSet::new();
-        let has_inductive = admission
-            .admissions
-            .iter()
-            .any(|admitted| matches!(admitted.declaration, Declaration::Inductive(_)));
-        if !has_inductive {
+        let mut families = families.peekable();
+        if families.peek().is_none() {
             return Ok(helpers);
         }
         let structures = fln_elab::records::imported::ImportedStructures::read(self.environment)
@@ -187,26 +207,22 @@ impl Preparation<'_> {
                 }
                 _ => unsupported("malformed native record-defaults journal"),
             })?;
-        for admitted in &admission.admissions {
-            let Declaration::Inductive(block) = &admitted.declaration else {
+        for inductive in families {
+            self.tick()?;
+            let Some(entry) = structures.get(&inductive.base.name) else {
                 continue;
             };
-            for inductive in &block.types {
-                let Some(entry) = structures.get(&inductive.base.name) else {
-                    continue;
-                };
-                for (field_idx, field) in entry.fields.iter().enumerate() {
-                    self.tick()?;
-                    helpers.insert(field.projection.clone());
-                    if let Ok(index) = u32::try_from(field_idx)
-                        && let Some(default_helper) = defaults.helper(&inductive.base.name, index)
-                    {
-                        helpers.insert(default_helper.clone());
-                    }
+            for (field_idx, field) in entry.fields.iter().enumerate() {
+                self.tick()?;
+                helpers.insert(field.projection.clone());
+                if let Ok(index) = u32::try_from(field_idx)
+                    && let Some(default_helper) = defaults.helper(&inductive.base.name, index)
+                {
+                    helpers.insert(default_helper.clone());
                 }
-                if let Some(ctor) = inductive.ctors.first() {
-                    helpers.insert(Name::str(ctor.clone(), "_flat_ctor"));
-                }
+            }
+            if let Some(ctor) = inductive.ctors.first() {
+                helpers.insert(Name::str(ctor.clone(), "_flat_ctor"));
             }
         }
         Ok(helpers)

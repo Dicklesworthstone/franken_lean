@@ -693,6 +693,23 @@ impl SourceModuleArtifact {
         let mut public_names = declared_public.clone();
         let local_names: BTreeSet<_> = input.constants.iter().map(ConstantInfo::name).collect();
         charge_metadata(input.constants.len())?;
+        let mut ingress = limits.execution.ingress;
+        ingress.max_nodes = ingress
+            .max_nodes
+            .min(usize::try_from(limits.compiler.max_work).unwrap_or(usize::MAX));
+        let (structure_helpers, work) = crate::runtime::Preparation::module_structure_helpers(
+            input.engine.environment(),
+            &input.constants,
+            ingress,
+        )
+        .map_err(|error| SourceModuleIrError::Compile {
+            module: input.name.clone(),
+            declaration: input.name.clone(),
+            error: Box::new(DefinitionCompileError::Engine(
+                crate::EngineExecutionError::Ingress(error),
+            )),
+        })?;
+        charge_metadata(work)?;
         // The pin promotes local implementation signatures even for a private
         // owner. This is compiler visibility only; ArtifactData encodes these
         // names as extra constants without adding logical declarations.
@@ -726,12 +743,15 @@ impl SourceModuleArtifact {
                 .max_work
                 .checked_sub(metadata_work)
                 .ok_or_else(|| limit("executable metadata work"))?;
-            // The pin's generated auxiliary recursors are logical definitions
-            // unfolded into callers, not separately scheduled source exports.
-            // Only validated generator/importer tags grant this exemption; a
-            // user function named recOn or casesOn still requires executable IR.
+            // The pin unfolds auxiliary recursors and generated structure
+            // projections, flat constructors and defaults into their callers.
+            // Require checked metadata. A similarly named user declaration
+            // still needs an executable entry.
             let is_extern = externs.get(constant.name()).is_some();
-            if !is_extern && auxiliary_recursors.contains(constant.name()) {
+            if !is_extern
+                && (auxiliary_recursors.contains(constant.name())
+                    || structure_helpers.contains(constant.name()))
+            {
                 continue;
             }
             if matches!(constant, ConstantInfo::Defn(_) | ConstantInfo::Opaque(_))
@@ -989,7 +1009,7 @@ impl SourceModuleArtifact {
     /// Unsupported executable definitions refuse the entire facet. Safe opaque
     /// bodies use their checked implementation without changing the logical
     /// declaration. Proofs, type formers, declaration-only constants, tagged
-    /// auxiliary recursors and exactly reconstructed logical inductive
+    /// auxiliary recursors, generated structure helpers and logical inductive
     /// auxiliaries need no standalone executable entries; explicit
     /// `noncomputable` definitions are omitted as at the pin. A checked extern
     /// declaration retains its native signature and attribute entries without

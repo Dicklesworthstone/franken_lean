@@ -29,7 +29,33 @@ scoped instance (priority := 3000) regional : Supply VisibleCarrier := Supply.mk
 end Regional
 "#
     );
-    let built = compiled(&[("Main", &source)]);
+    let mut built = compiled(&[("Main", &source)]);
+    // This legacy file has executable instances. Its downstream compiler
+    // needs the signatures and bodies that Lake embeds in the same olean.
+    built.artifacts[0]
+        .compile_embedded_ir(executable::executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let ir = executable::decode_executable_ir(&built.artifacts[0].bytes);
+    for (entry, expected) in [
+        ("before", 0),
+        ("after", 1),
+        ("Regional.regional", 0),
+        ("selectedBefore", 0),
+    ] {
+        assert!(ir.decls.iter().any(|decl| matches!(
+            decl,
+            fln_olean::ir::IrDecl::Function {
+                name: owner, params, result: fln_olean::ir::IrType::UInt8, ..
+            } if owner == &name(entry) && params.is_empty()
+        )));
+        assert_eq!(
+            executable::execute_native_ir(&ir, &name(entry), &[]),
+            fln::ClosedVmValue::Scalar(expected),
+            "{entry}",
+        );
+    }
     let rows = metadata(&built.artifacts[0].bytes).instances;
     assert_eq!(rows.len(), 3);
     for (row, declaration, priority, carrier, scope) in [
@@ -84,6 +110,67 @@ end Regional
         "prelude\nimport Main\nnoncomputable section\ndef chosen : Carrier := Supply.value\ntheorem correct (P : Token -> Prop) (h : P Token.right) : P chosen := h\nopen scoped Regional\ndef scopedChoice : Carrier := Supply.value\ntheorem scopedCorrect (P : Token -> Prop) (h : P Token.left) : P scopedChoice := h",
         true,
     );
+}
+
+#[test]
+fn applied_wrapper_exports_use_the_actual_field_and_keep_ordinary_helpers() {
+    let source = r#"module
+prelude
+public section
+axiom lcAny : Type
+axiom lcErased : Type
+inductive Shade where | light | dark
+axiom Other : Type
+structure Holder (A B : Type) where
+  item : A
+abbrev Tone := Shade
+def sample : Holder Tone Other := Holder.mk Shade.dark
+def Shade.light._flat_ctor : Shade := Shade.light
+"#;
+    let mut built = compiled(&[("Main", source)]);
+    let artifact = &mut built.artifacts[0];
+    let encoded = artifact
+        .compile_ir(executable::executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let ir = executable::decode_executable_ir(&encoded.bytes);
+    for helper in ["Holder.item", "Holder.mk._flat_ctor"] {
+        assert!(!ir.decls.iter().any(|d| d.name() == &name(helper)));
+    }
+    for (entry, expected) in [("sample", 1), ("Shade.light._flat_ctor", 0)] {
+        assert_eq!(
+            executable::execute_native_ir(&ir, &name(entry), &[]),
+            fln::ClosedVmValue::Scalar(expected),
+        );
+    }
+}
+
+#[test]
+fn multiple_runtime_fields_cannot_be_exported_as_a_single_scalar() {
+    let source = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
+inductive Shade where | light | dark
+structure Pair (A : Type) where
+  first : A
+  second : A
+def pair : Pair Shade := Pair.mk Shade.light Shade.dark
+"#;
+    let mut built = compiled(&[("Main", source)]);
+    let artifact = &mut built.artifacts[0];
+    let original = artifact.bytes.clone();
+    let mut exhausted = executable::executable_ir_limits();
+    exhausted.compiler.max_work = 0;
+    let err = artifact.compile_embedded_ir(exhausted).unwrap_err();
+    assert_eq!(err.disposition().0, "resource");
+    assert_eq!(artifact.bytes, original);
+    let err = artifact
+        .compile_embedded_ir(executable::executable_ir_limits())
+        .unwrap_err();
+    assert_eq!(err.disposition().0, "unsupported");
+    assert!(err.to_string().contains("source export carrier"), "{err}");
+    assert_eq!(artifact.bytes, original);
 }
 
 #[test]

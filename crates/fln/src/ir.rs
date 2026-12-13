@@ -12,6 +12,8 @@
 //! use the same packed-byte layout as their persisted compiler metadata.
 //! Single-field wrappers erase to their primitive field in a singleton-layout
 //! profile, including values passed through higher-order source parameters.
+//! For closed values of parameterized wrappers the checked private entry
+//! projects the sole field before lowering to the concrete result ABI.
 //! Type-dependent runtime carriers remain unsupported. Acyclic control flow preserves
 //! reachable branches and their ownership cleanup; expansion is work/depth bounded.
 //! Type/proof slots retain their original source positions.
@@ -2983,6 +2985,84 @@ fn check_source_float(
     }
 }
 
+// ToImpureType instantiates a trivial structure's constructor before choosing
+// the field carrier. The generic layout alone says TObject for a parameter,
+// even when a particular application returns an unboxed enum. Project the
+// field in the checked private entry so FIR sees the normal concrete ABI and
+// keeps its own internal constructor tags. Never change the logical owner.
+fn source_result_projection(
+    ty: &fln_core::expr::Expr,
+    environment: &crate::Environment,
+    meter: &mut Budget,
+) -> Result<Option<(Name, fln_core::expr::Expr)>> {
+    use fln_core::expr::ExprNode;
+    use fln_env::constants::ConstantInfo;
+
+    let mut args = Vec::new();
+    let mut head = ty;
+    while let ExprNode::App { f, a } = head.node() {
+        meter.charge(1)?;
+        args.try_reserve(1).map_err(|_| CompileError::Allocation)?;
+        args.push(a);
+        head = f;
+    }
+    let ExprNode::Const { name, levels } = head.node() else {
+        return Ok(None);
+    };
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let Some(ConstantInfo::Induct(family)) = environment.find(name) else {
+        return Ok(None);
+    };
+    let [constructor] = family.ctors.as_slice() else {
+        return Ok(None);
+    };
+    let Some(ConstantInfo::Ctor(ctor)) = environment.find(constructor) else {
+        return Ok(None);
+    };
+    if family.num_params as usize != args.len()
+        || family.base.level_params.len() != levels.len()
+        || ctor.num_fields != 1
+    {
+        return Ok(None);
+    }
+    let mut telescope = &ctor.base.type_;
+    for _ in &args {
+        meter.charge(1)?;
+        let ExprNode::ForallE { body, .. } = telescope.node() else {
+            return Ok(None);
+        };
+        telescope = body;
+    }
+    let ExprNode::ForallE { binder_type, .. } = telescope.node() else {
+        return Ok(None);
+    };
+    // Arguments were collected right to left, in de Bruijn order.
+    let ExprNode::BVar { idx } = binder_type.node() else {
+        return Ok(None);
+    };
+    let Some(&field) = args.get(*idx as usize) else {
+        return Ok(None);
+    };
+    if !matches!(field.node(), ExprNode::Const { levels, .. } if levels.is_empty()) {
+        return Ok(None);
+    }
+    let layout = CompilerData::from_inductive_metadata(
+        family,
+        |name| environment.find(name),
+        |work| meter.charge(work),
+    )?;
+    if layout
+        .as_ref()
+        .and_then(CompilerData::unboxed_field)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((name.clone(), field.clone())))
+}
+
 // Walk source types before erasure. In particular, a proof/type argument must
 // not disappear and silently change the exported source calling convention.
 fn source_carrier(
@@ -4041,7 +4121,7 @@ pub(crate) fn compile_checked_source_definition(
             "source export with an executable replacement or extern",
         )));
     }
-    let normalized_type = normalized_source_type(
+    let mut normalized_type = normalized_source_type(
         &definition.base.type_,
         engine.environment(),
         engine_limits.ingress,
@@ -4088,6 +4168,14 @@ pub(crate) fn compile_checked_source_definition(
                 .map_err(DefinitionCompileError::Ir)?,
             );
         }
+    } else if let Some((family, field)) =
+        source_result_projection(&normalized_type, engine.environment(), &mut meter)
+            .map_err(DefinitionCompileError::Ir)?
+    {
+        let entry = definition.to_mut();
+        entry.value = fln_core::expr::Expr::proj(family, 0, entry.value.clone());
+        entry.base.type_ = field.clone();
+        normalized_type = field;
     }
     let mut ingress = engine_limits.ingress;
     ingress.max_nodes = ingress
