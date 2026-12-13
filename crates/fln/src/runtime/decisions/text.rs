@@ -358,10 +358,7 @@ mod tests {
         })
     }
 
-    #[test]
-    fn pinned_natural_decisions_execute_dynamic_constructor_branches() {
-        on_stack(|| {
-            let definitions = r"
+    const NAT_DEFINITIONS: &str = r"
 def chooseEq (n m : Nat) : Bool := if _h : n = m then true else false
 def chooseLe (n m : Nat) : Bool := if _h : n ≤ m then true else false
 def chooseLt (n m : Nat) : Bool := if _h : n < m then true else false
@@ -378,9 +375,58 @@ def chooseStored (n m : Nat) : Bool :=
   | .isFalse _ => false
   | .isTrue _ => true
 ";
+
+    #[test]
+    fn seeded_natural_equality_handles_large_dynamic_and_first_class_operands() {
+        on_stack(|| {
+            let engine = Engine::builder()
+                .build_source_seed()
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let checked = engine
+                .check_source_files(
+                    &[NAT_DEFINITIONS.as_bytes()],
+                    &KVMap::new(),
+                    crate::SourceCheckLimits::new(crate::EngineAdmissionLimits::new(
+                        Budget::for_stack_bytes(STACK),
+                    )),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let source = "
+#eval chooseEq 0 7
+#eval chooseEq 18446744073709551616 18446744073709551616
+#eval choosePartial 18446744073709551617 18446744073709551616
+#eval choosePartial 18446744073709551616 18446744073709551616
+#eval chooseStored 18446744073709551616 18446744073709551616
+#eval chooseStored 18446744073709551617 18446744073709551616";
+            let mut limits = crate::EngineExecutionLimits::new(Budget::for_stack_bytes(STACK));
+            limits.vm.max_steps = 100_000;
+            let result = checked
+                .engine
+                .execute_source_definitions(&[source.as_bytes()], &KVMap::new(), limits)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(result.executions.len(), 6);
+            for (execution, expected) in result.executions.iter().zip([0, 1, 0, 1, 1, 0]) {
+                assert_eq!(
+                    crate::closed_vm_value(&execution.exit).unwrap(),
+                    Some(crate::ClosedVmValue::Scalar(expected))
+                );
+                check_decision_artifact(execution, "extern:Nat.decEq");
+            }
+        });
+    }
+
+    #[test]
+    fn pinned_natural_decisions_execute_dynamic_constructor_branches() {
+        on_stack(|| {
             let checked = engine()
                 .check_source_files(
-                    &[definitions.as_bytes()],
+                    &[NAT_DEFINITIONS.as_bytes()],
                     &KVMap::new(),
                     crate::SourceCheckLimits::new(crate::EngineAdmissionLimits::new(
                         Budget::for_stack_bytes(STACK),

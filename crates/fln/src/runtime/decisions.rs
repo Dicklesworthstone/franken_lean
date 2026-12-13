@@ -70,7 +70,7 @@ pub(crate) fn source_nat_equality_contract(
 impl Preparation<'_> {
     /// Native decisions return immediate tags at the ABI. Golem's Decidable
     /// layout instead retains one inert proof slot. Adapt only after the full
-    /// pinned model and execution metadata checks; never unfold the proof body.
+    /// imported or seeded model and execution checks. Never unfold the proof body.
     pub(super) fn native_natural_decision_target(
         &mut self,
         requested: &Name,
@@ -94,27 +94,21 @@ impl Preparation<'_> {
             self.tick()?;
             return Ok(Some(target));
         }
-        source_intrinsics::read_extern_attributes(
-            self.environment,
-            &mut self.externs,
-            &mut self.visited,
-            self.limits,
-        )?;
-        if !self
-            .externs
-            .as_ref()
-            .is_some_and(|table| table.get(requested).is_some())
-        {
-            return Ok(None);
-        }
-        source_intrinsics::check_selected_extern_attribute(
-            self.environment,
-            requested,
-            &mut self.externs,
-            &mut self.visited,
-            self.limits,
-        )?;
-        if !self.native_natural_decision_model(requested)? {
+        if self.has_extern_attribute(requested)? {
+            source_intrinsics::check_selected_extern_attribute(
+                self.environment,
+                requested,
+                &mut self.externs,
+                &mut self.visited,
+                self.limits,
+            )?;
+            if !self.native_natural_decision_model(requested)? {
+                return Ok(None);
+            }
+        } else if suffix != "decEq" || self.seed_equality_mismatch("Nat", false)?.is_some() {
+            // The seed defines decEq by structural recursion without an
+            // extern. Its orderings already return Bool, not Decidable.
+            // Leave unrelated source definitions on their usual path.
             return Ok(None);
         }
         let decision = Expr::app(
@@ -589,6 +583,25 @@ impl Preparation<'_> {
         carrier: &str,
         instance: bool,
     ) -> Result<(), IngressError> {
+        match self.seed_equality_mismatch(carrier, instance)? {
+            Some(kind) => Err(unsupported(kind)),
+            None => Ok(()),
+        }
+    }
+
+    fn seed_decision_overridden(&mut self, name: &Name) -> Result<bool, IngressError> {
+        Ok(self.has_implementation(name)?
+            || self.has_extern_attribute(name)?
+            || self.is_noncomputable_name(name)?)
+    }
+
+    /// A different model can still execute as ordinary source. Never turn
+    /// a budget stop or a malformed metadata journal into a model mismatch.
+    fn seed_equality_mismatch(
+        &mut self,
+        carrier: &str,
+        instance: bool,
+    ) -> Result<Option<&'static str>, IngressError> {
         let carrier_index = match carrier {
             "Nat" => 0,
             "Bool" => 1,
@@ -600,7 +613,7 @@ impl Preparation<'_> {
             // its completed contract is safe, but is still metered work. Only
             // validation is shared: operands and strict bindings remain dynamic.
             self.tick()?;
-            return Ok(());
+            return Ok(None);
         }
         // Use the same candidates admitted by the source seed. Checking only
         // the instance wrapper would miss a replaced carrier decEq dependency;
@@ -611,12 +624,16 @@ impl Preparation<'_> {
                 Declaration::Axiom(expected)
                     if required_decision_name(&expected.base.name, carrier, instance) =>
                 {
-                    matches!(self.environment.find(&expected.base.name),
+                    !self.seed_decision_overridden(&expected.base.name)?
+                        && matches!(self.environment.find(&expected.base.name),
                         Some(ConstantInfo::Axiom(actual)) if actual == &expected)
                 }
                 Declaration::Defn(expected)
                     if required_decision_name(&expected.base.name, carrier, instance) =>
                 {
+                    if self.seed_decision_overridden(&expected.base.name)? {
+                        return Ok(Some("replaced equality decision definition"));
+                    }
                     if expected.base.name == name("Not") {
                         canonical_decision_proof_alias(
                             self.environment.find(&expected.base.name),
@@ -634,26 +651,29 @@ impl Preparation<'_> {
                 {
                     for expected in &block.types {
                         self.tick()?;
-                        if !matches!(self.environment.find(&expected.base.name),
+                        if self.seed_decision_overridden(&expected.base.name)?
+                            || !matches!(self.environment.find(&expected.base.name),
                             Some(ConstantInfo::Induct(actual)) if actual == expected)
                         {
-                            return Err(unsupported("noncanonical equality decision family"));
+                            return Ok(Some("noncanonical equality decision family"));
                         }
                     }
                     for expected in &block.ctors {
                         self.tick()?;
-                        if !matches!(self.environment.find(&expected.base.name),
+                        if self.seed_decision_overridden(&expected.base.name)?
+                            || !matches!(self.environment.find(&expected.base.name),
                             Some(ConstantInfo::Ctor(actual)) if actual == expected)
                         {
-                            return Err(unsupported("noncanonical equality decision constructor"));
+                            return Ok(Some("noncanonical equality decision constructor"));
                         }
                     }
                     for expected in &block.recursors {
                         self.tick()?;
-                        if !matches!(self.environment.find(&expected.base.name),
+                        if self.seed_decision_overridden(&expected.base.name)?
+                            || !matches!(self.environment.find(&expected.base.name),
                             Some(ConstantInfo::Rec(actual)) if actual == expected)
                         {
-                            return Err(unsupported("noncanonical equality decision recursor"));
+                            return Ok(Some("noncanonical equality decision recursor"));
                         }
                     }
                     true
@@ -661,12 +681,12 @@ impl Preparation<'_> {
                 _ => continue,
             };
             if !canonical {
-                return Err(unsupported("noncanonical equality decision definition"));
+                return Ok(Some("noncanonical equality decision definition"));
             }
         }
         // A mismatch or resource stop above must never warm this contract.
         self.specializations.equality_decisions_checked[carrier_index][form_index] = true;
-        Ok(())
+        Ok(None)
     }
 
     fn bool_equality_value(&mut self, left: Expr, right: Expr) -> Result<Expr, IngressError> {
@@ -1205,6 +1225,68 @@ mod tests {
         // The proposition is static and has already been checked. Its exact
         // syntax may be altered by earlier proof/type erasure.
         [constant("Bool.false"), decision]
+    }
+
+    #[test]
+    fn seed_decision_adapter_respects_executable_overrides_and_retries_after_exhaustion() {
+        let requested = name("Nat.decEq");
+        let target = name("_fln_runtime_nat_decEq");
+        let ordinary = |mut prep: Preparation<'_>| {
+            assert_eq!(
+                prep.native_natural_decision_target(&requested).unwrap(),
+                None
+            );
+            assert!(prep.text_decisions.natural_primitives[0].is_none());
+            assert!(!prep.has_private_callable(&target));
+            assert!(!prep.specializations.equality_decisions_checked[0][0]);
+        };
+        for changed in ["Nat.decEq", "Nat.rec", "Decidable.isTrue", "Decidable.rec"] {
+            ordinary(Preparation::new(
+                &environment("Nat", changed),
+                IngressLimits::default(),
+            ));
+        }
+        let env = environment("Nat", "");
+        let initializers = BTreeSet::from([name("Nat.rec")]);
+        ordinary(
+            Preparation::new(&env, IngressLimits::default())
+                .with_runtime_initializers(&initializers),
+        );
+        let tagged = fln_elab::noncomputable::register(&env, &requested).unwrap();
+        ordinary(Preparation::new(&tagged, IngressLimits::default()));
+        let ConstantInfo::Defn(mut replacement) = env.find(&requested).unwrap().clone() else {
+            unreachable!();
+        };
+        replacement.base.name = name("alternateDecision");
+        replacement.all = vec![replacement.base.name.clone()];
+        let extended = env.add_decl(ConstantInfo::Defn(replacement)).unwrap();
+        let changed =
+            fln_elab::implemented_by::register(&extended, &requested, &name("alternateDecision"))
+                .unwrap();
+        ordinary(Preparation::new(&changed, IngressLimits::default()));
+
+        let mut prep = Preparation::new(
+            &env,
+            IngressLimits {
+                max_nodes: 64,
+                ..IngressLimits::default()
+            },
+        );
+        assert!(matches!(
+            prep.native_natural_decision_target(&requested),
+            Err(IngressError::ResourceLimit {
+                resource: IngressResource::Nodes,
+                ..
+            })
+        ));
+        assert!(prep.text_decisions.natural_primitives[0].is_none());
+        assert!(!prep.has_private_callable(&target));
+        prep.limits = IngressLimits::default();
+        assert_eq!(
+            prep.native_natural_decision_target(&requested).unwrap(),
+            Some(target)
+        );
+        assert!(prep.text_decisions.natural_primitives[0].is_some());
     }
 
     #[test]
