@@ -3381,3 +3381,75 @@ fn lean_door_positions_scope_refusals_on_stdout() {
         );
     }
 }
+
+#[test]
+fn lean_door_positions_lexical_errors_like_the_pin() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+
+    for (label, body, first_line_only) in [
+        ("hex-ws", "def 0x : Prop := True\n", false),
+        ("hex-g", "def 0xg : Prop := True\n", false),
+        ("hex-eof", "def 0x\n", true),
+        ("check-hex", "#check 0x \n", false),
+        ("char-a", "def 'a : Prop := True\n", false),
+        ("char-ab", "def 'ab' : Prop := True\n", false),
+        ("check-char", "#check 'ab'\n", false),
+        ("esc-def", "def «ab : Prop := True\n", false),
+        ("check-esc", "#check «ab\n", false),
+        ("public-hex", "public def 0x : Prop := True\n", false),
+        ("ns-hex", "namespace 0x\n", false),
+        ("open-hex", "open 0x\n", false),
+        (
+            "open-in-hex",
+            "namespace Foo\nend Foo\nopen Foo in\ndef 0x : Prop := True\n",
+            false,
+        ),
+    ] {
+        let path = root.join(format!("Lex_{label}.lean"));
+        std::fs::write(&path, format!("prelude\n{body}")).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&path)
+            .env("LEAN_PATH", &empty_lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&path)
+            .env("LEAN_PATH", &empty_lib)
+            .env("FLN_IMPORT_REUSE_DIR", root.join("records"))
+            .output()
+            .unwrap();
+        assert_eq!(pin.status.code(), Some(1), "{label} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(1), "{label} ours: {ours:?}");
+        assert!(pin.stderr.is_empty(), "{label} pin stderr: {pin:?}");
+        assert!(ours.stderr.is_empty(), "{label} ours stderr: {ours:?}");
+        let pin_stdout = String::from_utf8_lossy(&pin.stdout);
+        let ours_stdout = String::from_utf8_lossy(&ours.stdout);
+        if first_line_only {
+            assert_eq!(
+                ours_stdout.lines().next(),
+                pin_stdout.lines().next(),
+                "{label}: first diagnostic diverged\nours: {ours_stdout}\npin:  {pin_stdout}"
+            );
+        } else {
+            assert_eq!(ours_stdout, pin_stdout, "{label}: stdout diverged from pin");
+        }
+    }
+}

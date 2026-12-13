@@ -241,7 +241,10 @@ pub fn parse_with_offsets(
 ) -> Result<Option<Vec<(BytePos, Syntax)>>, DefinitionParseError> {
     let original = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
     let view = SourceView::of(&original);
-    let tokens = super::tokens(&view)?;
+    let tokens = match super::lex_for_scope(&view)? {
+        super::ScopeLex::Clean(tokens) => tokens,
+        super::ScopeLex::Refused { .. } => return Ok(None),
+    };
     if !tokens
         .first()
         .is_some_and(|token| word(&view, token, "mutual"))

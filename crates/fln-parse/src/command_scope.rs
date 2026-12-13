@@ -137,6 +137,58 @@ pub enum ScopeCommand {
 fn lex(view: &SourceView) -> Result<fln_syntax::run::LexRun, DefinitionParseError> {
     crate::lex_source(view)
 }
+pub(crate) enum ScopeLex {
+    Clean(Vec<LexedToken>),
+    Refused {
+        prefix: Vec<LexedToken>,
+        first_refusal: BytePos,
+    },
+}
+
+/// Lex `view` up to any first lexical refusal. Callers that only recognize a
+/// subset of commands (scope controls, `mutual`) must not preempt the
+/// authoritative generated command parser (`parse_source_command`) when a
+/// non-matching command contains a lexical refusal: the pin's `recover`
+/// handlers (such as `declId`'s `skipUntilWsOrDelim`) advance past the bad
+/// token before recording the error position.
+pub(crate) fn lex_for_scope(view: &SourceView) -> Result<ScopeLex, DefinitionParseError> {
+    let run = lex(view)?;
+    let mut prefix = Vec::new();
+    for event in run.events {
+        match event {
+            Event::Token(token) => prefix.push(token),
+            Event::Refused { error, .. } => {
+                return Ok(ScopeLex::Refused {
+                    prefix,
+                    first_refusal: error.at(),
+                });
+            }
+            Event::Trivia(_) => {}
+        }
+    }
+    Ok(ScopeLex::Clean(prefix))
+}
+
+fn body_start_after(
+    view: &SourceView,
+    tokens: &[LexedToken],
+    in_index: usize,
+    first_refusal: Option<BytePos>,
+    source_len: usize,
+) -> Option<usize> {
+    if let Some(body) = tokens.get(in_index + 1) {
+        return Some(view.to_original(body.extent.start()).0);
+    }
+    let first_refusal = first_refusal?;
+    let after_in = tokens.get(in_index)?.extent.end();
+    let start = match fln_syntax::trivia::scan_trivia(view.normalized(), after_in) {
+        Ok(ws) => ws,
+        Err(err) => err.at().min(first_refusal),
+    };
+    let orig = view.to_original(start).0;
+    (orig < source_len).then_some(orig)
+}
+
 pub(crate) fn tokens(view: &SourceView) -> Result<Vec<LexedToken>, DefinitionParseError> {
     let run = lex(view)?;
     let diagnostics: Vec<_> = run
@@ -579,7 +631,11 @@ pub(crate) fn refusal_of_one_token(error: &fln_syntax::run::RunError) -> bool {
         error,
         RunError::Token(
             TokenError::NotAToken { .. }
-                | TokenError::Literal(LiteralError::MissingEndOfCharLiteral { .. }),
+                | TokenError::UnterminatedIdentifierEscape { .. }
+                | TokenError::Literal(
+                    LiteralError::MissingEndOfCharLiteral { .. }
+                        | LiteralError::ExpectedDigit { .. }
+                ),
         )
     )
 }
@@ -880,7 +936,20 @@ fn declaration(s: &str) -> bool {
 pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError> {
     let original = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
     let view = SourceView::of(&original);
-    let tokens = tokens(&view)?;
+    let tokens = match lex_for_scope(&view)? {
+        ScopeLex::Clean(tokens) => tokens,
+        ScopeLex::Refused {
+            prefix,
+            first_refusal,
+        } => {
+            return Ok(parse_wrapper_before_refusal(
+                &view,
+                &prefix,
+                first_refusal,
+                source.len(),
+            ));
+        }
+    };
     let Some(first) = tokens.first() else {
         return Ok(Some(ScopeCommand::Trivia));
     };
@@ -1098,6 +1167,16 @@ fn generic_in(
     keyword: &str,
     end: usize,
 ) -> Option<ScopeCommand> {
+    generic_in_with_refusal(view, tokens, keyword, end, None)
+}
+
+fn generic_in_with_refusal(
+    view: &SourceView,
+    tokens: &[LexedToken],
+    keyword: &str,
+    end: usize,
+    first_refusal: Option<BytePos>,
+) -> Option<ScopeCommand> {
     let explicit_open = keyword == "open"
         && matches!(tokens.get(2).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if matches!(s.as_str(), "(" | "renaming" | "hiding"));
     // A global `attribute [a] x in …` is not one: the pin refuses it ("Despite the `in`, the
@@ -1128,12 +1207,76 @@ fn generic_in(
             "(" | "[" | "{" | ".{" | "⦃" | "⟨" | "@[" => depth += 1,
             ")" | "]" | "}" | "⦄" | "⟩" => depth = depth.saturating_sub(1),
             "in" if depth == 0 => {
-                let body = tokens.get(index + 1)?;
+                let body = body_start_after(view, tokens, index, first_refusal, end)?;
                 let head = view.to_original(token.extent.start()).0;
-                let body = view.to_original(body.extent.start()).0;
                 return (head < body && body < end).then_some(ScopeCommand::In { head, body });
             }
             _ => {}
+        }
+    }
+    None
+}
+
+/// If a command contains a lexical refusal, still unwrap a temporary wrapper
+/// (`open ... in`, `set_option ... in`, `#guard_msgs ... in`, or `generic_in`)
+/// whose header before `in` lexed cleanly so the body reaches the authoritative
+/// generated parser; defer everything else to `parse_source_command`.
+fn parse_wrapper_before_refusal(
+    view: &SourceView,
+    prefix: &[LexedToken],
+    first_refusal: BytePos,
+    source_len: usize,
+) -> Option<ScopeCommand> {
+    let TokenKind::Symbol(keyword) = &prefix.first()?.kind else {
+        return None;
+    };
+    if let Some(command) =
+        generic_in_with_refusal(view, prefix, keyword, source_len, Some(first_refusal))
+    {
+        return Some(command);
+    }
+    if keyword == "set_option"
+        && matches!(
+            prefix.get(3).map(|t| &t.kind),
+            Some(TokenKind::Symbol(s)) if s == "in"
+        )
+    {
+        return set_option_with_refusal(view, prefix, source_len, Some(first_refusal)).ok();
+    }
+    let guarded = |index: usize| {
+        matches!(
+            prefix.get(index).map(|t| &t.kind),
+            Some(TokenKind::Symbol(symbol)) if symbol == "#guard_msgs"
+        )
+    };
+    if keyword == "#guard_msgs" || (keyword == "/--" && guarded(1)) {
+        return guard_msgs_with_refusal(view, prefix, source_len, Some(first_refusal)).ok();
+    }
+    if keyword == "open" {
+        let scoped = prefix.get(1).is_some_and(
+            |token| matches!(&token.kind, TokenKind::Symbol(symbol) if symbol == "scoped"),
+        );
+        let leaves = Leaves::build(view.normalized(), prefix).ok()?;
+        let mut names = Vec::new();
+        for (index, token) in prefix.iter().enumerate().skip(if scoped { 2 } else { 1 }) {
+            let TokenKind::Ident(name) = &token.kind else {
+                if !names.is_empty()
+                    && matches!(&token.kind, TokenKind::Symbol(symbol) if symbol == "in")
+                {
+                    let body =
+                        body_start_after(view, prefix, index, Some(first_refusal), source_len)?;
+                    return Some(ScopeCommand::OpenIn {
+                        names,
+                        scoped,
+                        body,
+                    });
+                }
+                return None;
+            };
+            if !leaves.starts_right_of(view.normalized(), index, 0) {
+                return None;
+            }
+            names.push(name.clone());
         }
     }
     None
@@ -1145,7 +1288,10 @@ fn generic_in(
 pub fn wrapper_body(source: &[u8]) -> Result<Option<usize>, DefinitionParseError> {
     let original = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
     let view = SourceView::of(&original);
-    let tokens = tokens(&view)?;
+    let tokens = match lex_for_scope(&view)? {
+        ScopeLex::Clean(tokens) => tokens,
+        ScopeLex::Refused { prefix, .. } => prefix,
+    };
     let symbol = |index: usize, expected: &str| {
         matches!(tokens.get(index).map(|token| &token.kind),
             Some(TokenKind::Symbol(symbol)) if symbol == expected)
@@ -1216,6 +1362,15 @@ fn set_option(
     tokens: &[LexedToken],
     source_len: usize,
 ) -> Result<ScopeCommand, DefinitionParseError> {
+    set_option_with_refusal(view, tokens, source_len, None)
+}
+
+fn set_option_with_refusal(
+    view: &SourceView,
+    tokens: &[LexedToken],
+    source_len: usize,
+    first_refusal: Option<BytePos>,
+) -> Result<ScopeCommand, DefinitionParseError> {
     use fln_core::options::DataValue;
     let bad = |index: usize| NatDefinitionParseError::OutsideSeedGrammar {
         at: tokens
@@ -1266,11 +1421,12 @@ fn set_option(
             value,
         }),
         Some(token) if matches!(&token.kind, TokenKind::Symbol(symbol) if symbol == "in") => {
-            let body = tokens.get(4).ok_or_else(|| bad(4))?;
+            let body = body_start_after(view, tokens, 3, first_refusal, source_len)
+                .ok_or_else(|| bad(4))?;
             Ok(ScopeCommand::SetOptionIn {
                 name: name.clone(),
                 value,
-                body: view.to_original(body.extent.start()).0,
+                body,
             })
         }
         Some(_) => Err(bad(3)),
@@ -1286,6 +1442,15 @@ fn guard_msgs(
     view: &SourceView,
     tokens: &[LexedToken],
     source_len: usize,
+) -> Result<ScopeCommand, DefinitionParseError> {
+    guard_msgs_with_refusal(view, tokens, source_len, None)
+}
+
+fn guard_msgs_with_refusal(
+    view: &SourceView,
+    tokens: &[LexedToken],
+    source_len: usize,
+    first_refusal: Option<BytePos>,
 ) -> Result<ScopeCommand, DefinitionParseError> {
     let bad = |index: usize| NatDefinitionParseError::OutsideSeedGrammar {
         at: tokens
@@ -1341,11 +1506,12 @@ fn guard_msgs(
     if !symbol(index, "in") {
         return Err(bad(index));
     }
-    let body = tokens.get(index + 1).ok_or_else(|| bad(index + 1))?;
+    let body = body_start_after(view, tokens, index, first_refusal, source_len)
+        .ok_or_else(|| bad(index + 1))?;
     Ok(ScopeCommand::GuardMsgs {
         expected,
         specified,
-        body: view.to_original(body.extent.start()).0,
+        body,
     })
 }
 

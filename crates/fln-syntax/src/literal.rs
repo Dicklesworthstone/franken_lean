@@ -154,7 +154,12 @@ impl LiteralError {
             LiteralError::IdentifierAfterDecimalPoint { .. } => {
                 "unexpected identifier after decimal point; consider parenthesizing the number"
             }
-            LiteralError::ExpectedDigit { .. } => "unexpected character",
+            LiteralError::ExpectedDigit { expecting, .. } => match *expecting {
+                "binary number" => "unexpected character; expected binary number",
+                "octal number" => "unexpected character; expected octal number",
+                "hexadecimal number" => "unexpected character; expected hexadecimal number",
+                _ => "unexpected character",
+            },
             LiteralError::InvalidNameLiteral { .. } => "invalid Name literal",
             LiteralError::UnterminatedIdentifierEscape { .. } => "unterminated identifier escape",
             LiteralError::UnterminatedRawString { .. } => "unterminated raw string literal",
@@ -478,12 +483,17 @@ fn lex_char(s: &str, from: BytePos) -> Result<LexedLiteral, LiteralError> {
         at += c.len_utf8();
     }
     // Exactly one character, then the close. `'ab'` is an error, not a two-char literal.
+    // Upstream `charLitFnAux` (`Lean/Parser/Basic.lean:704`) advances past the character it
+    // inspects before reporting `missing end of character literal`.
     match s[at..].chars().next() {
         Some('\'') => Ok(LexedLiteral {
             kind: LiteralKind::Char,
             extent: span(from, BytePos(at + 1)),
         }),
-        _ => Err(LiteralError::MissingEndOfCharLiteral { at: BytePos(at) }),
+        Some(other) => Err(LiteralError::MissingEndOfCharLiteral {
+            at: BytePos(at + other.len_utf8()),
+        }),
+        None => Err(LiteralError::MissingEndOfCharLiteral { at: BytePos(at) }),
     }
 }
 
@@ -978,9 +988,9 @@ mod tests {
             lex("'ab'"),
             format!(
                 "error {:?}",
-                LiteralError::MissingEndOfCharLiteral { at: BytePos(2) }
+                LiteralError::MissingEndOfCharLiteral { at: BytePos(3) }
             ),
-            "two characters is an error, not a two-char literal"
+            "two characters is an error reported one scalar past the non-quote, as in charLitFnAux"
         );
         assert!(lex("'a").starts_with("error"), "unterminated");
     }

@@ -1718,8 +1718,11 @@ fn run_vm<'i, 's>(
                         st.lhs_prec = saved_lhs;
                         st.error = Some(msg);
                     } else {
-                        // `recoverFn` keeps the stack as the handler left it with the error
-                        // (`Parser/Basic.lean:336`), and the message is positioned with it.
+                        // `recoverFn` records the recovered error at `s'.pos` with the stack the
+                        // handler left (`Lean/Parser/Basic.lean:336`); `reported` still overrides
+                        // `pos` from `unexpected_tk` for unexpected-token errors.
+                        let mut msg = msg;
+                        msg.pos = st.pos;
                         let msg = st.reported(msg);
                         st.recovered_errors.push(msg);
                     }
