@@ -64,30 +64,34 @@ fn integer_constructor(requested: &Name) -> bool {
     requested == &name("Int.ofNat") || requested == &name("Int.negSucc")
 }
 
-/// The generated scalar catalog intentionally has no public ABI-shaped Int.
-/// Bind just the scaleB boundary and its two packing operations privately,
-/// retaining the generated census's effect and ownership contracts.
+/// Imported v4.36 lt/le return Bool, while their seed names denote Prop.
+/// Keep those bindings and scaleB's ABI-shaped Int private to this model.
 fn primitive_binding(requested: &Name) -> Result<IntrinsicBinding, IngressError> {
     if let Some(binding) = generated_source_intrinsic_binding(requested) {
         return Ok(binding);
     }
-    let (arguments, result, kind) = if requested == &name("Float.scaleB") {
-        (
-            vec![ValueType::Float, ValueType::Abi],
-            ValueType::Float,
-            "opaque",
-        )
-    } else if requested == &name("Float32.scaleB") {
-        (
-            vec![ValueType::Float32, ValueType::Abi],
-            ValueType::Float32,
-            "opaque",
-        )
-    } else if integer_constructor(requested) {
-        (vec![ValueType::Nat], ValueType::Abi, "ctor")
-    } else {
-        return Err(unsupported("Float generated primitive contract"));
-    };
+    let (arguments, result, kind) =
+        if requested == &name("Float.lt") || requested == &name("Float.le") {
+            (vec![ValueType::Float; 2], ValueType::Bool, "defn")
+        } else if requested == &name("Float32.lt") || requested == &name("Float32.le") {
+            (vec![ValueType::Float32; 2], ValueType::Bool, "defn")
+        } else if requested == &name("Float.scaleB") {
+            (
+                vec![ValueType::Float, ValueType::Abi],
+                ValueType::Float,
+                "opaque",
+            )
+        } else if requested == &name("Float32.scaleB") {
+            (
+                vec![ValueType::Float32, ValueType::Abi],
+                ValueType::Float32,
+                "opaque",
+            )
+        } else if integer_constructor(requested) {
+            (vec![ValueType::Nat], ValueType::Abi, "ctor")
+        } else {
+            return Err(unsupported("Float generated primitive contract"));
+        };
     let spelling = requested.to_display_string();
     let row = fln_vm::extern_table_generated::EXTERN_ROWS
         .iter()
@@ -97,15 +101,15 @@ fn primitive_binding(requested: &Name) -> Result<IntrinsicBinding, IngressError>
                 && row.levels == 0
                 && row.arity as usize == arguments.len()
         })
-        .ok_or_else(|| unsupported("Float generated Int boundary contract"))?;
+        .ok_or_else(|| unsupported("Float generated boundary contract"))?;
     if ContractEffect::parse(row.effect).ok() != Some(ContractEffect::Pure) {
-        return Err(unsupported("Float Int boundary effect contract"));
+        return Err(unsupported("Float boundary effect contract"));
     }
     let ownership = ContractOwnership::parse(row.ownership)
-        .map_err(|_| unsupported("Float Int boundary ownership contract"))?;
+        .map_err(|_| unsupported("Float boundary ownership contract"))?;
     let argument_ownership = ownership
         .argument_ownership(arguments.len())
-        .map_err(|_| unsupported("Float Int boundary argument ownership"))?
+        .map_err(|_| unsupported("Float boundary argument ownership"))?
         .into_iter()
         .map(|ownership| match ownership {
             ContractArgument::Borrowed => ArgumentOwnership::Borrowed,
@@ -116,7 +120,7 @@ fn primitive_binding(requested: &Name) -> Result<IntrinsicBinding, IngressError>
         .collect();
     let result_ownership = match ownership
         .result_ownership()
-        .map_err(|_| unsupported("Float Int boundary result ownership"))?
+        .map_err(|_| unsupported("Float boundary result ownership"))?
     {
         ContractResult::Owned => ResultOwnership::Owned,
         ContractResult::Borrowed => ResultOwnership::Borrowed,

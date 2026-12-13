@@ -77,17 +77,18 @@ pub(super) fn signature(row: &str) -> Option<(&'static [ValueType], ValueType)> 
             Some((&[Float, Float], Float))
         }
         "extern:Float.neg" => Some((&[Float], Float)),
-        "extern:Float.beq" | "extern:Float.decLe" | "extern:Float.decLt" => {
-            Some((&[Float, Float], Bool))
-        }
+        "extern:Float.beq" | "extern:Float.le" | "extern:Float.lt" | "extern:Float.decLe"
+        | "extern:Float.decLt" => Some((&[Float, Float], Bool)),
         "extern:Float.ofBits" => Some((&[UInt64], Float)),
         "extern:Float.toBits" => Some((&[Float], UInt64)),
         "extern:Float32.add" | "extern:Float32.sub" | "extern:Float32.mul"
         | "extern:Float32.div" => Some((&[Float32, Float32], Float32)),
         "extern:Float32.neg" => Some((&[Float32], Float32)),
-        "extern:Float32.beq" | "extern:Float32.decLe" | "extern:Float32.decLt" => {
-            Some((&[Float32, Float32], Bool))
-        }
+        "extern:Float32.beq"
+        | "extern:Float32.le"
+        | "extern:Float32.lt"
+        | "extern:Float32.decLe"
+        | "extern:Float32.decLt" => Some((&[Float32, Float32], Bool)),
         "extern:Float32.ofBits" => Some((&[UInt32], Float32)),
         "extern:Float32.toBits" => Some((&[Float32], UInt32)),
         "extern:Float.toUInt32" => Some((&[Float], UInt32)),

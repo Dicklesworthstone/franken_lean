@@ -271,6 +271,50 @@ def dynamicInt32 (n : Int) : Float32 := Float32.ofInt n
     }
 }
 
+fn assert_imported_orderings(engine: &Engine, options: &KVMap) {
+    // The Boolean functions and the Decidable instances share C symbols.
+    // They must still expose different source representations.
+    let source = r#"
+#eval Float.lt 1.5 2.25
+#eval Float32.le 1.5 1.5
+#eval Float.le 2.25 1.5
+#eval Float32.lt 1.5 1.5
+#eval if (1.5 : Float) < 2.25 then true else false
+#eval if (1.5 : Float32) <= 1.5 then true else false
+#eval decide ((2.25 : Float) < 1.5)
+#eval decide ((1.5 : Float32) ≤ 1.0)
+"#;
+    let executed = engine
+        .execute_source_commands_with_checks(
+            source.as_bytes(),
+            options,
+            EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let expected = [1, 1, 0, 0, 1, 1, 0, 0];
+    let evaluations = &executed.batch.source_evaluation_indices;
+    assert_eq!(evaluations.len(), expected.len());
+    for (&index, bit) in evaluations.iter().zip(expected) {
+        let execution = &executed.batch.executions[index];
+        let replay = fln::execute_flbc_artifact(
+            &execution.flbc_artifact,
+            options,
+            FlbcExecutionLimits::default(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        for exit in [&execution.exit, &replay] {
+            assert_eq!(
+                fln::closed_vm_value(exit).unwrap(),
+                Some(ClosedVmValue::Scalar(bit))
+            );
+        }
+    }
+}
+
 #[test]
 fn actual_imported_scientific_floats_execute_and_replay_the_regression() {
     let Some(library) = pinned_lib() else {
@@ -310,6 +354,7 @@ fn actual_imported_scientific_floats_execute_and_replay_the_regression() {
                 assert_example_value(index, &execution.runtime_type, &replay);
             }
             assert_dynamic_conversions(&engine, &options);
+            assert_imported_orderings(&engine, &options);
             assert_eq!(engine.logical_root(&options), root);
         })
         .unwrap()

@@ -18,7 +18,7 @@ const FLOAT_OPERATIONS: &[&str] = &[
     "ofBits", "toBits", "add", "sub", "mul", "div", "neg", "abs", "sqrt", "ceil", "floor", "round",
     "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
     "exp", "exp2", "log", "log2", "log10", "cbrt", "pow", "atan2", "beq", "isNaN", "isFinite",
-    "isInf", "toString", "toUInt32", "toUInt64", "scaleB", "decLt", "decLe",
+    "isInf", "toString", "toUInt32", "toUInt64", "scaleB", "lt", "le", "decLt", "decLe",
 ];
 
 /// Scalar math operations whose pinned IR prototypes are authenticated by

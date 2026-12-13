@@ -564,6 +564,37 @@ def useLog (f : Nat → Nat) (n : Nat) : Nat := f n
 }
 
 #[test]
+fn boolean_orderings_execute_directly_and_as_values_in_both_widths() {
+    with_fixture(|fixture| {
+        execute_and_replay(
+            &Engine::from_environment(fixture.environment.clone()),
+            r#"
+def runCmp (f : Float → Float → Bool) : Bool := f 1.5 2.25
+def runCmp32 (f : Float32 → Bool) : Bool := f 1.5
+#eval Float.lt 2.25 1.5
+#eval Float.le 1.5 1.5
+#eval Float32.lt 1.5 2.25
+#eval Float32.le 2.25 1.5
+#eval runCmp Float.lt
+#eval runCmp32 (Float32.le 1.5)
+#eval Float.le (Float.sqrt (-1.0)) 0.0
+#eval Float32.lt (-0.0) 0.0
+"#,
+            &[
+                Expected::Bool(false),
+                Expected::Bool(true),
+                Expected::Bool(true),
+                Expected::Bool(false),
+                Expected::Bool(true),
+                Expected::Bool(true),
+                Expected::Bool(false),
+                Expected::Bool(false),
+            ],
+        );
+    });
+}
+
+#[test]
 fn dynamic_scientific_rounds_once_in_both_widths_and_replays() {
     with_fixture(|fixture| {
         // Pin v4.36.0 toBits checks on ties of both parities, a carry,
@@ -741,6 +772,10 @@ fn actual_float_model_refuses_missing_dependencies_foreign_externs_and_exhaustio
         for label in [
             "Float.ofBits",
             "Float32.ofBits",
+            "Float.lt",
+            "Float.le",
+            "Float32.lt",
+            "Float32.le",
             "Float.scaleB",
             "Float32.scaleB",
             "UInt32.ofNat",
@@ -785,6 +820,8 @@ fn actual_float_model_refuses_missing_dependencies_foreign_externs_and_exhaustio
         for label in [
             "Float.add",
             "Float32.ofBits",
+            "Float.lt",
+            "Float32.le",
             "Float.scaleB",
             "Float32.scaleB",
             "Nat.pow",

@@ -475,6 +475,20 @@ fn floating(row: &GeneratedExternRow) -> Option<Review> {
                     &IrType::UInt8,
                     "abi((a: value, b: value) -> value)"
                 ),
+                "le" => review!(
+                    "le",
+                    "decLe",
+                    &[IrType::$float, IrType::$float],
+                    &IrType::UInt8,
+                    "abi((a: value, b: value) -> value)"
+                ),
+                "lt" => review!(
+                    "lt",
+                    "decLt",
+                    &[IrType::$float, IrType::$float],
+                    &IrType::UInt8,
+                    "abi((a: value, b: value) -> value)"
+                ),
                 "decLe" => review!(
                     "decLe",
                     "decLe",

@@ -3,11 +3,11 @@
 use super::*;
 use crate::imported_ir::EntryArgument;
 
-const OPERATIONS: [&str; 38] = [
-    "add", "sub", "mul", "div", "neg", "beq", "decLe", "decLt", "ofBits", "toBits", "abs", "sqrt",
-    "ceil", "floor", "round", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
-    "asinh", "acosh", "atanh", "exp", "exp2", "log", "log2", "log10", "cbrt", "pow", "atan2",
-    "isNaN", "isFinite", "isInf",
+const OPERATIONS: [&str; 40] = [
+    "add", "sub", "mul", "div", "neg", "beq", "le", "lt", "decLe", "decLt", "ofBits", "toBits",
+    "abs", "sqrt", "ceil", "floor", "round", "sin", "cos", "tan", "asin", "acos", "atan", "sinh",
+    "cosh", "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "log", "log2", "log10", "cbrt",
+    "pow", "atan2", "isNaN", "isFinite", "isInf",
 ];
 
 fn boxed_scalar(ty: &IrType) -> IrType {
@@ -239,7 +239,13 @@ fn boxed_float_comparisons_keep_nan_and_signed_zero_semantics() {
             (f64::NAN, 1.0, 0, 0, 0),
             (1.0, f64::NAN, 0, 0, 0),
         ] {
-            for (operation, expected) in [("beq", equal), ("decLe", le), ("decLt", lt)] {
+            for (operation, expected) in [
+                ("beq", equal),
+                ("le", le),
+                ("lt", lt),
+                ("decLe", le),
+                ("decLt", lt),
+            ] {
                 let compiled = compiled_closure(
                     family,
                     operation,
