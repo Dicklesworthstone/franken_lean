@@ -22,10 +22,10 @@ pub use format::{
     DEFAULT_EXTENSION, DEFEQ_EXTENSION, DEPRECATED_EXTENSION, ELAB_AS_ELIM_EXTENSION,
     EXTERN_EXTENSION, GRIND_DONT_CARE, GRIND_EXTENSION, GRIND_GROUND_PATTERN_ANNOTATION,
     IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION, INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION,
-    NEVER_EXTRACT_EXTENSION, NONCOMPUTABLE_EXTENSION, PP_ANONYMOUS_CONSTRUCTOR_EXTENSION,
-    PP_NODOT_EXTENSION, PROJECTION_EXTENSION, PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION,
-    REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION, STRUCTURE_EXTENSION, SYMM_EXTENSION,
-    UNBOX_EXTENSION,
+    NEVER_EXTRACT_EXTENSION, NO_CONFUSION_EXTENSION, NONCOMPUTABLE_EXTENSION,
+    PP_ANONYMOUS_CONSTRUCTOR_EXTENSION, PP_NODOT_EXTENSION, PROJECTION_EXTENSION,
+    PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION, REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION,
+    STRUCTURE_EXTENSION, SYMM_EXTENSION, UNBOX_EXTENSION,
 };
 mod custom_eliminators;
 mod deprecations;
@@ -65,6 +65,8 @@ pub fn method_specs_simp_extension_name() -> Name {
     )
     .append_core(&Name::from_components(["Lean", "methodSpecsSimpExtension"]))
 }
+mod no_confusion;
+pub use no_confusion::{NoConfusionEntry, NoConfusionInfo};
 mod projections;
 pub use projections::ProjectionEntry;
 mod structures;
@@ -343,6 +345,8 @@ pub struct SourceExtensions {
     /// Untrusted generated projection descriptors; constructor/body validation
     /// remains the source consumer's responsibility.
     pub projections: Vec<ProjectionEntry>,
+    /// Untrusted compiler annotations. Decoding never grants generator membership.
+    pub no_confusion: Vec<NoConfusionEntry>,
     /// Reducibility statuses (the pin's `reducibilityCore`), in journal order.
     pub reducibility: Vec<ReducibilityEntry>,
     /// Chronological extra updates, kept separate from the per-module core map.
@@ -948,6 +952,7 @@ fn decode_batch(
         name(EQUATION_OPTIONS_EXTENSION),
         name(MATCHER_INFO_EXTENSION),
         name(CUSTOM_ELIMINATOR_EXTENSION),
+        name(NO_CONFUSION_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -971,6 +976,7 @@ fn decode_batch(
     let mut pp_nodot = BTreeSet::new();
     let mut structures = BTreeSet::new();
     let mut previous_projection: Option<Name> = None;
+    let mut previous_no_confusion: Option<Name> = None;
     let mut inline = BTreeSet::new();
     let mut equation_declarations = BTreeSet::new();
     let mut matcher_declarations = BTreeSet::new();
@@ -1241,7 +1247,17 @@ fn decode_batch(
                     out.matcher_infos.push(row);
                 }
                 41 => out.custom_eliminators.push(reader.custom_eliminator(&obj)?),
-                _ => unreachable!("forty-one selected extension families"),
+                42 => {
+                    let row = reader.no_confusion(&obj)?;
+                    if previous_no_confusion.as_ref().is_some_and(|previous| {
+                        previous.quick_cmp(&row.declaration) != std::cmp::Ordering::Less
+                    }) {
+                        return Err(shape("no-confusion map is not strictly sorted"));
+                    }
+                    previous_no_confusion = Some(row.declaration.clone());
+                    out.no_confusion.push(row);
+                }
+                _ => unreachable!("unknown selected extension family"),
             }
         }
         if grind_deferred {

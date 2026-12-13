@@ -30,6 +30,7 @@ mod inlining;
 mod instances;
 mod macros;
 mod namespaces;
+mod no_confusion;
 mod original_const_kinds;
 mod projections;
 mod reducibility;
@@ -149,6 +150,8 @@ pub struct SourceMetadata {
     /// Owned, checked projection descriptions, sorted by Name.quickLt on disk.
     /// The from_class bit records the generated receiver, not later class tags.
     pub projections: Vec<ProjectionEntry>,
+    /// Compiler descriptors for the module's generated no-confusion definitions.
+    pub no_confusion: Vec<crate::source_extensions::NoConfusionEntry>,
     /// Exact compiled calling conventions, with opaque IR headers for downstream
     /// compilation. Empty on declaration-only builds. These are serialized data,
     /// not evidence of admission, termination, or an executable implementation.
@@ -157,9 +160,9 @@ pub struct SourceMetadata {
     /// Each must match a supplied compiler signature. The caller owns checked
     /// source provenance, phase selection, and the complete executable closure.
     pub meta_ir: Vec<crate::ir::IrDecl>,
-    /// Compiler caches for owned closed nonrecursive data with Nat/String
-    /// fields. These describe constructor layouts, not executable function
-    /// implementations, and are useful even on declaration-only builds.
+    /// Compiler caches for supported owned inductives, including recursive
+    /// and uniformly parameterized families. These describe constructor
+    /// layouts and are useful even on declaration-only builds.
     pub compiler_data: Vec<CompilerData>,
 }
 
@@ -173,7 +176,7 @@ pub fn encode_module_with_source_metadata(
     header: OleanWriteHeader<'_>,
     budget: WriteBudget,
 ) -> WResult<EncodedModule> {
-    namespaces::encode(input, metadata, header, budget)
+    encode_module_metadata(input, Some(metadata), header, budget)
 }
 
 impl Encoder {
@@ -212,10 +215,21 @@ impl Encoder {
         Ok(())
     }
 
-    /// The module's extension blocks: one per non-empty supported journal.
-    pub(super) fn source_entries(&mut self, metadata: &SourceMetadata) -> WResult<Obj> {
-        let blocks = self.source_blocks(metadata)?;
-        self.array(blocks)
+    /// Determine emptiness from the actual blocks. A second list of journal
+    /// fields can silently discard metadata in modules without namespaces.
+    pub(super) fn source_entries(
+        &mut self,
+        constants: &[ConstantInfo],
+        metadata: &SourceMetadata,
+    ) -> WResult<Option<Obj>> {
+        let mut blocks = self.source_blocks(metadata)?;
+        if let Some(block) = namespaces::source_block(self, constants, metadata)? {
+            blocks.push(block);
+        }
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        self.array(blocks).map(Some)
     }
 
     fn source_blocks(&mut self, metadata: &SourceMetadata) -> WResult<Vec<Obj>> {
@@ -293,6 +307,9 @@ impl Encoder {
         }
         if !metadata.projections.is_empty() {
             blocks.push(self.projection_block(&metadata.projections)?);
+        }
+        if !metadata.no_confusion.is_empty() {
+            blocks.push(self.no_confusion_block(&metadata.no_confusion)?);
         }
         if !metadata.compiler_signatures.is_empty() || !metadata.meta_ir.is_empty() {
             blocks.extend(self.compiler_blocks(&metadata.compiler_signatures, &metadata.meta_ir)?);

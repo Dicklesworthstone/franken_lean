@@ -1171,8 +1171,8 @@ fn encode_module_metadata(
     let mut encoder = Encoder::new(budget, header.version)?;
     let root_object = match metadata {
         Some(metadata) => {
-            let entries = encoder.source_entries(metadata)?;
-            encoder.module_root_with_entries(input, Some(entries))?
+            let entries = encoder.source_entries(input.constants, metadata)?;
+            encoder.module_root_with_entries(input, entries)?
         }
         None => encoder.module_root(input)?,
     };

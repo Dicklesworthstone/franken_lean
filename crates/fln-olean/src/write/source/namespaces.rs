@@ -106,16 +106,13 @@ impl Encoder {
     }
 }
 
-pub(super) fn encode(
-    input: ModuleWriteInput<'_>,
+pub(super) fn source_block(
+    encoder: &mut Encoder,
+    constants: &[ConstantInfo],
     metadata: &SourceMetadata,
-    header: OleanWriteHeader<'_>,
-    budget: WriteBudget,
-) -> WResult<EncodedModule> {
-    let header_bytes = build_header(header)?;
-    let mut encoder = Encoder::new(budget, header.version)?;
+) -> WResult<Option<Obj>> {
     let namespaces = encoder.declaration_namespaces(
-        input.constants,
+        constants,
         &metadata.namespaces,
         &metadata.instances,
         metadata.simp.iter().chain(&metadata.method_specs_simp),
@@ -123,53 +120,7 @@ pub(super) fn encode(
         &metadata.parsers,
     )?;
     if namespaces.is_empty() {
-        return if metadata.classes.is_empty()
-            && metadata.parsers.is_empty()
-            && metadata.parser_attributes.is_empty()
-            && metadata.macros.is_empty()
-            && metadata.meta.is_empty()
-            && metadata.decl_meta.is_empty()
-            && metadata.original_const_kinds.is_empty()
-            && metadata.instances.is_empty()
-            && metadata.defaults.is_empty()
-            && metadata.simp.is_empty()
-            && metadata.method_specs_simp.is_empty()
-            && metadata.aliases.is_empty()
-            && metadata.protected.is_empty()
-            && metadata.aux_recursors.is_empty()
-            && metadata.elab_as_elim.is_empty()
-            && metadata.sparse_cases_on.is_empty()
-            && metadata.noncomputable.is_empty()
-            && metadata.computed_fields.is_empty()
-            && metadata.unbox.is_empty()
-            && metadata.never_extract.is_empty()
-            && metadata.coe_decls.is_empty()
-            && metadata.tagged_returns.is_empty()
-            && metadata.match_patterns.is_empty()
-            && metadata.symms.is_empty()
-            && metadata.custom_eliminators.is_empty()
-            && metadata.grind_patterns.is_empty()
-            && metadata.coercions.is_empty()
-            && metadata.pp_anonymous_constructor.is_empty()
-            && metadata.defeq.is_empty()
-            && metadata.backward_defeq.is_empty()
-            && metadata.reducibility.is_empty()
-            && metadata.reducibility_extra.is_empty()
-            && metadata.inline.is_empty()
-            && metadata.implemented_by.is_empty()
-            && metadata.externs.is_empty()
-            && metadata.deprecations.is_empty()
-            && metadata.equation_options.is_empty()
-            && metadata.structures.is_empty()
-            && metadata.projections.is_empty()
-            && metadata.compiler_signatures.is_empty()
-            && metadata.meta_ir.is_empty()
-            && metadata.compiler_data.is_empty()
-        {
-            encode_module(input, header, budget)
-        } else {
-            encode_module_metadata(input, Some(metadata), header, budget)
-        };
+        return Ok(None);
     }
     // The private extension identity is pin-specific. A repin needs a fresh
     // audit of Namespace.lean and its compiled descriptor, not a guessed key.
@@ -178,51 +129,7 @@ pub(super) fn encode(
             what: "namespace extension identity has not been audited for this pin",
         });
     }
-    let mut blocks = encoder.source_blocks(metadata)?;
-    blocks.push(encoder.namespace_block(&namespaces)?);
-    let entries = encoder.array(blocks)?;
-    let root = encoder.module_root_with_entries(input, Some(entries))?;
-    let finished = finish_region(
-        encoder,
-        root,
-        header_bytes,
-        header.version,
-        header.base_addr,
-    )?;
-    let expr_nodes =
-        u64::try_from(finished.encoder.exprs.len()).map_err(|_| WriteError::Contract {
-            what: "expression node count overflows",
-        })?;
-    let imports = u64::try_from(input.imports.len()).map_err(|_| WriteError::Contract {
-        what: "import count overflows",
-    })?;
-    let constants = u64::try_from(input.constants.len()).map_err(|_| WriteError::Contract {
-        what: "constant count overflows",
-    })?;
-    let extra_const_names =
-        u64::try_from(input.extra_const_names.len()).map_err(|_| WriteError::Contract {
-            what: "extra constant-name count overflows",
-        })?;
-    let file_bytes = u64::try_from(finished.bytes.len()).map_err(|_| WriteError::Contract {
-        what: "final file size overflows",
-    })?;
-    Ok(EncodedModule {
-        bytes: finished.bytes,
-        root: finished.root,
-        report: ModuleWriteReport {
-            imports,
-            constants,
-            extra_const_names,
-            expr_nodes,
-            expr_presentations: finished.encoder.expr_presentations,
-            shared_expr_presentations: finished
-                .encoder
-                .expr_presentations
-                .saturating_sub(expr_nodes),
-            runtime_objects: finished.region.objects,
-            file_bytes,
-        },
-    })
+    encoder.namespace_block(&namespaces).map(Some)
 }
 
 #[cfg(test)]

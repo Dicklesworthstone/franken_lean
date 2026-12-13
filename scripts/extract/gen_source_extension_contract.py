@@ -737,6 +737,33 @@ def render():
     if not re.search(r"def isAuxRecursor \(env : Environment\) \(declName : Name\) : Bool :=\s*\n\s*auxRecExt\.isTagged env declName", auxiliary):
         raise ValueError("auxiliary recursor query drift")
     lines.append('pub const AUX_RECURSOR_EXTENSION: &str = "Lean.auxRecExt";')
+    # The compiler's no-confusion map stores (Name × NoConfusionInfo), not
+    # the Name-only tags of auxRecExt. Both alternatives contain only Nats.
+    registration = re.search(
+        r"^builtin_initialize (\w+) : MapDeclarationExtension NoConfusionInfo ←\s*"
+        r"mkMapDeclarationExtension \(asyncMode := \.mainOnly\) \(logWrites := true\)\s*$",
+        auxiliary, re.M)
+    if registration is None or not re.search(
+            rf"^\s*{registration[1]}\.insert env n info\s*$", auxiliary, re.M):
+        raise ValueError("no-confusion map registration drift")
+    lines.append(f'pub const NO_CONFUSION_EXTENSION: &str = "Lean.{registration[1]}";')
+    constructors = declaration(auxiliary, "inductive", "NoConfusionInfo").splitlines()
+    constructors = [row.strip() for row in constructors if row.strip()]
+    expected = {"regular": ["arity", "lhs", "rhs"], "perCtor": ["arity", "fields"]}
+    if len(constructors) != len(expected):
+        raise ValueError("no-confusion constructor count drift")
+    for index, row in enumerate(constructors):
+        shape = re.fullmatch(r"\| (\w+)((?: \(\w+ : Nat\))+)", row)
+        if shape is None or shape[1] not in expected:
+            raise ValueError(f"unknown no-confusion constructor: {row}")
+        fields = re.findall(r"\((\w+) : Nat\)", shape[2])
+        if fields != expected.pop(shape[1]):
+            raise ValueError(f"no-confusion field drift: {row}")
+        prefix = "NO_CONFUSION_" + re.sub(r"([a-z])([A-Z])", r"\1_\2", shape[1]).upper()
+        lines.append(f"pub const {prefix}: u8 = {index};")
+        lines.append(f"pub const {prefix}_POINTERS: usize = {len(fields)};")
+        for slot, field in enumerate(fields):
+            lines.append(f"pub const {prefix}_{field.upper()}: usize = {slot};")
     # Noncomputable declarations use the same checked Name tag-array contract.
     # This extension removes executable code; it never supplies proof authority.
     noncomputable = text[files[18]]
