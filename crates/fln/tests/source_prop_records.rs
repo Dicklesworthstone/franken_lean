@@ -71,6 +71,48 @@ fn unannotated_records_of_proofs_are_propositions() {
 }
 
 #[test]
+fn inferred_sorts_keep_polymorphic_domain_bounds_when_the_range_becomes_prop() {
+    use fln::source_check::SourceCheckError;
+    use fln::{DefinitionFrontendError, EngineExecutionError};
+    use fln_elab::{NatDefinitionElabError, source::SourceInferenceError};
+    use fln_kernel::verdict::{RejectClass, Verdict};
+
+    // Pin v4.36.0 accepts all three annotations. Only the inferred sort of
+    // ArrowBox must bound A independently of B, as in Init.Prelude's Trans.
+    let engine = checked(
+        &seed(),
+        r#"
+universe u v
+class ArrowBox (A : Sort u) (B : Sort v) where
+  run : A → B
+def specialized : Type 1 := ArrowBox.{2, 0} Type True
+structure ChosenBox (A : Sort u) (B : Sort v) : Sort (max 1 (imax u v)) where
+  run : A → B
+def chosen : Type := ChosenBox.{2, 0} Type True
+structure FixedRange (A : Sort u) where
+  f : A → True
+  data : Nat
+def fixed : Type := FixedRange.{2} Type
+"#,
+    );
+    // Before the fix this smaller annotation was accepted.
+    let rejected = engine.check_source_files(
+        &[b"def incorrect : Type := ArrowBox.{2, 0} Type True"],
+        &KVMap::new(),
+        SourceCheckLimits::new(limits()),
+    );
+    assert!(matches!(
+        rejected,
+        Err(SourceCheckError::Command { command: 0, error, .. })
+            if matches!(error.as_ref(),
+                EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                    NatDefinitionElabError::Inference(SourceInferenceError::ConversionRefused(v))
+                )) if matches!(v.as_ref(), Verdict::Rejected { class: RejectClass::NotDefEq, .. })
+            )
+    ));
+}
+
+#[test]
 fn proof_records_and_polymorphic_classes_generate_checked_theorem_projections() {
     let base = seed();
     let root = base.logical_root(&KVMap::new());

@@ -215,6 +215,48 @@ impl Context {
     }
 }
 
+/// Inferred result sorts collect both bounds of a surviving `imax` (the pin's
+/// MutualInductive.accLevel). Normalize first so that a function returning a
+/// known proposition contributes zero. A polymorphic range, however, cannot
+/// erase the domain bound when a caller later specializes it to Prop.
+fn inferred_record_sort(
+    context: &mut Context,
+    level: &Level,
+) -> Result<Level, NatDefinitionElabError> {
+    use fln_core::level::LevelView;
+
+    let normalized = level.normalize();
+    if !matches!(
+        normalized.get_level_offset().view(),
+        LevelView::Max(..) | LevelView::IMax(..)
+    ) {
+        return Ok(normalized);
+    }
+    let mut pending = vec![(&normalized, 0u32)];
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Level::zero();
+    while let Some((current, offset)) = pending.pop() {
+        context.tick()?;
+        if !seen.insert((current.allocation_identity(), offset)) {
+            continue;
+        }
+        match current.view() {
+            LevelView::Max(a, b) | LevelView::IMax(a, b) => {
+                pending.extend([(a, offset), (b, offset)]);
+            }
+            LevelView::Succ(inner) => pending.push((inner, offset + 1)),
+            LevelView::Zero | LevelView::Param(_) | LevelView::MVar(_) => {
+                let bound = current
+                    .add_offset(offset)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                result =
+                    Level::max(result, bound).map_err(|_| failure(SourceInferenceError::Scope))?;
+            }
+        }
+    }
+    Ok(result.normalize())
+}
+
 /// Elaborate a nonrecursive structure/class with named fields. Prop-valued
 /// records require proof fields, as in the pin's projection generator.
 /// Registration is intentionally absent here: only checked successors can own it.
@@ -922,7 +964,9 @@ fn elaborate_record_in_world(
     let result_level = match context.instantiate(&Expr::sort(result_level))?.node() {
         // As for inductives, normalize the inferred universe after resolving
         // its metavariables. Explicit sorts retain their authored form.
-        ExprNode::Sort { level } if inferred_result_level => level.normalize(),
+        ExprNode::Sort { level } if inferred_result_level => {
+            inferred_record_sort(&mut context, level)?
+        }
         ExprNode::Sort { level } => level.clone(),
         _ => return Err(failure(SourceInferenceError::ExpectedType)),
     };
