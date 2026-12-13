@@ -886,6 +886,81 @@ pub(super) fn parse_constructor_elims(
     build(&shape, &leaves, view, tokens).map(Some)
 }
 
+fn has_attribute_head(
+    view: &SourceView,
+    tokens: &[LexedToken],
+    matches_head: impl Fn(&str) -> bool,
+) -> bool {
+    if !matches!(tokens.get(1).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == "[") {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut at_entry_start = true;
+    for token in tokens.iter().skip(2) {
+        let text = view.normalized().span_str(token.extent).unwrap_or("");
+        if depth == 0 && matches!(&token.kind, TokenKind::Symbol(s) if s == "]") {
+            break;
+        }
+        if matches!(&token.kind, TokenKind::Symbol(s) if s == "(" || s == "[") {
+            depth += 1;
+            at_entry_start = false;
+            continue;
+        }
+        if matches!(&token.kind, TokenKind::Symbol(s) if s == ")" || s == "]") {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth == 0 && matches!(&token.kind, TokenKind::Symbol(s) if s == ",") {
+            at_entry_start = true;
+            continue;
+        }
+        if depth == 0 && at_entry_start {
+            if matches!(text, "-" | "local" | "scoped") {
+                continue;
+            }
+            if matches_head(text) {
+                return true;
+            }
+            at_entry_start = false;
+        }
+    }
+    false
+}
+
+pub(super) fn parse_ext(
+    view: &SourceView,
+    tokens: &[LexedToken],
+) -> Result<Option<Syntax>, DefinitionParseError> {
+    if !has_attribute_head(view, tokens, |head| head == "ext") {
+        return Ok(None);
+    }
+    let mut reader = AttributeReader {
+        view,
+        tokens,
+        at: 0,
+    };
+    let shape = reader.command()?;
+    let leaves = Leaves::build(view.normalized(), tokens)?;
+    build(&shape, &leaves, view, tokens).map(Some)
+}
+
+pub(super) fn parse_grind(
+    view: &SourceView,
+    tokens: &[LexedToken],
+) -> Result<Option<Syntax>, DefinitionParseError> {
+    if !has_attribute_head(view, tokens, |head| matches!(head, "grind" | "grind!")) {
+        return Ok(None);
+    }
+    let mut reader = AttributeReader {
+        view,
+        tokens,
+        at: 0,
+    };
+    let shape = reader.command()?;
+    let leaves = Leaves::build(view.normalized(), tokens)?;
+    build(&shape, &leaves, view, tokens).map(Some)
+}
+
 pub(super) fn parse_symm(
     view: &SourceView,
     tokens: &[LexedToken],

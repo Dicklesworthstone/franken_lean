@@ -5,6 +5,8 @@ pub mod computability;
 pub mod constructor_elims;
 pub mod eliminators;
 pub mod executable;
+pub mod ext;
+pub mod grind;
 mod open;
 pub mod options;
 mod reserved;

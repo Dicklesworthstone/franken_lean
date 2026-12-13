@@ -583,6 +583,8 @@ impl<'a> FileSession<'a> {
             ScopeCommand::Variable(_)
             | ScopeCommand::Executable(_)
             | ScopeCommand::Symm(_)
+            | ScopeCommand::Ext(_)
+            | ScopeCommand::Grind(_)
             | ScopeCommand::CustomEliminator(_)
             | ScopeCommand::GrindPattern(_)
             | ScopeCommand::ConstructorElims(_)
@@ -1140,20 +1142,28 @@ impl<'a> FileSession<'a> {
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Outcome<Result<fln_parse::command_scope::ScopeCommand, SourceMacroError>> {
         use fln_parse::command_scope::ScopeCommand;
-        let (syntax, variable, symm, custom_eliminator, constructor_elims, grind_pattern) =
-            match control {
-                ScopeCommand::Variable(syntax) => (syntax, true, false, false, false, false),
-                ScopeCommand::Executable(syntax) => (syntax, false, false, false, false, false),
-                ScopeCommand::Symm(syntax) => (syntax, false, true, false, false, false),
-                ScopeCommand::CustomEliminator(syntax) => {
-                    (syntax, false, false, true, false, false)
-                }
-                ScopeCommand::ConstructorElims(syntax) => {
-                    (syntax, false, false, false, true, false)
-                }
-                ScopeCommand::GrindPattern(syntax) => (syntax, false, false, false, false, true),
-                other => return Outcome::Complete(Ok(other)),
-            };
+        enum ExpandedControl {
+            Variable,
+            Executable,
+            Symm,
+            Ext,
+            Grind,
+            CustomEliminator,
+            ConstructorElims,
+            GrindPattern,
+        }
+        let (syntax, control_kind) = match control {
+            ScopeCommand::Variable(syntax) => (syntax, ExpandedControl::Variable),
+            ScopeCommand::Executable(syntax) => (syntax, ExpandedControl::Executable),
+            ScopeCommand::Symm(syntax) => (syntax, ExpandedControl::Symm),
+            ScopeCommand::Ext(syntax) => (syntax, ExpandedControl::Ext),
+            ScopeCommand::Grind(syntax) => (syntax, ExpandedControl::Grind),
+            ScopeCommand::CustomEliminator(syntax) => (syntax, ExpandedControl::CustomEliminator),
+            ScopeCommand::ConstructorElims(syntax) => (syntax, ExpandedControl::ConstructorElims),
+            ScopeCommand::GrindPattern(syntax) => (syntax, ExpandedControl::GrindPattern),
+            other => return Outcome::Complete(Ok(other)),
+        };
+        let variable = matches!(control_kind, ExpandedControl::Variable);
         match source_preflight(engine, registry, source, self.limits, self.cancellation) {
             Outcome::Complete(Ok(())) => {}
             Outcome::Complete(Err(error)) => return Outcome::Complete(Err(error)),
@@ -1198,8 +1208,8 @@ impl<'a> FileSession<'a> {
             false,
         )
         .map_complete(|result| {
-            result.and_then(|mut syntax| {
-                if variable {
+            result.and_then(|mut syntax| match control_kind {
+                ExpandedControl::Variable => {
                     if let Syntax::Node { kind, args, .. } = &mut syntax
                         && *kind == variable_kind
                         && args.len() == 3
@@ -1215,17 +1225,14 @@ impl<'a> FileSession<'a> {
                     Err(SourceMacroError::ScopeControl {
                         kind: variable_kind,
                     })
-                } else if symm {
-                    Ok(ScopeCommand::Symm(syntax))
-                } else if custom_eliminator {
-                    Ok(ScopeCommand::CustomEliminator(syntax))
-                } else if constructor_elims {
-                    Ok(ScopeCommand::ConstructorElims(syntax))
-                } else if grind_pattern {
-                    Ok(ScopeCommand::GrindPattern(syntax))
-                } else {
-                    Ok(ScopeCommand::Executable(syntax))
                 }
+                ExpandedControl::Symm => Ok(ScopeCommand::Symm(syntax)),
+                ExpandedControl::Ext => Ok(ScopeCommand::Ext(syntax)),
+                ExpandedControl::Grind => Ok(ScopeCommand::Grind(syntax)),
+                ExpandedControl::CustomEliminator => Ok(ScopeCommand::CustomEliminator(syntax)),
+                ExpandedControl::ConstructorElims => Ok(ScopeCommand::ConstructorElims(syntax)),
+                ExpandedControl::GrindPattern => Ok(ScopeCommand::GrindPattern(syntax)),
+                ExpandedControl::Executable => Ok(ScopeCommand::Executable(syntax)),
             })
         })
     }

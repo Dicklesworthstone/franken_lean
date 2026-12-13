@@ -46,6 +46,12 @@ pub enum ScopeCommand {
     /// Preserve the attribute kinds and source order for checked symmetry
     /// registration, including lexical `local` and namespace `scoped` entries.
     Symm(Syntax),
+    /// Preserve the attribute kinds, options, and source order for checked
+    /// extensionality registration (`attribute [ext] ...`).
+    Ext(Syntax),
+    /// Preserve the attribute kinds, modifiers, and source order for checked
+    /// `grind` attribute registration (`attribute [grind ...] ...`).
+    Grind(Syntax),
     /// Preserve the attribute kinds and source order for `cases_eliminator`,
     /// `induction_eliminator` and `elab_as_elim`.
     CustomEliminator(Syntax),
@@ -1058,6 +1064,12 @@ pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError
         }
         if let Some(attribute) = attributes::parse_symm(&view, &tokens)? {
             return Ok(Some(ScopeCommand::Symm(attribute)));
+        }
+        if let Some(attribute) = attributes::parse_grind(&view, &tokens)? {
+            return Ok(Some(ScopeCommand::Grind(attribute)));
+        }
+        if let Some(attribute) = attributes::parse_ext(&view, &tokens)? {
+            return Ok(Some(ScopeCommand::Ext(attribute)));
         }
         if let Some(attribute) = attributes::parse_eliminator(&view, &tokens)? {
             return Ok(Some(ScopeCommand::CustomEliminator(attribute)));

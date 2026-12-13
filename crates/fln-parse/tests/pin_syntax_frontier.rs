@@ -177,6 +177,8 @@ fn scope_name(command: &ScopeCommand) -> &'static str {
         ScopeCommand::In { .. } => "in",
         ScopeCommand::Simp(_)
         | ScopeCommand::Symm(_)
+        | ScopeCommand::Ext(_)
+        | ScopeCommand::Grind(_)
         | ScopeCommand::CustomEliminator(_)
         | ScopeCommand::ConstructorElims(_)
         | ScopeCommand::Instance(_)

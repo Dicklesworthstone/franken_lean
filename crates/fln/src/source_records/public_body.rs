@@ -77,6 +77,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_ext: Vec::new(),
                 local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
             }));
@@ -240,6 +241,7 @@ impl Engine {
             admissions: public_admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
         };

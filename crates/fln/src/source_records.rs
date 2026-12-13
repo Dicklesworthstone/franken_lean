@@ -178,6 +178,24 @@ fn reject_unsupported_mutual_attributes(
                 feature: "symmetry registration on a member of a mutual declaration",
             });
         }
+        if !fln_elab::source::scope::ext::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "extensionality registration on a member of a mutual declaration",
+            });
+        }
+        if !fln_elab::source::scope::grind::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "grind registration on a member of a mutual declaration",
+            });
+        }
         if !fln_elab::source::scope::eliminators::registrations(member)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?
@@ -590,6 +608,7 @@ impl Engine {
                                 admissions: Vec::new(),
                                 local_instance: None,
                                 local_symm: Vec::new(),
+                                local_ext: Vec::new(),
                                 local_custom_eliminators: Vec::new(),
                                 local_named_simp: Vec::new(),
                             })
@@ -1215,6 +1234,12 @@ impl Engine {
         let symm = fln_elab::source::scope::symm::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
+        let ext = fln_elab::source::scope::ext::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let grind = fln_elab::source::scope::grind::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
         let eliminators = fln_elab::source::scope::eliminators::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -1418,6 +1443,74 @@ impl Engine {
                     batch.local_symm = local;
                     batch.result_logical_root = batch.engine.logical_root(options);
                 }
+                let mut ext_iff_candidate = None;
+                let mut grind_scope = scope.clone();
+                if !ext.is_empty() {
+                    let [admitted] = batch.admissions.as_slice() else {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "extensionality metadata requires one checked declaration",
+                        });
+                    };
+                    let (environment, local) = match tag_ext(
+                        &batch.engine,
+                        &admitted.declaration,
+                        scope,
+                        &ext,
+                        limits.kernel,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    batch.engine.environment = environment;
+                    for lemma in &local {
+                        let _ = grind_scope
+                            .ext_scopes
+                            .register_local(batch.engine.environment(), lemma.clone());
+                    }
+                    if ext.iter().any(|request| request.iff)
+                        && let Some(name) = declared_name(&admitted.declaration)
+                    {
+                        ext_iff_candidate = match elaboration_outcome(
+                            fln_elab::source::scope::ext::synthesize_ext_iff(
+                                batch.engine.environment(),
+                                &grind_scope,
+                                name,
+                                limits.kernel,
+                            ),
+                        )? {
+                            Outcome::Complete(candidate) => candidate,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                    }
+                    batch.local_ext = local;
+                    batch.result_logical_root = batch.engine.logical_root(options);
+                }
+                if !grind.is_empty() {
+                    let [admitted] = batch.admissions.as_slice() else {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "grind metadata requires one checked declaration",
+                        });
+                    };
+                    let environment = match tag_grind(
+                        &batch.engine,
+                        &admitted.declaration,
+                        &grind_scope,
+                        &grind,
+                        limits.kernel,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    batch.engine.environment = environment;
+                    batch.result_logical_root = batch.engine.logical_root(options);
+                }
                 if !eliminators.is_empty() {
                     let [admitted] = batch.admissions.as_slice() else {
                         return Err(EngineExecutionError::UnexpectedPublication {
@@ -1464,14 +1557,45 @@ impl Engine {
                     .for_declaration(syntax)
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?;
-                return self.finish_source_simp_batch(
+                let mut batch = match self.finish_source_simp_batch(
                     batch,
                     simp,
                     &named_simp,
                     &scope,
                     options,
                     limits,
-                );
+                )? {
+                    Outcome::Complete(batch) => batch,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                if let Some(iff_decl) = ext_iff_candidate {
+                    let iff_name = declared_name(&iff_decl).cloned();
+                    match batch.engine.admit_declaration(iff_decl, options, limits) {
+                        Ok(Outcome::Complete(admitted)) => {
+                            batch.engine = admitted.engine.clone();
+                            if let Some(name) = iff_name
+                                && !name.parent().is_anonymous()
+                            {
+                                batch.engine.environment = tag_protected(&batch.engine, &name)?;
+                            }
+                            batch.admissions.push(admitted);
+                            batch.result_logical_root = batch.engine.logical_root(options);
+                        }
+                        Ok(Outcome::Inconclusive(reason)) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Ok(Outcome::InternalFault(fault)) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                        Err(_) => {
+                            // If the synthesized reflexivity proof does not
+                            // typecheck in a corner case, skip emitting `_iff`
+                            // rather than weakening kernel admission.
+                        }
+                    }
+                }
+                return Ok(Outcome::Complete(batch));
             }
             Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
             Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
@@ -1724,6 +1848,24 @@ impl Engine {
                     feature: "symmetry registration on a partial declaration",
                 });
             }
+            if !fln_elab::source::scope::ext::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "extensionality registration on a partial declaration",
+                });
+            }
+            if !fln_elab::source::scope::grind::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "grind registration on a partial declaration",
+                });
+            }
             if !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
@@ -1805,6 +1947,10 @@ impl Engine {
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
                     .contains(&fln_elab::source::scope::symm::Kind::Local)
+                || !fln_elab::source::scope::ext::registrations(parsed.syntax())
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)?
+                    .is_empty()
                 || fln_elab::source::scope::eliminators::registrations(parsed.syntax())
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
@@ -1937,6 +2083,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_ext: Vec::new(),
                 local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
             },
@@ -2525,6 +2672,54 @@ pub(crate) fn tag_symm(
         .map(|_| lemma.clone())
         .collect();
     Ok(Outcome::Complete((environment, local)))
+}
+
+/// Validate and register inline `@[ext ...]` attributes on a newly admitted
+/// declaration. Local extensionality lemmas stay in the source receipt and
+/// never enter module exports.
+pub(crate) fn tag_ext(
+    engine: &Engine,
+    declaration: &Declaration,
+    scope: &fln_elab::source::scope::SourceScope,
+    requests: &[fln_elab::source::scope::ext::Request],
+    kernel: Budget,
+) -> Result<Outcome<(Environment, Vec<fln_elab::ext::ExtLemma>)>, EngineExecutionError> {
+    use fln_elab::source::scope::ext;
+    let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
+        detail: "extensionality metadata requires one checked constant",
+    })?;
+    let mut scope = scope.clone();
+    elaboration_outcome(ext::apply(
+        engine.environment(),
+        &mut scope,
+        name,
+        requests,
+        kernel,
+        false,
+    ))
+}
+
+/// Validate and apply inline `@[grind ...]` attributes on a newly admitted
+/// declaration, registering any compatible native `grind_patterns` rows.
+pub(crate) fn tag_grind(
+    engine: &Engine,
+    declaration: &Declaration,
+    scope: &fln_elab::source::scope::SourceScope,
+    requests: &[fln_elab::source::scope::grind::Request],
+    kernel: Budget,
+) -> Result<Outcome<Environment>, EngineExecutionError> {
+    use fln_elab::source::scope::grind;
+    let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
+        detail: "grind metadata requires one checked constant",
+    })?;
+    elaboration_outcome(grind::apply(
+        engine.environment(),
+        scope,
+        name,
+        requests,
+        kernel,
+        false,
+    ))
 }
 
 /// Validate and register inline `cases_eliminator`, `induction_eliminator` and

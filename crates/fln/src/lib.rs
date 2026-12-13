@@ -2477,6 +2477,7 @@ impl Engine {
             admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
         }))
@@ -2555,6 +2556,12 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let symm = fln_elab::source::scope::symm::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let ext = fln_elab::source::scope::ext::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let grind = fln_elab::source::scope::grind::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let eliminators = fln_elab::source::scope::eliminators::registrations(syntax)
@@ -2731,6 +2738,42 @@ impl Engine {
                         &admitted.declaration,
                         &scope,
                         &symm,
+                        limits.kernel,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    admitted.engine.environment = environment;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                let mut grind_scope = scope.clone();
+                if !ext.is_empty() {
+                    let (environment, local_ext) = match source_records::tag_ext(
+                        &admitted.engine,
+                        &admitted.declaration,
+                        &scope,
+                        &ext,
+                        limits.kernel,
+                    )? {
+                        Outcome::Complete(value) => value,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    admitted.engine.environment = environment;
+                    for lemma in local_ext {
+                        let _ = grind_scope
+                            .ext_scopes
+                            .register_local(admitted.engine.environment(), lemma);
+                    }
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if !grind.is_empty() {
+                    let environment = match source_records::tag_grind(
+                        &admitted.engine,
+                        &admitted.declaration,
+                        &grind_scope,
+                        &grind,
                         limits.kernel,
                     )? {
                         Outcome::Complete(value) => value,
@@ -4072,6 +4115,8 @@ impl Engine {
                             | ScopeCommand::OmitBinders(_)
                             | ScopeCommand::Simp(_)
                             | ScopeCommand::Symm(_)
+                            | ScopeCommand::Ext(_)
+                            | ScopeCommand::Grind(_)
                             | ScopeCommand::CustomEliminator(_)
                             | ScopeCommand::GrindPattern(_)
                             | ScopeCommand::ConstructorElims(_)
@@ -4131,6 +4176,7 @@ impl Engine {
                                                         admissions,
                                                         local_instance: None,
                                                         local_symm: Vec::new(),
+                                                        local_ext: Vec::new(),
                                                         local_custom_eliminators: Vec::new(),
                                                         local_named_simp: Vec::new(),
                                                     },
@@ -4914,6 +4960,45 @@ impl Engine {
                                 at: Some(original_offset),
                             })?
                             .is_empty();
+                    let has_inline_symm =
+                        matches!(
+                            parsed.kind(),
+                            SourceCommandKind::Definition | SourceCommandKind::Example
+                        ) && !fln_elab::source::scope::symm::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty();
+                    let has_inline_ext =
+                        matches!(
+                            parsed.kind(),
+                            SourceCommandKind::Definition | SourceCommandKind::Example
+                        ) && !fln_elab::source::scope::ext::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty();
+                    let has_inline_grind =
+                        matches!(
+                            parsed.kind(),
+                            SourceCommandKind::Definition | SourceCommandKind::Example
+                        ) && !fln_elab::source::scope::grind::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty();
                     let has_deriving = parsed.kind() == SourceCommandKind::Definition
                         && fln_elab::source::deriving::prepare(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
@@ -4932,7 +5017,11 @@ impl Engine {
                     let mut guarded_compile_error = None;
                     if guarded_error
                         && parsed.kind() == SourceCommandKind::Definition
-                        && !(has_inline_simp || has_inline_default)
+                        && !(has_inline_simp
+                            || has_inline_default
+                            || has_inline_symm
+                            || has_inline_ext
+                            || has_inline_grind)
                         && let Err(error) = grammar.enter(|| {
                             fln_elab::elaborate_definition_in_scope_with_budget(
                                 parsed.syntax(),
@@ -4981,7 +5070,11 @@ impl Engine {
                         && !(matches!(
                             parsed.kind(),
                             SourceCommandKind::Check | SourceCommandKind::Example
-                        ) && !(has_inline_simp || has_inline_default))
+                        ) && !(has_inline_simp
+                            || has_inline_default
+                            || has_inline_symm
+                            || has_inline_ext
+                            || has_inline_grind))
                     {
                         return Err(EngineExecutionError::BatchCommand {
                             index: command_index,
@@ -5075,7 +5168,11 @@ impl Engine {
                     if matches!(
                         parsed.kind(),
                         SourceCommandKind::Check | SourceCommandKind::Example
-                    ) && !(has_inline_simp || has_inline_default)
+                    ) && !(has_inline_simp
+                        || has_inline_default
+                        || has_inline_symm
+                        || has_inline_ext
+                        || has_inline_grind)
                     {
                         let is_example = parsed.kind() == SourceCommandKind::Example;
                         if !allow_checks && !is_example {
@@ -5278,6 +5375,9 @@ impl Engine {
                         || is_instance
                         || has_inline_simp
                         || has_inline_default
+                        || has_inline_symm
+                        || has_inline_ext
+                        || has_inline_grind
                         || has_deriving
                         || has_macro_inline
                         || has_executable
@@ -9870,6 +9970,9 @@ pub struct DeclarationBatchAdmission {
     /// Symmetry lemmas whose local registrations begin only after this whole
     /// checked source batch succeeds. Never serialized into module metadata.
     pub local_symm: Vec<fln_elab::symm::SymmLemma>,
+    /// Extensionality lemmas whose local registrations begin only after this
+    /// whole checked source batch succeeds. Never serialized into module metadata.
+    pub local_ext: Vec<fln_elab::ext::ExtLemma>,
     /// Custom eliminators whose local registrations begin only after this whole
     /// checked source batch succeeds. Never serialized into module metadata.
     pub local_custom_eliminators: Vec<fln_elab::custom_eliminators::CustomEliminator>,

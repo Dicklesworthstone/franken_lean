@@ -97,9 +97,31 @@ pub(super) fn apply(
         });
     }
     let mut names = Vec::new();
+    let aliases = fln_elab::aliases::AliasTable::read(engine.environment()).map_err(|error| {
+        SourceCheckError::Scope {
+            file,
+            command,
+            offset,
+            message: error.to_string(),
+        }
+    })?;
+    let protected =
+        fln_elab::protected_names::ProtectedNames::read(engine.environment()).map_err(|error| {
+            SourceCheckError::Scope {
+                file,
+                command,
+                offset,
+                message: error.to_string(),
+            }
+        })?;
     for requested in &attribute.declarations {
         let name = scope
-            .resolve(requested, |name| engine.environment().contains(name))
+            .resolve_with_aliases(
+                requested,
+                |name| engine.environment().contains(name),
+                &aliases,
+                &protected,
+            )
             .map_err(|error| SourceCheckError::Scope {
                 file,
                 command,
@@ -159,12 +181,33 @@ pub(super) fn apply_module(
     let mut public_declarations = Vec::new();
     let mut admissions = Vec::new();
     for requested in &attribute.declarations {
+        let aliases =
+            fln_elab::aliases::AliasTable::read(private_next.environment()).map_err(|error| {
+                SourceCheckError::Scope {
+                    file,
+                    command,
+                    offset,
+                    message: error.to_string(),
+                }
+            })?;
+        let protected = fln_elab::protected_names::ProtectedNames::read(private_next.environment())
+            .map_err(|error| SourceCheckError::Scope {
+                file,
+                command,
+                offset,
+                message: error.to_string(),
+            })?;
         let name = scopes
             .current
-            .resolve(requested, |name| {
-                private_next.environment().contains(name)
-                    || public_next.environment().contains(name)
-            })
+            .resolve_with_aliases(
+                requested,
+                |name| {
+                    private_next.environment().contains(name)
+                        || public_next.environment().contains(name)
+                },
+                &aliases,
+                &protected,
+            )
             .map_err(|error| SourceCheckError::Scope {
                 file,
                 command,

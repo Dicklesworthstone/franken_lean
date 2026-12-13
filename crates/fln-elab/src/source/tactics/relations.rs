@@ -256,6 +256,81 @@ impl Context {
         })
     }
 
+    /// Validate an `@[ext]` theorem's type (`∀ ..., x = y` with variable `x`,
+    /// `y`) and capture its reducible discrimination-tree path on the equality
+    /// carrier (vendored `Lean/Elab/Tactic/Ext.lean:194-202`).
+    pub(in crate::source) fn ext_lemma(
+        &mut self,
+        name: &Name,
+        priority: u32,
+    ) -> Result<crate::ext::ExtLemma, NatDefinitionElabError> {
+        use crate::ext::{ExtLemma, ExtRegistryError};
+        let invalid = || {
+            failure(SourceInferenceError::Ext(ExtRegistryError::InvalidLemma(
+                name.clone(),
+            )))
+        };
+        let mut term = self.constant(name)?;
+        loop {
+            self.tick()?;
+            term.type_ = self.meta_reduce_ambient(&term.type_, reduce::ReduceConfig::default())?;
+            let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = term.type_.node()
+            else {
+                break;
+            };
+            let body = body.clone();
+            let domain = binder_type.clone();
+            let binder_name = binder_name.clone();
+            let kind = if *binder_info == BinderInfo::InstImplicit {
+                MetavarKind::Synthetic
+            } else {
+                MetavarKind::Natural
+            };
+            let id = MVarId(self.fresh_name()?);
+            self.txn.mvars.declare(
+                id.clone(),
+                binder_name,
+                domain,
+                self.txn.lctx.clone(),
+                kind,
+                0,
+                None,
+            );
+            let argument = Expr::mvar(id);
+            term.type_ = self.substitute(&body, &argument)?;
+            term.value = Expr::app(term.value, argument);
+        }
+        let target = self.meta_reduce_ambient(&term.type_, reduce::ReduceConfig::default())?;
+        let mut head = &target;
+        let mut args = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            args.push(a);
+            head = f;
+        }
+        args.reverse();
+        let ExprNode::Const { name: eq_name, .. } = head.node() else {
+            return Err(invalid());
+        };
+        if *eq_name != Name::from_components(["Eq"]) || args.len() != 3 {
+            return Err(invalid());
+        }
+        if !matches!(args[1].node(), ExprNode::MVar { .. })
+            || !matches!(args[2].node(), ExprNode::MVar { .. })
+        {
+            return Err(invalid());
+        }
+        Ok(ExtLemma {
+            declaration: name.clone(),
+            priority,
+            keys: self.symm_path(args[0], true)?,
+        })
+    }
+
     fn symmetry_candidates(
         &mut self,
         target: &Expr,

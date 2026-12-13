@@ -2,7 +2,9 @@
 use super::*;
 mod constructor_elims;
 mod custom_eliminators;
+mod ext;
 pub(crate) mod grammar;
+mod grind_attr;
 mod grind_patterns;
 pub mod inspect;
 pub(crate) mod instance_attributes;
@@ -546,6 +548,12 @@ pub(crate) fn apply_control_command(
         ScopeCommand::Symm(syntax) => {
             return symm::apply_private(engine, scope, &syntax, limits, position);
         }
+        ScopeCommand::Ext(syntax) => {
+            return ext::apply_private(engine, scope, &syntax, limits, position);
+        }
+        ScopeCommand::Grind(syntax) => {
+            return grind_attr::apply_private(engine, scope, &syntax, limits, position);
+        }
         ScopeCommand::CustomEliminator(syntax) => {
             return custom_eliminators::apply_private(engine, scope, file_base, &syntax, position);
         }
@@ -617,8 +625,29 @@ pub(crate) fn apply_control_command(
             let mut next = engine.clone();
             let mut admissions = Vec::new();
             for requested in attribute.declarations {
+                let aliases =
+                    fln_elab::aliases::AliasTable::read(next.environment()).map_err(|error| {
+                        SourceCheckError::Scope {
+                            file,
+                            command,
+                            offset,
+                            message: error.to_string(),
+                        }
+                    })?;
+                let protected = fln_elab::protected_names::ProtectedNames::read(next.environment())
+                    .map_err(|error| SourceCheckError::Scope {
+                        file,
+                        command,
+                        offset,
+                        message: error.to_string(),
+                    })?;
                 let name = scope
-                    .resolve(&requested, |name| next.environment().contains(name))
+                    .resolve_with_aliases(
+                        &requested,
+                        |name| next.environment().contains(name),
+                        &aliases,
+                        &protected,
+                    )
                     .map_err(|error| SourceCheckError::Scope {
                         file,
                         command,
@@ -773,6 +802,26 @@ pub(crate) fn apply_module_control_command(
             public.as_deref_mut(),
         );
     }
+    if let ScopeCommand::Ext(syntax) = &control {
+        return ext::apply_module(
+            engine,
+            scopes,
+            syntax,
+            limits,
+            position,
+            public.as_deref_mut(),
+        );
+    }
+    if let ScopeCommand::Grind(syntax) = &control {
+        return grind_attr::apply_module(
+            engine,
+            scopes,
+            syntax,
+            limits,
+            position,
+            public.as_deref_mut(),
+        );
+    }
     if let ScopeCommand::CustomEliminator(syntax) = &control {
         return custom_eliminators::apply_module(
             engine,
@@ -831,14 +880,23 @@ pub(crate) fn apply_module_control_command(
         let mut admissions = Vec::new();
         let mut rules = Vec::with_capacity(attribute.declarations.len());
         for requested in &attribute.declarations {
+            let aliases = fln_elab::aliases::AliasTable::read(next.environment())
+                .map_err(|error| refuse(error.to_string()))?;
+            let protected = fln_elab::protected_names::ProtectedNames::read(next.environment())
+                .map_err(|error| refuse(error.to_string()))?;
             let name = scopes
                 .current
-                .resolve(requested, |name| {
-                    next.environment().contains(name)
-                        || public_next
-                            .as_ref()
-                            .is_some_and(|engine| engine.environment().contains(name))
-                })
+                .resolve_with_aliases(
+                    requested,
+                    |name| {
+                        next.environment().contains(name)
+                            || public_next
+                                .as_ref()
+                                .is_some_and(|engine| engine.environment().contains(name))
+                    },
+                    &aliases,
+                    &protected,
+                )
                 .map_err(|error| refuse(error.to_string()))?
                 .ok_or_else(|| {
                     refuse(format!(
@@ -1002,6 +1060,8 @@ pub(crate) fn apply_module_control_command(
             | ScopeCommand::Reducibility(_)
             | ScopeCommand::Executable(_)
             | ScopeCommand::Symm(_)
+            | ScopeCommand::Ext(_)
+            | ScopeCommand::Grind(_)
             | ScopeCommand::CustomEliminator(_)
             | ScopeCommand::GrindPattern(_)
             | ScopeCommand::ConstructorElims(_)

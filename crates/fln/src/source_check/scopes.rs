@@ -561,6 +561,15 @@ impl Scopes {
         self.public_symm = public;
     }
 
+    pub(super) fn set_ext_scopes(
+        &mut self,
+        private: fln_elab::ext::ActiveScopes,
+        public: fln_elab::ext::ActiveScopes,
+    ) {
+        self.current.ext_scopes = private;
+        self.public_ext = public;
+    }
+
     pub(super) fn set_custom_eliminator_scopes(
         &mut self,
         private: fln_elab::custom_eliminators::ActiveScopes,
@@ -855,6 +864,8 @@ impl Scopes {
         let mut public_instances = self.public_instances.clone();
         let mut symm = self.current.symm_scopes.clone();
         let mut public_symm = self.public_symm.clone();
+        let mut ext = self.current.ext_scopes.clone();
+        let mut public_ext = self.public_ext.clone();
         let mut custom_eliminators = self.current.custom_eliminator_scopes.clone();
         let mut public_custom_eliminators = self.public_custom_eliminators.clone();
         let mut named_simp = self.current.named_simp.clone();
@@ -878,6 +889,17 @@ impl Scopes {
                 public_symm
                     .register_local(public_env, lemma.clone())
                     .map_err(TransitionError::Symm)?;
+            }
+        }
+        for lemma in &batch.local_ext {
+            ext.register_local(env, lemma.clone())
+                .map_err(TransitionError::Ext)?;
+            if let Some(public_env) = public_env
+                && public_env.contains(&lemma.declaration)
+            {
+                public_ext
+                    .register_local(public_env, lemma.clone())
+                    .map_err(TransitionError::Ext)?;
             }
         }
         for eliminator in &batch.local_custom_eliminators {
@@ -909,6 +931,7 @@ impl Scopes {
         self.current.instance_scopes = instances;
         self.public_instances = public_instances;
         self.set_symm_scopes(symm, public_symm);
+        self.set_ext_scopes(ext, public_ext);
         self.set_custom_eliminator_scopes(custom_eliminators, public_custom_eliminators);
         self.set_named_simp_scopes(named_simp, public_named_simp);
         for row in &batch.admissions {
@@ -1057,6 +1080,14 @@ impl Scopes {
             }
             ScopeCommand::Symm(_) => {
                 return Err("symmetry attributes require a checked environment transition".into());
+            }
+            ScopeCommand::Ext(_) => {
+                return Err(
+                    "extensionality attributes require a checked environment transition".into(),
+                );
+            }
+            ScopeCommand::Grind(_) => {
+                return Err("grind attributes require a checked environment transition".into());
             }
             ScopeCommand::CustomEliminator(_) => {
                 return Err(
