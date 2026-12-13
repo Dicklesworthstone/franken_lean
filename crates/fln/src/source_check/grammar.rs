@@ -142,6 +142,16 @@ const BINDING: [&str; 15] = [
     "namedPattern",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreludeWorld {
+    /// Seed-world callers (`fln check-source`, Lake, raw seed APIs) keep the
+    /// `Init` token table when a `prelude` file has no imports.
+    SeedFallback,
+    /// Drop-in `lean` door: a zero-import `prelude` file parses with the pin's
+    /// empty import closure (builtin-only tokens and syntax; beads `beqx` and `a1oz`).
+    EmptyClosure,
+}
+
 pub(crate) struct SourceGrammarSnapshot {
     file: FileGrammar,
     rule_sources: BTreeMap<Name, Arc<[u8]>>,
@@ -253,15 +263,17 @@ impl SourceGrammar {
         )
     }
 
-    fn for_environment_with_parsers(
+    fn for_environment_with_parsers_in_world(
         environment: &Environment,
         module: Option<&Name>,
         module_system: bool,
         prelude: bool,
         imports: &[Name],
         parsers: Option<&crate::imported_parsers::SourceParserProjection>,
+        prelude_world: PreludeWorld,
     ) -> Result<Self, EngineExecutionError> {
-        let mut grammar = Self::for_header(module, module_system, prelude, imports);
+        let mut grammar =
+            Self::for_header_in_world(module, module_system, prelude, imports, prelude_world);
         if module_system && !prelude {
             grammar.local_prerequisites = Some(
                 crate::imported_parsers::check_local_grammar_prerequisites(environment),
@@ -293,6 +305,25 @@ impl SourceGrammar {
         Ok(grammar)
     }
 
+    fn for_environment_with_parsers(
+        environment: &Environment,
+        module: Option<&Name>,
+        module_system: bool,
+        prelude: bool,
+        imports: &[Name],
+        parsers: Option<&crate::imported_parsers::SourceParserProjection>,
+    ) -> Result<Self, EngineExecutionError> {
+        Self::for_environment_with_parsers_in_world(
+            environment,
+            module,
+            module_system,
+            prelude,
+            imports,
+            parsers,
+            PreludeWorld::SeedFallback,
+        )
+    }
+
     /// The production grammar can expand artifact syntax only after admitting its module.
     /// A similarly named constant in a source or seed environment is not an import.
     pub(crate) fn for_engine(
@@ -314,6 +345,25 @@ impl SourceGrammar {
         Self::for_engine_with_parsers(engine, module, module_system, prelude, imports, None)
     }
 
+    pub(crate) fn for_engine_with_header_in_world(
+        engine: &Engine,
+        module: Option<&Name>,
+        module_system: bool,
+        prelude: bool,
+        imports: &[Name],
+        prelude_world: PreludeWorld,
+    ) -> Result<Self, EngineExecutionError> {
+        Self::for_engine_with_parsers_in_world(
+            engine,
+            module,
+            module_system,
+            prelude,
+            imports,
+            None,
+            prelude_world,
+        )
+    }
+
     /// The optional projection must come from the caller's live, receipt-bound
     /// FileSession. A source predecessor can use imported categories and data
     /// aliases without owning them: seed those prerequisites before replaying
@@ -326,13 +376,34 @@ impl SourceGrammar {
         imports: &[Name],
         parsers: Option<&crate::imported_parsers::SourceParserProjection>,
     ) -> Result<Self, EngineExecutionError> {
-        let mut grammar = Self::for_environment_with_parsers(
+        Self::for_engine_with_parsers_in_world(
+            engine,
+            module,
+            module_system,
+            prelude,
+            imports,
+            parsers,
+            PreludeWorld::SeedFallback,
+        )
+    }
+
+    pub(crate) fn for_engine_with_parsers_in_world(
+        engine: &Engine,
+        module: Option<&Name>,
+        module_system: bool,
+        prelude: bool,
+        imports: &[Name],
+        parsers: Option<&crate::imported_parsers::SourceParserProjection>,
+        prelude_world: PreludeWorld,
+    ) -> Result<Self, EngineExecutionError> {
+        let mut grammar = Self::for_environment_with_parsers_in_world(
             engine.environment(),
             module,
             module_system,
             prelude,
             imports,
             parsers,
+            prelude_world,
         )?;
         // Public module interfaces can hide the primitive body. Its checked
         // executable receipt supplies validation only, never logical visibility.
@@ -350,18 +421,37 @@ impl SourceGrammar {
     /// imports `Init` implicitly, so it keeps that table, and so does a `prelude` file whose
     /// closure the grammar census does not describe (a module outside `Init`).
     ///
-    /// A `prelude` file that imports nothing keeps it too. That is this engine's self-contained
-    /// seed world, where the Init table is the seed grammar. The pin would have only its builtin
-    /// tokens there, without `exact` or `+`: a known divergence of the seed world, not of
-    /// imported ones.
+    /// Under [`PreludeWorld::EmptyClosure`] (the drop-in `lean` door), a zero-import `prelude`
+    /// file uses the pin's empty import closure (builtin-only tokens and syntax). Under
+    /// [`PreludeWorld::SeedFallback`], a zero-import `prelude` file retains the seed `Init`
+    /// table for self-contained seed-world callers.
+    #[cfg(test)]
     pub(crate) fn for_header(
         module: Option<&Name>,
         module_system: bool,
         prelude: bool,
         imports: &[Name],
     ) -> Self {
+        Self::for_header_in_world(
+            module,
+            module_system,
+            prelude,
+            imports,
+            PreludeWorld::SeedFallback,
+        )
+    }
+
+    pub(crate) fn for_header_in_world(
+        module: Option<&Name>,
+        module_system: bool,
+        prelude: bool,
+        imports: &[Name],
+        prelude_world: PreludeWorld,
+    ) -> Self {
         let name = module.cloned().unwrap_or_else(Name::anonymous);
-        let file = (prelude && !imports.is_empty())
+        let use_closure =
+            prelude && (!imports.is_empty() || prelude_world == PreludeWorld::EmptyClosure);
+        let file = use_closure
             .then(|| FileGrammar::new(true, imports, Some(name.clone())).ok())
             .flatten()
             .unwrap_or_else(|| {

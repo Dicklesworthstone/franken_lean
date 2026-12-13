@@ -1997,7 +1997,8 @@ fn parse_planned(
     let opens_do = range.clone().any(|at| term_locals::word(tokens, at, "do"));
     if grammar == DefinitionGrammar::Scalar
         && !is_symbol(tokens, range.start, "by")
-        && !is_symbol(tokens, range.start, "calc")
+        && !(is_symbol(tokens, range.start, "calc")
+            && crate::extensions::declares_kind(&Name::from_components(["Lean", "calc"])))
         && (equations
             || range.clone().any(|at| {
                 is_symbol(tokens, at, "if")

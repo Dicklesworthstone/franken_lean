@@ -875,7 +875,9 @@ fn extended_operand(
         ));
     }
     // `macro tk:"calc" steps:calcSteps : conv` (`Lean.convCalc_`, `Init/NotationExtra.lean`).
-    if symbol(tokens, start, "calc") {
+    if symbol(tokens, start, "calc")
+        && crate::extensions::declares_kind(&Name::from_components(["Lean", "convCalc_"]))
+    {
         let (calculation, end) =
             super::elimination::calculation(leaves, view, tokens, start, range.end)?;
         if end != range.end {

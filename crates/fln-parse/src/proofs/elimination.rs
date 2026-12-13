@@ -942,7 +942,9 @@ fn binding_term(
 ) -> Result<Syntax, NatDefinitionParseError> {
     // A proof inside the value (`f (by omega)`) is the term parser's, bounded as every proof
     // in a tactic term is (`PROOF_NESTING`); a `calc` there is not read.
-    if let Some(at) = range.clone().find(|&at| symbol(tokens, at, "calc")) {
+    if crate::extensions::declares_kind(&Name::from_components(["Lean", "calc"]))
+        && let Some(at) = range.clone().find(|&at| symbol(tokens, at, "calc"))
+    {
         return Err(refusal(view, tokens, at));
     }
     bounded_term(leaves, view, tokens, range, DefinitionGrammar::Scalar)
@@ -1726,8 +1728,11 @@ fn split(
                 return Err(refusal(view, tokens, end));
             }
             (Plan::Group(cursor..end), end)
-        } else if symbol(tokens, cursor, "calc")
-            || word(tokens, cursor, "exact") && symbol(tokens, cursor + 1, "calc")
+        } else if (symbol(tokens, cursor, "calc")
+            && crate::extensions::declares_kind(&Name::from_components(["Lean", "calcTactic"])))
+            || (word(tokens, cursor, "exact")
+                && symbol(tokens, cursor + 1, "calc")
+                && crate::extensions::declares_kind(&Name::from_components(["Lean", "calc"])))
         {
             let exact = word(tokens, cursor, "exact").then_some(cursor);
             let plan = calc::plan(
@@ -2025,7 +2030,9 @@ fn step(
                 let range = plan.value.clone();
                 tasks.push(Task::FinishBinding(plan));
                 tasks.push(Task::Sequence(range, None));
-            } else if symbol(tokens, plan.value.start, "calc") {
+            } else if symbol(tokens, plan.value.start, "calc")
+                && crate::extensions::declares_kind(&Name::from_components(["Lean", "calc"]))
+            {
                 let range = plan.value.clone();
                 tasks.push(Task::FinishBinding(plan));
                 tasks.push(Task::CalcProof(range));
@@ -2270,7 +2277,9 @@ fn calc_step(
             if symbol(tokens, range.start, "by") {
                 tasks.push(Task::By(range.start));
                 tasks.push(Task::Sequence(range.start + 1..range.end, None));
-            } else if symbol(tokens, range.start, "calc") {
+            } else if symbol(tokens, range.start, "calc")
+                && crate::extensions::declares_kind(&Name::from_components(["Lean", "calc"]))
+            {
                 let plan = calc::plan(view, tokens, range.start, range.end)?;
                 if plan.end != range.end {
                     return Err(refusal(view, tokens, plan.end));

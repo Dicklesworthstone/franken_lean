@@ -219,11 +219,12 @@ pub fn lean_preflight_allows_command_continuation(
     let Ok(header) = parse_source_header(entry.source) else {
         return false;
     };
-    let grammar = grammar::SourceGrammar::for_header(
+    let grammar = grammar::SourceGrammar::for_header_in_world(
         Some(entry.name),
         header.module_system,
         header.prelude,
         &header.imports,
+        grammar::PreludeWorld::EmptyClosure,
     );
     let Ok(commands) = grammar.enter(|| command_bytes(entry.source, &header)) else {
         return false;
@@ -677,16 +678,22 @@ impl imported::SourceOleanImport {
             };
             let module = modules[index];
             let header = &plan.headers[index];
+            let prelude_world = if presentation == EvaluationPresentation::Lean {
+                grammar::PreludeWorld::EmptyClosure
+            } else {
+                grammar::PreludeWorld::SeedFallback
+            };
             // Preserve the ordinary path's grammar/phase check at this point.
             // Macro sessions obtain their checked parser projection below.
             let ordinary_grammar = if macros.is_none() {
                 Some(
-                    grammar::SourceGrammar::for_engine_with_header(
+                    grammar::SourceGrammar::for_engine_with_header_in_world(
                         &engine,
                         Some(module.name),
                         header.module_system,
                         header.prelude,
                         &header.imports,
+                        prelude_world,
                     )
                     .map_err(|error| source_error(module.name, error))?,
                 )
@@ -730,13 +737,14 @@ impl imported::SourceOleanImport {
                 // first partition, including an empty forwarding module.
                 let grammar = match ordinary_grammar {
                     Some(grammar) => grammar,
-                    None => grammar::SourceGrammar::for_engine_with_parsers(
+                    None => grammar::SourceGrammar::for_engine_with_parsers_in_world(
                         &engine,
                         Some(module.name),
                         header.module_system,
                         header.prelude,
                         &header.imports,
                         session.as_deref().map(|session| session.parsers()),
+                        prelude_world,
                     )
                     .map_err(source_command_error)?,
                 };

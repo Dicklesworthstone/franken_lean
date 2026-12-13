@@ -3,7 +3,7 @@
 //! module's admitted declaration world, and no preflight result is published.
 use super::*;
 use crate::imported_parsers::SourceParserProjection;
-use crate::source_check::grammar::{Resolution, SourceGrammar};
+use crate::source_check::grammar::{PreludeWorld, Resolution, SourceGrammar};
 use fln_parse::command_scope::ScopeCommand;
 use fln_parse::extensions::NativeSyntaxModule;
 use std::collections::BTreeSet;
@@ -156,11 +156,17 @@ fn check_mode(
             // The checked library path applies the restricted import grammar
             // only to module-system files (check_source_files_recording).
             let use_header = mode != Mode::Library || header.module_system;
-            let mut grammar = SourceGrammar::for_header(
+            let prelude_world = if implicit_init {
+                PreludeWorld::EmptyClosure
+            } else {
+                PreludeWorld::SeedFallback
+            };
+            let mut grammar = SourceGrammar::for_header_in_world(
                 Some(module.name),
                 header.module_system,
                 use_header && header.prelude,
                 &header.imports,
+                prelude_world,
             );
             let parsers = project(module.name)?;
             if let Some(environment) = environment {

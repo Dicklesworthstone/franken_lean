@@ -3379,30 +3379,41 @@ impl Engine {
         }
         // The syntax a file declares extends the grammar of its commands after it
         // (`source_check::grammar`). The stream was partitioned before any of it was declared.
+        let prelude_world = if presentation == EvaluationPresentation::Lean {
+            source_check::grammar::PreludeWorld::EmptyClosure
+        } else {
+            source_check::grammar::PreludeWorld::SeedFallback
+        };
         let grammar_for_file =
             |engine: &Engine,
              source: &[u8],
              parsers: Option<&imported_parsers::SourceParserProjection>| {
-                if private_module.is_some() {
+                if source_module.is_some() {
                     let header = source_check::modules::parse_source_header(source)
                         .map_err(NatDefinitionFrontendError::Parse)
                         .map_err(EngineExecutionError::Frontend)?;
-                    source_check::grammar::SourceGrammar::for_engine_with_parsers(
+                    source_check::grammar::SourceGrammar::for_engine_with_parsers_in_world(
                         engine,
                         source_module,
-                        true,
-                        !header.module_system || header.prelude,
+                        private_module.is_some(),
+                        if private_module.is_some() {
+                            !header.module_system || header.prelude
+                        } else {
+                            header.prelude
+                        },
                         &header.imports,
                         parsers,
+                        prelude_world,
                     )
                 } else {
-                    source_check::grammar::SourceGrammar::for_engine_with_parsers(
+                    source_check::grammar::SourceGrammar::for_engine_with_parsers_in_world(
                         engine,
                         source_module,
                         false,
                         false,
                         &[],
                         parsers,
+                        prelude_world,
                     )
                 }
             };

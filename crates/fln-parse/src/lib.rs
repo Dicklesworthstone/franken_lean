@@ -4595,7 +4595,9 @@ fn bounded_term_compound_token(
             }
         }
         Some(TokenKind::Symbol(symbol))
-            if grammar == DefinitionGrammar::Scalar && symbol == "calc" =>
+            if grammar == DefinitionGrammar::Scalar
+                && symbol == "calc"
+                && extensions::declares_kind(&Name::from_components(["Lean", "calc"])) =>
         {
             let (term, end) = proofs::calculation(leaves, view, tokens, index, range.end)?;
             splices

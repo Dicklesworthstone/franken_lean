@@ -246,3 +246,164 @@ fn the_cdot_tactic_reads_only_where_its_module_is_imported() {
         assert_eq!(code == 0, accepted, "{name}: {header}{program}");
     }
 }
+
+/// Beads `fln-prelude-zero-import-grammar-beqx` and `fln-bare-prelude-init-commands-a1oz`:
+/// at the drop-in `lean` door, a zero-import `prelude` file parses with the pin's empty
+/// import closure (builtin-only tokens and syntax), and `calc` (term, tactic, conv) is
+/// read only where `Init.NotationExtra` is in the import closure.
+#[test]
+fn zero_import_prelude_uses_builtin_grammar_and_calc_requires_notation_extra() {
+    let Some(lib) = pinned_lib() else { return };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+    let root = workspace();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir(&empty_lib).unwrap();
+    let records = root.join("records");
+
+    let run_both = |name: &str, lean_path: &Path, source: &str| {
+        let entry = root.join(format!("{name}.lean"));
+        std::fs::write(&entry, source).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&entry)
+            .env("LEAN_PATH", lean_path)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .expect("run pinned lean");
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&entry)
+            .env("LEAN_PATH", lean_path)
+            .env("FLN_IMPORT_REUSE_DIR", &records)
+            .output()
+            .expect("run installed lean");
+        (pin, ours)
+    };
+
+    // G1 from beqx: `[L.nil]` is NOT a list literal in bare `prelude`; both pin and ours
+    // refuse it with the exact same parse diagnostic on stdout.
+    let (pin_g1, ours_g1) = run_both(
+        "beqx_G1_list",
+        &empty_lib,
+        "prelude\ninductive L where\n  | nil : L\ndef y := [L.nil]\n",
+    );
+    assert_eq!(pin_g1.status.code(), Some(1), "{pin_g1:?}");
+    assert_eq!(ours_g1.status.code(), Some(1), "{ours_g1:?}");
+    assert!(ours_g1.stderr.is_empty(), "{ours_g1:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&ours_g1.stdout),
+        String::from_utf8_lossy(&pin_g1.stdout),
+        "G1 stdout diverged from pin"
+    );
+
+    // G2 from beqx: bare `prelude` has neither `calc` nor `=`; neither pin nor ours accepts.
+    let (pin_g2, ours_g2) = run_both(
+        "beqx_G2_calc",
+        &empty_lib,
+        "prelude\ninductive Eq.{v} {α : Sort v} : α → α → Prop where\n  | refl (a : α) : Eq a a\ninductive L where\n  | nil : L\ntheorem t : Eq L.nil L.nil :=\n  calc\n    L.nil = L.nil := Eq.refl L.nil\n",
+    );
+    assert_ne!(pin_g2.status.code(), Some(0), "pin G2: {pin_g2:?}");
+    assert_ne!(ours_g2.status.code(), Some(0), "ours G2: {ours_g2:?}");
+
+    // `calc` term in `Init.Core` (lacking `Init.NotationExtra`) matches the pin byte-for-byte.
+    let (pin_calc_core, ours_calc_core) = run_both(
+        "beqx_calc_core",
+        &lib,
+        "prelude\nimport Init.Core\ntheorem t : 1 = 1 :=\n  calc\n    1 = 1 := rfl\n",
+    );
+    assert_eq!(pin_calc_core.status.code(), Some(1), "{pin_calc_core:?}");
+    assert_eq!(ours_calc_core.status.code(), Some(1), "{ours_calc_core:?}");
+    assert!(ours_calc_core.stderr.is_empty(), "{ours_calc_core:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&ours_calc_core.stdout),
+        String::from_utf8_lossy(&pin_calc_core.stdout),
+        "calc_core stdout diverged from pin"
+    );
+
+    // `calc` term, tactic, and conv controls: refused without `Init.NotationExtra`,
+    // accepted at both pin and ours when importing `Init.NotationExtra`.
+    for (name, header, program, accepted) in [
+        (
+            "calc_tactic_core",
+            "prelude\nimport Init.Core\n",
+            "theorem t : 1 = 1 := by\n  calc\n    1 = 1 := rfl\n",
+            false,
+        ),
+        (
+            "calc_conv_core",
+            "prelude\nimport Init.Conv\n",
+            "theorem t : 1 = 1 := by\n  conv =>\n    lhs\n    calc\n      1 = 1 := rfl\n",
+            false,
+        ),
+        (
+            "calc_term_extra",
+            "prelude\nimport Init.NotationExtra\n",
+            "theorem t : 1 = 1 :=\n  calc\n    1 = 1 := rfl\n",
+            true,
+        ),
+        (
+            "calc_tactic_extra",
+            "prelude\nimport Init.NotationExtra\n",
+            "theorem t : 1 = 1 := by\n  calc\n    1 = 1 := rfl\n",
+            true,
+        ),
+        (
+            "calc_conv_extra",
+            "prelude\nimport Init.NotationExtra\n",
+            "theorem t : 1 = 1 := by\n  conv =>\n    lhs\n    calc\n      1 = 1 := rfl\n",
+            true,
+        ),
+    ] {
+        let (pin, ours) = run_both(name, &lib, &format!("{header}{program}"));
+        assert_eq!(pin.status.success(), accepted, "{name} pin: {pin:?}");
+        assert_eq!(ours.status.success(), accepted, "{name} ours: {ours:?}");
+    }
+
+    // a1oz: `#reduce` and `#guard` are Init syntax (`Init.Notation` and `Init.Guard`),
+    // NOT builtin commands. In bare `prelude` neither is accepted or elaborated as a
+    // command, while builtin `#check Prop` succeeds identically to the pin.
+    for (name, source) in [
+        ("a1oz_reduce_bare", "prelude\n#reduce Prop\n"),
+        ("a1oz_guard_bare", "prelude\n#guard Prop\n"),
+    ] {
+        let (pin, ours) = run_both(name, &empty_lib, source);
+        assert_eq!(pin.status.code(), Some(1), "{name} pin: {pin:?}");
+        assert_ne!(ours.status.code(), Some(0), "{name} ours: {ours:?}");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        assert!(
+            !combined.contains("not_def_eq") && combined.trim() != "Prop",
+            "{name} must not elaborate Init command in bare prelude: {combined}"
+        );
+    }
+
+    let (pin_check, ours_check) = run_both("a1oz_check_bare", &empty_lib, "prelude\n#check Prop\n");
+    assert_eq!(pin_check.status.code(), Some(0), "{pin_check:?}");
+    assert_eq!(ours_check.status.code(), Some(0), "{ours_check:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&ours_check.stdout),
+        String::from_utf8_lossy(&pin_check.stdout)
+    );
+
+    // `#reduce` is rejected in `Init.Prelude` and accepted in `Init.Core`.
+    let (pin_red_pre, ours_red_pre) = run_both(
+        "a1oz_reduce_prelude",
+        &lib,
+        "prelude\nimport Init.Prelude\n#reduce Prop\n",
+    );
+    assert_eq!(pin_red_pre.status.code(), Some(1), "{pin_red_pre:?}");
+    assert_ne!(ours_red_pre.status.code(), Some(0), "{ours_red_pre:?}");
+    let (pin_red_core, ours_red_core) = run_both(
+        "a1oz_reduce_core",
+        &lib,
+        "prelude\nimport Init.Core\n#reduce Prop\n",
+    );
+    assert_eq!(pin_red_core.status.code(), Some(0), "{pin_red_core:?}");
+    assert_eq!(ours_red_core.status.code(), Some(0), "{ours_red_core:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&ours_red_core.stdout),
+        String::from_utf8_lossy(&pin_red_core.stdout)
+    );
+}
