@@ -173,9 +173,7 @@ fn failed_safe_consumer_cannot_export_mutual_implementation_access() {
         limits(),
         OleanWriteBudget::default(),
     );
-    let error = result
-        .err()
-        .expect("safe consumer reached a private implementation");
+    let error = result.expect_err("safe consumer reached a private implementation");
     assert!(
         matches!(&error, SourceModuleBuildError::Check(SourceModuleCheckError::Source { module, .. }) if *module == main),
         "{error:?}"
@@ -277,9 +275,21 @@ fn bare_preludes_fail_before_compiling_the_partial_groups() {
                 limits(),
                 OleanWriteBudget::default(),
             )
-            .err()
-            .expect("polymorphic data needs compiler markers");
+            .expect_err("polymorphic data needs compiler markers");
         assert_eq!(error.disposition(), ("compilation", false, 1));
+        assert!(
+            matches!(
+                &error,
+                SourceModuleBuildError::Check(SourceModuleCheckError::Source {
+                    module: failed,
+                    error: fln::SourceCheckError::Command { error: cause, .. },
+                }) if *failed == module && matches!(
+                    cause.as_ref(),
+                    fln::EngineExecutionError::MissingCompilerConstant { name } if *name == n("lcAny")
+                )
+            ),
+            "{error:?}"
+        );
         assert!(
             error.to_string().contains("Unknown constant `lcAny`"),
             "{error:?}"
