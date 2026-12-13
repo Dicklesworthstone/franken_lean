@@ -113,3 +113,15 @@ fn imported_defaults_recover_and_invalid_proofs_publish_no_artifacts() {
     assert_eq!(source, std::fs::read_to_string(&entry).unwrap());
     assert_eq!(definitions, std::fs::read_to_string(&dependency).unwrap());
 }
+
+#[test]
+fn minimal_tactic_field_default_runs_and_prints_scalar_under_fln_run() {
+    let source = concat!(
+        "structure C where\n",
+        "  value : Nat\n",
+        "  proof : value = value := by rfl\n\n",
+        "def answer : C := { value := 42 }\n\n",
+        "#eval answer.value\n",
+    );
+    personalities_and_replay(source, "42\n");
+}

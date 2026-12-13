@@ -15304,6 +15304,120 @@ fn olean_write_error_disposition(error: &fln::OleanWriteError) -> (&'static str,
     }
 }
 
+/// Minimal `Init.Prelude` quotation types and `autoParam` marker admitted into
+/// the native `fln run` seed so deferred tactic defaults (such as structure
+/// field `:= by rfl` proofs) quote and check as real `Lean.Syntax` values
+/// through both checkers without weakening `Engine::with_source_seed`.
+const AUTO_PARAM_QUOTATION_SEED: &str = "\
+structure Array.{u} (α : Type u) where\n\
+  toList : List α\n\
+structure String.Pos.Raw where\n\
+  byteIdx : Nat\n\
+structure Substring.Raw where\n\
+  str : String\n\
+  startPos : String.Pos.Raw\n\
+  stopPos : String.Pos.Raw\n\
+inductive Lean.Name where\n\
+  | anonymous\n\
+  | str (pre : Lean.Name) (str : String)\n\
+  | num (pre : Lean.Name) (i : Nat)\n\
+inductive Lean.SourceInfo where\n\
+  | original (leading : Substring.Raw) (pos : String.Pos.Raw) (trailing : Substring.Raw) (endPos : String.Pos.Raw)\n\
+  | synthetic (pos : String.Pos.Raw) (endPos : String.Pos.Raw) (canonical : Bool)\n\
+  | none\n\
+inductive Lean.Syntax.Preresolved where\n\
+  | namespace (ns : Lean.Name)\n\
+  | decl (name : Lean.Name) (fields : List String)\n\
+inductive Lean.Syntax where\n\
+  | missing\n\
+  | node (info : Lean.SourceInfo) (kind : Lean.Name) (args : Array Lean.Syntax)\n\
+  | atom (info : Lean.SourceInfo) (val : String)\n\
+  | ident (info : Lean.SourceInfo) (rawVal : Substring.Raw) (val : Lean.Name) (preresolved : List Lean.Syntax.Preresolved)\n\
+abbrev autoParam.{u} (α : Sort u) (tactic : Lean.Syntax) : Sort u := α\n";
+
+fn source_run_seed_engine(
+    kernel_budget: fln::Budget,
+    presentation: SourcePresentation,
+) -> Result<fln::Engine, MultiplexerOutput> {
+    static CACHED: std::sync::OnceLock<fln::Engine> = std::sync::OnceLock::new();
+    if let Some(engine) = CACHED.get() {
+        return Ok(engine.clone());
+    }
+    let admission_limits = fln::EngineAdmissionLimits::new(kernel_budget);
+    let engine = match fln::Engine::with_source_seed(admission_limits) {
+        Ok(fln::Outcome::Complete(engine)) => engine,
+        Ok(fln::Outcome::Inconclusive(inconclusive)) => {
+            return Err(source_failure(
+                "inconclusive",
+                &format!("{inconclusive:?}"),
+                false,
+                presentation,
+                3,
+            ));
+        }
+        Ok(fln::Outcome::InternalFault(fault)) => {
+            return Err(source_failure(
+                "internal-fault",
+                &format!("{fault:?}"),
+                false,
+                presentation,
+                4,
+            ));
+        }
+        Err(error) => {
+            // Seed admission is ordinary declaration admission. A second
+            // catch-all here used to promote AllocationFailure to an
+            // authoritative `seed` rejection (FL-INV-07).
+            let (class, authority, exit_code) = admission_error_disposition(&error);
+            return Err(source_failure(
+                class,
+                &error.to_string(),
+                authority,
+                presentation,
+                exit_code,
+            ));
+        }
+    };
+    let options = fln::KVMap::new();
+    let checked = match engine.check_source_files(
+        &[AUTO_PARAM_QUOTATION_SEED.as_bytes()],
+        &options,
+        fln::SourceCheckLimits::new(admission_limits),
+    ) {
+        Ok(fln::Outcome::Complete(checked)) => checked,
+        Ok(fln::Outcome::Inconclusive(inconclusive)) => {
+            return Err(source_failure(
+                "inconclusive",
+                &format!("{inconclusive:?}"),
+                false,
+                presentation,
+                3,
+            ));
+        }
+        Ok(fln::Outcome::InternalFault(fault)) => {
+            return Err(source_failure(
+                "internal-fault",
+                &format!("{fault:?}"),
+                false,
+                presentation,
+                4,
+            ));
+        }
+        Err(error) => {
+            let (class, authority, exit_code) = error.disposition();
+            return Err(source_failure(
+                class,
+                &error.to_string(),
+                authority,
+                presentation,
+                exit_code,
+            ));
+        }
+    };
+    let _ = CACHED.set(checked.engine.clone());
+    Ok(checked.engine)
+}
+
 fn execute_source_bytes_with_publisher_and_presentation<P, E>(
     sources: Vec<Vec<u8>>,
     module_plan: Option<SourceModulePlan>,
@@ -15395,40 +15509,9 @@ where
     }
     source_refs.extend(sources.iter().map(Vec::as_slice));
     let kernel_budget = fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES);
-    let engine = match fln::Engine::with_source_seed(fln::EngineAdmissionLimits::new(kernel_budget))
-    {
-        Ok(fln::Outcome::Complete(engine)) => engine,
-        Ok(fln::Outcome::Inconclusive(inconclusive)) => {
-            return source_failure(
-                "inconclusive",
-                &format!("{inconclusive:?}"),
-                false,
-                presentation,
-                3,
-            );
-        }
-        Ok(fln::Outcome::InternalFault(fault)) => {
-            return source_failure(
-                "internal-fault",
-                &format!("{fault:?}"),
-                false,
-                presentation,
-                4,
-            );
-        }
-        Err(error) => {
-            // Seed admission is ordinary declaration admission. A second
-            // catch-all here used to promote AllocationFailure to an
-            // authoritative `seed` rejection (FL-INV-07).
-            let (class, authority, exit_code) = admission_error_disposition(&error);
-            return source_failure(
-                class,
-                &error.to_string(),
-                authority,
-                presentation,
-                exit_code,
-            );
-        }
+    let engine = match source_run_seed_engine(kernel_budget, presentation) {
+        Ok(engine) => engine,
+        Err(output) => return output,
     };
     let options = fln::KVMap::new();
     // A user's program, not a probe: no instruction ceiling, real recursion depth.
