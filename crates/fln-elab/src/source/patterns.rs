@@ -349,11 +349,12 @@ fn expand_matches(mut syntax: Syntax, pattern: bool) -> Syntax {
     )
 }
 
-/// Whether `syntax` is a term `let` whose declaration is a pattern (`letPatDecl`, `let ⟨a, b⟩ := p`)
-/// with no `letConfig` option, which [`expand_let_pattern`] rewrites.
+/// Whether `syntax` is a term `let` or `have` whose declaration is a pattern (`letPatDecl`,
+/// `let ⟨a, b⟩ := p` / `have ⟨a, b⟩ := p`) with no `letConfig` option, which
+/// [`expand_let_pattern`] rewrites (`elabLetDeclCore`, `Lean/Elab/Binders.lean:919`).
 fn let_pattern(syntax: &Syntax) -> bool {
     matches!(syntax, Syntax::Node { kind, args, .. }
-        if kind == &parser_kind(&["Term", "let"])
+        if (kind == &parser_kind(&["Term", "let"]) || kind == &parser_kind(&["Term", "have"]))
             && args.len() == 5
             && matches!(&args[1], Syntax::Node { kind, args: config, .. }
                 if kind == &parser_kind(&["Term", "letConfig"])

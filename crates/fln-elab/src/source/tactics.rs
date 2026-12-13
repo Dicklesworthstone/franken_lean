@@ -771,6 +771,92 @@ pub(super) struct LocalBinding {
     pub(super) replaces: Option<FVarId>,
 }
 
+/// Whether a tactic `have`/`let`/`replace` declaration requires the full term
+/// elaborator (`refine_lift have/let $c $d; ?_`, vendored src/Init/Tactics.lean:942,980):
+/// patterns (`letPatDecl`), equations (`letEqnsDecl`), or `letIdDecl` with binders.
+fn needs_refine_lift_local_decl(declaration: &Syntax) -> bool {
+    let Syntax::Node { kind, args, .. } = declaration else {
+        return false;
+    };
+    if kind != &parser_kind(&["Term", "letDecl"]) {
+        return false;
+    }
+    let [inner] = args.as_slice() else {
+        return false;
+    };
+    let Syntax::Node {
+        kind: inner_kind,
+        args: inner_args,
+        ..
+    } = inner
+    else {
+        return false;
+    };
+    if inner_kind == &parser_kind(&["Term", "letPatDecl"])
+        || inner_kind == &parser_kind(&["Term", "letEqnsDecl"])
+    {
+        return true;
+    }
+    if inner_kind == &parser_kind(&["Term", "letIdDecl"])
+        && let Some(Syntax::Node {
+            kind: binders_kind,
+            args: binders,
+            ..
+        }) = inner_args.get(1)
+    {
+        return binders_kind == &Name::from_components(["null"]) && !binders.is_empty();
+    }
+    false
+}
+
+/// Extract the binding name from a `Term.letDecl` wrapping `letIdDecl` or `letEqnsDecl`,
+/// so `replace` can clear the superseded hypothesis even when the declaration has binders.
+fn local_declaration_name(declaration: &Syntax, opaque: bool) -> Option<Name> {
+    let Syntax::Node { kind, args, .. } = declaration else {
+        return None;
+    };
+    if kind != &parser_kind(&["Term", "letDecl"]) {
+        return None;
+    }
+    let [
+        Syntax::Node {
+            kind: inner_kind,
+            args: inner_args,
+            ..
+        },
+    ] = args.as_slice()
+    else {
+        return None;
+    };
+    if inner_kind != &parser_kind(&["Term", "letIdDecl"])
+        && inner_kind != &parser_kind(&["Term", "letEqnsDecl"])
+    {
+        return None;
+    }
+    let Syntax::Node {
+        kind: id_kind,
+        args: id_args,
+        ..
+    } = inner_args.first()?
+    else {
+        return None;
+    };
+    if id_kind != &parser_kind(&["Term", "letId"]) {
+        return None;
+    }
+    match id_args.as_slice() {
+        [Syntax::Node { kind, .. }]
+            if opaque && kind == &Name::from_components(["hygieneInfo"]) =>
+        {
+            Some(Name::from_components(["this"]))
+        }
+        [Syntax::Ident { val, .. }] if !val.is_anonymous() && val.parent().is_anonymous() => {
+            Some(val.clone())
+        }
+        _ => None,
+    }
+}
+
 /// A `have`/`let`/`replace` declaration's single `letIdDecl`, with no binders: its name
 /// (`this` for an anonymous `have`), its optional type and its value.
 pub(super) fn local_declaration(
@@ -1904,13 +1990,8 @@ impl Context {
                 "local tactic configuration",
             )?;
             expect_empty_null(&options[0], "default local configuration")?;
-            if !opaque
-                && matches!(declaration, Syntax::Node { kind, args, .. }
-                    if kind == &parser_kind(&["Term", "letDecl"])
-                        && matches!(args.as_slice(), [pattern]
-                            if pattern.kind() == Some(&parser_kind(&["Term", "letPatDecl"]))))
-            {
-                self.pattern_let_proof_goal(proof, goal, keyword, config, declaration)?;
+            if needs_refine_lift_local_decl(declaration) {
+                self.local_let_proof_goal(proof, goal, opaque, keyword, config, declaration)?;
                 return Ok(None);
             }
             let (name, annotation, value) = local_declaration(declaration, opaque)?;
@@ -1933,6 +2014,35 @@ impl Context {
             };
             expect_atom(keyword, "replace", "replace keyword")?;
             self.require_declared_tactic(&["Lean", "Parser", "Tactic", "replace"])?;
+            if needs_refine_lift_local_decl(declaration) {
+                let replaces = local_declaration_name(declaration, true).and_then(|name| {
+                    goal.lctx
+                        .find_by_user_name(&name)
+                        .map(|local| local.id.clone())
+                });
+                let have_keyword = Syntax::atom(fln_syntax::source::SourceInfo::None, "have");
+                let empty_config = Syntax::node(
+                    parser_kind(&["Term", "letConfig"]),
+                    vec![Syntax::node(Name::from_components(["null"]), Vec::new())],
+                );
+                self.local_let_proof_goal(
+                    proof,
+                    goal,
+                    true,
+                    &have_keyword,
+                    &empty_config,
+                    declaration,
+                )?;
+                if let Some(replaced) = replaces
+                    && matches!(proof.work.last(), Some(Work::Goal(_)))
+                {
+                    let Some(Work::Goal(continuation)) = proof.work.pop() else {
+                        unreachable!("checked continuation goal");
+                    };
+                    self.try_clear_proof_local(proof, continuation, replaced)?;
+                }
+                return Ok(None);
+            }
             let (name, annotation, value) = local_declaration(declaration, true)?;
             let replaces = goal
                 .lctx
@@ -3061,13 +3171,49 @@ impl Context {
         )
     }
 
+    /// Tactic `apply e` elaborated inside a refinement frame so synthetic proof
+    /// holes (`?_`, `?name`) inside `e` become subgoals appended after `apply`'s
+    /// own premise subgoals (`otherMVarIds`, vendored `Lean/Meta/Tactic/Apply.lean:228-233`).
+    pub(super) fn apply_proof_term_with_refinement(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        term: Typed,
+        instance_start: usize,
+        refinement_depth: usize,
+    ) -> Result<(), NatDefinitionElabError> {
+        // Pop the refinement frame immediately so early `ApplyMismatch` errors
+        // never leave a stale frame on `self.refinements`.
+        let frame = self.pop_refinement_frame(refinement_depth)?;
+        self.apply_proof_term_with_extra(
+            proof,
+            goal,
+            term,
+            instance_start,
+            ApplyGoalOrder::NonDependentFirst,
+            frame.holes,
+        )
+    }
+
     pub(super) fn apply_proof_term_ordered(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        term: Typed,
+        instance_start: usize,
+        order: ApplyGoalOrder,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.apply_proof_term_with_extra(proof, goal, term, instance_start, order, Vec::new())
+    }
+
+    fn apply_proof_term_with_extra(
         &mut self,
         proof: &mut ProofState<'_>,
         goal: ProofGoal,
         mut term: Typed,
         instance_start: usize,
         order: ApplyGoalOrder,
+        synthetic_holes: Vec<(Option<Name>, ProofGoal)>,
     ) -> Result<(), NatDefinitionElabError> {
         let mut arguments = Vec::new();
         let mut binder_infos = Vec::new();
@@ -3191,13 +3337,30 @@ impl Context {
                     .insert(id.clone(), super::trace::append_tag(&parent, &child));
             }
         }
+        let mut extra_goals = Vec::new();
+        for (name, mut hole) in synthetic_holes {
+            if self.txn.mvars.is_assigned(&hole.id)
+                || arguments.iter().any(|subgoal| subgoal.id == hole.id)
+            {
+                continue;
+            }
+            hole.target = self.instantiate(&hole.target)?;
+            if let Some(name) = name {
+                self.goal_tags.insert(hole.id.clone(), name);
+            }
+            extra_goals.push(hole);
+        }
         proof.work.push(Work::Close(goal, term.value));
         if order == ApplyGoalOrder::Telescope {
             // SolveByElim.constructorAfter explicitly uses newGoals := .all.
             // Keep even assigned holes in order; the worklist skips them.
-            proof
-                .work
-                .extend(arguments.into_iter().rev().map(Work::Goal));
+            proof.work.extend(
+                arguments
+                    .into_iter()
+                    .chain(extra_goals)
+                    .rev()
+                    .map(Work::Goal),
+            );
             return Ok(());
         }
         // The pin's apply returns its new goals non-dependent-first
@@ -3235,6 +3398,7 @@ impl Context {
             non_dependent
                 .into_iter()
                 .chain(dependent)
+                .chain(extra_goals)
                 .rev()
                 .map(Work::Goal),
         );

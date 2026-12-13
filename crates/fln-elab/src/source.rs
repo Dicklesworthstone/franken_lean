@@ -5945,8 +5945,7 @@ impl Context {
                                     // Written arguments can insert implicit dictionaries
                                     // before apply starts opening the remaining telescope.
                                     let instance_start = apply.then_some(self.instance_goals.len());
-                                    let refinement_depth =
-                                        (!apply).then(|| self.begin_refinement());
+                                    let refinement_depth = Some(self.begin_refinement());
                                     let no_implicit_lambda = goal.no_implicit_lambda;
                                     tasks.push(Task::ProofTerm(
                                         proof,
@@ -6069,7 +6068,13 @@ impl Context {
                             Task::ProofTerm(mut proof, goal, instance_start, refinement_depth) => {
                                 let term = values.pop().expect("tactic term visit");
                                 if let Some(instance_start) = instance_start {
-                                    self.apply_proof_term(&mut proof, goal, term, instance_start)?;
+                                    self.apply_proof_term_with_refinement(
+                                        &mut proof,
+                                        goal,
+                                        term,
+                                        instance_start,
+                                        refinement_depth.expect("apply refinement frame"),
+                                    )?;
                                 } else {
                                     self.finish_exact_refinement(
                                         &goal,

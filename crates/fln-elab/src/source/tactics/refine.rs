@@ -8,7 +8,7 @@ use super::*;
 
 #[derive(Clone, Default)]
 pub(in crate::source) struct RefinementFrame {
-    holes: Vec<(Option<Name>, ProofGoal)>,
+    pub(super) holes: Vec<(Option<Name>, ProofGoal)>,
     /// `refine'`: a `_` is a new goal too, as the pin's `holesAsSyntheticOpaque` makes it
     /// (`withCollectingNewGoalsFrom` with `allowNaturalHoles`, vendored
     /// src/Lean/Elab/Tactic/ElabTerm.lean:140-180).
@@ -152,6 +152,16 @@ impl Context {
             return Err(error(TacticError::UnsolvedGoals { count }));
         }
         Ok(())
+    }
+
+    pub(super) fn pop_refinement_frame(
+        &mut self,
+        depth: usize,
+    ) -> Result<RefinementFrame, NatDefinitionElabError> {
+        if self.refinements.len() != depth + 1 {
+            return Err(error(TacticError::MalformedScript));
+        }
+        Ok(self.refinements.pop().expect("checked refinement depth"))
     }
 
     pub(in crate::source) fn begin_refinement(&mut self) -> usize {
@@ -645,19 +655,21 @@ impl Context {
         Ok(())
     }
 
-    /// A tactic `let` pattern uses the term pattern compiler through
-    /// `refine_lift let p := e; ?_` (vendored src/Init/Tactics.lean).
-    pub(super) fn pattern_let_proof_goal(
+    /// A tactic `have`/`let` with binders, patterns (`letPatDecl`), or equations
+    /// (`letEqnsDecl`) elaborates through the term elaborator via
+    /// `refine_lift have/let $c $d; ?_` (vendored src/Init/Tactics.lean:942,980).
+    pub(super) fn local_let_proof_goal(
         &mut self,
         proof: &mut ProofState<'_>,
         goal: ProofGoal,
+        opaque: bool,
         keyword: &Syntax,
         config: &Syntax,
         declaration: &Syntax,
     ) -> Result<(), NatDefinitionElabError> {
         let atom = |text: &str| Syntax::atom(fln_syntax::source::SourceInfo::None, text);
         let syntax = Syntax::node(
-            parser_kind(&["Term", "let"]),
+            parser_kind(&["Term", if opaque { "have" } else { "let" }]),
             vec![
                 keyword.clone(),
                 config.clone(),

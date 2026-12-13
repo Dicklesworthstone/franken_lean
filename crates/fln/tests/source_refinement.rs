@@ -575,3 +575,26 @@ fn captured_goals_compose_with_function_valued_recursive_constructors() {
         "inductive Impossible : Prop where\ninductive Accessible (r : Nat -> Nat -> Prop) : Nat -> Prop where | intro (x : Nat) (children : forall y : Nat, r y x -> Accessible r y) : Accessible r x\ntheorem well : Accessible (fun x y => Impossible) 7 := by constructor; refine fun y h => ?_; cases h",
     );
 }
+
+#[test]
+fn apply_supports_synthetic_proof_holes_in_pinned_goal_order() {
+    // `apply (lem ?_)` turns the synthetic hole into a subgoal after premise subgoals
+    // (`otherMVarIds`, vendored `Lean/Meta/Tactic/Apply.lean:228-233`).
+    check(
+        "theorem step (P : Prop) {Q R : Prop} (hp : P) (hq : Q) (h : P → Q → R) : R := h hp hq\ntheorem use_anon {P Q R : Prop} (hp : P) (hq : Q) (h : P → Q → R) : R := by\n  apply step P ?_ hq\n  · exact h\n  · exact hp\n",
+    );
+    // Named `?tag` inside `apply` preserves its tag for `case`.
+    check(
+        "theorem step (P : Prop) {Q R : Prop} (hp : P) (hq : Q) (h : P → Q → R) : R := h hp hq\ntheorem use_named {P Q R : Prop} (hp : P) (hq : Q) (h : P → Q → R) : R := by\n  apply step P ?witness hq\n  · exact h\n  case witness => exact hp\n",
+    );
+    // `apply ?_` instantiates the hole's type from the target.
+    check("theorem direct (n : Nat) : n = n := by apply ?_; rfl");
+    // Negative controls: unsolved synthetic hole after `apply` is refused, and a failed
+    // `apply` with `?_` inside `first` leaves no stale refinement frame.
+    reject(
+        "theorem step (P : Prop) {Q : Prop} (hp : P) (h : P → Q) : Q := h hp\ntheorem bad {P Q : Prop} (h : P → Q) : Q := by apply step P ?_ h",
+    );
+    check(
+        "theorem bad_lem (h : 0 = 1) : 0 = 1 := h\ntheorem recover (n : Nat) : n = n := by\n  first | apply bad_lem ?_ | rfl",
+    );
+}

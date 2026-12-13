@@ -286,3 +286,30 @@ fn assumption_rejects_a_newer_hypothesis_with_a_different_type() {
         1
     );
 }
+
+#[test]
+fn tactic_have_let_and_replace_support_binders_and_patterns() {
+    // Named `have` with implicit + explicit binders and `by` proof keeps opacity.
+    run("example (a b : Nat) (h : a = b) : b = a := by\n  have hsymm {x y : Nat} (e : x = y) : y = x := by\n    cases e\n    rfl\n  exact hsymm h\n")
+    .unwrap();
+    // Anonymous `have` with binders introduces `this`.
+    run("example (a : Nat) : a = a := by\n  have (z : Nat) : z = z := by rfl\n  exact this a\n")
+        .unwrap();
+    // `let` with binders remains transparent (unfoldable by `rfl`), while `have` with
+    // binders stays opaque (`rfl` cannot unfold it).
+    run("example (n : Nat) : Nat.succ n = Nat.succ n := by\n  let f (x : Nat) := Nat.succ x\n  have h : f n = Nat.succ n := rfl\n  exact h\n")
+    .unwrap();
+    assert!(
+        run("example (n : Nat) : Nat.succ n = Nat.succ n := by\n  have f (x : Nat) : Nat := Nat.succ x\n  have h : f n = Nat.succ n := rfl\n  exact h\n")
+        .is_err(),
+        "opaque `have` with binders must not unfold under `rfl`"
+    );
+    // `have` pattern destructuring works just like `let` pattern destructuring.
+    run("inductive Pair (α β : Type) where | mk (a : α) (b : β)\nexample (p : Pair Nat Nat) : Nat := by\n  have ⟨a, _⟩ := p\n  exact a\n")
+    .unwrap();
+    // `replace` with binders supersedes and clears the old hypothesis when unused.
+    let state = traces(
+        "example (h : Nat) : Nat := by\n  replace h (x : Nat) : Nat := x\n  trace_state\n  exact h 0\n",
+    );
+    assert_eq!(state, ["h : Nat → Nat\n⊢ Nat"]);
+}
