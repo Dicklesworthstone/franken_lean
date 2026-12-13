@@ -482,9 +482,11 @@ const road = (() => {
         name: m[2]!.trim(),
         next: m[3]!.trim(),
       }));
-      // A heading without rows is a table that changed shape, not a check without a road: stop rather than
-      // quietly show an older check's list.
-      if (items.length === 0) throw new Error(`The site cannot be built: the ${check.date} product promises table changed shape.`);
+      // A heading without rows, or a numbered row the pattern cannot read (a `|` inside a cell), is a table
+      // that changed shape: stop rather than quietly show a shorter list or an older check's.
+      const rows = (table.match(/^\| \d+ · /gm) ?? []).length;
+      if (items.length === 0 || items.length !== rows)
+        throw new Error(`The site cannot be built: the ${check.date} product promises table changed shape (${items.length} of ${rows} rows read).`);
       return { kind: "promises" as const, date: check.date, items };
     }
     const items = [...check.text.matchAll(/^\| (\d+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$/gm)].map((m) => ({
@@ -492,6 +494,9 @@ const road = (() => {
       name: m[2]!.trim(),
       next: m[4]!.trim(),
     }));
+    const rows = (check.text.match(/^\| \d+ \| /gm) ?? []).length;
+    if (items.length !== rows)
+      throw new Error(`The site cannot be built: the ${check.date} commitment table changed shape (${items.length} of ${rows} rows read).`);
     if (items.length > 0) return { kind: "commitments" as const, date: check.date, items };
   }
   throw new Error(`The site cannot be built: no reality check in ${paths.status} lists the road ahead.`);
