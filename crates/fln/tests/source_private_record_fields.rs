@@ -68,15 +68,15 @@ fn seed() -> Engine {
             "{prerequisite}"
         );
     }
-    // The source seed intentionally lacks this wrapper. Supply its actual
-    // checked definition so the noConfusion publication assertions exercise
-    // generated declarations rather than the bootstrap dependency guard.
+    // The family uses Eq.ndrec and the pin's constructor specialization
+    // wraps the result in an expected-type hint using id. Supply both
+    // checked definitions in this deliberately small source seed.
     assert!(!base.environment().contains(&name("Eq.ndrec")));
+    assert!(!base.environment().contains(&name("id")));
     base.check_source_files(
-        &[
-            b"abbrev Eq.ndrec.{u, v} {A : Sort v} {a : A} {motive : A -> Sort u}\n\
-            (m : motive a) {b : A} (h : Eq a b) : motive b := h.rec m\n",
-        ],
+        &[b"def id.{u} {A : Sort u} (a : A) : A := a\n\
+            abbrev Eq.ndrec.{u, v} {A : Sort v} {a : A} {motive : A -> Sort u}\n\
+            (m : motive a) {b : A} (h : Eq a b) : motive b := h.rec m\n"],
         &KVMap::new(),
         limits().source,
     )
@@ -237,10 +237,16 @@ fn modern_imports_preserve_public_headers_and_import_all_private_access() {
         let private = owned.checked.engine.environment();
         let public = exported.checked.engine.environment();
         assert_shape(public, "Api", true);
+        assert!(matches!(
+            private.find(&private_name("Api", "Secret.mk.noConfusion")),
+            Some(ConstantInfo::Defn(_))
+        ));
+        assert!(!public.contains(&name("Secret.mk.noConfusion")));
         for suffix in [
             "Secret.hidden",
             "Secret.hidden._default",
             "Secret.mk._flat_ctor",
+            "Secret.mk.noConfusion",
         ] {
             assert!(
                 !public.contains(&private_name("Api", suffix)),
@@ -489,8 +495,8 @@ fn decode_constants(bytes: &[u8], dependencies: &[&[u8]]) -> BTreeMap<Name, Cons
 fn physical_private_record_artifacts_preserve_the_public_and_private_interfaces() {
     on_stack(|| {
         // Bool has a supported standalone IR carrier. The checked transport
-        // prerequisite remains logical-only; the record's executable members
-        // and all four generated logical wrappers retain their actual bodies.
+        // and expected-type hint stay logical-only. The private constructor
+        // specialization must stay with its private implementation.
         let source = r#"module
 prelude
 public section
@@ -498,6 +504,7 @@ axiom lcErased : Type
 axiom lcAny : Type
 axiom lcVoid : Type
 universe u
+noncomputable def id {A : Sort u} (a : A) : A := a
 set_option bootstrap.inductiveCheckResultingUniverse false in
 inductive PUnit : Sort u where
   | unit : PUnit
@@ -590,6 +597,7 @@ def reveal (s : Secret) : Bool := s.hidden
                 "Secret.hidden",
                 "Secret.hidden._default",
                 "Secret.mk._flat_ctor",
+                "Secret.mk.noConfusion",
             ] {
                 assert!(
                     !interface.contains_key(&private_name("PrivateRecords", suffix)),
@@ -601,6 +609,7 @@ def reveal (s : Secret) : Bool := s.hidden
             "Secret.hidden",
             "Secret.hidden._default",
             "Secret.mk._flat_ctor",
+            "Secret.mk.noConfusion",
         ] {
             assert!(matches!(
                 private.get(&private_name("PrivateRecords", suffix)),

@@ -1,5 +1,5 @@
 //! Native `noConfusionType` and `noConfusion` verification against the retained
-//! pinned Lean 4 v4.32.0 Prelude and optional whole-stdlib sweep
+//! Lean 4 v4.32.0 Prelude and the active pin's constructor specializations
 //! (fln-derived-declaration-frontier-cj7s).
 #![forbid(unsafe_code)]
 
@@ -382,8 +382,34 @@ fn bootstrap_source_no_confusion_precedes_heterogeneous_conversion_and_matches_t
 
 #[test]
 fn retained_prelude_no_confusion_family_is_identical() {
-    let prelude = retained_prelude();
+    compare_prelude(retained_prelude(), false);
+}
+
+#[test]
+fn pinned_prelude_constructor_no_confusion_is_identical() {
+    let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB").map(std::path::PathBuf::from) else {
+        assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
+        eprintln!("SKIP: constructor differential requires the pinned Prelude");
+        return;
+    };
+    let path = lib.join("Init/Prelude.olean");
+    let prelude = decode_chain_constants_from_parts(
+        &std::fs::read(&path).unwrap(),
+        &std::fs::read(path.with_extension("olean.server")).unwrap(),
+        &std::fs::read(path.with_extension("olean.private")).unwrap(),
+        ChainLimits::default(),
+    )
+    .expect("decode the pinned Prelude")
+    .constants
+    .into_iter()
+    .map(|info| (info.name().clone(), info))
+    .collect();
+    compare_prelude(&prelude, true);
+}
+
+fn compare_prelude(prelude: &BTreeMap<Name, ConstantInfo>, check_constructors: bool) {
     let budget = generation_budget();
+    let mut ctor_names = BTreeSet::new();
     let mut nct_pop = 0usize;
     let mut nct_ok = 0usize;
     let mut nc_pop = 0usize;
@@ -442,6 +468,17 @@ fn retained_prelude_no_confusion_family_is_identical() {
                     continue;
                 }
             };
+        if check_constructors {
+            for actual in &generated.constructors {
+                assert!(ctor_names.insert(actual.base.name.clone()));
+                let Some(ConstantInfo::Defn(expected)) = prelude.get(&actual.base.name) else {
+                    panic!("unexpected helper {}", actual.base.name.to_display_string());
+                };
+                if let Err(msg) = compare_def(actual, expected, false) {
+                    mismatches.push(msg);
+                }
+            }
+        }
         if let Some(exp) = exp_nct {
             nct_pop += 1;
             match compare_def(
@@ -462,8 +499,21 @@ fn retained_prelude_no_confusion_family_is_identical() {
         }
     }
 
+    if check_constructors {
+        let expected: BTreeSet<_> = prelude
+            .keys()
+            .filter(|n| {
+                matches!(prelude.get(&n.parent()), Some(ConstantInfo::Ctor(_)))
+                    && n.leaf_view() == fln_core::name::LeafView::Str("noConfusion")
+            })
+            .cloned()
+            .collect();
+        assert!(expected.len() >= 130, "unexpected constructor population");
+        assert_eq!(ctor_names, expected);
+    }
     eprintln!(
-        "retained Prelude noConfusion: noConfusionType={nct_ok}/{nct_pop}, noConfusion={nc_ok}/{nc_pop}, mismatches={}",
+        "Prelude noConfusion: noConfusionType={nct_ok}/{nct_pop}, noConfusion={nc_ok}/{nc_pop}, constructors={}, mismatches={}",
+        ctor_names.len(),
         mismatches.len()
     );
     assert!(
@@ -591,6 +641,40 @@ fn no_confusion_mutants_and_guards_are_killed() {
     .expect("Nat has noConfusion");
     assert!(compare_def(&generated.no_confusion_type, nat_nct, false).is_ok());
     assert!(compare_def(&generated.no_confusion, nat_nc, false).is_ok());
+    assert_eq!(generated.constructors.len(), 1);
+    assert_eq!(
+        generated.constructors[0].base.name,
+        name("Nat.succ.noConfusion")
+    );
+    // The constructor specialization applies id even though neither family
+    // definition does. Its safety must reflect that additional dependency.
+    let id_name = name("id");
+    let mut unsafe_id = prelude[&id_name].clone();
+    let ConstantInfo::Defn(id) = &mut unsafe_id else {
+        panic!("expected id definition");
+    };
+    id.safety = fln_env::constants::DefinitionSafety::Unsafe;
+    let changed = no_confusion_declarations(
+        nat_ind,
+        &nat_ctors,
+        nat_cases,
+        false,
+        generation_budget(),
+        |n| {
+            if n == &id_name {
+                Some(&unsafe_id)
+            } else {
+                prelude.get(n)
+            }
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(changed.no_confusion, generated.no_confusion);
+    assert_eq!(
+        changed.constructors[0].safety,
+        fln_env::constants::DefinitionSafety::Unsafe
+    );
 
     // Mutant 1: wrong level parameter fails comparison.
     let mut bad_nct = generated.no_confusion_type.clone();
@@ -632,6 +716,7 @@ fn no_confusion_mutants_and_guards_are_killed() {
     .expect("Bool enum path succeeds")
     .expect("Bool enum path produces candidates");
     assert!(enum_gen.is_enum_construction);
+    assert!(enum_gen.constructors.is_empty());
     assert!(compare_def(&enum_gen.no_confusion, bool_nc, true).is_err());
 
     // Guard 1: Prop inductive (`Eq` / `True`) returns Ok(None).

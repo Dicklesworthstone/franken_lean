@@ -4,7 +4,7 @@
 //! Algorithm: the pin's `Lean/Meta/Constructions/NoConfusion.lean`
 //! (`mkNoConfusion`, `mkNoConfusionEnum`, `mkNoConfusionCore`,
 //! `mkNoConfusionType`, `mkNoConfusionCoreImp`, `mkNoConfusionCtorArg`,
-//! `mkEqNDRecTelescope`).
+//! `mkNoConfusionCtors`, `mkEqNDRecTelescope`).
 //!
 //! Candidate generation confers no admission or attribute authority: every
 //! produced definition must pass both checking seats through the caller's
@@ -22,11 +22,13 @@ use fln_core::expr::{Literal, NatLit};
 use fln_env::constants::{ConstantInfo, ConstructorVal};
 use std::collections::{HashMap, HashSet};
 
-/// Generated `<T>.noConfusionType` and `<T>.noConfusion` definitions.
+/// Generated family definitions and their constructor specializations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoConfusionCandidates {
     pub no_confusion_type: DefinitionVal,
     pub no_confusion: DefinitionVal,
+    /// Specializations for constructors with fields, in declaration order.
+    pub constructors: Vec<DefinitionVal>,
     /// `true` when constructed via `mkNoConfusionEnum` (whose first universe
     /// parameter is a fresh hygienic `v` in Lean 4).
     pub is_enum_construction: bool,
@@ -505,6 +507,19 @@ where
 {
     let ty1 = infer_type_bounded(build, locals, lhs, lookup_const)?;
     let ty2 = infer_type_bounded(build, locals, rhs, lookup_const)?;
+    mk_typed_eq_heq(build, locals, (lhs, ty1), (rhs, ty2), lookup_const)
+}
+
+fn mk_typed_eq_heq<'a, F>(
+    build: &mut Build,
+    locals: &[LocalDecl],
+    (lhs, ty1): (&Expr, Expr),
+    (rhs, ty2): (&Expr, Expr),
+    lookup_const: &F,
+) -> Result<(Expr, bool), AuxiliaryError>
+where
+    F: Fn(&Name) -> Option<&'a ConstantInfo>,
+{
     let u1 = infer_sort_level(build, locals, &ty1, lookup_const)?;
     if is_def_eq_types(build, &ty1, &ty2, lookup_const)? {
         let eq = app(
@@ -528,6 +543,7 @@ where
 struct CtorEqualityTemplate {
     parameters: [Vec<LocalDecl>; 2],
     fields: [Vec<LocalDecl>; 2],
+    results: [Expr; 2],
     equalities: Vec<(Name, Expr)>,
 }
 
@@ -588,9 +604,9 @@ where
         us,
     )?;
     let (xs1_abs, t1) = bounded_telescope(build, &ctor_ty, ctor.num_params as usize)?;
-    let (fields1_abs, _) = forall_telescope_reducing(build, &t1, lookup_const)?;
+    let (fields1_abs, result1) = forall_telescope_reducing(build, &t1, lookup_const)?;
     let (xs2_abs, t2) = bounded_telescope(build, &ctor_ty, ctor.num_params as usize)?;
-    let (fields2_abs, _) = forall_telescope_reducing(build, &t2, lookup_const)?;
+    let (fields2_abs, result2) = forall_telescope_reducing(build, &t2, lookup_const)?;
 
     let mut abs_locals = Vec::new();
     abs_locals.extend(xs1_abs.iter().cloned());
@@ -616,7 +632,188 @@ where
     Ok(CtorEqualityTemplate {
         parameters: [xs1_abs, xs2_abs],
         fields: [fields1_abs, fields2_abs],
+        results: [result1, result2],
         equalities,
+    })
+}
+
+/// Specialize the family principle to two applications of one constructor.
+/// The parameters are shared, so their equality proofs are reflexive. The
+/// continuation still uses the family's original, possibly heterogeneous,
+/// field equalities. Only the indices and the two values need new hypotheses.
+fn constructor_no_confusion<'a, F>(
+    build: &mut Build,
+    ctor: &ConstructorVal,
+    template: &CtorEqualityTemplate,
+    family: &DefinitionVal,
+    p: &LocalDecl,
+    heterogeneous: &[bool],
+    lookup: &F,
+) -> Result<DefinitionVal, AuxiliaryError>
+where
+    F: Fn(&Name) -> Option<&'a ConstantInfo>,
+{
+    let levels: Vec<_> = family
+        .base
+        .level_params
+        .iter()
+        .cloned()
+        .map(Level::param)
+        .collect();
+    let (v, us) = levels
+        .split_first()
+        .ok_or(AuxiliaryError::InvalidTelescope)?;
+    let params = &template.parameters[0];
+    let first = &template.fields[0];
+    let indices = heterogeneous
+        .len()
+        .checked_sub(params.len() + 1)
+        .ok_or(AuxiliaryError::InvalidTelescope)?;
+    if first.len() != ctor.num_fields as usize || template.fields[1].len() != first.len() {
+        return Err(AuxiliaryError::InvalidTelescope);
+    }
+    // Reuse the two already-opened telescopes. Identify only the parameters,
+    // retaining the distinct local IDs for dependent fields on the right.
+    let shared = template.parameters[1]
+        .iter()
+        .zip(params)
+        .map(|(r, l)| (r.id.clone(), fv(l)))
+        .collect();
+    let prefix: Vec<_> = params.iter().map(fv).collect();
+    let mut second = template.fields[1].clone();
+    for field in &mut second {
+        field.type_ = subst_fvars(&mut build.work, &field.type_, &shared)?;
+        field.user_name = match field.user_name.leaf_view() {
+            fln_core::name::LeafView::Str(s) => {
+                Name::str(field.user_name.parent(), format!("{s}'"))
+            }
+            _ => Name::str(field.user_name.clone(), "'"),
+        };
+    }
+    let mut locals = params.clone();
+    locals.push(p.clone());
+    locals.extend_from_slice(first);
+    locals.extend_from_slice(&second);
+    for local in &mut locals {
+        local.binder_info = BinderInfo::Implicit;
+    }
+    let constructor = Expr::const_(ctor.base.name.clone(), us.to_vec());
+    let right_type = subst_fvars(&mut build.work, &template.results[1], &shared)?;
+    let mut side = |fields: &[LocalDecl], ty: &Expr| -> Result<Vec<Expr>, AuxiliaryError> {
+        let arguments: Vec<_> = fields.iter().map(fv).collect();
+        let mut result = Vec::with_capacity(indices + 1);
+        if indices != 0 {
+            let mut cursor = ty;
+            for _ in 0..indices {
+                build.work.tick()?;
+                let ExprNode::App { f, a } = cursor.node() else {
+                    return Err(AuxiliaryError::InvalidTelescope);
+                };
+                result.push(a.clone());
+                cursor = f;
+            }
+            result.reverse();
+        }
+        result.push(app(
+            constructor.clone(),
+            prefix.iter().cloned().chain(arguments),
+        ));
+        Ok(result)
+    };
+    let left = side(first, &template.results[0])?;
+    let right = side(&second, &right_type)?;
+    let mut proof = Expr::app(
+        Expr::const_(family.base.name.clone(), levels.clone()),
+        fv(p),
+    );
+    for values in [&left, &right] {
+        proof = app(proof, prefix.iter().chain(values).cloned());
+    }
+    for (param, &heq) in params.iter().zip(heterogeneous) {
+        let level = infer_sort_level(build, &locals, &param.type_, lookup)?;
+        let relation = if heq { "HEq" } else { "Eq" };
+        let refl = Expr::const_(Name::from_components([relation, "refl"]), vec![level]);
+        proof = Expr::app(proof, app(refl, [param.type_.clone(), fv(param)]));
+    }
+    for (i, (x, y)) in left.iter().zip(&right).enumerate() {
+        let (ty, heq) = if i == indices {
+            mk_typed_eq_heq(
+                build,
+                &locals,
+                (x, template.results[0].clone()),
+                (y, right_type.clone()),
+                lookup,
+            )?
+        } else {
+            mk_eq_heq(build, &locals, x, y, lookup)?
+        };
+        let mut witness = if i < indices && !heq && is_def_eq_types(build, x, y, lookup)? {
+            let (_, levels, args) =
+                decompose_eq_or_heq(&ty).ok_or(AuxiliaryError::InvalidTelescope)?;
+            app(
+                Expr::const_(Name::from_components(["Eq", "refl"]), levels),
+                [args[0].clone(), x.clone()],
+            )
+        } else {
+            let name = if indices == 0 {
+                Name::from_components(["eq"])
+            } else {
+                Name::str(Name::anonymous(), format!("eq_{}", i + 1))
+            };
+            let eq = build.local(name, ty.clone(), BinderInfo::Default)?;
+            let value = fv(&eq);
+            locals.push(eq);
+            value
+        };
+        if !heq && heterogeneous[params.len() + i] {
+            let (_, levels, mut args) =
+                decompose_eq_or_heq(&ty).ok_or(AuxiliaryError::InvalidTelescope)?;
+            args.push(witness);
+            witness = app(
+                Expr::const_(Name::from_components(["heq_of_eq"]), levels),
+                args,
+            );
+        }
+        proof = Expr::app(proof, witness);
+    }
+    let continuation =
+        template.instantiate(&mut build.work, &fv(p), params, first, params, &second)?;
+    let k = build.local(
+        Name::from_components(["k"]),
+        continuation,
+        BinderInfo::Default,
+    )?;
+    proof = Expr::app(proof, fv(&k));
+    locals.push(k);
+    let hint = Expr::const_(Name::from_components(["id"]), vec![v.clone()]);
+    let value = build.close(&locals, app(hint, [fv(p), proof]), true)?;
+    let type_ = build.close(&locals, fv(p), false)?;
+    build
+        .work
+        .scan(&type_, &HashSet::new(), &Name::anonymous())?;
+    build
+        .work
+        .scan(&value, &HashSet::new(), &Name::anonymous())?;
+    let name = Name::str(ctor.base.name.clone(), "noConfusion");
+    // The family definition is still pending admission. The specialization
+    // also references other constants (notably id) absent from the family.
+    let (_, uses_unsafe) = scan_const_meta(&mut build.work, &[&type_, &value], &|n| {
+        lookup(n).map(CtorIdxConstMeta::from_constant)
+    })?;
+    Ok(DefinitionVal {
+        base: ConstantVal {
+            name: name.clone(),
+            level_params: family.base.level_params.clone(),
+            type_,
+        },
+        value,
+        hints: ReducibilityHints::Abbrev,
+        safety: if uses_unsafe {
+            DefinitionSafety::Unsafe
+        } else {
+            family.safety
+        },
+        all: vec![name],
     })
 }
 
@@ -808,7 +1005,7 @@ where
     Ok(step)
 }
 
-/// Construct `<T>.noConfusionType` and `<T>.noConfusion` for an inductive type
+/// Construct `<T>.noConfusionType`, `<T>.noConfusion` and `<ctor>.noConfusion`
 /// (`Lean/Meta/Constructions/NoConfusion.lean::mkNoConfusion`).
 ///
 /// `use_enum_helper` mirrors `(← getEnv).contains ``noConfusionEnum` at the
@@ -1038,6 +1235,7 @@ where
         return Ok(Some(NoConfusionCandidates {
             no_confusion_type,
             no_confusion,
+            constructors: Vec::new(),
             is_enum_construction: true,
         }));
     }
@@ -1403,6 +1601,7 @@ where
     nc_binders.push(p_nc);
     nc_binders.extend(nc_xs1);
     nc_binders.extend(nc_xs2);
+    let heterogeneous: Vec<_> = eq_locals.iter().map(|(_, heq)| *heq).collect();
     nc_binders.extend(eq_locals.into_iter().map(|(d, _)| d));
     let nc_value = build.close(&nc_binders, nc_body, true)?;
     // `Lean.Meta.inferType` returns `∀ {P} {xs1} {xs2} (eqs...), T.noConfusionType P xs1 xs2`.
@@ -1438,9 +1637,24 @@ where
         all: vec![nc_name],
     };
 
+    let mut specializations = Vec::new();
+    for (ctor, template) in constructors.iter().zip(&ctor_equalities) {
+        if ctor.num_fields != 0 {
+            specializations.push(constructor_no_confusion(
+                &mut build,
+                ctor,
+                template,
+                &no_confusion,
+                &nc_binders[0],
+                &heterogeneous,
+                &lookup_const,
+            )?);
+        }
+    }
     Ok(Some(NoConfusionCandidates {
         no_confusion_type,
         no_confusion,
+        constructors: specializations,
         is_enum_construction: false,
     }))
 }

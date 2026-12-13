@@ -196,6 +196,13 @@ fn logical_inductive_auxiliary(
         return Ok(false);
     }
     let environment = input.engine.environment();
+    let family = if kind == "noConfusion"
+        && let Some(ConstantInfo::Ctor(ctor)) = environment.find(&family)
+    {
+        ctor.induct.clone()
+    } else {
+        family
+    };
     let Some(ConstantInfo::Induct(inductive)) = environment.find(&family) else {
         return Ok(false);
     };
@@ -306,11 +313,12 @@ fn logical_inductive_auxiliary(
                     continue;
                 };
                 let canonical = if kind == "noConfusion" {
-                    generated.no_confusion
+                    &generated.no_confusion == definition
+                        || generated.constructors.contains(definition)
                 } else {
-                    generated.no_confusion_type
+                    &generated.no_confusion_type == definition
                 };
-                if &canonical == definition {
+                if canonical {
                     matches = true;
                     break;
                 }

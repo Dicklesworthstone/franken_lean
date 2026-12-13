@@ -535,7 +535,9 @@ fn real_prelude_source_inductives_publish_ctor_elim_family_for_enum_recursive_an
                  theorem chain_nc_disjoint (h : Chain.nil = Chain.cons 1 Chain.nil) : False := Chain.noConfusion h\n\
                  theorem chain_nc_inj (h : Chain.cons 7 Chain.nil = Chain.cons 7 Chain.nil) : 7 = 7 := Chain.noConfusion h (fun h1 _ => h1)\n\
                  theorem vec_nc_inj (h : @Vec.cons Nat 0 11 (@Vec.nil Nat) = @Vec.cons Nat 0 11 (@Vec.nil Nat)) : 11 = 11 := @Vec.noConfusion (11 = 11) Nat (Nat.succ 0) (@Vec.cons Nat 0 11 (@Vec.nil Nat)) Nat (Nat.succ 0) (@Vec.cons Nat 0 11 (@Vec.nil Nat)) rfl rfl (heq_of_eq h) (fun _ h_head _ => eq_of_heq h_head)\n\
-                 theorem pair_nc_inj (h : Pair.mk 1 2 = Pair.mk 1 2) : 1 = 1 := Pair.noConfusion h (fun h1 _ => h1)";
+                 theorem pair_nc_inj (h : Pair.mk 1 2 = Pair.mk 1 2) : 1 = 1 := Pair.noConfusion h (fun h1 _ => h1)\n\
+                 theorem pair_ctor_inj (a b c d : Nat) (h : Pair.mk a b = Pair.mk c d) : a = c := Pair.mk.noConfusion h (fun h1 _ => h1)\n\
+                 theorem vec_ctor_inj (h : @Vec.cons Nat 0 11 (@Vec.nil Nat) = @Vec.cons Nat 0 11 (@Vec.nil Nat)) : 11 = 11 := @Vec.cons.noConfusion Nat (11 = 11) 0 11 (@Vec.nil Nat) 0 11 (@Vec.nil Nat) rfl (heq_of_eq h) (fun _ h_head _ => eq_of_heq h_head)";
             let out = prelude_engine
                 .check_source_files(
                     &[source.as_bytes()],
@@ -605,6 +607,18 @@ fn real_prelude_source_inductives_publish_ctor_elim_family_for_enum_recursive_an
                     Some(Reducibility::Reducible),
                     "{nc_def}"
                 );
+            }
+            for helper in ["Chain.cons.noConfusion", "Vec.cons.noConfusion", "Pair.mk.noConfusion"] {
+                let n = name(helper);
+                let Some(ConstantInfo::Defn(def)) = env.find(&n) else {
+                    panic!("missing {helper}");
+                };
+                assert_eq!(def.hints, ReducibilityHints::Abbrev);
+                assert_eq!(reducibility.get(&n), Some(Reducibility::Reducible));
+                assert!(!protected.contains(&n) && !tagged.contains(&n), "{helper}");
+            }
+            for excluded in ["Color.red", "Chain.nil", "Vec.nil", "ProofChain.cons"] {
+                assert!(!env.contains(&name(&format!("{excluded}.noConfusion"))));
             }
             // Prop-former inductives must not receive `noConfusionType`/`noConfusion`.
             assert!(!env.contains(&name("ProofChain.noConfusionType")));

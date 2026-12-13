@@ -685,7 +685,7 @@ impl Engine {
         }
     }
 
-    /// Generate and admit `<T>.noConfusionType` and `<T>.noConfusion` for newly
+    /// Generate and admit family and constructor no-confusion principles for newly
     /// admitted inductive blocks once `PUnit`, `Eq`, and `HEq` exist in the
     /// environment, matching pinned `Lean/Elab/MutualInductive.lean:1554` and
     /// `Lean/Meta/Constructions/NoConfusion.lean`.
@@ -745,6 +745,9 @@ impl Engine {
             let protected = !cands.is_enum_construction;
             nc_candidates.push(cands.no_confusion_type, true, false, protected);
             nc_candidates.push(cands.no_confusion, true, false, protected);
+            for constructor in cands.constructors {
+                nc_candidates.push(constructor, true, false, false);
+            }
         }
         match self.admit_auxiliary_declarations(
             &mut batch,

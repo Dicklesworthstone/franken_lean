@@ -18,6 +18,7 @@ fn ordinary_auxiliary_lookalikes_keep_executable_entries() {
         // PUnit enables the genuine casesOn, while the equality and numeric
         // prerequisites for the other logical constructions are still absent.
         "public abbrev Plain.noConfusion : Plain := Plain.left\n",
+        "public abbrev Plain.left.noConfusion : Plain := Plain.right\n",
         "public abbrev Plain.noConfusionType : Plain := Plain.right\n",
         "public abbrev Plain.ctorElimType : Plain := Plain.left\n",
         "public abbrev Plain.brecOn.go : Plain := Plain.right\n",
@@ -41,6 +42,7 @@ fn ordinary_auxiliary_lookalikes_keep_executable_entries() {
     let ir = fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap();
     for ordinary in [
         "Plain.noConfusion",
+        "Plain.left.noConfusion",
         "Plain.noConfusionType",
         "Plain.ctorElimType",
         "Plain.brecOn.go",
@@ -193,6 +195,7 @@ fn check_recursive_module_consumers(lib: PathBuf) {
         "Lib.Chain.ctorElimType",
         "Lib.Chain.noConfusionType",
         "Lib.Chain.noConfusion",
+        "Lib.Chain.next.noConfusion",
         "Lib.Chain.below",
         "Lib.Chain.brecOn",
         "Lib.Chain.brecOn.go",
@@ -232,7 +235,8 @@ fn check_recursive_module_consumers(lib: PathBuf) {
     fresh
         .engine
         .check_source_files(
-            &[b"def downstream : Lib.Chain := Lib.applyChain Lib.prepend (Lib.tailChain Lib.two)"],
+            &[b"def downstream : Lib.Chain := Lib.applyChain Lib.prepend (Lib.tailChain Lib.two)\n\
+                theorem next_inj (a b : Lib.Chain) (h : Eq (Lib.Chain.next a) (Lib.Chain.next b)) : Eq a b := Lib.Chain.next.noConfusion h (fun e => e)"],
             &KVMap::new(),
             limits().source,
         )
