@@ -201,6 +201,34 @@ fn projection_instance_inputs_require_their_own_dictionary() {
 }
 
 #[test]
+fn projected_class_defaults_capture_the_parent_before_projection_reduction() {
+    let e = checked(
+        &engine(),
+        r#"
+class Inputs (A : Type) where
+  first : A
+  second : A
+class Outputs (A : Type) where
+  result : A
+  unused : A
+class Combined (A : Type) extends Inputs A, Outputs A where
+  result := Inputs.first
+  direct : A := first
+  projected : A := Inputs.first
+theorem kept : @Combined.result._default Nat 41 22 = 41 := by rfl
+theorem directResult : @Combined.direct._default Nat 41 = 41 := by rfl
+theorem projectedResult : @Combined.projected._default Nat 41 22 = 41 := by rfl
+def built : Combined Nat := { first := 41, second := 22, unused := 13 }
+theorem inheritedResult : built.result = 41 := by rfl
+"#,
+    );
+    for helper in ["Combined.result._default", "Combined.projected._default"] {
+        assert_eq!(names(&e, helper), ["A", "first", "second"]);
+    }
+    assert_eq!(names(&e, "Combined.direct._default"), ["A", "first"]);
+}
+
+#[test]
 fn inherited_aliases_and_defaults_share_the_generalized_parent_telescope() {
     let e = checked(
         &engine(),

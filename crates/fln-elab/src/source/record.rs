@@ -692,6 +692,9 @@ fn elaborate_record_in_world(
         context.refuse_auto_bound_dependencies(&autos, &arguments)?;
         let mut arguments = arguments;
         arguments.splice(0..0, autos);
+        // The physical field type needs projections. Its default, however,
+        // must still distinguish a leaf alias from a projected parent.
+        let default_domain = domain.clone();
         let mut domain = context.expand_record_aliases(domain, &inheritance.aliases)?;
         if auto_count > 0 {
             // `elabFieldType` generalizes before elaborating a default. These
@@ -720,11 +723,10 @@ fn elaborate_record_in_world(
             // Its ordinary helper declaration must still pass kernel checking.
             let mut term = context.finish(Typed {
                 value: term.value,
-                type_: domain.clone(),
+                type_: default_domain,
             })?;
-            term.value = context.expand_record_aliases(term.value, &inheritance.aliases)?;
-            term.type_ = context.expand_record_aliases(term.type_, &inheritance.aliases)?;
-            // Close only the written record parameters, physical fields and
+            // Leave aliases open until record_flat_defaults can substitute
+            // their actual fields. Close the parameters, physical fields and
             // method arguments now. Section dependencies are selected across
             // the whole record (including every default) before closing them.
             // Closing the whole lctx here would capture unused section locals
@@ -738,7 +740,6 @@ fn elaborate_record_in_world(
             for (index, local) in locals.iter().enumerate().rev() {
                 context.tick()?;
                 let local_type = context.instantiate(&local.type_)?;
-                let local_type = context.expand_record_aliases(local_type, &inheritance.aliases)?;
                 let style = if index < parameters.len() && local.binder_info == BinderInfo::Default
                 {
                     BinderInfo::Implicit

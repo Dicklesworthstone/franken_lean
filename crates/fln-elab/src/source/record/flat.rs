@@ -425,8 +425,6 @@ impl Context {
             let mut selected = result?;
             selected.value = self.expand_record_aliases(selected.value, &aliases)?;
             selected.type_ = self.expand_record_aliases(selected.type_, &aliases)?;
-            selected.value = self.reduce_record_projections(&selected.value)?;
-            selected.type_ = self.reduce_record_projections(&selected.type_)?;
             declarations.push(self.close_record_flat_default(
                 spec,
                 &fields,
@@ -533,16 +531,9 @@ impl Context {
         name: Name,
         closer: &mut crate::records::Builder,
     ) -> Result<Declaration, NatDefinitionElabError> {
-        // Stop the default reader's field-name scan before a method's binders.
-        selected.value = Expr::app(
-            Expr::lam(
-                Name::anonymous(),
-                selected.type_.clone(),
-                Expr::bvar(0).map_err(|_| failure(SourceInferenceError::Scope))?,
-                BinderInfo::Default,
-            ),
-            selected.value,
-        );
+        // Structure.addDefaults abstracts the fields of reconstructed parents
+        // before reducing projections. Even a sibling discarded by reduction
+        // is an argument of the published helper (e.g. Functor.mapConst).
         let mut used = self.elimination_reads(&selected.value)?;
         used.extend(self.elimination_reads(&selected.type_)?);
         let mut dependencies = Vec::new();
@@ -556,6 +547,18 @@ impl Context {
             }
         }
         dependencies.reverse();
+        selected.value = self.reduce_record_projections(&selected.value)?;
+        selected.type_ = self.reduce_record_projections(&selected.type_)?;
+        // Stop the default reader's field-name scan before a method's binders.
+        selected.value = Expr::app(
+            Expr::lam(
+                Name::anonymous(),
+                selected.type_.clone(),
+                Expr::bvar(0).map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            ),
+            selected.value,
+        );
         let value = closer
             .close(&dependencies, selected.value, true, false)
             .map_err(problem)?;
@@ -622,6 +625,27 @@ impl Context {
             if arguments.len() != spec.parameters.len().saturating_add(spec.fields.len()) {
                 return Err(problem(crate::records::RecordError::InvalidTelescope));
             }
+            let physical = &arguments[spec.parameters.len()..];
+            let leaves: std::collections::BTreeMap<_, _> = fields
+                .iter()
+                .map(|field| (&field.user_name, &field.id))
+                .collect();
+            let mut aliases = inheritance.aliases.clone();
+            for alias in &mut aliases {
+                self.tick()?;
+                // A bare inherited name denotes just the corresponding field.
+                // Resolve it separately from projections written in the RHS,
+                // whose receivers contribute every reconstructed field.
+                alias.value = Some(if let Some(id) = leaves.get(&alias.user_name) {
+                    Expr::fvar((*id).clone())
+                } else {
+                    let value = alias
+                        .value
+                        .take()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    self.flatten_record_value(value, spec, inheritance, physical)?
+                });
+            }
             let mut closer = crate::records::Builder {
                 remaining: budget.max_nodes,
             };
@@ -663,8 +687,8 @@ impl Context {
                     };
                     selected.type_ = self.substitute(body, argument)?;
                 }
-                selected.value = self.reduce_record_projections(&selected.value)?;
-                selected.type_ = self.reduce_record_projections(&selected.type_)?;
+                selected.value = self.expand_record_aliases(selected.value, &aliases)?;
+                selected.type_ = self.expand_record_aliases(selected.type_, &aliases)?;
                 *declaration = self.close_record_flat_default(
                     spec,
                     &fields,
