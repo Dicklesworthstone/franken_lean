@@ -45,11 +45,13 @@ sources() {
 sources >"$next/engine.sources.json"
 
 cargo_bin="${FLN_SITE_CARGO:-cargo}"
-# Cargo judges freshness by mtime, and its fingerprints name files relative to the workspace, so a
-# target directory shared by two checkouts hands one tree's binary to another whose files differ but
-# are older, as a `git archive` extract's are; engine.compiled.json, below, would then record bytes the
-# binary was not built from. So each checkout builds in its own subdirectory, and cargo's build
-# directory, where the fingerprints live, goes there too.
+# Cargo judges freshness by mtime, and it gives a crate inside its workspace (the Judge's crates) the same
+# build identity in every checkout, so a target directory two checkouts share hands one checkout's Judge to
+# another whose files differ but are older, as a `git archive` extract's are; engine.compiled.json, below,
+# would then record bytes the binary was not built from. (The engine is its own workspace, and cargo keys
+# crates outside a workspace's root by absolute path, so its crates are per checkout already.) So each
+# checkout builds in its own subdirectory, and cargo's build directory, where the fingerprints live, goes
+# there too.
 target_dir="${CARGO_TARGET_DIR:-$here/target}/fln-site-$(printf '%s' "$repo" | sha256sum | cut -c1-16)"
 build() {
   CARGO_TARGET_DIR="$target_dir" CARGO_BUILD_BUILD_DIR="$target_dir" "$cargo_bin" build --offline --locked --release "$@"
