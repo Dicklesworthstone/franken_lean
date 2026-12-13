@@ -19,7 +19,7 @@ pub(super) fn is_empty(syntax: &Syntax) -> bool {
             if val == "funext" && kind == &Name::from_components(["null"]) && args.is_empty()))
 }
 
-fn restore(context: &mut Context, before: &Context) {
+pub(super) fn restore(context: &mut Context, before: &Context) {
     let spent = context.txn.budget.heartbeats_consumed;
     *context = before.clone();
     context.txn.budget.heartbeats_consumed = spent;
@@ -261,4 +261,111 @@ impl Context {
             .selector_congruence(&equality, function_type, universe, &selector)?
             .value)
     }
+
+    /// Apply one `Init.Ext` extensionality theorem (`applyExtTheoremAt`, vendored
+    /// `Lean/Elab/Tactic/Ext.lean:220-243`) to `goal`, returning the LIFO work items
+    /// (`Work::Close` followed by open `Work::Goal`s in reverse telescope order so pushing
+    /// onto a LIFO stack processes subgoals in telescope order).
+    pub(super) fn ext_theorem_step<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        fail_unknown_ext: bool,
+    ) -> Result<Vec<Work<'a>>, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
+        self.flush(false)?;
+        let target = self.whnf(&goal.target)?;
+        let Some((_, raw_carrier, _, _)) = equality_target(&target) else {
+            return Err(error(TacticError::ExpectedEquality));
+        };
+        let carrier = self.whnf(&raw_carrier)?;
+        let mut head = &carrier;
+        while let ExprNode::MData { expr, .. } = head.node() {
+            self.tick()?;
+            head = expr;
+        }
+        if matches!(head.node(), ExprNode::ForallE { .. }) {
+            let (value, child) = self.funext_step(&goal)?;
+            return Ok(vec![Work::Close(goal, value), Work::Goal(child)]);
+        }
+        if matches!(head.node(), ExprNode::Sort { level } if level.is_always_zero()) {
+            return self.apply_ext_constant(proof, goal, &["propext"]);
+        }
+        while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+            self.tick()?;
+            head = f;
+        }
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Err(error(TacticError::ApplyMismatch));
+        };
+        if let Some(theorem) = init_ext_theorem(name) {
+            return self.apply_ext_constant(proof, goal, theorem);
+        }
+        if fail_unknown_ext && self.txn.env.contains(&Name::str(name.clone(), "ext")) {
+            return Err(error(TacticError::UnsupportedTactic(
+                Name::from_components(["Lean", "Elab", "Tactic", "Ext", "ext"]),
+            )));
+        }
+        Err(error(TacticError::ApplyMismatch))
+    }
+
+    fn apply_ext_constant<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        theorem: &[&str],
+    ) -> Result<Vec<Work<'a>>, NatDefinitionElabError> {
+        let name = Name::from_components(theorem.iter().copied());
+        if !self.txn.env.contains(&name) {
+            return Err(error(TacticError::ApplyMismatch));
+        }
+        let term = self.constant(&name)?;
+        let instance_start = self.instance_goals.len();
+        let start = proof.work.len();
+        self.apply_proof_term_ordered(
+            proof,
+            goal,
+            term,
+            instance_start,
+            ApplyGoalOrder::Telescope,
+        )?;
+        let mut filtered = Vec::new();
+        for work in proof.work.split_off(start) {
+            match work {
+                Work::Goal(mut subgoal) => {
+                    if self.txn.mvars.is_assigned(&subgoal.id) {
+                        continue;
+                    }
+                    subgoal.target = self.instantiate(&subgoal.target)?;
+                    filtered.push(Work::Goal(subgoal));
+                }
+                other => filtered.push(other),
+            }
+        }
+        Ok(filtered)
+    }
+}
+
+/// Extensionality theorems registered by `Init/Ext.lean:82-90` (`attribute [ext]` and `@[ext]`).
+fn init_ext_theorem(carrier: &Name) -> Option<&'static [&'static str]> {
+    const TABLE: &[(&str, &[&str])] = &[
+        ("Prod", &["Prod", "ext"]),
+        ("PProd", &["PProd", "ext"]),
+        ("MProd", &["MProd", "ext"]),
+        ("Sigma", &["Sigma", "ext"]),
+        ("PSigma", &["PSigma", "ext"]),
+        ("PLift", &["PLift", "ext"]),
+        ("ULift", &["ULift", "ext"]),
+        ("PULift", &["PULift", "ext"]),
+        ("Subtype", &["Subtype", "ext"]),
+        ("Array", &["Array", "ext"]),
+        ("Char", &["Char", "ext"]),
+        ("PUnit", &["PUnit", "ext"]),
+        ("Unit", &["Unit", "ext"]),
+        ("Thunk", &["Thunk", "ext"]),
+    ];
+    TABLE
+        .iter()
+        .find(|(ty, _)| carrier == &Name::from_components([*ty]))
+        .map(|(_, thm)| *thm)
 }

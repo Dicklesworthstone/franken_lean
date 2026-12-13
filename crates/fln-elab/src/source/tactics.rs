@@ -2102,6 +2102,10 @@ impl Context {
             self.obtain_proof_goal(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "rcases"]) {
             self.rcases_proof_goal(proof, goal, args)?;
+        } else if kind == &Name::from_components(["Lean", "Elab", "Tactic", "Ext", "ext"])
+            || kind == &Name::from_components(["Lean", "Elab", "Tactic", "Ext", "tacticExt1___"])
+        {
+            self.ext_proof_goal(proof, goal, kind, args)?;
         } else if kind == &parser_kind(&["Tactic", "refine"])
             || kind == &parser_kind(&["Tactic", "refine'"])
         {

@@ -143,3 +143,71 @@ fn function_equality_requires_all_pointwise_evidence_and_rejects_unsafe_proofs()
         "theorem recovered (f : Nat -> Nat) : f = f := by funext x; rfl",
     );
 }
+
+#[test]
+fn ext_and_ext1_drive_checked_extensionality_proofs_and_reject_invalid_targets() {
+    let base = engine();
+    let root = base.logical_root(&KVMap::new());
+    let result = check(
+        &base,
+        r#"
+theorem ext_fun2 (f g : Nat → Nat → Nat) (h : ∀ a b, f a b = g a b) : f = g := by
+  ext a b
+  exact h a b
+
+theorem ext_implicit (f g : {α : Type} → α → α) (h : ∀ {α} (x : α), f x = g x) : @f = @g := by
+  ext α x
+  exact h x
+
+theorem ext_bare (f g : Nat → Nat → Nat) (h : ∀ a b, f a b = g a b) : f = g := by
+  ext
+  apply h
+
+theorem ext_rintro_tuple (f g : And True True → Nat) (h : ∀ a b, f ⟨a, b⟩ = g ⟨a, b⟩) : f = g := by
+  ext ⟨a, b⟩
+  exact h a b
+
+theorem ext_rintro_typed (f g : Nat → Nat → Nat) (h : ∀ a b, f a b = g a b) : f = g := by
+  ext (a : Nat) _
+  apply h
+
+theorem ext1_once (f g : Nat → Nat → Nat) (h : ∀ a, f a = g a) : f = g := by
+  ext1 a
+  exact h a
+
+theorem ext_depth_1 (f g : Nat → Nat → Nat) (h : ∀ a, f a = g a) : f = g := by
+  ext a : 1
+  exact h a
+
+theorem ext_depth_0 (a : Nat) : a = a := by
+  ext : 0
+  rfl
+
+theorem ext_prop (p q : Prop) (h : p ↔ q) : p = q := by
+  ext
+  exact h
+
+theorem ext_first_fallback (n : Nat) : n = n := by
+  first | ext | rfl
+"#,
+    );
+    assert!(
+        result
+            .environment()
+            .contains(&Name::from_components(["ext_implicit"]))
+    );
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+    for bad in [
+        "theorem bad (n : Nat) : n = n := by ext",
+        "theorem bad : True := by ext",
+        "theorem bad (f g : Nat → Nat → Nat) (h : ∀ a b, f a b = g a b) : f = g := by ext1 a b; exact h a b",
+    ] {
+        let outcome = base.check_source_files(
+            &[bad.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+        assert!(!matches!(outcome, Ok(fln::Outcome::Complete(_))), "{bad}");
+        assert_eq!(base.logical_root(&KVMap::new()), root);
+    }
+}
