@@ -332,3 +332,112 @@ fn quantified_rewrites_and_leaf_closure_restore_every_interrupted_context() {
         }
     }
 }
+
+#[test]
+fn binder_body_rewrite_keeps_admitted_rule_pattern_intact_under_selected_unfolds() {
+    use fln_env::constants::{
+        ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
+    };
+    use fln_env::environment::{DeclarationBudget, DeclarationCommitted};
+    use fln_env::pmap::CollisionBudget;
+    use fln_kernel::capability::{Published, admit};
+    use fln_kernel::council::{Council, CouncilOutcome, convene};
+
+    let mut ctx = context();
+    let nat = Expr::const_(Name::from_components(["Nat"]), vec![]);
+    let def_name = Name::from_components(["wrapId"]);
+    let wrap_decl = fln_kernel::Declaration::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: def_name.clone(),
+            level_params: Vec::new(),
+            type_: arrow(nat.clone(), nat.clone()),
+        },
+        value: Expr::lam(
+            Name::from_components(["x"]),
+            nat.clone(),
+            Expr::bvar(0).unwrap(),
+            BinderInfo::Default,
+        ),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![def_name.clone()],
+    });
+    let Outcome::Complete(admitted) = admit(&ctx.txn.env, wrap_decl, ctx.kernel) else {
+        panic!("wrapId admission")
+    };
+    let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted) else {
+        panic!("wrapId council")
+    };
+    let Outcome::Complete(Published::Committed(DeclarationCommitted::Published(published))) =
+        checked.publish(
+            DeclarationBudget::default(),
+            CollisionBudget::default(),
+            None,
+        )
+    else {
+        panic!("wrapId publish")
+    };
+    ctx.txn.env = published.environment;
+    let wrap = Expr::const_(def_name.clone(), vec![]);
+    let g = local(&mut ctx, "g", arrow(nat.clone(), nat.clone()));
+    let x = Expr::bvar(0).unwrap();
+    // Rule `h : ∀ x : Nat, wrapId x = g x`. Even when `wrapId` is in `premises`
+    // as a selected definition to unfold, `simp_binder_body_rewrite` must NOT
+    // unfold `wrapId` inside `h`'s statement (which would turn `wrapId x` into
+    // `x` and fail to match `fun y => wrapId y`!).
+    local(
+        &mut ctx,
+        "h",
+        arrow(
+            nat.clone(),
+            equality::equation(
+                Level::one(),
+                nat.clone(),
+                Expr::app(wrap.clone(), x.clone()),
+                Expr::app(g.clone(), x.clone()),
+            ),
+        ),
+    );
+    let target = Expr::lam(
+        Name::from_components(["y"]),
+        nat.clone(),
+        Expr::app(wrap, x.clone()),
+        BinderInfo::Default,
+    );
+    let expected = Expr::lam(
+        Name::from_components(["y"]),
+        nat,
+        Expr::app(g, x),
+        BinderInfo::Default,
+    );
+    let unfold_syntax = Syntax::Ident {
+        info: fln_syntax::source::SourceInfo::None,
+        raw_val: fln_syntax::source::ByteSpan::default().into(),
+        val: def_name.clone(),
+        preresolved: Vec::new(),
+    };
+    let premises = [SimpRule::Explicit(RewriteRule {
+        syntax: &unfold_syntax,
+        reverse: false,
+        post: true,
+        global: Some(def_name),
+        occs: RewriteOccs::All,
+    })];
+    let evidence = ctx
+        .simp_binder_rule(
+            &target,
+            &SimpRule::Local(FVarId(Name::from_components(["h"]))),
+            &premises,
+        )
+        .unwrap()
+        .expect("rule h must match wrapId y beneath the lambda without unfolding h's lhs");
+    let (_, _, lhs, rhs) = equality_target(&evidence.type_).unwrap();
+    assert_eq!(lhs, target);
+    assert_eq!(rhs, expected);
+    assert!(!evidence.value.has_expr_mvar());
+    assert!(!evidence.value.has_loose_bvars());
+    assert!(matches!(
+        ctx.txn.env.find(&Name::from_components(["wrapId"])),
+        Some(ConstantInfo::Defn(_))
+    ));
+}

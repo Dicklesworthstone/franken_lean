@@ -622,6 +622,32 @@ impl Context {
             && !index.applications.contains_key(&entry.declaration)
     }
 
+    /// Whether `rule` cannot unfold anything in `index` during `simp_premise_target`
+    /// (which only performs definition unfolding, never theorem rewriting).
+    fn simp_premise_unfold_absent(
+        &self,
+        rule: &SimpRule<'_>,
+        index: Option<&SimpTargetIndex>,
+    ) -> bool {
+        if self.simp_definition_absent(rule, index) {
+            return true;
+        }
+        let (Some(index), SimpRule::Explicit(explicit)) = (index, rule) else {
+            return false;
+        };
+        if explicit.reverse {
+            return false;
+        }
+        let Some(declaration) = explicit.global.as_ref() else {
+            return false;
+        };
+        if matches!(explicit.syntax, Syntax::Ident { val, .. } if self.txn.lctx.find_by_user_name(val).is_some())
+        {
+            return false;
+        }
+        !index.applications.contains_key(declaration)
+    }
+
     /// Every application a candidate rule's key may need to find in `target`: the
     /// target's own, closed over the values of definitions the key path may unfold at
     /// reducible or instance transparency, plus each primitive projection's function
@@ -1635,7 +1661,7 @@ impl Context {
             let index = self.simp_target_index(&target)?;
             let (mut walked, mut skipped) = (false, false);
             for rule in &unfoldable {
-                if self.simp_definition_absent(rule, index.as_ref()) {
+                if self.simp_premise_unfold_absent(rule, index.as_ref()) {
                     skipped = true;
                     continue;
                 }

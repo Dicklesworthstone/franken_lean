@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 mod computed_fields;
 #[path = "imported/custom_eliminators.rs"]
 mod custom_eliminators;
+#[path = "imported/ext.rs"]
+mod ext;
 #[path = "imported/grind.rs"]
 mod grind;
 #[path = "imported/implemented_by.rs"]
@@ -191,6 +193,8 @@ pub struct SourceMetadataReport {
     pub match_patterns: usize,
     /// Ordered symmetry registrations, including dormant scoped rows.
     pub symms: usize,
+    /// Ordered extensionality registrations, including dormant scoped rows.
+    pub exts: usize,
     /// Ordered custom `cases`/`induction` eliminator registrations, including dormant scoped rows.
     pub custom_eliminators: usize,
     /// Physical rows in the pin's grind extension, in module journal order.
@@ -595,6 +599,11 @@ pub enum SourceOleanImportError {
         module: Name,
         error: fln_elab::symm::SymmRegistryError,
     },
+    /// Preserve extensionality registration validation errors separately from admission.
+    Ext {
+        module: Name,
+        error: fln_elab::ext::ExtRegistryError,
+    },
     /// Preserve custom-eliminator validation failures separately from declaration admission.
     CustomEliminator {
         module: Name,
@@ -664,6 +673,11 @@ impl std::fmt::Display for SourceOleanImportError {
                 "module {} symmetry metadata: {error}",
                 module.to_display_string(),
             ),
+            Self::Ext { module, error } => write!(
+                f,
+                "module {} extensionality metadata: {error}",
+                module.to_display_string(),
+            ),
             Self::CustomEliminator { module, error } => write!(
                 f,
                 "module {} custom-eliminator metadata: {error}",
@@ -701,6 +715,10 @@ impl SourceOleanImportError {
             }
             | Self::Symm {
                 error: fln_elab::symm::SymmRegistryError::Limit,
+                ..
+            }
+            | Self::Ext {
+                error: fln_elab::ext::ExtRegistryError::Limit,
                 ..
             }
             | Self::CustomEliminator {
@@ -1266,6 +1284,7 @@ fn prepare_source_metadata_view<'artifact>(
             Name::from_components(metadata::EQUATION_OPTIONS_EXTENSION.split('.')),
             Name::from_components(metadata::MATCHER_INFO_EXTENSION.split('.')),
             Name::from_components(metadata::CUSTOM_ELIMINATOR_EXTENSION.split('.')),
+            Name::from_components(metadata::EXT_EXTENSION.split('.')),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1345,6 +1364,7 @@ fn prepare_source_metadata_view<'artifact>(
             computed_fields: 0,
             match_patterns: 0,
             symms: 0,
+            exts: 0,
             custom_eliminators: 0,
             grind_entries: 0,
             grind_patterns: 0,
@@ -1465,6 +1485,7 @@ fn prepare_source_metadata_view<'artifact>(
                     36 => report.equation_options = entries.len(),
                     37 => report.matcher_infos = entries.len(),
                     38 => report.custom_eliminators = entries.len(),
+                    39 => report.exts = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1685,6 +1706,9 @@ impl Engine {
         let mut symm_scopes =
             symm::Scopes::new(&checked, &decoded.symms, limits.metadata.max_objects)?;
         let mut symms = decoded.symms.into_iter();
+        let mut ext_scopes =
+            ext::Scopes::new(&checked, &decoded.exts, limits.metadata.max_objects)?;
+        let mut exts = decoded.exts.into_iter();
         let mut custom_eliminator_scopes = custom_eliminators::Scopes::new(
             &checked,
             &decoded.custom_eliminators,
@@ -2481,6 +2505,29 @@ impl Engine {
                     })
                     .map_err(|error| symm::error(&report.module, error))?;
             }
+            for _ in 0..report.exts {
+                cancelled!("source-olean/ext");
+                let row = exts.next().ok_or(SourceOleanImportError::Internal(
+                    "extensionality count changed during decode",
+                ))?;
+                ext_scopes.validate_row(
+                    &checked,
+                    &self.environment,
+                    activation.environment(),
+                    index,
+                    &row,
+                )?;
+                activation = activation
+                    .register_ext(fln_elab::ext::ExtEntry {
+                        lemma: fln_elab::ext::ExtLemma {
+                            declaration: row.declaration,
+                            priority: row.priority,
+                            keys: row.keys.into_iter().map(instance_key).collect(),
+                        },
+                        namespace: row.scope,
+                    })
+                    .map_err(|error| ext::error(&report.module, error))?;
+            }
             for _ in 0..report.custom_eliminators {
                 cancelled!("source-olean/custom-eliminator");
                 let row = custom_eliminators
@@ -2815,6 +2862,8 @@ impl Engine {
         })?;
         fln_elab::symm::read(&engine.environment)
             .map_err(|error| symm::error(&roots.first().cloned().unwrap_or_default(), error))?;
+        fln_elab::ext::read(&engine.environment)
+            .map_err(|error| ext::error(&roots.first().cloned().unwrap_or_default(), error))?;
         for kind in [
             fln_elab::eliminator_tags::TagKind::ElabAsElim,
             fln_elab::eliminator_tags::TagKind::SparseCasesOn,
@@ -2875,6 +2924,7 @@ impl Engine {
             || computed_families_left != 0
             || match_patterns.next().is_some()
             || symms.next().is_some()
+            || exts.next().is_some()
             || custom_eliminators.next().is_some()
             || defeq.next().is_some()
             || backward_defeq.next().is_some()
@@ -3296,6 +3346,10 @@ trait Registrar: Sized {
         self,
         entry: fln_elab::symm::SymmEntry,
     ) -> std::result::Result<Self, fln_elab::symm::SymmRegistryError>;
+    fn register_ext(
+        self,
+        entry: fln_elab::ext::ExtEntry,
+    ) -> std::result::Result<Self, fln_elab::ext::ExtRegistryError>;
     fn register_custom_eliminator(
         self,
         entry: fln_elab::custom_eliminators::CustomEliminatorEntry,
@@ -3487,6 +3541,12 @@ impl Registrar for instances::imported::ImportActivation {
         entry: fln_elab::symm::SymmEntry,
     ) -> std::result::Result<Self, fln_elab::symm::SymmRegistryError> {
         self.register_symm(entry)
+    }
+    fn register_ext(
+        self,
+        entry: fln_elab::ext::ExtEntry,
+    ) -> std::result::Result<Self, fln_elab::ext::ExtRegistryError> {
+        self.register_ext(entry)
     }
     fn register_custom_eliminator(
         self,
@@ -5697,6 +5757,12 @@ pub(super) mod tests {
             entry: fln_elab::symm::SymmEntry,
         ) -> std::result::Result<Self, fln_elab::symm::SymmRegistryError> {
             fln_elab::symm::register(&self.0, entry).map(Sequential)
+        }
+        fn register_ext(
+            self,
+            entry: fln_elab::ext::ExtEntry,
+        ) -> std::result::Result<Self, fln_elab::ext::ExtRegistryError> {
+            fln_elab::ext::register(&self.0, entry).map(Sequential)
         }
         fn register_custom_eliminator(
             self,

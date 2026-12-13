@@ -776,6 +776,16 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Retain a global/scoped extensionality row after the importer has validated its
+    /// declaration and key names in the recording module's checked import closure.
+    pub fn register_ext(
+        mut self,
+        entry: crate::ext::ExtEntry,
+    ) -> Result<Self, crate::ext::ExtRegistryError> {
+        self.env = crate::ext::register(&self.env, entry)?;
+        Ok(self)
+    }
+
     /// Retain a global/scoped custom `cases`/`induction` eliminator row after the
     /// importer has validated its declaration and target types in the recording
     /// module's checked import closure.

@@ -77,20 +77,6 @@ impl Context {
             if let ExprNode::Const { name, levels } = head.node()
                 && let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned()
             {
-                if !arguments.is_empty() {
-                    let env = self.txn.env.clone();
-                    if let Some(projection) =
-                        crate::records::projection::class_projection(&env, &definition, || {
-                            self.tick()
-                        })?
-                        && self.instance_registry()?.is_class(&projection.structure)
-                    {
-                        // `backward.whnf.reducibleClassField` uses a separate
-                        // instances-transparency receiver step. Keeping its
-                        // ordinary constant key would guess the pin's path.
-                        return Err(unsupported());
-                    }
-                }
                 let status = crate::reducibility::table(&self.txn.env)
                     .map_err(|error| {
                         failure(SourceInferenceError::Unification(Box::new(
@@ -103,6 +89,20 @@ impl Context {
                         status == crate::reducibility::Reducibility::Reducible
                     });
                 if reducible {
+                    if !arguments.is_empty() {
+                        let env = self.txn.env.clone();
+                        if let Some(projection) =
+                            crate::records::projection::class_projection(&env, &definition, || {
+                                self.tick()
+                            })?
+                            && self.instance_registry()?.is_class(&projection.structure)
+                        {
+                            // `backward.whnf.reducibleClassField` uses a separate
+                            // instances-transparency receiver step. Keeping its
+                            // ordinary constant key would guess the pin's path.
+                            return Err(unsupported());
+                        }
+                    }
                     if definition.safety != DefinitionSafety::Safe {
                         return Err(unsupported());
                     }
@@ -271,7 +271,7 @@ impl Context {
         Ok(indexed)
     }
 
-    pub(super) fn symm_path(
+    pub(in super::super) fn symm_path(
         &mut self,
         expression: &Expr,
         insert: bool,
@@ -360,7 +360,7 @@ impl Context {
         Ok(keys)
     }
 
-    pub(super) fn symm_path_matches(
+    pub(in super::super) fn symm_path_matches(
         &mut self,
         stored: &[Key],
         query: &[Key],
@@ -398,7 +398,7 @@ impl Context {
 /// Matching paths can first differ only at a wildcard/exact edge. Stable
 /// sorting therefore gives `getMatch`'s wildcard-first DFS and preserves leaf
 /// insertion order without any dependence on declaration-name ordering.
-pub(super) fn match_order(left: &[Key], right: &[Key]) -> std::cmp::Ordering {
+pub(in super::super) fn match_order(left: &[Key], right: &[Key]) -> std::cmp::Ordering {
     for (left, right) in left.iter().zip(right) {
         if left != right {
             return if *left == Key::Star {

@@ -211,3 +211,208 @@ theorem ext_first_fallback (n : Nat) : n = n := by
         assert_eq!(base.logical_root(&KVMap::new()), root);
     }
 }
+
+#[test]
+fn ext_honors_imported_olean_ext_extension_reducible_keys_priority_and_scopes() {
+    use fln::source_check::modules::imported::SourceOleanImportLimits;
+    use fln::{OleanCheckLimits, OleanModuleInput};
+    use fln_olean::source_extensions::{
+        DiscrTreeKey, ExtEntry, ReducibilityEntry, ReducibilityStatus,
+    };
+    use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
+    use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget};
+
+    let n = |s: &str| Name::from_components(s.split('.'));
+    let base = Engine::with_source_seed(limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let setup = base
+        .check_source_files(
+            &[r#"
+def MyFun := Nat → Nat
+abbrev RedFun := Nat → Nat
+def OpaqueFun := Nat → Nat
+structure MyBox where
+  val : Nat
+structure ScopedBox where
+  val : Nat
+theorem MyFun.ext {f g : MyFun} (h : ∀ x, f x = g x) : f = g := by
+  funext x
+  exact h x
+theorem MyBox.ext_low {a b : MyBox} (h : False) : a = b := False.rec _ h
+theorem MyBox.ext_high {a b : MyBox} (h : a.val = b.val) : a = b := by
+  cases a
+  cases b
+  cases h
+  rfl
+theorem ScopedBox.ext {a b : ScopedBox} (h : a.val = b.val) : a = b := by
+  cases a
+  cases b
+  cases h
+  rfl
+theorem seed_funext {α : Sort u} {β : α → Sort v} {f g : (x : α) → β x}
+    (h : ∀ x, f x = g x) : f = g := by
+  funext x
+  exact h x
+"#
+            .as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let base_names: std::collections::HashSet<_> = base
+        .environment()
+        .constants()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let new_constants: Vec<_> = setup
+        .engine
+        .environment()
+        .constants()
+        .filter(|(name, _)| !base_names.contains(*name))
+        .map(|(_, info)| info.clone())
+        .collect();
+    let metadata = SourceMetadata {
+        exts: vec![
+            ExtEntry {
+                declaration: n("seed_funext"),
+                priority: 1000,
+                keys: vec![DiscrTreeKey::Arrow, DiscrTreeKey::Star],
+                scope: None,
+            },
+            ExtEntry {
+                declaration: n("MyFun.ext"),
+                priority: 1000,
+                keys: vec![DiscrTreeKey::Const(n("MyFun"), 0)],
+                scope: None,
+            },
+            ExtEntry {
+                declaration: n("MyBox.ext_low"),
+                priority: 1000,
+                keys: vec![DiscrTreeKey::Const(n("MyBox"), 0)],
+                scope: None,
+            },
+            ExtEntry {
+                declaration: n("MyBox.ext_high"),
+                priority: 2000,
+                keys: vec![DiscrTreeKey::Const(n("MyBox"), 0)],
+                scope: None,
+            },
+            ExtEntry {
+                declaration: n("ScopedBox.ext"),
+                priority: 1000,
+                keys: vec![DiscrTreeKey::Const(n("ScopedBox"), 0)],
+                scope: Some(n("ExtScope")),
+            },
+        ],
+        reducibility: vec![ReducibilityEntry {
+            declaration: n("RedFun"),
+            status: ReducibilityStatus::Reducible,
+        }],
+        ..SourceMetadata::default()
+    };
+    let encoded = encode_module_with_source_metadata(
+        ModuleWriteInput {
+            is_module: false,
+            imports: &[],
+            constants: &new_constants,
+            extra_const_names: &[],
+        },
+        &metadata,
+        OleanWriteHeader {
+            version: 2,
+            flags: 1,
+            lean_version: fln_olean::format::PIN_TAG.strip_prefix('v').unwrap(),
+            githash: fln_olean::format::PIN_COMMIT,
+            base_addr: 2 * fln_olean::format::REGION_ALIGN as u64,
+        },
+        WriteBudget::default(),
+    )
+    .unwrap();
+    let module_name = n("ExtLib");
+    let imported = base
+        .import_olean_modules_for_source(
+            &[OleanModuleInput {
+                name: &module_name,
+                artifact: &encoded.bytes,
+                server_artifact: None,
+                private_artifact: None,
+            }],
+            std::slice::from_ref(&module_name),
+            &KVMap::new(),
+            SourceOleanImportLimits::new(OleanCheckLimits::new(1 << 20, limits().kernel)),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(imported.modules[0].exts, 5);
+    assert_eq!(
+        fln_elab::ext::read(imported.engine.environment())
+            .unwrap()
+            .len(),
+        5
+    );
+    let consumer = imported
+        .engine
+        .check_source_files(
+            &[r#"
+theorem use_semireducible_ext (f g : MyFun) (h : ∀ x, f x = g x) : f = g := by
+  ext x
+  exact h x
+
+theorem use_reducible_abbrev_funext (f g : RedFun) (h : ∀ x, f x = g x) : f = g := by
+  ext x
+  exact h x
+
+theorem use_high_priority_ext (a b : MyBox) (h : a.val = b.val) : a = b := by
+  ext
+  exact h
+
+open scoped ExtScope in
+theorem use_scoped_ext (a b : ScopedBox) (h : a.val = b.val) : a = b := by
+  ext
+  exact h
+
+def wrapNat (n : Nat) : Nat := n
+theorem wrap_rule (n : Nat) : wrapNat n = n := rfl
+theorem simp_under_binder (f : (Nat → Nat) → Nat) :
+    f (fun x => wrapNat x) = f (fun x => x) := by
+  simp [wrapNat, wrap_rule]
+"#
+            .as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    for expected in [
+        "use_semireducible_ext",
+        "use_reducible_abbrev_funext",
+        "use_high_priority_ext",
+        "use_scoped_ext",
+        "simp_under_binder",
+    ] {
+        assert!(
+            consumer.engine.environment().contains(&n(expected)),
+            "{expected}"
+        );
+    }
+    // Negative controls:
+    // 1. Semireducible `OpaqueFun` has no @[ext] theorem and must NOT unfold to funext.
+    // 2. Dormant scoped `ScopedBox.ext` must NOT fire without `open scoped ExtScope`.
+    for bad in [
+        "theorem bad_opaque (f g : OpaqueFun) (h : ∀ x, f x = g x) : f = g := by ext x; exact h x",
+        "theorem bad_dormant_scope (a b : ScopedBox) (h : a.val = b.val) : a = b := by ext; exact h",
+    ] {
+        let outcome = imported.engine.check_source_files(
+            &[bad.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+        assert!(!matches!(outcome, Ok(fln::Outcome::Complete(_))), "{bad}");
+    }
+}

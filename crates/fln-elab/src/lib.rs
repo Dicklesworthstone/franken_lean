@@ -35,6 +35,7 @@ pub mod delaborator_tags;
 pub mod deprecations;
 pub mod effects;
 pub mod eliminator_tags;
+pub mod ext;
 pub mod externs;
 pub mod grind_patterns;
 pub mod implemented_by;

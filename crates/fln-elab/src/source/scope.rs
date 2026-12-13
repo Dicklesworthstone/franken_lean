@@ -102,6 +102,9 @@ pub struct SourceScope {
     /// Symmetry lemmas activated by namespaces or selected by local attributes.
     /// Their journal offsets belong to the current public or private world.
     pub symm_scopes: crate::symm::ActiveScopes,
+    /// Extensionality theorems activated by namespaces or selected by local attributes.
+    /// Their journal offsets belong to the current public or private world.
+    pub ext_scopes: crate::ext::ActiveScopes,
     /// Custom `cases`/`induction` eliminators activated by namespaces or local attributes.
     /// Their journal offsets belong to the current public or private world.
     pub custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes,
@@ -162,6 +165,7 @@ impl PartialEq for SourceScope {
             variables,
             instance_scopes,
             symm_scopes,
+            ext_scopes,
             custom_eliminator_scopes,
             local_simp,
             named_simp,
@@ -190,6 +194,7 @@ impl PartialEq for SourceScope {
             && variables.same_scope(&other.variables)
             && instance_scopes == &other.instance_scopes
             && symm_scopes == &other.symm_scopes
+            && ext_scopes == &other.ext_scopes
             && custom_eliminator_scopes == &other.custom_eliminator_scopes
             && local_simp == &other.local_simp
             && named_simp == &other.named_simp
@@ -1557,6 +1562,7 @@ mod tests {
             variables: variables::SectionVariables::default(),
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
+            ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
@@ -1763,6 +1769,7 @@ mod tests {
             variables: variables::SectionVariables::default(),
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
+            ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
@@ -1851,6 +1858,7 @@ mod tests {
             variables: variables::SectionVariables::default(),
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
+            ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),

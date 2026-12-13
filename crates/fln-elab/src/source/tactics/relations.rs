@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::symm::{SymmLemma, SymmRegistryError};
-mod index;
+pub(super) mod index;
 
 pub(super) enum RelationTactic {
     Symmetry,

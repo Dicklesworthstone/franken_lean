@@ -262,10 +262,10 @@ impl Context {
             .value)
     }
 
-    /// Apply one `Init.Ext` extensionality theorem (`applyExtTheoremAt`, vendored
-    /// `Lean/Elab/Tactic/Ext.lean:220-243`) to `goal`, returning the LIFO work items
-    /// (`Work::Close` followed by open `Work::Goal`s in reverse telescope order so pushing
-    /// onto a LIFO stack processes subgoals in telescope order).
+    /// Apply one registered `@[ext]` extensionality theorem (`applyExtTheoremAt`,
+    /// vendored `Lean/Elab/Tactic/Ext.lean:220-243`) to `goal`, returning the LIFO
+    /// work items (`Work::Close` followed by open `Work::Goal`s in reverse telescope
+    /// order so pushing onto a LIFO stack processes subgoals in telescope order).
     pub(super) fn ext_theorem_step<'a>(
         &mut self,
         proof: &mut ProofState<'a>,
@@ -278,6 +278,17 @@ impl Context {
         let Some((_, raw_carrier, _, _)) = equality_target(&target) else {
             return Err(error(TacticError::ExpectedEquality));
         };
+        let raw_carrier = self.instantiate(&raw_carrier)?;
+        let registered = crate::ext::read_with_scopes(&self.txn.env, &self.source_scope.ext_scopes)
+            .map_err(|problem| match problem {
+                crate::ext::ExtRegistryError::Limit => failure(SourceInferenceError::ResourceLimit),
+                problem => failure(SourceInferenceError::Ext(problem)),
+            })?;
+        if !registered.is_empty() {
+            return self.apply_registered_ext(proof, goal, &raw_carrier, registered);
+        }
+        // Minimal headerless source-seed fallback when no imported `extExtension`
+        // journal exists yet (`Engine::with_source_seed()`).
         let carrier = self.whnf(&raw_carrier)?;
         let mut head = &carrier;
         while let ExprNode::MData { expr, .. } = head.node() {
@@ -289,7 +300,7 @@ impl Context {
             return Ok(vec![Work::Close(goal, value), Work::Goal(child)]);
         }
         if matches!(head.node(), ExprNode::Sort { level } if level.is_always_zero()) {
-            return self.apply_ext_constant(proof, goal, &["propext"]);
+            return self.apply_ext_constant(proof, goal, &Name::from_components(["propext"]));
         }
         while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
             self.tick()?;
@@ -299,7 +310,8 @@ impl Context {
             return Err(error(TacticError::ApplyMismatch));
         };
         if let Some(theorem) = init_ext_theorem(name) {
-            return self.apply_ext_constant(proof, goal, theorem);
+            let theorem = Name::from_components(theorem.iter().copied());
+            return self.apply_ext_constant(proof, goal, &theorem);
         }
         if fail_unknown_ext && self.txn.env.contains(&Name::str(name.clone(), "ext")) {
             return Err(error(TacticError::UnsupportedTactic(
@@ -309,17 +321,126 @@ impl Context {
         Err(error(TacticError::ApplyMismatch))
     }
 
+    fn apply_registered_ext<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        raw_carrier: &Expr,
+        registered: Vec<crate::ext::ExtLemma>,
+    ) -> Result<Vec<Work<'a>>, NatDefinitionElabError> {
+        let reduced_carrier =
+            self.whnf_with_transparency(raw_carrier, UnificationTransparency::Abbreviations, true)?;
+        let mut carrier_head = &reduced_carrier;
+        while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = carrier_head.node() {
+            self.tick()?;
+            carrier_head = f;
+        }
+        if matches!(carrier_head.node(), ExprNode::MVar { .. }) {
+            // Never instantiate an unknown equality carrier via an extensionality
+            // theorem (`Lean/Elab/Tactic/Ext.lean:228-236`).
+            return Err(error(TacticError::ApplyMismatch));
+        }
+        let carrier_mvars = self.collect_unassigned_expr_mvars(raw_carrier)?;
+        let query = self.symm_path(raw_carrier, false)?;
+        let mut candidates = Vec::new();
+        for entry in registered {
+            self.tick()?;
+            if self.symm_path_matches(&entry.keys, &query)? {
+                candidates.push(entry);
+            }
+        }
+        // Exact `Lean.Meta.Ext.getExtTheorems` order (`Lean/Meta/Tactic/Ext.lean:51-55`):
+        // wildcard-first DiscrTree order -> stable ascending priority -> reverse
+        // (highest priority first, ties broken by key specificity then recency).
+        candidates.sort_by(|left, right| relations::index::match_order(&left.keys, &right.keys));
+        candidates.sort_by_key(|entry| entry.priority);
+        candidates.reverse();
+
+        let funext_name = Name::from_components(["funext"]);
+        for candidate in candidates {
+            self.tick()?;
+            let before = Box::new(self.clone());
+            let work_len = proof.work.len();
+            let attempt = if candidate.declaration == funext_name {
+                self.funext_step(&goal)
+                    .map(|(value, child)| vec![Work::Close(goal.clone(), value), Work::Goal(child)])
+            } else {
+                self.apply_ext_constant(proof, goal.clone(), &candidate.declaration)
+            };
+            match attempt {
+                Ok(work) => {
+                    if carrier_mvars
+                        .iter()
+                        .any(|id| self.txn.mvars.is_assigned(id))
+                    {
+                        restore(self, &before);
+                        proof.work.truncate(work_len);
+                        continue;
+                    }
+                    return Ok(work);
+                }
+                Err(problem) if backtrack::recoverable(&problem) => {
+                    restore(self, &before);
+                    proof.work.truncate(work_len);
+                }
+                Err(problem) => {
+                    restore(self, &before);
+                    proof.work.truncate(work_len);
+                    return Err(problem);
+                }
+            }
+        }
+        Err(error(TacticError::ApplyMismatch))
+    }
+
+    fn collect_unassigned_expr_mvars(
+        &mut self,
+        root: &Expr,
+    ) -> Result<Vec<MVarId>, NatDefinitionElabError> {
+        if !root.has_expr_mvar() {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![root];
+        while let Some(expr) = pending.pop() {
+            self.tick()?;
+            if !seen.insert(expr.allocation_identity()) {
+                continue;
+            }
+            match expr.node() {
+                ExprNode::MVar { id } => {
+                    if !self.txn.mvars.is_assigned(id) && !result.contains(id) {
+                        result.push(id.clone());
+                    }
+                }
+                ExprNode::App { f, a } => pending.extend([f, a]),
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                }
+                | ExprNode::Lam {
+                    binder_type, body, ..
+                } => pending.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => pending.extend([type_, value, body]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+
     fn apply_ext_constant<'a>(
         &mut self,
         proof: &mut ProofState<'a>,
         goal: ProofGoal,
-        theorem: &[&str],
+        name: &Name,
     ) -> Result<Vec<Work<'a>>, NatDefinitionElabError> {
-        let name = Name::from_components(theorem.iter().copied());
-        if !self.txn.env.contains(&name) {
+        if !self.txn.env.contains(name) {
             return Err(error(TacticError::ApplyMismatch));
         }
-        let term = self.constant(&name)?;
+        let term = self.constant(name)?;
         let instance_start = self.instance_goals.len();
         let start = proof.work.len();
         self.apply_proof_term_ordered(

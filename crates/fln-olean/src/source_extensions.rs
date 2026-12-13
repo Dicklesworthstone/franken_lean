@@ -20,12 +20,13 @@ pub use format::{
     ALIAS_EXTENSION, APP_UNEXPANDER_EXTENSION, AUX_RECURSOR_EXTENSION, BACKWARD_DEFEQ_EXTENSION,
     CLASS_EXTENSION, COE_DECL_EXTENSION, COE_EXTENSION, COMPUTED_FIELD_EXTENSION,
     DEFAULT_EXTENSION, DEFEQ_EXTENSION, DEPRECATED_EXTENSION, ELAB_AS_ELIM_EXTENSION,
-    EXTERN_EXTENSION, GRIND_DONT_CARE, GRIND_EXTENSION, GRIND_GROUND_PATTERN_ANNOTATION,
-    IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION, INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION,
-    NEVER_EXTRACT_EXTENSION, NO_CONFUSION_EXTENSION, NONCOMPUTABLE_EXTENSION,
-    PP_ANONYMOUS_CONSTRUCTOR_EXTENSION, PP_NODOT_EXTENSION, PROJECTION_EXTENSION,
-    PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION, REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION,
-    STRUCTURE_EXTENSION, SYMM_EXTENSION, UNBOX_EXTENSION,
+    EXT_EXTENSION, EXTERN_EXTENSION, GRIND_DONT_CARE, GRIND_EXTENSION,
+    GRIND_GROUND_PATTERN_ANNOTATION, IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION,
+    INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION, NEVER_EXTRACT_EXTENSION, NO_CONFUSION_EXTENSION,
+    NONCOMPUTABLE_EXTENSION, PP_ANONYMOUS_CONSTRUCTOR_EXTENSION, PP_NODOT_EXTENSION,
+    PROJECTION_EXTENSION, PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION,
+    REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION, STRUCTURE_EXTENSION, SYMM_EXTENSION,
+    UNBOX_EXTENSION,
 };
 mod custom_eliminators;
 mod deprecations;
@@ -185,6 +186,18 @@ pub struct SymmEntry {
     pub scope: Option<Name>,
 }
 
+/// A chronological `extExtension` registration (`Lean.Meta.Ext.ExtTheorem`).
+/// Stored paths and priorities are selection metadata, not proof authority;
+/// imported targets may belong to checked dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtEntry {
+    pub declaration: Name,
+    pub priority: u32,
+    pub keys: Vec<DiscrTreeKey>,
+    /// Scoped registrations remain dormant until their namespace is activated.
+    pub scope: Option<Name>,
+}
+
 /// An `export` alias: `alias` names `declaration`. The pin's `export A (x)` in
 /// namespace `B` records `B.x ~> A.x` as `addAlias env a e`, the pair `(a, e)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,6 +338,8 @@ pub struct SourceExtensions {
     pub match_patterns: Vec<Name>,
     /// Global/scoped symmetry registrations, including repeated rows, in source order.
     pub symms: Vec<SymmEntry>,
+    /// Global/scoped extensionality registrations, including repeated rows, in source order.
+    pub exts: Vec<ExtEntry>,
     /// Global/scoped custom `cases`/`induction` eliminator registrations, in source order.
     pub custom_eliminators: Vec<CustomEliminatorEntry>,
     /// One slot per physical grind journal row, in module order. Unsupported
@@ -700,6 +715,29 @@ impl Reader {
             scope,
         })
     }
+    fn ext(&mut self, obj: &Obj) -> Result<ExtEntry, DecodeError> {
+        if obj.is_scalar() {
+            return Err(shape("extensionality entry lacks its scope wrapper"));
+        }
+        let (scope, entry) = match obj.obj_tag() as u8 {
+            format::SCOPE_GLOBAL => {
+                constructor(obj, format::SCOPE_GLOBAL, 1)?;
+                (None, field(obj, 0)?)
+            }
+            format::SCOPE_SCOPED => {
+                constructor(obj, format::SCOPE_SCOPED, 2)?;
+                (Some(self.name(&field(obj, 0)?)?), field(obj, 1)?)
+            }
+            _ => return Err(shape("unknown extensionality scope tag")),
+        };
+        constructor(&entry, 0, format::EXT_POINTERS)?;
+        Ok(ExtEntry {
+            declaration: self.name(&field(&entry, format::EXT_DECL_NAME)?)?,
+            priority: natural(&field(&entry, format::EXT_PRIORITY)?)?,
+            keys: self.keys(&field(&entry, format::EXT_KEYS)?)?,
+            scope,
+        })
+    }
     /// `Name × InlineAttributeKind`, the same Prod as a reducibility entry.
     fn inline(&mut self, obj: &Obj) -> Result<InlineEntry, DecodeError> {
         constructor(obj, 0, format::PROD_POINTERS)?;
@@ -953,6 +991,7 @@ fn decode_batch(
         name(MATCHER_INFO_EXTENSION),
         name(CUSTOM_ELIMINATOR_EXTENSION),
         name(NO_CONFUSION_EXTENSION),
+        name(format::EXT_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -1257,6 +1296,7 @@ fn decode_batch(
                     previous_no_confusion = Some(row.declaration.clone());
                     out.no_confusion.push(row);
                 }
+                43 => out.exts.push(reader.ext(&obj)?),
                 _ => unreachable!("unknown selected extension family"),
             }
         }

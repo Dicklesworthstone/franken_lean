@@ -16,6 +16,7 @@ struct Frame {
     saved: SourceScope,
     public_instances: ActiveScopes,
     public_symm: fln_elab::symm::ActiveScopes,
+    public_ext: fln_elab::ext::ActiveScopes,
     public_custom_eliminators: fln_elab::custom_eliminators::ActiveScopes,
     public_named_simp: fln_elab::source::scope::simp::named::ActiveScopes,
     imported_macros: Option<RegisteredMacros>,
@@ -27,6 +28,7 @@ pub(crate) struct Scopes {
     // Each namespace activation must retain the boundary in its own world.
     public_instances: ActiveScopes,
     public_symm: fln_elab::symm::ActiveScopes,
+    public_ext: fln_elab::ext::ActiveScopes,
     public_custom_eliminators: fln_elab::custom_eliminators::ActiveScopes,
     public_named_simp: fln_elab::source::scope::simp::named::ActiveScopes,
     // Imported macro activations have the same lexical lifetime as opened
@@ -44,6 +46,7 @@ pub(crate) enum TransitionError {
     Option(OptionRefusal),
     Registry(fln_elab::instances::InstanceRegistryError),
     Symm(fln_elab::symm::SymmRegistryError),
+    Ext(fln_elab::ext::ExtRegistryError),
     CustomEliminator(fln_elab::custom_eliminators::CustomEliminatorError),
     NamedSimp(fln_elab::source::scope::simp::SimpSetError),
     Macro(MacroRegistrationError),
@@ -57,6 +60,7 @@ impl TransitionError {
             Self::Option(refusal) => refusal.to_string(),
             Self::Registry(error) => format!("{error:?}"),
             Self::Symm(error) => error.to_string(),
+            Self::Ext(error) => error.to_string(),
             Self::CustomEliminator(error) => error.to_string(),
             Self::NamedSimp(error) => error.to_string(),
             Self::Macro(error) => error.to_string(),
@@ -109,6 +113,22 @@ impl TransitionError {
                     DefinitionFrontendError::Elaborate(
                         fln_elab::NatDefinitionElabError::Inference(
                             fln_elab::source::SourceInferenceError::Symm(error),
+                        ),
+                    ),
+                )),
+            },
+            Self::Ext(fln_elab::ext::ExtRegistryError::Limit) => SourceCheckError::Limit {
+                resource: "extensionality scope entries",
+                limit: fln_elab::ext::MAX_ROWS,
+            },
+            Self::Ext(error) => SourceCheckError::Command {
+                file,
+                command,
+                offset,
+                error: Box::new(EngineExecutionError::Frontend(
+                    DefinitionFrontendError::Elaborate(
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::Ext(error),
                         ),
                     ),
                 )),
@@ -231,6 +251,10 @@ impl Scopes {
                         .activate(env, &self.current.namespace)
                         .map_err(TransitionError::Symm)?;
                     self.current
+                        .ext_scopes
+                        .activate(env, &self.current.namespace)
+                        .map_err(TransitionError::Ext)?;
+                    self.current
                         .custom_eliminator_scopes
                         .activate(env, &self.current.namespace)
                         .map_err(TransitionError::CustomEliminator)?;
@@ -245,6 +269,9 @@ impl Scopes {
                         self.public_symm
                             .activate(public_env, &self.current.namespace)
                             .map_err(TransitionError::Symm)?;
+                        self.public_ext
+                            .activate(public_env, &self.current.namespace)
+                            .map_err(TransitionError::Ext)?;
                         self.public_custom_eliminators
                             .activate(public_env, &self.current.namespace)
                             .map_err(TransitionError::CustomEliminator)?;
@@ -344,6 +371,7 @@ impl Scopes {
             .map_err(TransitionError::Registry)?;
         let mut public_instances = self.public_instances.clone();
         let mut public_symm = self.public_symm.clone();
+        let mut public_ext = self.public_ext.clone();
         let mut public_custom_eliminators = self.public_custom_eliminators.clone();
         let mut public_named_simp = self.public_named_simp.clone();
         let mut imported_macros = self.imported_macros.clone();
@@ -359,6 +387,11 @@ impl Scopes {
             self.observe_namespace(&namespace);
         }
         for entry in fln_elab::symm::read(env).map_err(TransitionError::Symm)? {
+            if let Some(namespace) = entry.namespace {
+                self.observe_namespace(&namespace);
+            }
+        }
+        for entry in fln_elab::ext::read(env).map_err(TransitionError::Ext)? {
             if let Some(namespace) = entry.namespace {
                 self.observe_namespace(&namespace);
             }
@@ -406,6 +439,9 @@ impl Scopes {
                 next.symm_scopes
                     .activate(env, &namespace)
                     .map_err(TransitionError::Symm)?;
+                next.ext_scopes
+                    .activate(env, &namespace)
+                    .map_err(TransitionError::Ext)?;
                 next.custom_eliminator_scopes
                     .activate(env, &namespace)
                     .map_err(TransitionError::CustomEliminator)?;
@@ -419,6 +455,9 @@ impl Scopes {
                     public_symm
                         .activate(public_env, &namespace)
                         .map_err(TransitionError::Symm)?;
+                    public_ext
+                        .activate(public_env, &namespace)
+                        .map_err(TransitionError::Ext)?;
                     public_custom_eliminators
                         .activate(public_env, &namespace)
                         .map_err(TransitionError::CustomEliminator)?;
@@ -446,6 +485,7 @@ impl Scopes {
         self.current = next;
         self.public_instances = public_instances;
         self.public_symm = public_symm;
+        self.public_ext = public_ext;
         self.public_custom_eliminators = public_custom_eliminators;
         self.public_named_simp = public_named_simp;
         self.imported_macros = imported_macros;
@@ -481,6 +521,7 @@ impl Scopes {
         let mut scope = self.current.clone();
         scope.instance_scopes = self.public_instances.clone();
         scope.symm_scopes = self.public_symm.clone();
+        scope.ext_scopes = self.public_ext.clone();
         scope.custom_eliminator_scopes = self.public_custom_eliminators.clone();
         scope.named_simp = self.public_named_simp.clone();
         scope
@@ -494,6 +535,7 @@ impl Scopes {
         if scope.exports_declaration() {
             scope.instance_scopes = self.public_instances.clone();
             scope.symm_scopes = self.public_symm.clone();
+            scope.ext_scopes = self.public_ext.clone();
             scope.named_simp = self.public_named_simp.clone();
         }
         Ok(scope)
@@ -728,18 +770,25 @@ impl Scopes {
     /// bounded independently by the editor's lookup limits.
     pub(super) fn from_checked_prefix(
         current: SourceScope,
-        public_instances: ActiveScopes,
-        public_symm: fln_elab::symm::ActiveScopes,
-        public_custom_eliminators: fln_elab::custom_eliminators::ActiveScopes,
+        public: Option<&SourceScope>,
         env: &Environment,
         max_names: usize,
         max_name_bytes: usize,
     ) -> Result<Self, (&'static str, usize)> {
         let mut scopes = Self {
             current,
-            public_instances,
-            public_symm,
-            public_custom_eliminators,
+            public_instances: public
+                .map(|scope| scope.instance_scopes.clone())
+                .unwrap_or_default(),
+            public_symm: public
+                .map(|scope| scope.symm_scopes.clone())
+                .unwrap_or_default(),
+            public_ext: public
+                .map(|scope| scope.ext_scopes.clone())
+                .unwrap_or_default(),
+            public_custom_eliminators: public
+                .map(|scope| scope.custom_eliminator_scopes.clone())
+                .unwrap_or_default(),
             ..Self::default()
         };
         for (index, (name, _)) in env.constants().enumerate() {
@@ -1055,6 +1104,7 @@ impl Scopes {
                         saved: self.current.clone(),
                         public_instances: self.public_instances.clone(),
                         public_symm: self.public_symm.clone(),
+                        public_ext: self.public_ext.clone(),
                         public_custom_eliminators: self.public_custom_eliminators.clone(),
                         public_named_simp: self.public_named_simp.clone(),
                         imported_macros: self.imported_macros.clone(),
@@ -1071,6 +1121,7 @@ impl Scopes {
                     saved: self.current.clone(),
                     public_instances: self.public_instances.clone(),
                     public_symm: self.public_symm.clone(),
+                    public_ext: self.public_ext.clone(),
                     public_custom_eliminators: self.public_custom_eliminators.clone(),
                     public_named_simp: self.public_named_simp.clone(),
                     imported_macros: self.imported_macros.clone(),
@@ -1100,6 +1151,7 @@ impl Scopes {
                         saved: self.current.clone(),
                         public_instances: self.public_instances.clone(),
                         public_symm: self.public_symm.clone(),
+                        public_ext: self.public_ext.clone(),
                         public_custom_eliminators: self.public_custom_eliminators.clone(),
                         public_named_simp: self.public_named_simp.clone(),
                         imported_macros: self.imported_macros.clone(),
@@ -1136,6 +1188,7 @@ impl Scopes {
                     self.current = frame.saved;
                     self.public_instances = frame.public_instances;
                     self.public_symm = frame.public_symm;
+                    self.public_ext = frame.public_ext;
                     self.public_custom_eliminators = frame.public_custom_eliminators;
                     self.public_named_simp = frame.public_named_simp;
                     self.imported_macros = frame.imported_macros;

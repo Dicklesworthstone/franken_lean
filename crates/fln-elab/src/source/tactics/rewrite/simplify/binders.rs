@@ -282,10 +282,11 @@ impl Context {
                 .simp_occurrence_equality(body, &occurrence, evidence, false)
                 .map(Some);
         }
-        let mut term = self.selected_simp_term(rule)?;
-        if rule.post() {
-            term.type_ = self.simp_premise_target(&term.type_, premises)?;
-        }
+        // Keep the admitted rule pattern intact beneath binders too, matching
+        // `simp_rule_evidence` and the pin's `tryTheoremCore`: unfolding
+        // `.toUnfold` definitions into a theorem's statement before matching
+        // erases patterns and burns work on every candidate rule under binders.
+        let term = self.selected_simp_term(rule)?;
         let key = self.simp_rule_node_key(rule)?;
         let Some(found) = self.instantiate_simp_rule(
             term,

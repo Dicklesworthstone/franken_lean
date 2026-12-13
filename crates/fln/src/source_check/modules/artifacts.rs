@@ -1074,6 +1074,55 @@ impl ArtifactData {
                     scope: entry.namespace,
                 });
         }
+        let exts = |env: &Environment, meter: &mut Meter| {
+            if let Some(journal) = env.extension(&fln_elab::ext::journal_name()) {
+                for entry in journal.entries() {
+                    meter.work(1)?;
+                    meter.bytes(entry.payload.len())?;
+                }
+            }
+            fln_elab::ext::read(env).map_err(|error| match error {
+                fln_elab::ext::ExtRegistryError::Limit => SourceModuleCheckError::Limit {
+                    resource: "native extensionality registrations",
+                    limit: fln_elab::ext::MAX_ROWS,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::ext::journal_name(),
+                    reason: "invalid extensionality journal",
+                },
+            })
+        };
+        let inherited = exts(base, meter)?;
+        let current = exts(checked, meter)?;
+        if !current.starts_with(&inherited) {
+            return Err(SourceModuleCheckError::Extension {
+                module: name.clone(),
+                extension: fln_elab::ext::journal_name(),
+                reason: "extensionality registrations do not extend the checked predecessor journal",
+            });
+        }
+        for entry in current.into_iter().skip(inherited.len()) {
+            meter.work(1)?;
+            if !checked.contains(&entry.lemma.declaration) {
+                return Err(SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::ext::journal_name(),
+                    reason: "an extensionality registration names a hidden declaration",
+                });
+            }
+            metadata.exts.push(fln_olean::source_extensions::ExtEntry {
+                declaration: entry.lemma.declaration,
+                priority: entry.lemma.priority,
+                keys: entry
+                    .lemma
+                    .keys
+                    .into_iter()
+                    .map(artifact_discrimination_key)
+                    .collect(),
+                scope: entry.namespace,
+            });
+        }
         let custom_eliminators = |env: &Environment, meter: &mut Meter| {
             use fln_elab::custom_eliminators::{self, CustomEliminatorError};
             if let Some(journal) = env.extension(&custom_eliminators::journal_name()) {
@@ -2152,6 +2201,14 @@ pub fn extract_native_module_attributes(
     {
         for entry in current.into_iter().skip(inherited.len()) {
             tag(entry.lemma.declaration, "symm".to_owned());
+        }
+    }
+
+    if let (Ok(inherited), Ok(current)) = (fln_elab::ext::read(base), fln_elab::ext::read(checked))
+        && current.starts_with(&inherited)
+    {
+        for entry in current.into_iter().skip(inherited.len()) {
+            tag(entry.lemma.declaration, "ext".to_owned());
         }
     }
 

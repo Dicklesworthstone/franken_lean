@@ -1422,6 +1422,130 @@ fn symmetry_decode_preserves_repeats_and_refuses_forged_scope_or_payload_shapes(
 }
 
 #[test]
+fn ext_decode_preserves_priorities_repeats_and_refuses_forged_shapes() {
+    use fln_olean::source_extensions::{Decoder, EXT_EXTENSION, ExtEntry};
+    use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
+    use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget};
+    let rows = vec![
+        ExtEntry {
+            declaration: n("StateT.ext"),
+            priority: 1000,
+            keys: vec![
+                DiscrTreeKey::Const(n("StateT"), 3),
+                DiscrTreeKey::Star,
+                DiscrTreeKey::Star,
+                DiscrTreeKey::Star,
+            ],
+            scope: None,
+        },
+        ExtEntry {
+            declaration: n("Custom.ext"),
+            priority: 2500,
+            keys: vec![DiscrTreeKey::Arrow, DiscrTreeKey::Star],
+            scope: Some(n("ExtScope")),
+        },
+    ];
+    let encoded = encode_module_with_source_metadata(
+        ModuleWriteInput {
+            is_module: false,
+            imports: &[],
+            constants: &[],
+            extra_const_names: &[],
+        },
+        &SourceMetadata {
+            exts: vec![rows[0].clone(), rows[1].clone(), rows[0].clone()],
+            ..SourceMetadata::default()
+        },
+        OleanWriteHeader {
+            version: 2,
+            flags: 1,
+            lean_version: fln_olean::format::PIN_TAG.strip_prefix('v').unwrap(),
+            githash: fln_olean::format::PIN_COMMIT,
+            base_addr: 2 * fln_olean::format::REGION_ALIGN as u64,
+        },
+        WriteBudget::default(),
+    )
+    .unwrap();
+    let captured = OleanView::parse(&encoded.bytes)
+        .unwrap()
+        .extension_payloads(WalkBudget::default(), 4 << 20)
+        .unwrap();
+    let decoded = read(&captured).unwrap();
+    assert!(!decoded.uninterpreted.contains(&n(EXT_EXTENSION)));
+    assert_eq!(decoded.exts.len(), 3);
+    assert_eq!(decoded.exts[0], rows[0]);
+    assert_eq!(decoded.exts[1], rows[1]);
+    assert_eq!(decoded.exts[2], rows[0]);
+
+    let valid_entry = materialize(
+        &captured
+            .iter()
+            .find(|block| block.name == n(EXT_EXTENSION))
+            .unwrap()
+            .entries[0],
+        0,
+    )
+    .unwrap();
+    let core = valid_entry.ctor_child(0);
+    for malformed in [
+        Obj::mk_nat(0),
+        Obj::mk_ctor(2, vec![core.clone_ref()], &[]),
+        Obj::mk_ctor(1, vec![core.clone_ref()], &[]),
+        Obj::mk_ctor(
+            1,
+            vec![inject_name(&Name::anonymous()), core.clone_ref()],
+            &[],
+        ),
+        Obj::mk_ctor(
+            0,
+            vec![Obj::mk_ctor(
+                0,
+                vec![
+                    inject_name(&Name::anonymous()),
+                    core.ctor_child(1),
+                    core.ctor_child(2),
+                ],
+                &[],
+            )],
+            &[],
+        ),
+        Obj::mk_ctor(
+            0,
+            vec![Obj::mk_ctor(
+                0,
+                vec![core.ctor_child(0), core.ctor_child(1), Obj::mk_nat(7)],
+                &[],
+            )],
+            &[],
+        ),
+        Obj::mk_ctor(
+            0,
+            vec![Obj::mk_ctor(
+                0,
+                vec![core.ctor_child(0), core.ctor_child(1)],
+                &[],
+            )],
+            &[],
+        ),
+    ] {
+        assert!(
+            !read(&one(EXT_EXTENSION, &malformed))
+                .unwrap_err()
+                .is_resource()
+        );
+    }
+
+    let single = one(EXT_EXTENSION, &valid_entry);
+    let mut decoder = Decoder::new(DecodeLimits {
+        max_keys: rows[0].keys.len(),
+        ..DecodeLimits::default()
+    });
+    assert_eq!(decoder.decode(&single).unwrap().exts.len(), 1);
+    assert!(decoder.decode(&single).unwrap_err().is_resource());
+    assert!(decoder.decode(&[]).unwrap_err().is_resource());
+}
+
+#[test]
 fn real_prelude_custom_eliminators_decode_and_reemit_without_recomputation() {
     use fln_olean::source_extensions::{CUSTOM_ELIMINATOR_EXTENSION, CustomEliminatorEntry};
     use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};

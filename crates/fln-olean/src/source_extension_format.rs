@@ -33,6 +33,7 @@
 //! src/Lean/Compiler/IR/UnboxResult.lean: sha256 980931c69e6cb07aead773b5c5143960ad6cff6cc4765c050e12062954e01a0a
 //! src/Lean/Meta/Match/MatchPatternAttr.lean: sha256 f36d6e98af39f988cd066ecfdc00d026b1c962102745082055fffb7c164659f9
 //! src/Lean/Meta/Tactic/Symm.lean: sha256 30128dc01015c517702073afcc6fa10054120e2f15b8e3acf10aaeb2e89eb244
+//! src/Lean/Meta/Tactic/Ext.lean: sha256 93beb6ec9041dd274d3b702ed809dde75965b8579735bdb990084b7e54573323
 //! src/Lean/Elab/App.lean: sha256 df6ff668a2e193355912649e8eaf15a3f7c8234d1fde3e6481bafc18ec19e5e7
 //! stage0/stdlib/Lean/AuxRecursor.c: sha256 6238a82c2bd622b583847db81ba8d86362b544d8e988a9490e340184034a0cfb
 //! src/Lean/Meta/CoeAttr.lean: sha256 b71fe94a3fe4dc0430dda77c5f77c97a5b8fde6f7a9fef5fafaca0b5aaedd0b9
@@ -95,6 +96,12 @@ pub const SIMP_THM_RFL_SCALAR: usize = 2;
 pub const SIMP_THM_BACKWARD_RFL_SCALAR: usize = 3;
 pub const SIMP_THM_POINTERS: usize = 5;
 pub const SIMP_THM_SCALAR_BYTES: usize = 4;
+
+pub const EXT_DECL_NAME: usize = 0;
+pub const EXT_PRIORITY: usize = 1;
+pub const EXT_KEYS: usize = 2;
+pub const EXT_POINTERS: usize = 3;
+pub const EXT_SCALAR_BYTES: usize = 0;
 
 pub const STRUCTURE_FIELD_FIELD_NAME: usize = 0;
 pub const STRUCTURE_FIELD_PROJ_FN: usize = 1;
@@ -186,6 +193,7 @@ pub const TAGGED_RETURN_EXTENSION_PRIVATE_INDEX: u64 = 0;
 pub const COMPUTED_FIELD_EXTENSION: &str = "Lean.Elab.ComputedFields.computedFieldAttr";
 pub const MATCH_PATTERN_EXTENSION: &str = "Lean.matchPatternAttr";
 pub const SYMM_EXTENSION: &str = "Lean.Meta.Symm.symmExt";
+pub const EXT_EXTENSION: &str = "Lean.Meta.Ext.extExtension";
 pub const COE_FN_COE: u8 = 0;
 pub const COE_FN_COE_FUN: u8 = 1;
 pub const COE_FN_COE_SORT: u8 = 2;
