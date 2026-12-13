@@ -26,6 +26,9 @@ on:
       - 'crates/fln-olean/tests/source_parser_extensions.rs'
       - 'crates/fln/src/source_check/modules/**'
       - 'crates/fln/src/source_check/modules.rs'
+      - 'crates/fln/src/source_check/inspect.rs'
+      - 'crates/fln/src/source_check/inspect/symbols.rs'
+      - 'crates/fln-doc/src/**'
       - 'crates/fln-elab/src/source.rs'
       - 'crates/fln-elab/src/coe_decl.rs'
       - 'crates/fln-elab/src/source/coercions/**'
@@ -66,8 +69,16 @@ on:
       - 'crates/fln/tests/source_unsafe_axioms.rs'
       - 'crates/fln-cli/src/source_check.rs'
       - 'crates/fln-cli/src/source_check/**'
+      - 'crates/fln-cli/src/docs_cli.rs'
+      - 'crates/fln-cli/src/search_cli.rs'
+      - 'crates/fln-cli/src/semantic_diff_cli.rs'
+      - 'crates/fln-cli/src/mcp_server.rs'
       - 'examples/native_modules/**'
       - 'crates/fln-cli/tests/source_module_check.rs'
+      - 'crates/fln-cli/tests/module_consumers.rs'
+      - 'crates/fln-cli/tests/docs_and_goals_tui_e2e.rs'
+      - 'crates/fln-cli/tests/semantic_diff_and_search_cli.rs'
+      - 'crates/fln-cli/tests/cache_replay_mcp_e2e.rs'
       - 'crates/fln-cli/tests/source_noncomputable.rs'
       - 'crates/fln-cli/tests/source_compiler_prerequisites.rs'
       - 'crates/fln-cli/tests/unused_variables_lint.rs'
@@ -158,6 +169,7 @@ jobs:
         shell: bash
         run: |
           python3 -I - <<'PY'
+          import re
           import subprocess
           failed = []
 
@@ -166,6 +178,17 @@ jobs:
                   print('RUN', ' '.join(command), flush=True)
                   if subprocess.run(command).returncode:
                       failed.append(' '.join(command))
+
+          def run_with_floor(command, min_passed):
+              print('RUN', ' '.join(command), f'(floor>={min_passed})', flush=True)
+              proc = subprocess.run(command, capture_output=True, text=True)
+              if proc.stdout:
+                  print(proc.stdout, end='', flush=True)
+              if proc.stderr:
+                  print(proc.stderr, end='', flush=True)
+              passed = sum(int(m.group(1)) for m in re.finditer(r'test result: ok\. (\d+) passed;', proc.stdout))
+              if proc.returncode != 0 or passed < min_passed:
+                  failed.append(f"{' '.join(command)} (rc={proc.returncode}, passed={passed} < {min_passed})")
 
           # Run the changed source paths before the broader module regressions.
           run_checks([
@@ -228,9 +251,18 @@ jobs:
               ['cargo', 'test', '--locked', '-p', 'fln-cli', '--test', 'lake_module_build', '--test', 'lake_module_records', '--test', 'lake_lean_config', '--test', 'lake_local_dependencies', '--test', 'build_explain', '--test', 'source_module_visibility', '--test', 'lsp_proof_modules', '--no-fail-fast', '--', '--nocapture', '--test-threads=1'],
               ['cargo', 'test', '--locked', '-p', 'fln', '--test', 'source_default_simp', '--test', 'source_simp_phases', '--test', 'source_simp_auxiliary', '--test', 'source_coe_decl', '--test', 'source_instances', '--test', 'source_pattern_binders', '--no-fail-fast'],
               ['cargo', 'test', '--locked', '-p', 'fln-cli', '--test', 'source_check'],
+              ['cargo', 'test', '--locked', '-p', 'fln-cli', '--test', 'docs_and_goals_tui_e2e', '--test', 'semantic_diff_and_search_cli', '--test', 'cache_replay_mcp_e2e', '--no-fail-fast', '--', '--nocapture', '--test-threads=1'],
               ['cargo', 'clippy', '--locked', '-p', 'fln', '--all-targets', '--', '-D', 'warnings'],
               ['cargo', 'check', '--locked', '--workspace', '--all-targets'],
           ])
+          run_with_floor(
+              ['cargo', 'test', '--locked', '-p', 'fln-cli', '--lib', 'source_check::checked_module::', '--', '--nocapture', '--test-threads=1'],
+              min_passed=2,
+          )
+          run_with_floor(
+              ['cargo', 'test', '--locked', '-p', 'fln-cli', '--test', 'module_consumers', '--no-fail-fast', '--', '--nocapture', '--test-threads=1'],
+              min_passed=5,
+          )
           for command in failed:
               print('FAILED', command, flush=True)
           raise SystemExit(bool(failed))

@@ -32,6 +32,8 @@ struct CachedModule {
     engine: Engine,
     public_environment: Option<Environment>,
     public_scope: Option<fln_elab::source::scope::SourceScope>,
+    entry_declarations: Arc<[Name]>,
+    entry_exported_declarations: Option<Arc<[Name]>>,
     export: Arc<replay::Export>,
     /// Present only after artifact-mode import/extension checks. Checking and
     /// compilation use different header semantics and cannot share cache hits.
@@ -477,6 +479,9 @@ pub(super) fn run_collecting(
     let mut result_roots: BTreeMap<usize, LogicalRoot> = BTreeMap::new();
     let mut public_result_roots: BTreeMap<usize, Option<LogicalRoot>> = BTreeMap::new();
     let mut entry_result = None;
+    let mut entry_imported_logical_root = None;
+    let mut entry_declarations = Vec::new();
+    let mut entry_exported_declarations = None;
     let mut entry_public_environment = None;
     let mut entry_public_scope = None;
     for &index in &plan.order {
@@ -587,6 +592,8 @@ pub(super) fn run_collecting(
         });
         let public_environment;
         let mut public_scope = None;
+        let module_declarations: Arc<[Name]>;
+        let module_exported_declarations: Option<Arc<[Name]>>;
         let mut checked = if let Some(cached) = hit {
             meter.work(cached.work)?;
             meter.bytes(cached.bytes)?;
@@ -602,6 +609,8 @@ pub(super) fn run_collecting(
             reused_modules += 1;
             public_environment = cached.public_environment.clone();
             public_scope = cached.public_scope.clone();
+            module_declarations = Arc::clone(&cached.entry_declarations);
+            module_exported_declarations = cached.entry_exported_declarations.clone();
             provenance.push(ModuleProvenance {
                 name: module.name.clone(),
                 decision: ModuleDecision::ReusedInSession,
@@ -818,6 +827,24 @@ pub(super) fn run_collecting(
                     replayed_declarations += hit.export.declarations.len();
                 }
                 public_environment = hit.public_environment.clone();
+                module_declarations = Arc::from(
+                    hit.engine
+                        .environment()
+                        .constants_added_since(imported.environment())
+                        .map(|(name, _)| name.clone())
+                        .collect::<Vec<_>>(),
+                );
+                module_exported_declarations = public_environment.as_ref().map(|pub_env| {
+                    let pub_base = public_imports
+                        .as_ref()
+                        .map_or(imported.environment(), Engine::environment);
+                    Arc::from(
+                        pub_env
+                            .constants_added_since(pub_base)
+                            .map(|(name, _)| name.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                });
                 let scope = fln_elab::source::scope::SourceScope {
                     private_module: plan.headers[index]
                         .module_system
@@ -848,6 +875,8 @@ pub(super) fn run_collecting(
                                 engine: hit.engine,
                                 public_environment: hit.public_environment,
                                 public_scope: None,
+                                entry_declarations: Arc::clone(&module_declarations),
+                                entry_exported_declarations: module_exported_declarations.clone(),
                                 export: Arc::clone(&hit.export),
                                 artifact: Some(Arc::clone(&hit.artifact)),
                                 commands: hit.commands,
@@ -978,6 +1007,25 @@ pub(super) fn run_collecting(
                     .map(|world| world.engine().environment().clone());
                 public_scope = public.as_ref().map(|world| world.scope().clone());
                 let public_base = public.as_ref().map(|world| world.file_base().clone());
+                module_declarations = Arc::from(
+                    checked
+                        .engine
+                        .environment()
+                        .constants_added_since(imported.environment())
+                        .map(|(name, _)| name.clone())
+                        .collect::<Vec<_>>(),
+                );
+                module_exported_declarations = public_base
+                    .as_ref()
+                    .zip(public_environment.as_ref())
+                    .map(|(pub_base, pub_env)| {
+                        Arc::from(
+                            pub_env
+                                .constants_added_since(pub_base)
+                                .map(|(name, _)| name.clone())
+                                .collect::<Vec<_>>(),
+                        )
+                    });
                 let export = if let Some(public) = public {
                     let export = public.finish()?;
                     replayed_declarations += export.declarations.len();
@@ -1030,6 +1078,8 @@ pub(super) fn run_collecting(
                                 engine: checked.engine.clone(),
                                 public_environment: public_environment.clone(),
                                 public_scope: public_scope.clone(),
+                                entry_declarations: Arc::clone(&module_declarations),
+                                entry_exported_declarations: module_exported_declarations.clone(),
                                 export: Arc::clone(&export),
                                 artifact,
                                 commands: checked.commands,
@@ -1092,6 +1142,9 @@ pub(super) fn run_collecting(
             })?;
         theorems += checked.theorems;
         if index == plan.entry {
+            entry_imported_logical_root = Some(checked.base_logical_root);
+            entry_declarations = module_declarations.to_vec();
+            entry_exported_declarations = module_exported_declarations.map(|names| names.to_vec());
             checked.files = plan.order.len();
             checked.commands = commands;
             checked.theorems = theorems;
@@ -1117,6 +1170,10 @@ pub(super) fn run_collecting(
                     .map(|&index| modules[index].name.clone())
                     .collect(),
                 replayed_declarations,
+                entry_imported_logical_root: entry_imported_logical_root
+                    .expect("entry is last in its postorder"),
+                entry_declarations,
+                entry_exported_declarations,
                 public_environment: entry_public_environment,
                 public_scope: entry_public_scope,
             },

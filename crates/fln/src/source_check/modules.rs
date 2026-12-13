@@ -116,12 +116,62 @@ impl SourceModuleCheckLimits {
     }
 }
 
+/// Checked simp/instance attribute facts for a module's own admitted constants.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceModuleDeclarationFacts {
+    pub simp_names: std::collections::BTreeSet<Name>,
+    pub instance_names: std::collections::BTreeSet<Name>,
+}
+
+/// Extract simp and typeclass-instance flags for `entry_declarations` from a
+/// checked environment without scanning unrelated imports into caller inventories.
+pub fn entry_declaration_facts(
+    environment: &Environment,
+    entry_declarations: &[Name],
+) -> SourceModuleDeclarationFacts {
+    let mut facts = SourceModuleDeclarationFacts::default();
+    if entry_declarations.is_empty() {
+        return facts;
+    }
+    let owned: std::collections::BTreeSet<&Name> = entry_declarations.iter().collect();
+    if let Ok(registry) = fln_elab::instances::InstanceRegistry::read(environment) {
+        for name in entry_declarations {
+            if registry.is_instance(name) {
+                facts.instance_names.insert(name.clone());
+            }
+        }
+    }
+    if let Ok(entries) = fln_elab::source::scope::simp::read(environment) {
+        for entry in entries {
+            if owned.contains(&entry.declaration) {
+                facts.simp_names.insert(entry.declaration);
+            }
+        }
+    }
+    facts
+}
+
+/// Whether `name` carries Lean's module-private `_private.<module>.0` prefix.
+pub fn is_private_declaration_name(name: &Name) -> bool {
+    fln_elab::source::scope::SourceScope::is_private_name(name)
+}
+
 #[derive(Debug)]
 pub struct SourceModuleCheck {
     pub checked: SourceFileCheck,
     pub module_order: Vec<Name>,
     /// Declarations actually replayed in this invocation, not cache-hit work.
     pub replayed_declarations: usize,
+    /// Logical root of the entry module's imported environment immediately
+    /// before checking the entry module itself (combining external `.olean`
+    /// and local source imports).
+    pub entry_imported_logical_root: LogicalRoot,
+    /// Constant names admitted by the entry module itself (excluding all
+    /// imported constants), in deterministic environment delta order.
+    pub entry_declarations: Vec<Name>,
+    /// For `module`-system files, the constant names exported by the entry
+    /// module in its public interface; `None` for legacy files.
+    pub entry_exported_declarations: Option<Vec<Name>>,
     /// The exact checked exported prefix for semantic observations inside a
     /// public declaration. Kept only by native module checking; callers cannot
     /// supply or replace this provenance with a filtered environment.

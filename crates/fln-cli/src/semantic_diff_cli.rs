@@ -1,15 +1,18 @@
-//! Real `fln diff --source` and `fln diff --merge` CLI backed by `fln::Engine`
-//! kernel verification and `fln_trace` multi-level semantic diff & conflict-aware
-//! 3-way semantic merge (plan §15.3b).
+//! Real `fln diff --source` and `fln diff --merge` CLI backed by the checked
+//! module pipeline (`source_check::checked_module`) and `fln_trace` multi-level
+//! semantic diff & conflict-aware 3-way semantic merge (plan §15.3b).
 
+use crate::source_check::checked_module::{
+    self, CheckedModuleDeclaration, CheckedModuleError, CheckedModuleOptions, CheckedModuleView,
+    posture_label,
+};
+use crate::source_check::take_import_posture_option;
 use crate::{
-    MultiplexerOutput, SOURCE_RUN_DEFAULT_MAX_BYTES, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError,
-    read_bounded,
+    MultiplexerOutput, OLEAN_CHECK_KERNEL_STACK_BYTES, SOURCE_RUN_DEFAULT_MAX_BYTES,
+    SOURCE_RUN_KERNEL_STACK_BYTES, UsageError, default_import_jobs, take_jobs_option,
 };
-use fln::{
-    ConstantInfo, DefinitionSafety, Engine, EngineExecutionLimits, Environment, KVMap, Outcome,
-    QuotKind, ReducibilityHints,
-};
+use fln::source_check::modules::reuse::ImportPosture;
+use fln::{ConstantInfo, DefinitionSafety, Environment, QuotKind, ReducibilityHints};
 use fln_core::expr::{Expr, ExprNode};
 use fln_core::name::Name;
 use fln_hash::canon::{CanonHasher, Canonical};
@@ -21,6 +24,7 @@ use fln_trace::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 const SEMANTIC_DIFF_SCHEMA: &str = "fln.semantic-diff/1";
@@ -30,14 +34,15 @@ const MAX_EXPR_WALK_NODES: usize = 250_000;
 pub(crate) const SEMANTIC_DIFF_USAGE: &str = concat!(
     "Usage:\n",
     "  fln diff [--json] [--max-bytes BYTES] LEFT.olean RIGHT.olean\n",
-    "  fln diff --source [--json] [--max-bytes BYTES] LEFT.lean RIGHT.lean\n",
-    "  fln diff --merge [--json] [--max-bytes BYTES] BASE.lean LEFT.lean RIGHT.lean\n",
+    "  fln diff --source [--import-posture recheck|reuse-verified] [--jobs N] [--json] [--max-bytes BYTES] LEFT.lean RIGHT.lean\n",
+    "  fln diff --merge [--import-posture recheck|reuse-verified] [--jobs N] [--json] [--max-bytes BYTES] BASE.lean LEFT.lean RIGHT.lean\n",
     "\n",
-    "`--source` elaborates and kernel-checks two Lean source files and computes a\n",
-    "multi-level semantic diff (interface, proof, reduction, executable, evidence)\n",
-    "via Palimpsest (`fln-trace`, plan §15.3b), identifying proof-only edits.\n",
+    "`--source` checks two Lean source modules (including headers and explicit imports, without\n",
+    "executing `#eval`) and computes a multi-level semantic diff (interface, proof, reduction,\n",
+    "executable, evidence) via Palimpsest (`fln-trace`, plan §15.3b), identifying proof-only edits\n",
+    "and import changes.\n",
     "`--merge` performs a conflict-aware 3-way semantic merge over BASE, LEFT, RIGHT,\n",
-    "blocking silent merges on declaration divergence or cross-declaration\n",
+    "blocking silent merges on declaration divergence, import divergence, or cross-declaration\n",
     "read-after-write hazards.\n",
 );
 
@@ -47,6 +52,8 @@ pub(crate) enum SemanticDiffCommand {
     SourceDiff {
         left: PathBuf,
         right: PathBuf,
+        import_posture: ImportPosture,
+        jobs: NonZeroUsize,
         max_bytes: usize,
         json: bool,
     },
@@ -54,6 +61,8 @@ pub(crate) enum SemanticDiffCommand {
         base: PathBuf,
         left: PathBuf,
         right: PathBuf,
+        import_posture: ImportPosture,
+        jobs: NonZeroUsize,
         max_bytes: usize,
         json: bool,
     },
@@ -93,6 +102,9 @@ pub(crate) fn requests_semantic_mode(arguments: &[OsString]) -> bool {
 }
 
 pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SemanticDiffCommand, UsageError> {
+    let (arguments, jobs_opt) = take_jobs_option(arguments)?;
+    let (arguments, import_posture) = take_import_posture_option(arguments)?;
+    let jobs = jobs_opt.unwrap_or_else(default_import_jobs);
     let mut iter = arguments.into_iter();
     let mut source_mode = false;
     let mut merge_mode = false;
@@ -164,6 +176,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SemanticDiffCommand, Usa
             base,
             left,
             right,
+            import_posture,
+            jobs,
             max_bytes,
             json,
         })
@@ -179,6 +193,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SemanticDiffCommand, Usa
         Ok(SemanticDiffCommand::SourceDiff {
             left,
             right,
+            import_posture,
+            jobs,
             max_bytes,
             json,
         })
@@ -194,8 +210,9 @@ fn error_output(
     json: bool,
 ) -> MultiplexerOutput {
     if json {
+        let incomplete = matches!(class, "resource" | "inconclusive" | "cancelled" | "io");
         let out = format!(
-            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"detail\":{}}}\n",
+            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"incomplete\":{incomplete},\"detail\":{}}}\n",
             json_string(schema),
             json_string(class),
             json_string(detail),
@@ -207,6 +224,35 @@ fn error_output(
         }
     } else {
         MultiplexerOutput::failure(format!("fln {label}: {class}: {detail}\n"), code)
+    }
+}
+
+fn checked_error_output(
+    schema: &str,
+    label: &str,
+    err: &CheckedModuleError,
+    json: bool,
+) -> MultiplexerOutput {
+    if json {
+        let out = format!(
+            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"diagnosticClass\":{},\"authoritative\":{},\"incomplete\":{},\"detail\":{}}}\n",
+            json_string(schema),
+            json_string(err.consumer_class),
+            json_string(err.diagnostic_class),
+            err.authoritative,
+            err.is_incomplete(),
+            json_string(&err.detail),
+        );
+        MultiplexerOutput {
+            stdout: out,
+            stderr: String::new(),
+            exit_code: err.exit_code,
+        }
+    } else {
+        MultiplexerOutput::failure(
+            format!("fln {label}: {}: {}\n", err.consumer_class, err.detail),
+            err.exit_code,
+        )
     }
 }
 
@@ -223,7 +269,7 @@ pub(crate) fn run(cmd: SemanticDiffCommand) -> MultiplexerOutput {
     };
     let worker = std::thread::Builder::new()
         .name("fln-semantic-diff".to_owned())
-        .stack_size(SOURCE_RUN_KERNEL_STACK_BYTES)
+        .stack_size(OLEAN_CHECK_KERNEL_STACK_BYTES.max(SOURCE_RUN_KERNEL_STACK_BYTES))
         .spawn(move || run_inner(cmd));
     match worker {
         Ok(handle) => match handle.join() {
@@ -249,65 +295,70 @@ pub(crate) fn run(cmd: SemanticDiffCommand) -> MultiplexerOutput {
 }
 
 struct CheckedFileSnapshots {
+    view: CheckedModuleView,
     root_hex: String,
+    imported_root_hex: String,
     snapshots: BTreeMap<Name, DeclSemanticSnapshot>,
+    /// Digests of imported constants directly referenced by this module's own declarations.
+    referenced_import_digests: BTreeMap<Name, [u8; 32]>,
 }
 
 fn check_file_to_snapshots(
     path: &Path,
-    max_bytes: usize,
-) -> Result<CheckedFileSnapshots, (&'static str, String, u8)> {
-    let bytes = read_bounded(path, max_bytes, "Lean source")
-        .map_err(|e| (e.class(), e.to_string(), e.exit_code()))?;
-    let source = std::str::from_utf8(&bytes).map_err(|_| {
-        (
-            "input",
-            format!("{} is not valid UTF-8", path.display()),
-            1u8,
-        )
-    })?;
-    let limits = EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES);
-    let outcome = Engine::from_environment(Environment::new()).execute_source_commands_with_checks(
-        source.as_bytes(),
-        &KVMap::new(),
-        limits,
-    );
-    let exec = match outcome {
-        Ok(Outcome::Complete(exec)) => exec,
-        Ok(Outcome::Inconclusive(inc)) => {
-            return Err(("inconclusive", format!("{}: {inc:?}", path.display()), 3));
-        }
-        Ok(Outcome::InternalFault(fault)) => {
-            return Err((
-                "internal-fault",
-                format!("{}: {fault:?}", path.display()),
-                4,
-            ));
-        }
-        Err(err) => {
-            return Err(("check-rejected", format!("{}: {err}", path.display()), 1));
-        }
-    };
+    options: CheckedModuleOptions<'_>,
+) -> Result<CheckedFileSnapshots, CheckedModuleError> {
+    let view = checked_module::check_file(path, options)?;
+    let own_admitted: BTreeSet<&Name> = view
+        .declarations
+        .iter()
+        .map(|decl| &decl.admitted_name)
+        .collect();
+    let own_display_by_admitted: BTreeMap<&Name, &Name> = view
+        .declarations
+        .iter()
+        .map(|decl| (&decl.admitted_name, &decl.display_name))
+        .collect();
 
     let mut snapshots = BTreeMap::new();
-    for (name, info) in exec.batch.engine.environment().constants() {
-        let snap = build_decl_snapshot(name, info).map_err(|()| {
-            (
-                "inconclusive",
-                format!(
-                    "{}: declaration `{}` exceeded expression dependency walk budget ({MAX_EXPR_WALK_NODES} nodes)",
-                    path.display(),
-                    name.to_display_string()
-                ),
-                3u8,
-            )
+    let mut referenced_import_digests = BTreeMap::new();
+    for decl in &view.declarations {
+        let key = if !snapshots.contains_key(&decl.display_name) {
+            decl.display_name.clone()
+        } else {
+            decl.admitted_name.clone()
+        };
+        let (snap, imported_refs) = build_decl_snapshot(
+            &key,
+            decl,
+            &view.environment,
+            &own_admitted,
+            &own_display_by_admitted,
+        )
+        .map_err(|()| CheckedModuleError {
+            diagnostic_class: "inconclusive",
+            consumer_class: "inconclusive",
+            detail: format!(
+                "{}: declaration `{}` exceeded expression dependency walk budget ({MAX_EXPR_WALK_NODES} nodes)",
+                path.display(),
+                decl.display_name.to_display_string()
+            ),
+            authoritative: false,
+            exit_code: 3,
         })?;
-        snapshots.insert(name.clone(), snap);
+        for (imp_name, imp_digest) in imported_refs {
+            referenced_import_digests.insert(imp_name, imp_digest);
+        }
+        snapshots.insert(key, snap);
     }
 
+    let root_hex = view.logical_root.0.to_hex();
+    let imported_root_hex = view.imported_logical_root.0.to_hex();
     Ok(CheckedFileSnapshots {
-        root_hex: exec.batch.result_logical_root.0.to_hex(),
+        view,
+        root_hex,
+        imported_root_hex,
         snapshots,
+        referenced_import_digests,
     })
 }
 
@@ -396,12 +447,30 @@ fn collect_const_refs(expr: &Expr, self_name: &Name, out: &mut BTreeSet<Name>) -
     Ok(())
 }
 
-fn build_decl_snapshot(name: &Name, info: &ConstantInfo) -> Result<DeclSemanticSnapshot, ()> {
-    let base = info.constant_val();
+fn imported_non_proof_digest(info: &ConstantInfo) -> Option<[u8; 32]> {
+    if matches!(info, ConstantInfo::Thm(_)) {
+        return None;
+    }
+    Some(Environment::decl_content_digest(info).0)
+}
 
-    // 1. Interface fingerprint: kind + universe params + type (+ structural signature).
+type BuiltDeclSnapshot = (DeclSemanticSnapshot, Vec<(Name, [u8; 32])>);
+
+fn build_decl_snapshot(
+    snapshot_name: &Name,
+    decl: &CheckedModuleDeclaration,
+    environment: &Environment,
+    own_admitted: &BTreeSet<&Name>,
+    own_display_by_admitted: &BTreeMap<&Name, &Name>,
+) -> Result<BuiltDeclSnapshot, ()> {
+    let info = &decl.info;
+    let base = info.constant_val();
+    let self_admitted = &decl.admitted_name;
+
+    // 1. Interface fingerprint: visibility + kind + universe params + type (+ structural signature).
     let mut iface = CanonHasher::new(Domain::DeclContent);
-    iface.str("fln.semantic-diff.interface/1");
+    iface.str("fln.semantic-diff.interface/2");
+    iface.bool(decl.is_private);
     iface.str(info.kind_name());
     iface.u64(base.level_params.len() as u64);
     for lp in &base.level_params {
@@ -455,8 +524,8 @@ fn build_decl_snapshot(name: &Name, info: &ConstantInfo) -> Result<DeclSemanticS
     let mut executable = CanonHasher::new(Domain::DeclContent);
     executable.str("fln.semantic-diff.executable/1");
 
-    let mut reads_decls = BTreeSet::new();
-    collect_const_refs(&base.type_, name, &mut reads_decls)?;
+    let mut raw_reads = BTreeSet::new();
+    collect_const_refs(&base.type_, self_admitted, &mut raw_reads)?;
 
     match info {
         ConstantInfo::Axiom(a) => {
@@ -465,14 +534,14 @@ fn build_decl_snapshot(name: &Name, info: &ConstantInfo) -> Result<DeclSemanticS
         }
         ConstantInfo::Thm(t) => {
             t.value.write_body(&mut proof);
-            collect_const_refs(&t.value, name, &mut reads_decls)?;
+            collect_const_refs(&t.value, self_admitted, &mut raw_reads)?;
             // Theorems are proof-irrelevant: fixed reduction/executable fingerprints.
             reduction.u8(1);
             executable.u8(1);
         }
         ConstantInfo::Defn(d) => {
             d.value.write_body(&mut proof);
-            collect_const_refs(&d.value, name, &mut reads_decls)?;
+            collect_const_refs(&d.value, self_admitted, &mut raw_reads)?;
             write_hints(&mut reduction, d.hints);
             write_safety(&mut reduction, d.safety);
             if d.safety == DefinitionSafety::Safe {
@@ -483,7 +552,7 @@ fn build_decl_snapshot(name: &Name, info: &ConstantInfo) -> Result<DeclSemanticS
         }
         ConstantInfo::Opaque(o) => {
             o.value.write_body(&mut proof);
-            collect_const_refs(&o.value, name, &mut reads_decls)?;
+            collect_const_refs(&o.value, self_admitted, &mut raw_reads)?;
             reduction.u8(2);
             executable.bool(o.is_unsafe);
             o.value.write_body(&mut executable);
@@ -498,8 +567,8 @@ fn build_decl_snapshot(name: &Name, info: &ConstantInfo) -> Result<DeclSemanticS
             executable.u64(ind.ctors.len() as u64);
         }
         ConstantInfo::Ctor(c) => {
-            if &c.induct != name {
-                reads_decls.insert(c.induct.clone());
+            if &c.induct != self_admitted {
+                raw_reads.insert(c.induct.clone());
             }
             reduction.u32(c.cidx);
             reduction.u32(c.num_fields);
@@ -510,28 +579,60 @@ fn build_decl_snapshot(name: &Name, info: &ConstantInfo) -> Result<DeclSemanticS
             reduction.bool(r.k);
             reduction.u64(r.rules.len() as u64);
             for rule in &r.rules {
-                if &rule.ctor != name {
-                    reads_decls.insert(rule.ctor.clone());
+                if &rule.ctor != self_admitted {
+                    raw_reads.insert(rule.ctor.clone());
                 }
                 rule.ctor.write_body(&mut reduction);
                 reduction.u32(rule.nfields);
                 rule.rhs.write_body(&mut reduction);
                 rule.rhs.write_body(&mut proof);
-                collect_const_refs(&rule.rhs, name, &mut reads_decls)?;
+                collect_const_refs(&rule.rhs, self_admitted, &mut raw_reads)?;
             }
             executable.bool(r.k);
         }
     }
 
-    let evidence_digest = Environment::decl_content_digest(info).0;
-    let mut snap = DeclSemanticSnapshot::new(name.clone())
+    // Bind directly referenced imported constants so editing an imported
+    // dependency invalidates downstream consumers cleanly.
+    let mut evidence = CanonHasher::new(Domain::DeclContent);
+    evidence.str("fln.semantic-diff.evidence/2");
+    evidence.bytes(&Environment::decl_content_digest(info).0);
+    let mut reads_decls = BTreeSet::new();
+    let mut imported_refs = Vec::new();
+    for dep in &raw_reads {
+        if let Some(display) = own_display_by_admitted.get(dep) {
+            reads_decls.insert((*display).clone());
+        } else {
+            reads_decls.insert(dep.clone());
+            if !own_admitted.contains(dep)
+                && let Some(dep_info) = environment.find(dep)
+            {
+                let dep_digest = Environment::decl_content_digest(dep_info).0;
+                dep.write_body(&mut evidence);
+                evidence.bytes(&dep_digest);
+                imported_refs.push((dep.clone(), dep_digest));
+                if let Some(non_proof) = imported_non_proof_digest(dep_info) {
+                    dep.write_body(&mut reduction);
+                    reduction.bytes(&non_proof);
+                    dep.write_body(&mut executable);
+                    executable.bytes(&non_proof);
+                }
+            }
+        }
+    }
+
+    let mut snap = DeclSemanticSnapshot::new(snapshot_name.clone())
         .with_level(DiffLevel::Interface, interface_digest)
         .with_level(DiffLevel::Proof, proof.finish().0)
         .with_level(DiffLevel::Reduction, reduction.finish().0)
         .with_level(DiffLevel::Executable, executable.finish().0)
-        .with_level(DiffLevel::Evidence, evidence_digest);
+        .with_level(DiffLevel::Evidence, evidence.finish().0);
     snap.reads_decls = reads_decls;
-    Ok(snap)
+    Ok((snap, imported_refs))
+}
+
+fn imports_changed_between(a: &CheckedModuleView, b: &CheckedModuleView) -> bool {
+    a.declared_imports != b.declared_imports || a.imported_logical_root != b.imported_logical_root
 }
 
 fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
@@ -540,24 +641,52 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
         SemanticDiffCommand::SourceDiff {
             left,
             right,
+            import_posture,
+            jobs,
             max_bytes,
             json,
         } => {
-            let before = match check_file_to_snapshots(&left, max_bytes) {
-                Ok(c) => c,
-                Err((cls, detail, code)) => {
-                    return error_output(SEMANTIC_DIFF_SCHEMA, "diff", cls, &detail, code, json);
-                }
+            let check_opts = CheckedModuleOptions {
+                max_bytes,
+                jobs,
+                posture: import_posture,
+                cancellation: None,
             };
-            let after = match check_file_to_snapshots(&right, max_bytes) {
+            let before = match check_file_to_snapshots(&left, check_opts) {
                 Ok(c) => c,
-                Err((cls, detail, code)) => {
-                    return error_output(SEMANTIC_DIFF_SCHEMA, "diff", cls, &detail, code, json);
-                }
+                Err(err) => return checked_error_output(SEMANTIC_DIFF_SCHEMA, "diff", &err, json),
             };
+            let after = match check_file_to_snapshots(&right, check_opts) {
+                Ok(c) => c,
+                Err(err) => return checked_error_output(SEMANTIC_DIFF_SCHEMA, "diff", &err, json),
+            };
+
             let report = semantic_diff(&before.snapshots, &after.snapshots);
-            let unchanged =
+            let before_imports: BTreeSet<&Name> = before.view.declared_imports.iter().collect();
+            let after_imports: BTreeSet<&Name> = after.view.declared_imports.iter().collect();
+            let added_imports: Vec<String> = after
+                .view
+                .declared_imports
+                .iter()
+                .filter(|imp| !before_imports.contains(imp))
+                .map(Name::to_display_string)
+                .collect();
+            let removed_imports: Vec<String> = before
+                .view
+                .declared_imports
+                .iter()
+                .filter(|imp| !after_imports.contains(imp))
+                .map(Name::to_display_string)
+                .collect();
+            let imported_root_changed =
+                before.view.imported_logical_root != after.view.imported_logical_root;
+            let imports_changed = imports_changed_between(&before.view, &after.view);
+            let decls_unchanged =
                 report.added.is_empty() && report.removed.is_empty() && report.modified.is_empty();
+            let unchanged = decls_unchanged && !imports_changed;
+            let all_changes_proof_only = report.all_changes_proof_only && !imports_changed;
+            let logical_roots_comparable = before.view.can_compare_logical_root_with(&after.view);
+
             if json {
                 let added: Vec<String> = report
                     .added
@@ -586,14 +715,24 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                         )
                     })
                     .collect();
+                let added_imp_json: Vec<String> =
+                    added_imports.iter().map(|s| json_string(s)).collect();
+                let removed_imp_json: Vec<String> =
+                    removed_imports.iter().map(|s| json_string(s)).collect();
                 let out = format!(
-                    "{{\"schema\":{},\"outcome\":\"diffed\",\"left\":{},\"right\":{},\"leftLogicalRoot\":{},\"rightLogicalRoot\":{},\"unchanged\":{unchanged},\"allChangesProofOnly\":{},\"added\":[{}],\"removed\":[{}],\"modified\":[{}]}}\n",
+                    "{{\"schema\":{},\"outcome\":\"diffed\",\"left\":{},\"right\":{},\"leftModule\":{},\"rightModule\":{},\"importPosture\":{},\"logicalRootsComparable\":{logical_roots_comparable},\"leftLogicalRoot\":{},\"rightLogicalRoot\":{},\"leftImportedLogicalRoot\":{},\"rightImportedLogicalRoot\":{},\"importsChanged\":{imports_changed},\"importedRootChanged\":{imported_root_changed},\"addedImports\":[{}],\"removedImports\":[{}],\"unchanged\":{unchanged},\"allChangesProofOnly\":{all_changes_proof_only},\"added\":[{}],\"removed\":[{}],\"modified\":[{}]}}\n",
                     json_string(SEMANTIC_DIFF_SCHEMA),
                     json_string(&left.display().to_string()),
                     json_string(&right.display().to_string()),
+                    json_string(&before.view.identity.module_name.to_display_string()),
+                    json_string(&after.view.identity.module_name.to_display_string()),
+                    json_string(posture_label(import_posture)),
                     json_string(&before.root_hex),
                     json_string(&after.root_hex),
-                    report.all_changes_proof_only,
+                    json_string(&before.imported_root_hex),
+                    json_string(&after.imported_root_hex),
+                    added_imp_json.join(","),
+                    removed_imp_json.join(","),
                     added.join(","),
                     removed.join(","),
                     modified.join(","),
@@ -601,15 +740,23 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                 MultiplexerOutput::success(out)
             } else {
                 let mut out = format!(
-                    "fln diff --source: {} -> {}\n  left root:  {}\n  right root: {}\n  all_changes_proof_only: {}\n",
+                    "fln diff --source: {} -> {}\n  left root:  {}\n  right root: {}\n  imports_changed: {imports_changed}\n  all_changes_proof_only: {all_changes_proof_only}\n",
                     left.display(),
                     right.display(),
                     before.root_hex,
                     after.root_hex,
-                    report.all_changes_proof_only,
                 );
                 if unchanged {
                     out.push_str("  status: semantically identical\n");
+                }
+                for imp in &added_imports {
+                    out.push_str(&format!("  + import {imp}\n"));
+                }
+                for imp in &removed_imports {
+                    out.push_str(&format!("  - import {imp}\n"));
+                }
+                if imported_root_changed {
+                    out.push_str("  ~ imported environment root changed\n");
                 }
                 for n in &report.added {
                     out.push_str(&format!("  + {}\n", n.to_display_string()));
@@ -639,65 +786,112 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
             base,
             left,
             right,
+            import_posture,
+            jobs,
             max_bytes,
             json,
         } => {
-            let b = match check_file_to_snapshots(&base, max_bytes) {
+            let check_opts = CheckedModuleOptions {
+                max_bytes,
+                jobs,
+                posture: import_posture,
+                cancellation: None,
+            };
+            let b = match check_file_to_snapshots(&base, check_opts) {
                 Ok(c) => c,
-                Err((cls, detail, code)) => {
-                    return error_output(
-                        SEMANTIC_MERGE_SCHEMA,
-                        "diff --merge",
-                        cls,
-                        &detail,
-                        code,
-                        json,
-                    );
+                Err(err) => {
+                    return checked_error_output(SEMANTIC_MERGE_SCHEMA, "diff --merge", &err, json);
                 }
             };
-            let l = match check_file_to_snapshots(&left, max_bytes) {
+            let l = match check_file_to_snapshots(&left, check_opts) {
                 Ok(c) => c,
-                Err((cls, detail, code)) => {
-                    return error_output(
-                        SEMANTIC_MERGE_SCHEMA,
-                        "diff --merge",
-                        cls,
-                        &detail,
-                        code,
-                        json,
-                    );
+                Err(err) => {
+                    return checked_error_output(SEMANTIC_MERGE_SCHEMA, "diff --merge", &err, json);
                 }
             };
-            let r = match check_file_to_snapshots(&right, max_bytes) {
+            let r = match check_file_to_snapshots(&right, check_opts) {
                 Ok(c) => c,
-                Err((cls, detail, code)) => {
-                    return error_output(
-                        SEMANTIC_MERGE_SCHEMA,
-                        "diff --merge",
-                        cls,
-                        &detail,
-                        code,
-                        json,
-                    );
+                Err(err) => {
+                    return checked_error_output(SEMANTIC_MERGE_SCHEMA, "diff --merge", &err, json);
                 }
             };
 
-            match semantic_merge(&b.snapshots, &l.snapshots, &r.snapshots) {
-                SemanticMergeOutcome::Merged { merged } => {
+            let left_imports_changed = imports_changed_between(&b.view, &l.view);
+            let right_imports_changed = imports_changed_between(&b.view, &r.view);
+            let imports_diverge = left_imports_changed
+                && right_imports_changed
+                && imports_changed_between(&l.view, &r.view);
+
+            let mut extra_hazards: Vec<SemanticConflictKind> = Vec::new();
+            // If one branch changed an imported dependency while the other branch added/edited
+            // a declaration that reads that imported constant, surface a read-after-write hazard.
+            let check_import_hazards =
+                |changed_side: &CheckedFileSnapshots,
+                 other_side: &CheckedFileSnapshots,
+                 out: &mut Vec<SemanticConflictKind>| {
+                    let mut changed_imports = BTreeSet::new();
+                    for (name, digest) in &changed_side.referenced_import_digests {
+                        if b.referenced_import_digests.get(name) != Some(digest) {
+                            changed_imports.insert(name.clone());
+                        }
+                    }
+                    for (name, base_digest) in &b.referenced_import_digests {
+                        if changed_side
+                            .view
+                            .environment
+                            .find(name)
+                            .map(|info| Environment::decl_content_digest(info).0)
+                            != Some(*base_digest)
+                        {
+                            changed_imports.insert(name.clone());
+                        }
+                    }
+                    if changed_imports.is_empty() {
+                        return;
+                    }
+                    for (decl_name, other_snap) in &other_side.snapshots {
+                        if b.snapshots.get(decl_name) == Some(other_snap) {
+                            continue;
+                        }
+                        for imp in &changed_imports {
+                            if other_snap.reads_decls.contains(imp) {
+                                out.push(SemanticConflictKind::ReadAfterWriteHazard {
+                                    writer: imp.clone(),
+                                    reader: decl_name.clone(),
+                                });
+                            }
+                        }
+                    }
+                };
+            if left_imports_changed && !right_imports_changed {
+                check_import_hazards(&l, &r, &mut extra_hazards);
+            } else if right_imports_changed && !left_imports_changed {
+                check_import_hazards(&r, &l, &mut extra_hazards);
+            }
+
+            let merge_outcome = semantic_merge(&b.snapshots, &l.snapshots, &r.snapshots);
+            let mut conflicts = match merge_outcome {
+                SemanticMergeOutcome::Merged { merged }
+                    if !imports_diverge && extra_hazards.is_empty() =>
+                {
                     if json {
                         let decls: Vec<String> = merged
                             .keys()
                             .map(|n| json_string(&n.to_display_string()))
                             .collect();
                         let out = format!(
-                            "{{\"schema\":{},\"outcome\":\"merged\",\"base\":{},\"left\":{},\"right\":{},\"declarations\":[{}]}}\n",
+                            "{{\"schema\":{},\"outcome\":\"merged\",\"importPosture\":{},\"base\":{},\"left\":{},\"right\":{},\"baseModule\":{},\"leftModule\":{},\"rightModule\":{},\"declarations\":[{}]}}\n",
                             json_string(SEMANTIC_MERGE_SCHEMA),
+                            json_string(posture_label(import_posture)),
                             json_string(&base.display().to_string()),
                             json_string(&left.display().to_string()),
                             json_string(&right.display().to_string()),
+                            json_string(&b.view.identity.module_name.to_display_string()),
+                            json_string(&l.view.identity.module_name.to_display_string()),
+                            json_string(&r.view.identity.module_name.to_display_string()),
                             decls.join(","),
                         );
-                        MultiplexerOutput::success(out)
+                        return MultiplexerOutput::success(out);
                     } else {
                         let mut out = format!(
                             "fln diff --merge: merged cleanly ({} declarations; re-check required before admission)\n",
@@ -706,111 +900,122 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                         for name in merged.keys() {
                             out.push_str(&format!("  * {}\n", name.to_display_string()));
                         }
-                        MultiplexerOutput::success(out)
+                        return MultiplexerOutput::success(out);
                     }
                 }
-                SemanticMergeOutcome::Blocked { conflicts } => {
-                    if json {
-                        let items: Vec<String> = conflicts
-                            .iter()
-                            .map(|c| match c {
-                                SemanticConflictKind::SameDeclarationDivergence { name } => {
-                                    format!(
-                                        "{{\"kind\":\"same-declaration-divergence\",\"name\":{}}}",
-                                        json_string(&name.to_display_string()),
-                                    )
-                                }
-                                SemanticConflictKind::ReadAfterWriteHazard { writer, reader } => {
-                                    format!(
-                                        "{{\"kind\":\"read-after-write-hazard\",\"writer\":{},\"reader\":{}}}",
-                                        json_string(&writer.to_display_string()),
-                                        json_string(&reader.to_display_string()),
-                                    )
-                                }
-                                SemanticConflictKind::ExtensionConflict {
-                                    extension,
-                                    left_decl,
-                                    right_decl,
-                                } => format!(
-                                    "{{\"kind\":\"extension-conflict\",\"extension\":{},\"leftDecl\":{},\"rightDecl\":{}}}",
-                                    json_string(&extension.to_display_string()),
-                                    json_string(&left_decl.to_display_string()),
-                                    json_string(&right_decl.to_display_string()),
-                                ),
-                                SemanticConflictKind::GrammarConflict {
-                                    grammar,
-                                    left_decl,
-                                    right_decl,
-                                } => format!(
-                                    "{{\"kind\":\"grammar-conflict\",\"grammar\":{},\"leftDecl\":{},\"rightDecl\":{}}}",
-                                    json_string(&grammar.to_display_string()),
-                                    json_string(&left_decl.to_display_string()),
-                                    json_string(&right_decl.to_display_string()),
-                                ),
-                            })
-                            .collect();
-                        let out = format!(
-                            "{{\"schema\":{},\"outcome\":\"blocked\",\"base\":{},\"left\":{},\"right\":{},\"conflicts\":[{}]}}\n",
-                            json_string(SEMANTIC_MERGE_SCHEMA),
-                            json_string(&base.display().to_string()),
-                            json_string(&left.display().to_string()),
-                            json_string(&right.display().to_string()),
-                            items.join(","),
-                        );
-                        MultiplexerOutput {
-                            stdout: out,
-                            stderr: String::new(),
-                            exit_code: 1,
+                SemanticMergeOutcome::Merged { .. } => Vec::new(),
+                SemanticMergeOutcome::Blocked { conflicts } => conflicts,
+            };
+            conflicts.extend(extra_hazards);
+
+            if json {
+                let mut items: Vec<String> = conflicts
+                    .iter()
+                    .map(|c| match c {
+                        SemanticConflictKind::SameDeclarationDivergence { name } => {
+                            format!(
+                                "{{\"kind\":\"same-declaration-divergence\",\"name\":{}}}",
+                                json_string(&name.to_display_string()),
+                            )
                         }
-                    } else {
-                        let mut out = format!(
-                            "fln diff --merge: blocked ({} semantic conflict(s))\n",
-                            conflicts.len()
-                        );
-                        for c in &conflicts {
-                            match c {
-                                SemanticConflictKind::SameDeclarationDivergence { name } => {
-                                    out.push_str(&format!(
-                                        "  ! same-declaration-divergence: {}\n",
-                                        name.to_display_string()
-                                    ));
-                                }
-                                SemanticConflictKind::ReadAfterWriteHazard { writer, reader } => {
-                                    out.push_str(&format!(
-                                        "  ! read-after-write-hazard: {} -> {}\n",
-                                        writer.to_display_string(),
-                                        reader.to_display_string()
-                                    ));
-                                }
-                                SemanticConflictKind::ExtensionConflict {
-                                    extension,
-                                    left_decl,
-                                    right_decl,
-                                } => {
-                                    out.push_str(&format!(
-                                        "  ! extension-conflict({}): {} vs {}\n",
-                                        extension.to_display_string(),
-                                        left_decl.to_display_string(),
-                                        right_decl.to_display_string()
-                                    ));
-                                }
-                                SemanticConflictKind::GrammarConflict {
-                                    grammar,
-                                    left_decl,
-                                    right_decl,
-                                } => {
-                                    out.push_str(&format!(
-                                        "  ! grammar-conflict({}): {} vs {}\n",
-                                        grammar.to_display_string(),
-                                        left_decl.to_display_string(),
-                                        right_decl.to_display_string()
-                                    ));
-                                }
-                            }
+                        SemanticConflictKind::ReadAfterWriteHazard { writer, reader } => {
+                            format!(
+                                "{{\"kind\":\"read-after-write-hazard\",\"writer\":{},\"reader\":{}}}",
+                                json_string(&writer.to_display_string()),
+                                json_string(&reader.to_display_string()),
+                            )
                         }
-                        MultiplexerOutput::failure(out, 1)
+                        SemanticConflictKind::ExtensionConflict {
+                            extension,
+                            left_decl,
+                            right_decl,
+                        } => format!(
+                            "{{\"kind\":\"extension-conflict\",\"extension\":{},\"leftDecl\":{},\"rightDecl\":{}}}",
+                            json_string(&extension.to_display_string()),
+                            json_string(&left_decl.to_display_string()),
+                            json_string(&right_decl.to_display_string()),
+                        ),
+                        SemanticConflictKind::GrammarConflict {
+                            grammar,
+                            left_decl,
+                            right_decl,
+                        } => format!(
+                            "{{\"kind\":\"grammar-conflict\",\"grammar\":{},\"leftDecl\":{},\"rightDecl\":{}}}",
+                            json_string(&grammar.to_display_string()),
+                            json_string(&left_decl.to_display_string()),
+                            json_string(&right_decl.to_display_string()),
+                        ),
+                    })
+                    .collect();
+                if imports_diverge {
+                    items.push("{\"kind\":\"import-divergence\"}".to_owned());
+                }
+                let out = format!(
+                    "{{\"schema\":{},\"outcome\":\"blocked\",\"importPosture\":{},\"base\":{},\"left\":{},\"right\":{},\"conflicts\":[{}]}}\n",
+                    json_string(SEMANTIC_MERGE_SCHEMA),
+                    json_string(posture_label(import_posture)),
+                    json_string(&base.display().to_string()),
+                    json_string(&left.display().to_string()),
+                    json_string(&right.display().to_string()),
+                    items.join(","),
+                );
+                MultiplexerOutput {
+                    stdout: out,
+                    stderr: String::new(),
+                    exit_code: 1,
+                }
+            } else {
+                let total_conflicts = conflicts.len() + usize::from(imports_diverge);
+                let mut out = format!(
+                    "fln diff --merge: blocked ({total_conflicts} semantic conflict(s))\n",
+                );
+                if imports_diverge {
+                    out.push_str(
+                        "  ! import-divergence: left and right changed imports divergently\n",
+                    );
+                }
+                for c in &conflicts {
+                    match c {
+                        SemanticConflictKind::SameDeclarationDivergence { name } => {
+                            out.push_str(&format!(
+                                "  ! same-declaration-divergence: {}\n",
+                                name.to_display_string()
+                            ));
+                        }
+                        SemanticConflictKind::ReadAfterWriteHazard { writer, reader } => {
+                            out.push_str(&format!(
+                                "  ! read-after-write-hazard: {} -> {}\n",
+                                writer.to_display_string(),
+                                reader.to_display_string()
+                            ));
+                        }
+                        SemanticConflictKind::ExtensionConflict {
+                            extension,
+                            left_decl,
+                            right_decl,
+                        } => {
+                            out.push_str(&format!(
+                                "  ! extension-conflict({}): {} vs {}\n",
+                                extension.to_display_string(),
+                                left_decl.to_display_string(),
+                                right_decl.to_display_string()
+                            ));
+                        }
+                        SemanticConflictKind::GrammarConflict {
+                            grammar,
+                            left_decl,
+                            right_decl,
+                        } => {
+                            out.push_str(&format!(
+                                "  ! grammar-conflict({}): {} vs {}\n",
+                                grammar.to_display_string(),
+                                left_decl.to_display_string(),
+                                right_decl.to_display_string()
+                            ));
+                        }
                     }
                 }
+                MultiplexerOutput::failure(out, 1)
             }
         }
     }

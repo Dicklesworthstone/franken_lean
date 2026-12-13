@@ -2,6 +2,7 @@
 use super::*;
 use fln::source_check::modules::imported::SourceOleanImport;
 use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
+pub(crate) mod checked_module;
 mod imports;
 pub(super) mod lsp;
 pub use imports::execution::LeanImportBaseCache;

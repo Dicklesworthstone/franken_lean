@@ -12,7 +12,11 @@
 //! The protocol driver keeps reading, delivering cancellation, and answering pings while a tool
 //! runs. The tools share one session, so they execute one at a time.
 
-use crate::{MultiplexerOutput, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError, read_bounded};
+use crate::source_check::checked_module::{self, CheckedModuleOptions};
+use crate::{
+    MultiplexerOutput, OLEAN_CHECK_KERNEL_STACK_BYTES, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError,
+    read_bounded,
+};
 use asupersync::Cx;
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::runtime::reactor::create_reactor;
@@ -23,9 +27,10 @@ use fastmcp_protocol::{CompleteResult, Content, FinalCallToolResult, ResultMeta,
 use fastmcp_server::providers::{BlockingHandlerLane, BlockingTool};
 use fastmcp_server::{Server, ToolHandler};
 use fastmcp_transport::{NativePipeReader, NativePipeWriter};
-use fln::{Engine, EngineExecutionLimits, Environment, KVMap, Outcome};
+use fln::source_check::modules::reuse::ImportPosture;
 use fln_core::expr::Expr;
 use fln_core::level::Level;
+use fln_core::name::Name;
 use fln_hound::{
     BloodhoundIndex, CandidateGrade, HoundError, HoundInconclusive, HoundLimits,
     IndexedDeclaration, SearchQuery, SearchQueryKind, search_with_pipeline,
@@ -171,7 +176,9 @@ fn serve_process_stdio(config: McpServerConfig) -> Result<(), ServeFailure> {
     let runtime = RuntimeBuilder::current_thread()
         .with_reactor(reactor)
         .blocking_threads(1, 1)
-        .blocking_thread_stack_size(SOURCE_RUN_KERNEL_STACK_BYTES)
+        .blocking_thread_stack_size(
+            OLEAN_CHECK_KERNEL_STACK_BYTES.max(SOURCE_RUN_KERNEL_STACK_BYTES),
+        )
         .thread_name_prefix("fln-serve-mcp")
         .build()
         .map_err(|error| ServeFailure::Startup(format!("could not build the runtime: {error}")))?;
@@ -320,43 +327,44 @@ impl McpSession {
                                 return Err(fln_mcp::McpInconclusive::BudgetExceeded.into());
                             }
                             let started = Instant::now();
-                            let limits = EngineExecutionLimits::for_stack_bytes(
-                                SOURCE_RUN_KERNEL_STACK_BYTES,
+                            let probe = McpCancellationProbe { still_wanted };
+                            let check_result = checked_module::check_inline(
+                                &source,
+                                Name::from_components(["__mcp"]),
+                                CheckedModuleOptions {
+                                    max_bytes,
+                                    jobs: std::num::NonZeroUsize::MIN,
+                                    posture: ImportPosture::ReuseVerified,
+                                    cancellation: Some(&probe),
+                                },
                             );
-                            let check_outcome = Engine::from_environment(Environment::new())
-                                .execute_source_commands_with_checks(
-                                    source.as_bytes(),
-                                    &KVMap::new(),
-                                    limits,
-                                );
                             let elapsed_ms = started.elapsed().as_millis() as u64;
                             let resources = ResourceFacts {
                                 wall_ms: elapsed_ms,
                                 memory_bytes: source.len() as u64,
                                 heartbeats: 1,
                             };
-                            match check_outcome {
-                                Ok(Outcome::Complete(exec)) => {
+                            match check_result {
+                                Ok(view) => {
                                     // The admitted root and its declarations become searchable
                                     // only when this answer will be delivered as accepted.
                                     commit_gate(budget, resources, still_wanted)?;
-                                    let root = exec.batch.result_logical_root.0.0;
+                                    let root = view.logical_root_bytes();
                                     *current_root = root;
                                     bloodhound.set_index_logical_root(root);
-                                    let env = exec.batch.engine.environment();
                                     let mut indexed = 0usize;
-                                    for (name, info) in env.constants() {
+                                    for decl_entry in &view.declarations {
                                         let decl = IndexedDeclaration {
-                                            name: name.clone(),
-                                            statement: info.constant_val().type_.clone(),
-                                            docstring: None,
-                                            required_imports: Vec::new(),
+                                            name: decl_entry.display_name.clone(),
+                                            statement: decl_entry.info.constant_val().type_.clone(),
+                                            docstring: decl_entry.docstring.clone(),
+                                            required_imports: view.declared_imports.clone(),
                                             required_instances: Vec::new(),
-                                            is_simp: false,
-                                            is_instance: false,
+                                            is_simp: decl_entry.is_simp,
+                                            is_instance: decl_entry.is_instance,
                                             prior_use_count: 0,
                                             fragility_score: 0,
-                                            uses_private_api: false,
+                                            uses_private_api: decl_entry.is_private,
                                             logical_root: root,
                                         };
                                         if bloodhound.upsert(decl, HoundLimits::default()).is_ok() {
@@ -365,7 +373,7 @@ impl McpSession {
                                     }
                                     let payload = format!(
                                         "{{\"accepted\":true,\"resultLogicalRoot\":{},\"declarationsIndexed\":{indexed}}}",
-                                        json_string(&exec.batch.result_logical_root.0.to_hex()),
+                                        json_string(&view.logical_root.0.to_hex()),
                                     );
                                     Ok(HandlerOutput {
                                         payload,
@@ -374,10 +382,16 @@ impl McpSession {
                                         resulting_snapshot_id: None,
                                     })
                                 }
-                                Ok(Outcome::Inconclusive(inc)) => {
+                                Err(err) if err.is_cancelled() || !still_wanted() => {
+                                    Err(fln_mcp::McpInconclusive::Cancelled.into())
+                                }
+                                Err(err) if err.diagnostic_class == "resource" => {
+                                    Err(fln_mcp::McpInconclusive::BudgetExceeded.into())
+                                }
+                                Err(err) if err.diagnostic_class == "inconclusive" => {
                                     let payload = format!(
                                         "{{\"accepted\":false,\"outcome\":\"inconclusive\",\"detail\":{}}}",
-                                        json_string(&format!("{inc:?}")),
+                                        json_string(&err.detail),
                                     );
                                     Ok(HandlerOutput {
                                         payload,
@@ -386,10 +400,10 @@ impl McpSession {
                                         resulting_snapshot_id: None,
                                     })
                                 }
-                                Ok(Outcome::InternalFault(fault)) => {
+                                Err(err) if err.diagnostic_class == "internal-fault" => {
                                     let payload = format!(
                                         "{{\"accepted\":false,\"outcome\":\"internal-fault\",\"detail\":{}}}",
-                                        json_string(&format!("{fault:?}")),
+                                        json_string(&err.detail),
                                     );
                                     Ok(HandlerOutput {
                                         payload,
@@ -400,8 +414,9 @@ impl McpSession {
                                 }
                                 Err(err) => {
                                     let payload = format!(
-                                        "{{\"accepted\":false,\"outcome\":\"rejected\",\"detail\":{}}}",
-                                        json_string(&err.to_string()),
+                                        "{{\"accepted\":false,\"outcome\":\"rejected\",\"diagnosticClass\":{},\"detail\":{}}}",
+                                        json_string(err.diagnostic_class),
+                                        json_string(&err.detail),
                                     );
                                     Ok(HandlerOutput {
                                         payload,
@@ -1199,6 +1214,18 @@ impl ToolHandler for EnvoyTool {
             ProtocolError::internal_error(format!("an Envoy result did not encode: {error}"))
         })?;
         Ok(CompleteResult::new(payload, ResultMeta::empty()))
+    }
+}
+
+/// Adapter bridging MCP's `still_wanted` cancellation predicate into
+/// `fln::CancellationProbe` so module checking halts mid-flight when cancelled.
+struct McpCancellationProbe<'a> {
+    still_wanted: &'a dyn Fn() -> bool,
+}
+
+impl fln::CancellationProbe for McpCancellationProbe<'_> {
+    fn is_cancelled(&self) -> bool {
+        !(self.still_wanted)()
     }
 }
 

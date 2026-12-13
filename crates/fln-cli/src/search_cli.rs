@@ -1,13 +1,19 @@
 //! Real `fln search` CLI backed by `fln_hound` (Bloodhound hybrid lexical +
-//! Loogle-style type-shape library search, plan §16.1) over kernel-checked
-//! `.lean` source files and decoded `.olean` artifacts.
+//! Loogle-style type-shape library search, plan §16.1) over checked `.lean`
+//! source modules (`source_check::checked_module`) and decoded `.olean` artifacts.
 
-use crate::{
-    MultiplexerOutput, OLEAN_INSPECT_DEFAULT_MAX_BYTES, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError,
-    read_bounded,
+use crate::source_check::checked_module::{
+    self, CheckedDeclarationOrigin, CheckedModuleError, CheckedModuleOptions, posture_label,
 };
-use fln::{Engine, EngineExecutionLimits, Environment, KVMap, OleanDecodeLimits, Outcome};
+use crate::source_check::take_import_posture_option;
+use crate::{
+    MultiplexerOutput, OLEAN_CHECK_KERNEL_STACK_BYTES, OLEAN_INSPECT_DEFAULT_MAX_BYTES,
+    SOURCE_RUN_KERNEL_STACK_BYTES, UsageError, default_import_jobs, read_bounded, take_jobs_option,
+};
+use fln::OleanDecodeLimits;
+use fln::source_check::modules::reuse::ImportPosture;
 use fln_core::name::Name;
+use fln_doc::hex_32;
 use fln_hash::domain::{Domain, DomainHasher};
 use fln_hound::{
     BloodhoundIndex, CandidateGrade, HoundError, HoundLimits, IndexedDeclaration, SearchQuery,
@@ -16,7 +22,9 @@ use fln_hound::{
 use fln_server::json_string;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io::Read;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 const SEARCH_SCHEMA: &str = "fln.search/1";
 const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -24,10 +32,11 @@ const DEFAULT_LIMIT: u32 = 20;
 
 pub(crate) const SEARCH_USAGE: &str = concat!(
     "Usage:\n",
-    "  fln search [--text | --pattern] [--limit N] [--max-bytes BYTES] [--json] QUERY FILE...\n",
+    "  fln search [--text | --pattern] [--limit N] [--import-posture recheck|reuse-verified] [--jobs N] [--max-bytes BYTES] [--json] QUERY FILE...\n",
     "\n",
-    "Indexes declarations from kernel-checked Lean `.lean` files and/or decoded `.olean`\n",
-    "artifacts into Bloodhound (`fln-hound`, plan §16.1) and returns ranked matches.\n",
+    "Checks `.lean` source modules through the admission-only checked module pipeline (without\n",
+    "executing `#eval`) and/or decodes `.olean` artifacts into per-root Bloodhound indexes\n",
+    "(`fln-hound`, plan §16.1), returning deterministically ranked matches.\n",
     "Use `--pattern` for Loogle-style type-shape queries (e.g. `Nat -> Nat`).\n",
 );
 
@@ -42,6 +51,8 @@ pub(crate) struct SearchCommand {
     pub(crate) help: bool,
     pub(crate) mode: SearchMode,
     pub(crate) limit: u32,
+    pub(crate) import_posture: ImportPosture,
+    pub(crate) jobs: NonZeroUsize,
     pub(crate) max_bytes: usize,
     pub(crate) json: bool,
     pub(crate) query: String,
@@ -69,6 +80,9 @@ fn take_opt(
 }
 
 pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SearchCommand, UsageError> {
+    let (arguments, jobs_opt) = take_jobs_option(arguments)?;
+    let (arguments, import_posture) = take_import_posture_option(arguments)?;
+    let jobs = jobs_opt.unwrap_or_else(default_import_jobs);
     let mut iter = arguments.into_iter();
     let mut text_flag = false;
     let mut pattern_flag = false;
@@ -88,6 +102,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SearchCommand, UsageErro
                 help: true,
                 mode: SearchMode::Text,
                 limit,
+                import_posture,
+                jobs,
                 max_bytes,
                 json,
                 query: String::new(),
@@ -173,6 +189,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SearchCommand, UsageErro
         help: false,
         mode,
         limit,
+        import_posture,
+        jobs,
         max_bytes,
         json,
         query,
@@ -182,8 +200,9 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SearchCommand, UsageErro
 
 fn search_error(class: &str, detail: &str, code: u8, json: bool) -> MultiplexerOutput {
     if json {
+        let incomplete = matches!(class, "resource" | "inconclusive" | "cancelled" | "io");
         let out = format!(
-            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"detail\":{}}}\n",
+            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"incomplete\":{incomplete},\"detail\":{}}}\n",
             json_string(SEARCH_SCHEMA),
             json_string(class),
             json_string(detail),
@@ -195,6 +214,30 @@ fn search_error(class: &str, detail: &str, code: u8, json: bool) -> MultiplexerO
         }
     } else {
         MultiplexerOutput::failure(format!("fln search: {class}: {detail}\n"), code)
+    }
+}
+
+fn search_checked_error(err: &CheckedModuleError, json: bool) -> MultiplexerOutput {
+    if json {
+        let out = format!(
+            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"diagnosticClass\":{},\"authoritative\":{},\"incomplete\":{},\"detail\":{}}}\n",
+            json_string(SEARCH_SCHEMA),
+            json_string(err.consumer_class),
+            json_string(err.diagnostic_class),
+            err.authoritative,
+            err.is_incomplete(),
+            json_string(&err.detail),
+        );
+        MultiplexerOutput {
+            stdout: out,
+            stderr: String::new(),
+            exit_code: err.exit_code,
+        }
+    } else {
+        MultiplexerOutput::failure(
+            format!("fln search: {}: {}\n", err.consumer_class, err.detail),
+            err.exit_code,
+        )
     }
 }
 
@@ -214,7 +257,7 @@ pub(crate) fn run(cmd: SearchCommand) -> MultiplexerOutput {
     let json = cmd.json;
     let worker = std::thread::Builder::new()
         .name("fln-search".to_owned())
-        .stack_size(SOURCE_RUN_KERNEL_STACK_BYTES)
+        .stack_size(OLEAN_CHECK_KERNEL_STACK_BYTES.max(SOURCE_RUN_KERNEL_STACK_BYTES))
         .spawn(move || run_inner(cmd));
     match worker {
         Ok(handle) => match handle.join() {
@@ -230,28 +273,78 @@ pub(crate) fn run(cmd: SearchCommand) -> MultiplexerOutput {
     }
 }
 
+fn looks_like_olean(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()) == Some("olean") {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 6];
+    let Ok(n) = file.read(&mut header) else {
+        return false;
+    };
+    n >= 6 && &header[..5] == b"olean" && (header[5] == 2 || header[5] == 3)
+}
+
 struct DeclMeta {
+    display_name: Name,
+    admitted_name: Name,
     kind: &'static str,
+    is_private: bool,
+    origin: Option<CheckedDeclarationOrigin>,
+}
+
+struct IndexedSource {
+    module_name: String,
     source_path: String,
     source_kind: &'static str,
+    posture: &'static str,
+    logical_root: [u8; 32],
+    index: BloodhoundIndex,
+    decl_meta: BTreeMap<Name, DeclMeta>,
+}
+
+struct RankedHit {
+    display_name: String,
+    admitted_name: String,
+    kind: &'static str,
+    module_name: String,
+    source_path: String,
+    source_kind: &'static str,
+    logical_root_hex: String,
+    is_private: bool,
+    origin: Option<CheckedDeclarationOrigin>,
+    score: f64,
+    grade: CandidateGrade,
 }
 
 fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
-    let mut index = BloodhoundIndex::new();
     let limits = HoundLimits::default();
-    let mut root_hasher = DomainHasher::new(Domain::LogicalRoot);
-    let mut decl_meta: BTreeMap<Name, DeclMeta> = BTreeMap::new();
+    let check_opts = CheckedModuleOptions {
+        max_bytes: cmd.max_bytes,
+        jobs: cmd.jobs,
+        posture: cmd.import_posture,
+        cancellation: None,
+    };
+
+    let mut sources: Vec<IndexedSource> = Vec::with_capacity(cmd.files.len());
+    let mut total_indexed = 0usize;
 
     for path in &cmd.files {
-        let bytes = match read_bounded(path, cmd.max_bytes, "search input") {
-            Ok(b) => b,
-            Err(e) => return search_error(e.class(), &e.to_string(), e.exit_code(), cmd.json),
-        };
         let path_display = path.display().to_string();
-        let is_olean = bytes.starts_with(b"olean")
-            && (path.extension().and_then(|e| e.to_str()) == Some("olean")
-                || bytes.get(5).is_some_and(|&v| v == 2 || v == 3));
-        if is_olean {
+        if looks_like_olean(path) {
+            let bytes = match read_bounded(path, cmd.max_bytes, "search input") {
+                Ok(b) => b,
+                Err(e) => {
+                    let (cls, code) = if e.class() == "input" {
+                        ("io", 2)
+                    } else {
+                        (e.class(), e.exit_code())
+                    };
+                    return search_error(cls, &format!("{path_display}: {e}"), code, cmd.json);
+                }
+            };
             let decoded =
                 match fln::decode_olean_artifact(&bytes, OleanDecodeLimits::new(bytes.len())) {
                     Ok(d) => d,
@@ -273,93 +366,28 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
             let mut olean_hasher = DomainHasher::new(Domain::ArtifactProduct);
             olean_hasher.update(&bytes);
             let file_root = olean_hasher.finalize().0;
-            root_hasher.update(&file_root);
+            let mut index = BloodhoundIndex::new();
+            let mut decl_meta = BTreeMap::new();
+            let olean_imports: Vec<Name> = decoded
+                .module
+                .imports
+                .iter()
+                .map(|imp| imp.module.clone())
+                .collect();
             for info in &decoded.constants {
                 let name = info.name().clone();
+                let is_private = fln::source_check::modules::is_private_declaration_name(&name);
                 let decl = IndexedDeclaration {
                     name: name.clone(),
                     statement: info.constant_val().type_.clone(),
                     docstring: None,
-                    required_imports: Vec::new(),
+                    required_imports: olean_imports.clone(),
                     required_instances: Vec::new(),
                     is_simp: false,
                     is_instance: false,
                     prior_use_count: 0,
                     fragility_score: 0,
-                    uses_private_api: false,
-                    logical_root: file_root,
-                };
-                if let Err(e) = index.upsert(decl, limits) {
-                    return hound_err_to_output(e, cmd.json);
-                }
-                decl_meta.insert(
-                    name,
-                    DeclMeta {
-                        kind: info.kind_name(),
-                        source_path: path_display.clone(),
-                        source_kind: "olean",
-                    },
-                );
-            }
-        } else {
-            let source = match std::str::from_utf8(&bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    return search_error(
-                        "input",
-                        &format!(
-                            "{} is neither an .olean nor valid UTF-8 Lean source",
-                            path.display()
-                        ),
-                        1,
-                        cmd.json,
-                    );
-                }
-            };
-            let exec_limits = EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES);
-            let outcome = Engine::from_environment(Environment::new())
-                .execute_source_commands_with_checks(source.as_bytes(), &KVMap::new(), exec_limits);
-            let exec = match outcome {
-                Ok(Outcome::Complete(exec)) => exec,
-                Ok(Outcome::Inconclusive(inc)) => {
-                    return search_error(
-                        "inconclusive",
-                        &format!("{}: {inc:?}", path.display()),
-                        3,
-                        cmd.json,
-                    );
-                }
-                Ok(Outcome::InternalFault(fault)) => {
-                    return search_error(
-                        "internal-fault",
-                        &format!("{}: {fault:?}", path.display()),
-                        4,
-                        cmd.json,
-                    );
-                }
-                Err(err) => {
-                    return search_error(
-                        "check-rejected",
-                        &format!("{}: {err}", path.display()),
-                        1,
-                        cmd.json,
-                    );
-                }
-            };
-            let file_root = exec.batch.result_logical_root.0.0;
-            root_hasher.update(&file_root);
-            for (name, info) in exec.batch.engine.environment().constants() {
-                let decl = IndexedDeclaration {
-                    name: name.clone(),
-                    statement: info.constant_val().type_.clone(),
-                    docstring: None,
-                    required_imports: Vec::new(),
-                    required_instances: Vec::new(),
-                    is_simp: false,
-                    is_instance: false,
-                    prior_use_count: 0,
-                    fragility_score: 0,
-                    uses_private_api: false,
+                    uses_private_api: is_private,
                     logical_root: file_root,
                 };
                 if let Err(e) = index.upsert(decl, limits) {
@@ -368,17 +396,80 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
                 decl_meta.insert(
                     name.clone(),
                     DeclMeta {
+                        display_name: name.clone(),
+                        admitted_name: name,
                         kind: info.kind_name(),
-                        source_path: path_display.clone(),
-                        source_kind: "lean",
+                        is_private,
+                        origin: None,
                     },
                 );
             }
+            index.set_index_logical_root(file_root);
+            let module_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("olean")
+                .to_owned();
+            total_indexed += index.len();
+            sources.push(IndexedSource {
+                module_name,
+                source_path: path_display,
+                source_kind: "olean",
+                posture: "artifact",
+                logical_root: file_root,
+                index,
+                decl_meta,
+            });
+        } else {
+            let view = match checked_module::check_file(path, check_opts) {
+                Ok(v) => v,
+                Err(err) => return search_checked_error(&err, cmd.json),
+            };
+            let file_root = view.logical_root_bytes();
+            let mut index = BloodhoundIndex::new();
+            let mut decl_meta = BTreeMap::new();
+            for decl_entry in &view.declarations {
+                let key = decl_entry.admitted_name.clone();
+                let indexed = IndexedDeclaration {
+                    name: key.clone(),
+                    statement: decl_entry.info.constant_val().type_.clone(),
+                    docstring: decl_entry.docstring.clone(),
+                    required_imports: view.declared_imports.clone(),
+                    required_instances: Vec::new(),
+                    is_simp: decl_entry.is_simp,
+                    is_instance: decl_entry.is_instance,
+                    prior_use_count: 0,
+                    fragility_score: 0,
+                    uses_private_api: decl_entry.is_private,
+                    logical_root: file_root,
+                };
+                if let Err(e) = index.upsert(indexed, limits) {
+                    return hound_err_to_output(e, cmd.json);
+                }
+                decl_meta.insert(
+                    key,
+                    DeclMeta {
+                        display_name: decl_entry.display_name.clone(),
+                        admitted_name: decl_entry.admitted_name.clone(),
+                        kind: decl_entry.info.kind_name(),
+                        is_private: decl_entry.is_private,
+                        origin: decl_entry.origin.clone(),
+                    },
+                );
+            }
+            index.set_index_logical_root(file_root);
+            total_indexed += index.len();
+            sources.push(IndexedSource {
+                module_name: view.identity.module_name.to_display_string(),
+                source_path: path_display,
+                source_kind: "lean",
+                posture: view.posture_label(),
+                logical_root: file_root,
+                index,
+                decl_meta,
+            });
         }
     }
-
-    let combined_root = root_hasher.finalize().0;
-    index.set_index_logical_root(combined_root);
 
     let kind = match cmd.mode {
         SearchMode::Text => SearchQueryKind::Text(cmd.query.clone()),
@@ -390,21 +481,70 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
         min_grade: CandidateGrade::Initial,
         verify: false,
     };
-    let mut never_cancel = || false;
-    let report = match search_with_pipeline(
-        &index,
-        &query,
-        &[],
-        Some(combined_root),
-        None,
-        limits,
-        &mut never_cancel,
-        None::<fn(&fln_hound::CandidateCard) -> Result<fln_hound::RefinementScore, String>>,
-        None::<fn(&fln_hound::CandidateCard) -> fln_hound::CandidateVerification>,
-    ) {
-        Ok(r) => r,
-        Err(e) => return hound_err_to_output(e, cmd.json),
-    };
+
+    let mut stale_index = false;
+    let mut hits: Vec<RankedHit> = Vec::new();
+    for source in &sources {
+        let mut never_cancel = || false;
+        let report = match search_with_pipeline(
+            &source.index,
+            &query,
+            &[],
+            Some(source.logical_root),
+            None,
+            limits,
+            &mut never_cancel,
+            None::<fn(&fln_hound::CandidateCard) -> Result<fln_hound::RefinementScore, String>>,
+            None::<fn(&fln_hound::CandidateCard) -> fln_hound::CandidateVerification>,
+        ) {
+            Ok(r) => r,
+            Err(e) => return hound_err_to_output(e, cmd.json),
+        };
+        stale_index |= report.stale_index_detected;
+        let root_hex = hex_32(&source.logical_root);
+        for c in report.outcome.candidates {
+            let score = if c.score.is_finite() { c.score } else { 0.0 };
+            let (display_name, admitted_name, kind_str, is_private, origin) = source
+                .decl_meta
+                .get(&c.name)
+                .map(|m| {
+                    (
+                        m.display_name.to_display_string(),
+                        m.admitted_name.to_display_string(),
+                        m.kind,
+                        m.is_private,
+                        m.origin.clone(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let s = c.name.to_display_string();
+                    (s.clone(), s, "unknown", false, None)
+                });
+            hits.push(RankedHit {
+                display_name,
+                admitted_name,
+                kind: kind_str,
+                module_name: source.module_name.clone(),
+                source_path: source.source_path.clone(),
+                source_kind: source.source_kind,
+                logical_root_hex: root_hex.clone(),
+                is_private,
+                origin,
+                score,
+                grade: c.grade,
+            });
+        }
+    }
+
+    // Deterministic cross-root ordering: score desc, display name asc, source path asc, root asc.
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.source_path.cmp(&b.source_path))
+            .then_with(|| a.logical_root_hex.cmp(&b.logical_root_hex))
+    });
+    hits.truncate(cmd.limit as usize);
 
     let mode_label = match cmd.mode {
         SearchMode::Text => "text",
@@ -412,59 +552,80 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
     };
 
     if cmd.json {
-        let candidates: Vec<String> = report
-            .outcome
-            .candidates
+        let candidates: Vec<String> = hits
             .iter()
-            .map(|c| {
-                let grade = match c.grade {
+            .map(|h| {
+                let grade = match h.grade {
                     CandidateGrade::Initial => "initial",
                     CandidateGrade::Refined => "refined",
                     CandidateGrade::Verified => "verified",
                 };
-                let score = if c.score.is_finite() { c.score } else { 0.0 };
-                let (kind_str, src_path, src_kind) = decl_meta
-                    .get(&c.name)
-                    .map(|m| (m.kind, m.source_path.as_str(), m.source_kind))
-                    .unwrap_or(("unknown", "", "unknown"));
+                let span_json = h.origin.as_ref().map_or_else(
+                    || "null".to_owned(),
+                    |o| {
+                        format!(
+                            "{{\"start\":{},\"end\":{},\"selectionStart\":{},\"selectionEnd\":{}}}",
+                            o.range.start,
+                            o.range.end,
+                            o.selection_range.start,
+                            o.selection_range.end,
+                        )
+                    },
+                );
                 format!(
-                    "{{\"name\":{},\"kind\":{},\"source\":{},\"sourceKind\":{},\"score\":{score:.4},\"grade\":{}}}",
-                    json_string(&c.name.to_display_string()),
-                    json_string(kind_str),
-                    json_string(src_path),
-                    json_string(src_kind),
+                    "{{\"name\":{},\"admittedName\":{},\"kind\":{},\"module\":{},\"source\":{},\"sourceKind\":{},\"logicalRoot\":{},\"isPrivate\":{},\"span\":{span_json},\"score\":{:.4},\"grade\":{}}}",
+                    json_string(&h.display_name),
+                    json_string(&h.admitted_name),
+                    json_string(h.kind),
+                    json_string(&h.module_name),
+                    json_string(&h.source_path),
+                    json_string(h.source_kind),
+                    json_string(&h.logical_root_hex),
+                    h.is_private,
+                    h.score,
                     json_string(grade),
                 )
             })
             .collect();
+        let sources_json: Vec<String> = sources
+            .iter()
+            .map(|s| {
+                format!(
+                    "{{\"path\":{},\"module\":{},\"sourceKind\":{},\"posture\":{},\"logicalRoot\":{},\"declarations\":{}}}",
+                    json_string(&s.source_path),
+                    json_string(&s.module_name),
+                    json_string(s.source_kind),
+                    json_string(s.posture),
+                    json_string(&hex_32(&s.logical_root)),
+                    s.index.len(),
+                )
+            })
+            .collect();
         let out = format!(
-            "{{\"schema\":{},\"outcome\":\"searched\",\"mode\":{},\"query\":{},\"files\":{},\"indexedDeclarations\":{},\"staleIndex\":{},\"candidates\":[{}]}}\n",
+            "{{\"schema\":{},\"outcome\":\"searched\",\"mode\":{},\"query\":{},\"importPosture\":{},\"files\":{},\"indexedDeclarations\":{},\"staleIndex\":{},\"sources\":[{}],\"candidates\":[{}]}}\n",
             json_string(SEARCH_SCHEMA),
             json_string(mode_label),
             json_string(&cmd.query),
+            json_string(posture_label(cmd.import_posture)),
             cmd.files.len(),
-            index.len(),
-            report.stale_index_detected,
+            total_indexed,
+            stale_index,
+            sources_json.join(","),
             candidates.join(","),
         );
         MultiplexerOutput::success(out)
     } else {
         let mut out = format!(
             "fln search ({mode_label}): {} match(es) across {} indexed declaration(s) from {} file(s)\n",
-            report.outcome.candidates.len(),
-            index.len(),
+            hits.len(),
+            total_indexed,
             cmd.files.len(),
         );
-        for c in &report.outcome.candidates {
-            let score = if c.score.is_finite() { c.score } else { 0.0 };
-            let (kind_str, src_path) = decl_meta
-                .get(&c.name)
-                .map(|m| (m.kind, m.source_path.as_str()))
-                .unwrap_or(("decl", ""));
+        for h in &hits {
+            let vis = if h.is_private { "private " } else { "" };
             out.push_str(&format!(
-                "  {:.4}  {kind_str:<10} {}  ({src_path})\n",
-                score,
-                c.name.to_display_string(),
+                "  {:.4}  {vis}{:<10} {}  ({})\n",
+                h.score, h.kind, h.display_name, h.source_path,
             ));
         }
         MultiplexerOutput::success(out)

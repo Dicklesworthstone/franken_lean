@@ -14,9 +14,9 @@ impl Library {
         library_module_is_buildable(module, &self.roots, self.globs.as_deref())
     }
 }
-pub(super) struct Project {
-    pub(super) root: PathBuf,
-    pub(super) config: PathBuf,
+pub(in crate::source_check) struct Project {
+    pub(in crate::source_check) root: PathBuf,
+    pub(in crate::source_check) config: PathBuf,
     libraries: Vec<Library>,
 }
 fn exists(path: &Path) -> Result<bool, Failure> {
@@ -71,7 +71,7 @@ fn module_name(parts: impl IntoIterator<Item = String>) -> Result<Name, Failure>
     Ok(Name::from_components(parts.iter().map(String::as_str)))
 }
 impl Project {
-    pub(super) fn discover(entry: &Path) -> Result<Option<(Self, Name)>, Failure> {
+    pub(in crate::source_check) fn discover(entry: &Path) -> Result<Option<(Self, Name)>, Failure> {
         for (depth, root) in entry
             .parent()
             .into_iter()
@@ -174,7 +174,10 @@ impl Project {
         }
         Ok(None)
     }
-    pub(super) fn source_root(&self, name: &Name) -> Result<Option<&Path>, Failure> {
+    pub(in crate::source_check) fn source_root(
+        &self,
+        name: &Name,
+    ) -> Result<Option<&Path>, Failure> {
         let mut found: Option<&Path> = None;
         for library in &self.libraries {
             if library.contains(name) {

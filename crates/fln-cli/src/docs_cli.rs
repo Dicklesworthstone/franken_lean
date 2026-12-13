@@ -1,20 +1,27 @@
 //! Real `fln docs` CLI backed by `fln_doc` (Folio receipt-bound native HTML/PDF
-//! documentation renderer, plan §16.2) and `fln::Engine` kernel verification.
+//! documentation renderer, plan §16.2) and the checked module pipeline
+//! (`source_check::checked_module`).
 
-use crate::{
-    MultiplexerOutput, SOURCE_RUN_DEFAULT_MAX_BYTES, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError,
-    read_bounded,
+use crate::source_check::checked_module::{
+    self, CheckedModuleError, CheckedModuleOptions, CheckedModuleView, posture_label,
 };
-use fln::{Engine, EngineExecutionLimits, Environment, KVMap, Outcome};
+use crate::source_check::take_import_posture_option;
+use crate::{
+    MultiplexerOutput, OLEAN_CHECK_KERNEL_STACK_BYTES, SOURCE_RUN_DEFAULT_MAX_BYTES,
+    SOURCE_RUN_KERNEL_STACK_BYTES, UsageError, default_import_jobs, read_bounded, take_jobs_option,
+};
+use fln::source_check::modules::reuse::ImportPosture;
 use fln_core::name::Name;
 use fln_doc::{
     DocBlock, DocGraphKind, DocPage, DocPageKind, DocSection, FolioBuildCache, FolioError,
     FolioLimits, FolioSite, OutputFormat, RenderConfig, hex_32, render_site,
+    verify_cached_page_digest,
 };
 use fln_hash::domain::{Domain, DomainHasher};
 use fln_server::json_string;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 const DOCS_SCHEMA: &str = "fln.docs/1";
@@ -22,11 +29,12 @@ const DEFAULT_OUT_DIR: &str = ".fln-docs";
 
 pub(crate) const DOCS_USAGE: &str = concat!(
     "Usage:\n",
-    "  fln docs [--out DIR] [--format html|pdf|both] [--title TITLE] [--incremental] [--no-graphs] [--no-source] [--max-bytes BYTES] [--json] FILE...\n",
+    "  fln docs [--out DIR] [--format html|pdf|both] [--title TITLE] [--incremental] [--no-graphs] [--no-source] [--import-posture recheck|reuse-verified] [--jobs N] [--max-bytes BYTES] [--json] FILE...\n",
     "\n",
-    "Elaborates and kernel-checks each Lean source file through fln::Engine, then renders\n",
-    "receipt-bound native HTML and/or PDF 1.4 documentation via Folio (fln-doc, plan §16.2).\n",
-    "Refuses to emit documentation if any input fails kernel checking.\n",
+    "Checks each Lean source module and its explicit import closure through the admission-only\n",
+    "checked module pipeline (without executing `#eval`), then renders receipt-bound native HTML\n",
+    "and/or PDF 1.4 documentation via Folio (fln-doc, plan §16.2).\n",
+    "Refuses to emit or update documentation if any input fails checking.\n",
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +47,8 @@ pub(crate) struct DocsCommand {
     pub(crate) include_graphs: bool,
     pub(crate) include_source: bool,
     pub(crate) incremental: bool,
+    pub(crate) import_posture: ImportPosture,
+    pub(crate) jobs: NonZeroUsize,
     pub(crate) max_bytes: usize,
     pub(crate) json: bool,
 }
@@ -75,6 +85,9 @@ fn parse_format(raw: &str) -> Result<OutputFormat, UsageError> {
 }
 
 pub(crate) fn parse(arguments: Vec<OsString>) -> Result<DocsCommand, UsageError> {
+    let (arguments, jobs_opt) = take_jobs_option(arguments)?;
+    let (arguments, import_posture) = take_import_posture_option(arguments)?;
+    let jobs = jobs_opt.unwrap_or_else(default_import_jobs);
     let mut iter = arguments.into_iter();
     let mut output_dir = PathBuf::from(DEFAULT_OUT_DIR);
     let mut format = OutputFormat::Html;
@@ -102,6 +115,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<DocsCommand, UsageError>
                 include_graphs,
                 include_source,
                 incremental,
+                import_posture,
+                jobs,
                 max_bytes,
                 json,
             });
@@ -177,6 +192,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<DocsCommand, UsageError>
         include_graphs,
         include_source,
         incremental,
+        import_posture,
+        jobs,
         max_bytes,
         json,
     })
@@ -184,8 +201,9 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<DocsCommand, UsageError>
 
 fn docs_error(class: &str, detail: &str, code: u8, json: bool) -> MultiplexerOutput {
     if json {
+        let incomplete = matches!(class, "resource" | "inconclusive" | "cancelled" | "io");
         let out = format!(
-            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"detail\":{}}}\n",
+            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"incomplete\":{incomplete},\"detail\":{}}}\n",
             json_string(DOCS_SCHEMA),
             json_string(class),
             json_string(detail),
@@ -200,15 +218,54 @@ fn docs_error(class: &str, detail: &str, code: u8, json: bool) -> MultiplexerOut
     }
 }
 
+fn docs_checked_error(err: &CheckedModuleError, json: bool) -> MultiplexerOutput {
+    if json {
+        let out = format!(
+            "{{\"schema\":{},\"outcome\":\"failed\",\"class\":{},\"diagnosticClass\":{},\"authoritative\":{},\"incomplete\":{},\"detail\":{}}}\n",
+            json_string(DOCS_SCHEMA),
+            json_string(err.consumer_class),
+            json_string(err.diagnostic_class),
+            err.authoritative,
+            err.is_incomplete(),
+            json_string(&err.detail),
+        );
+        MultiplexerOutput {
+            stdout: out,
+            stderr: String::new(),
+            exit_code: err.exit_code,
+        }
+    } else {
+        MultiplexerOutput::failure(
+            format!("fln docs: {}: {}\n", err.consumer_class, err.detail),
+            err.exit_code,
+        )
+    }
+}
+
 fn folio_err_to_output(err: FolioError, json: bool) -> MultiplexerOutput {
     let (class, code) = match err {
         FolioError::Inconclusive(_) => ("inconclusive", 3),
         FolioError::DuplicatePage { .. } => ("duplicate-page", 1),
         FolioError::DanglingCrossRef { .. } => ("dangling-xref", 1),
         FolioError::UnsafeOutputPath(_) => ("unsafe-output-path", 2),
-        FolioError::Io(_) => ("io", 1),
+        FolioError::Io(_) => ("io", 2),
     };
     docs_error(class, &err.to_string(), code, json)
+}
+
+fn unique_module_name_from_identity(
+    preferred: &Name,
+    path: &Path,
+    index: usize,
+    seen_modules: &mut BTreeSet<Name>,
+) -> Name {
+    if !preferred.is_anonymous()
+        && preferred.to_display_string() != "__document"
+        && seen_modules.insert(preferred.clone())
+    {
+        return preferred.clone();
+    }
+    unique_module_name_from_path(path, index, seen_modules)
 }
 
 fn unique_module_name_from_path(
@@ -247,124 +304,15 @@ fn unique_module_name_from_path(
     }
 }
 
-fn extract_module_docstrings(source: &str) -> Vec<String> {
-    let mut docs = Vec::new();
-    let bytes = source.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // Skip Lean raw string literals (`r"..."`, `r#"..."#`, ...) where backslashes are literal.
-        if bytes[i] == b'r' {
-            let prev_is_ident = i > 0 && {
-                let p = bytes[i - 1];
-                p.is_ascii_alphanumeric() || p == b'_' || p == b'\'' || p >= 0x80
-            };
-            if !prev_is_ident {
-                let mut hashes = 0usize;
-                while i + 1 + hashes < bytes.len() && bytes[i + 1 + hashes] == b'#' {
-                    hashes += 1;
-                }
-                if i + 1 + hashes < bytes.len() && bytes[i + 1 + hashes] == b'"' {
-                    i += 2 + hashes;
-                    while i < bytes.len() {
-                        if bytes[i] == b'"'
-                            && i + hashes < bytes.len()
-                            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
-                        {
-                            i += 1 + hashes;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-            }
-        }
-        // Skip Lean string literals so `"/-! ... -/"` inside code is never extracted.
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Skip standalone character literals like `'"'` without confusing identifier prime suffixes
-        // (`x'`, `foo'`).
-        if bytes[i] == b'\'' {
-            let prev_is_ident = i > 0 && {
-                let p = bytes[i - 1];
-                p.is_ascii_alphanumeric() || p == b'_' || p == b'\'' || p >= 0x80
-            };
-            if !prev_is_ident {
-                if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
-                    i += 4;
-                    continue;
-                }
-                if i + 2 < bytes.len()
-                    && bytes[i + 1] != b'\n'
-                    && bytes[i + 1] != b'\''
-                    && bytes[i + 2] == b'\''
-                {
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        // Skip Lean `-- ...` line comments.
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Handle nested Lean block comments (`/- ... -/`), capturing only top-level `/-! ... -/`.
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-            let is_module_doc = i + 2 < bytes.len() && bytes[i + 2] == b'!';
-            let body_start = if is_module_doc { i + 3 } else { i + 2 };
-            i = body_start;
-            let mut depth = 1usize;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'-' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'-' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    if depth == 0 && is_module_doc {
-                        let body = source[body_start..i].trim();
-                        if !body.is_empty() {
-                            docs.push(body.to_owned());
-                        }
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth > 0 {
-                break;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    docs
-}
-
-fn seed_cache_from_manifest(output_dir: &Path, max_bytes: usize) -> FolioBuildCache {
+fn seed_cache_from_manifest(
+    output_dir: &Path,
+    format: OutputFormat,
+    max_bytes: usize,
+) -> FolioBuildCache {
     let mut cache = FolioBuildCache::default();
     let manifest_path = output_dir.join("folio-manifest.json");
-    let Ok(bytes) = read_bounded(
-        &manifest_path,
-        max_bytes.min(16 * 1024 * 1024),
-        "folio manifest",
-    ) else {
+    let cap = max_bytes.min(16 * 1024 * 1024);
+    let Ok(bytes) = read_bounded(&manifest_path, cap, "folio manifest") else {
         return cache;
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -380,7 +328,10 @@ fn seed_cache_from_manifest(output_dir: &Path, max_bytes: usize) -> FolioBuildCa
         let Some(hex) = extract_quoted_field(line, "\"sha256\":\"") else {
             continue;
         };
-        if let Some(digest) = parse_hex32(&hex) {
+        let Some(digest) = parse_hex32(&hex) else {
+            continue;
+        };
+        if verify_cached_page_digest(output_dir, &slug, format, &digest, cap) {
             cache.rendered_digests.insert(slug, digest);
         }
     }
@@ -434,7 +385,7 @@ pub(crate) fn run(cmd: DocsCommand) -> MultiplexerOutput {
     let json = cmd.json;
     let worker = std::thread::Builder::new()
         .name("fln-docs".to_owned())
-        .stack_size(SOURCE_RUN_KERNEL_STACK_BYTES)
+        .stack_size(OLEAN_CHECK_KERNEL_STACK_BYTES.max(SOURCE_RUN_KERNEL_STACK_BYTES))
         .spawn(move || run_inner(cmd));
     match worker {
         Ok(handle) => match handle.join() {
@@ -451,118 +402,102 @@ pub(crate) fn run(cmd: DocsCommand) -> MultiplexerOutput {
 }
 
 struct CheckedDocModule {
-    name: Name,
-    source: String,
-    root: [u8; 32],
-    decls: Vec<(Name, &'static str)>,
+    page_name: Name,
+    view: CheckedModuleView,
 }
 
 fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
     let mut checked_modules: Vec<CheckedDocModule> = Vec::new();
     let mut site_root_hasher = DomainHasher::new(Domain::LogicalRoot);
     let mut seen_modules: BTreeSet<Name> = BTreeSet::new();
-    let mut seen_decls: BTreeSet<Name> = BTreeSet::new();
     let mut total_declarations = 0usize;
 
-    for (idx, path) in cmd.files.iter().enumerate() {
-        let bytes = match read_bounded(path, cmd.max_bytes, "Lean source") {
-            Ok(b) => b,
-            Err(e) => return docs_error(e.class(), &e.to_string(), e.exit_code(), cmd.json),
-        };
-        let source = match std::str::from_utf8(&bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => {
-                return docs_error(
-                    "input",
-                    &format!("{} is not valid UTF-8", path.display()),
-                    1,
-                    cmd.json,
-                );
-            }
-        };
-        let limits = EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES);
-        let outcome = Engine::from_environment(Environment::new())
-            .execute_source_commands_with_checks(source.as_bytes(), &KVMap::new(), limits);
-        let exec = match outcome {
-            Ok(Outcome::Complete(exec)) => exec,
-            Ok(Outcome::Inconclusive(inc)) => {
-                return docs_error(
-                    "inconclusive",
-                    &format!("{}: {inc:?}", path.display()),
-                    3,
-                    cmd.json,
-                );
-            }
-            Ok(Outcome::InternalFault(fault)) => {
-                return docs_error(
-                    "internal-fault",
-                    &format!("{}: {fault:?}", path.display()),
-                    4,
-                    cmd.json,
-                );
-            }
-            Err(err) => {
-                return docs_error(
-                    "check-rejected",
-                    &format!("{}: {err}", path.display()),
-                    1,
-                    cmd.json,
-                );
-            }
-        };
+    let check_opts = CheckedModuleOptions {
+        max_bytes: cmd.max_bytes,
+        jobs: cmd.jobs,
+        posture: cmd.import_posture,
+        cancellation: None,
+    };
 
-        let root = exec.batch.result_logical_root.0.0;
-        let mod_name = unique_module_name_from_path(path, idx, &mut seen_modules);
-        let mod_name_str = mod_name.to_display_string();
+    for (idx, path) in cmd.files.iter().enumerate() {
+        let view = match checked_module::check_file(path, check_opts) {
+            Ok(view) => view,
+            Err(err) => return docs_checked_error(&err, cmd.json),
+        };
+        let page_name = unique_module_name_from_identity(
+            &view.identity.module_name,
+            path,
+            idx,
+            &mut seen_modules,
+        );
+        let mod_name_str = page_name.to_display_string();
+        let root = view.logical_root_bytes();
         site_root_hasher.update(&(mod_name_str.len() as u64).to_le_bytes());
         site_root_hasher.update(mod_name_str.as_bytes());
         site_root_hasher.update(&root);
+        site_root_hasher.update(&view.import_closure_digest);
+        total_declarations += view.declarations.len();
+        checked_modules.push(CheckedDocModule { page_name, view });
+    }
 
-        let mut decls = Vec::new();
-        for (name, info) in exec.batch.engine.environment().constants() {
-            decls.push((name.clone(), info.kind_name()));
+    // Count declaration display names across modules so equal names in isolated
+    // roots never collide or silently drop pages.
+    let mut decl_name_counts: BTreeMap<Name, usize> = BTreeMap::new();
+    for module in &checked_modules {
+        let mut per_mod_seen = BTreeSet::new();
+        for decl in &module.view.declarations {
+            if per_mod_seen.insert(decl.display_name.clone()) {
+                *decl_name_counts
+                    .entry(decl.display_name.clone())
+                    .or_insert(0) += 1;
+            }
         }
-        total_declarations += decls.len();
-        checked_modules.push(CheckedDocModule {
-            name: mod_name,
-            source,
-            root,
-            decls,
-        });
     }
 
     let site_root = if checked_modules.len() == 1 {
-        checked_modules[0].root
+        checked_modules[0].view.logical_root_bytes()
     } else {
         site_root_hasher.finalize().0
     };
 
     let limits = FolioLimits::default();
     let mut site = FolioSite::new(cmd.title.clone(), site_root);
+    let mut seen_decl_pages: BTreeSet<Name> = BTreeSet::new();
 
     for CheckedDocModule {
-        name: mod_name,
-        source,
-        root,
-        decls,
+        page_name: mod_name,
+        view,
     } in &checked_modules
     {
+        let root = view.logical_root_bytes();
         let mut overview_blocks = Vec::new();
-        let docstrings = extract_module_docstrings(source);
-        if docstrings.is_empty() {
+        if view.module_docstrings.is_empty() {
             overview_blocks.push(DocBlock::Prose(format!(
                 "Kernel-checked module `{}` with {} admitted declaration(s).",
                 mod_name.to_display_string(),
-                decls.len(),
+                view.declarations.len(),
             )));
         } else {
-            for doc in docstrings {
-                overview_blocks.push(DocBlock::Prose(doc));
+            for doc in &view.module_docstrings {
+                overview_blocks.push(DocBlock::Prose(doc.clone()));
             }
         }
+        if !view.declared_imports.is_empty() {
+            let imports_list: Vec<String> = view
+                .declared_imports
+                .iter()
+                .map(Name::to_display_string)
+                .collect();
+            overview_blocks.push(DocBlock::Prose(format!(
+                "Imports: {} (posture: {}, closure digest: {}).",
+                imports_list.join(", "),
+                view.posture_label(),
+                hex_32(&view.import_closure_digest),
+            )));
+        }
         overview_blocks.push(DocBlock::SourceExcerpt {
-            code: source.clone(),
-            receipt: Some(*root),
+            code: view.source.clone(),
+            receipt: Some(root),
         });
 
         let mut sections = vec![DocSection {
@@ -570,21 +505,49 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
             blocks: overview_blocks,
         }];
 
-        if !decls.is_empty() {
+        // Resolve page names for this module's own declarations.
+        let mut page_targets: Vec<(Name, usize)> = Vec::with_capacity(view.declarations.len());
+        let mut per_mod_decl_pages: BTreeSet<Name> = BTreeSet::new();
+        for (decl_idx, decl) in view.declarations.iter().enumerate() {
+            let collides_across_modules = decl_name_counts
+                .get(&decl.display_name)
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let base_target = if collides_across_modules {
+                mod_name.append_core(&decl.display_name)
+            } else {
+                decl.display_name.clone()
+            };
+            let target = if per_mod_decl_pages.insert(base_target.clone()) {
+                base_target
+            } else {
+                decl.admitted_name.clone()
+            };
+            page_targets.push((target, decl_idx));
+        }
+
+        if !view.declarations.is_empty() {
             let mut decl_blocks = Vec::new();
-            let graph_nodes: Vec<Name> = decls
+            let graph_nodes: Vec<Name> = page_targets
                 .iter()
                 .take(limits.max_graph_nodes)
-                .map(|(n, _)| n.clone())
+                .map(|(target, _)| target.clone())
                 .collect();
             decl_blocks.push(DocBlock::Graph {
                 kind: DocGraphKind::Dependency,
                 nodes: graph_nodes,
             });
-            for (dname, kind_label) in decls {
+            for (target, decl_idx) in &page_targets {
+                let decl = &view.declarations[*decl_idx];
+                let vis = if decl.is_private { "private " } else { "" };
                 decl_blocks.push(DocBlock::CrossRef {
-                    target: dname.clone(),
-                    label: format!("{kind_label} {}", dname.to_display_string()),
+                    target: target.clone(),
+                    label: format!(
+                        "{vis}{} {}",
+                        decl.info.kind_name(),
+                        decl.display_name.to_display_string()
+                    ),
                 });
             }
             sections.push(DocSection {
@@ -596,7 +559,7 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
         let mod_page = DocPage {
             name: mod_name.clone(),
             kind: DocPageKind::Module,
-            logical_root: *root,
+            logical_root: root,
             stale: false,
             sections,
         };
@@ -604,28 +567,53 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
             return folio_err_to_output(e, cmd.json);
         }
 
-        for (dname, kind_label) in decls {
-            if !seen_decls.insert(dname.clone()) {
+        for (target, decl_idx) in &page_targets {
+            if !seen_decl_pages.insert(target.clone()) {
                 continue;
             }
+            let decl = &view.declarations[*decl_idx];
+            let kind_label = decl.info.kind_name();
+            let visibility = if decl.is_private { "private" } else { "public" };
+            let mut blocks = Vec::new();
+            if let Some(doc) = &decl.docstring {
+                blocks.push(DocBlock::Prose(doc.clone()));
+            }
+            let span_note = decl.origin.as_ref().map_or_else(String::new, |origin| {
+                format!(
+                    " Source span: bytes {}..{} (line {}:{}, identifier {}..{}).",
+                    origin.range.start,
+                    origin.range.end,
+                    origin.start_pos.line,
+                    origin.start_pos.column,
+                    origin.selection_range.start,
+                    origin.selection_range.end,
+                )
+            });
+            blocks.push(DocBlock::Prose(format!(
+                "Kernel-checked {visibility} `{kind_label}` declaration `{}` from module `{}`.{span_note}",
+                decl.display_name.to_display_string(),
+                mod_name.to_display_string(),
+            )));
+            if let Some(origin) = &decl.origin
+                && let Some(excerpt) = view.source.get(origin.range.clone())
+            {
+                blocks.push(DocBlock::SourceExcerpt {
+                    code: excerpt.to_owned(),
+                    receipt: Some(root),
+                });
+            }
+            blocks.push(DocBlock::CrossRef {
+                target: mod_name.clone(),
+                label: format!("Module {}", mod_name.to_display_string()),
+            });
             let decl_page = DocPage {
-                name: dname.clone(),
+                name: target.clone(),
                 kind: DocPageKind::Declaration,
-                logical_root: *root,
+                logical_root: root,
                 stale: false,
                 sections: vec![DocSection {
                     heading: "Declaration".to_owned(),
-                    blocks: vec![
-                        DocBlock::Prose(format!(
-                            "Kernel-checked `{kind_label}` declaration `{}` from module `{}`.",
-                            dname.to_display_string(),
-                            mod_name.to_display_string(),
-                        )),
-                        DocBlock::CrossRef {
-                            target: mod_name.clone(),
-                            label: format!("Module {}", mod_name.to_display_string()),
-                        },
-                    ],
+                    blocks,
                 }],
             };
             if let Err(e) = site.add_page(decl_page, limits) {
@@ -646,7 +634,7 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
         incremental: cmd.incremental,
     };
     let mut cache = if cmd.incremental {
-        seed_cache_from_manifest(&cmd.output_dir, cmd.max_bytes)
+        seed_cache_from_manifest(&cmd.output_dir, cmd.format, cmd.max_bytes)
     } else {
         FolioBuildCache::default()
     };
@@ -657,17 +645,99 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
     };
 
     if cmd.json {
+        let module_details: Vec<String> = checked_modules
+            .iter()
+            .map(|m| {
+                let imports_json: Vec<String> = m
+                    .view
+                    .declared_imports
+                    .iter()
+                    .map(|imp| json_string(&imp.to_display_string()))
+                    .collect();
+                let decls_json: Vec<String> = m
+                    .view
+                    .declarations
+                    .iter()
+                    .map(|d| {
+                        let doc_json = d
+                            .docstring
+                            .as_deref()
+                            .map_or_else(|| "null".to_owned(), json_string);
+                        let span_json = d.origin.as_ref().map_or_else(
+                            || "null".to_owned(),
+                            |o| {
+                                format!(
+                                    "{{\"start\":{},\"end\":{},\"selectionStart\":{},\"selectionEnd\":{},\"startLine\":{},\"startCol\":{},\"endLine\":{},\"endCol\":{}}}",
+                                    o.range.start,
+                                    o.range.end,
+                                    o.selection_range.start,
+                                    o.selection_range.end,
+                                    o.start_pos.line,
+                                    o.start_pos.column,
+                                    o.end_pos.line,
+                                    o.end_pos.column,
+                                )
+                            },
+                        );
+                        format!(
+                            "{{\"name\":{},\"admittedName\":{},\"kind\":{},\"isPrivate\":{},\"docstring\":{doc_json},\"span\":{span_json}}}",
+                            json_string(&d.display_name.to_display_string()),
+                            json_string(&d.admitted_name.to_display_string()),
+                            json_string(d.info.kind_name()),
+                            d.is_private,
+                        )
+                    })
+                    .collect();
+                let local_deps_json: Vec<String> = m
+                    .view
+                    .local_dependencies
+                    .iter()
+                    .map(|dep| json_string(&dep.to_display_string()))
+                    .collect();
+                let ext_roots_json: Vec<String> = m
+                    .view
+                    .external_import_roots
+                    .iter()
+                    .map(|dep| json_string(&dep.to_display_string()))
+                    .collect();
+                let posture_report_json = m
+                    .view
+                    .import_posture_report
+                    .as_ref()
+                    .map_or_else(String::new, |report| {
+                        format!(",{}", crate::source_check::posture_json(report))
+                    });
+                format!(
+                    "{{\"module\":{},\"pageName\":{},\"source\":{},\"prelude\":{},\"posture\":{},\"logicalRoot\":{},\"importedLogicalRoot\":{},\"importClosureDigest\":{},\"sourceBytes\":{},\"imports\":[{}],\"localDependencies\":[{}],\"externalImports\":[{}]{posture_report_json},\"declarations\":[{}]}}",
+                    json_string(&m.view.identity.module_name.to_display_string()),
+                    json_string(&m.page_name.to_display_string()),
+                    json_string(&m.view.origin_label),
+                    m.view.prelude,
+                    json_string(m.view.posture_label()),
+                    json_string(&m.view.logical_root.0.to_hex()),
+                    json_string(&m.view.imported_logical_root.0.to_hex()),
+                    json_string(&hex_32(&m.view.import_closure_digest)),
+                    m.view.total_source_bytes,
+                    imports_json.join(","),
+                    local_deps_json.join(","),
+                    ext_roots_json.join(","),
+                    decls_json.join(","),
+                )
+            })
+            .collect();
         let out = format!(
-            "{{\"schema\":{},\"outcome\":\"rendered\",\"format\":{},\"outputDir\":{},\"logicalRoot\":{},\"modules\":{},\"declarations\":{},\"pagesRendered\":{},\"pagesSkipped\":{},\"pagesStale\":{}}}\n",
+            "{{\"schema\":{},\"outcome\":\"rendered\",\"format\":{},\"outputDir\":{},\"logicalRoot\":{},\"importPosture\":{},\"modules\":{},\"declarations\":{},\"pagesRendered\":{},\"pagesSkipped\":{},\"pagesStale\":{},\"moduleDetails\":[{}]}}\n",
             json_string(DOCS_SCHEMA),
             json_string(&cmd.format.to_string()),
             json_string(&outcome.output_dir.display().to_string()),
             json_string(&hex_32(&site_root)),
+            json_string(posture_label(cmd.import_posture)),
             checked_modules.len(),
             total_declarations,
             outcome.pages_rendered,
             outcome.pages_skipped,
             outcome.pages_stale,
+            module_details.join(","),
         );
         MultiplexerOutput::success(out)
     } else {
@@ -715,7 +785,7 @@ mod tests {
             "/- regular block /-! nested non-doc -/ end -/\n",
             "/-! Real docstring /- nested note -/ tail -/\n",
         );
-        let docs = extract_module_docstrings(source);
+        let docs = checked_module::extract_module_docstrings(source);
         assert_eq!(docs, vec!["Real docstring /- nested note -/ tail"]);
     }
 

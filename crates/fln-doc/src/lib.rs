@@ -27,7 +27,7 @@ pub use model::{
 };
 pub use render::{
     highlight_lean_html, render_graph_svg, render_page_html, render_page_pdf, render_site,
-    render_tex_unicode,
+    render_tex_unicode, verify_cached_page_digest,
 };
 
 // ---------------------------------------------------------------------------

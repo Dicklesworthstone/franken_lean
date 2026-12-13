@@ -6,7 +6,10 @@ use std::collections::BTreeSet;
 /// Only previously bounded, validated source headers enter this walk. Every
 /// source module and external root is visited once, in declared import order.
 /// The ordinary module checker retains cycle and reachability authority.
-pub(super) fn ordered_roots(graph: &BTreeMap<Name, Vec<Name>>, entries: &[Name]) -> Vec<Name> {
+pub(in crate::source_check) fn ordered_roots(
+    graph: &BTreeMap<Name, Vec<Name>>,
+    entries: &[Name],
+) -> Vec<Name> {
     let mut seen = BTreeSet::new();
     let mut pending: Vec<_> = entries.iter().rev().cloned().collect();
     let mut roots = Vec::new();

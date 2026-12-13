@@ -37,11 +37,26 @@ pub struct SourceDocumentSymbol {
     pub selection_range: Range<usize>,
 }
 
+/// An explicitly named, admitted declaration in the requested source module,
+/// retaining its admitted constant identity, display name, original UTF-8 byte
+/// spans, optional Lean doc comment, and module-local privacy flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCheckedDeclarationOrigin {
+    pub admitted_name: Name,
+    pub display_name: Name,
+    pub range: Range<usize>,
+    pub selection_range: Range<usize>,
+    pub docstring: Option<String>,
+    pub is_private: bool,
+}
+
 /// The admitted identity is separate from the user-facing outline name: private
 /// declarations must still join the elaborator's exact constant, not its label.
 pub(super) struct SourceDeclarationOrigin {
     pub name: Name,
     pub symbol: SourceDocumentSymbol,
+    pub docstring: Option<String>,
+    pub is_private: bool,
 }
 
 pub(super) struct SourceOriginBudget {
@@ -111,6 +126,67 @@ impl SourceModuleSession {
         .map(|outcome| {
             outcome
                 .map_complete(|origins| origins.into_iter().map(|origin| origin.symbol).collect())
+        })
+    }
+
+    /// Enumerate explicit declaration origins, docstrings, and local visibility
+    /// for an already checked entry module without re-checking the entry body.
+    pub fn checked_declaration_origins_with_limits(
+        &mut self,
+        inputs: &[SourceModuleInput<'_>],
+        entry: &Name,
+        checked: &modules::SourceModuleCheck,
+        limits: DocumentSymbolLimits,
+    ) -> Result<Outcome<Vec<SourceCheckedDeclarationOrigin>>, SourceModuleCheckError> {
+        if inputs.len() > limits.max_modules {
+            return Err(limit("document symbol modules", limits.max_modules));
+        }
+        let mut bytes = 0usize;
+        for input in inputs {
+            bytes = bytes
+                .checked_add(input.source.len())
+                .filter(|n| *n <= limits.max_source_bytes)
+                .ok_or_else(|| limit("document symbol source bytes", limits.max_source_bytes))?;
+        }
+        let source = inputs
+            .iter()
+            .find(|input| input.name == entry)
+            .ok_or_else(|| SourceModuleCheckError::MissingModule {
+                importer: entry.clone(),
+                module: entry.clone(),
+            })?
+            .source;
+        let exported: Option<std::collections::BTreeSet<&Name>> = checked
+            .entry_exported_declarations
+            .as_ref()
+            .map(|names| names.iter().collect());
+        self.declaration_origins(
+            inputs,
+            entry,
+            source,
+            checked.checked.engine.environment(),
+            &mut SourceOriginBudget::new(limits),
+        )
+        .map(|outcome| {
+            outcome.map_complete(|origins| {
+                origins
+                    .into_iter()
+                    .map(|origin| {
+                        let is_private = origin.is_private
+                            || exported
+                                .as_ref()
+                                .is_some_and(|set| !set.contains(&origin.name));
+                        SourceCheckedDeclarationOrigin {
+                            admitted_name: origin.name,
+                            display_name: origin.symbol.name,
+                            range: origin.symbol.range,
+                            selection_range: origin.symbol.selection_range,
+                            docstring: origin.docstring,
+                            is_private,
+                        }
+                    })
+                    .collect()
+            })
         })
     }
 
@@ -197,7 +273,7 @@ impl SourceModuleSession {
         let mut scopes = super::super::scopes::Scopes::default();
         scopes.current.source_module = Some(entry.clone());
         scopes.current.private_module = header.module_system.then(|| entry.clone());
-        let mut symbols = Vec::new();
+        let mut symbols: Vec<SourceDeclarationOrigin> = Vec::new();
         let mut queue: std::collections::VecDeque<_> = commands
             .into_iter()
             .map(|(start, command)| {
@@ -254,6 +330,21 @@ impl SourceModuleSession {
                     ScopeCommand::In { head, body } => {
                         Some(in_command_steps(start, command, head, body))
                     }
+                    ScopeCommand::AddDeclDoc(requested) => {
+                        if let Ok(Some(resolved)) = fln_elab::source::scope::executable::resolve(
+                            environment,
+                            &scopes.current,
+                            &requested,
+                        ) && let Some(doc) = extract_add_decl_doc_text(&mut grammar, command)
+                            && let Some(target) = symbols
+                                .iter_mut()
+                                .rev()
+                                .find(|origin| origin.name == resolved)
+                        {
+                            target.docstring = Some(doc);
+                        }
+                        None
+                    }
                     control => {
                         observe_scope(&mut scopes, &mut grammar, control, entry, index, base)?;
                         None
@@ -302,15 +393,34 @@ impl SourceModuleSession {
                     base + view.to_original(fln_parse::BytePos(range.start)).0
                         ..base + view.to_original(fln_parse::BytePos(range.end - 1)).0 + 1
                 };
-                let mut origins = vec![(absolute.clone(), syntax, selection)];
-                origins.extend(explicit_children(
+                let decl_is_private =
+                    fln_elab::source::scope::SourceScope::is_private_name(&absolute)
+                        || (header.module_system && !scope.exports_declaration());
+                let mut origins = vec![(
+                    absolute.clone(),
                     syntax,
-                    &absolute,
-                    environment,
-                    &structures,
-                    budget,
-                )?);
-                for (name, syntax, selection) in origins {
+                    selection,
+                    extract_declaration_doc_text(syntax),
+                    decl_is_private,
+                )];
+                origins.extend(
+                    explicit_children(syntax, &absolute, environment, &structures, budget)?
+                        .into_iter()
+                        .map(|(child_name, child_syntax, child_selection)| {
+                            let child_private =
+                                fln_elab::source::scope::SourceScope::is_private_name(&child_name)
+                                    || decl_is_private;
+                            let child_doc = extract_child_doc_text(child_syntax);
+                            (
+                                child_name,
+                                child_syntax,
+                                child_selection,
+                                child_doc,
+                                child_private,
+                            )
+                        }),
+                );
+                for (name, syntax, selection, docstring, is_private) in origins {
                     let Some(range) = syntax_range(
                         syntax,
                         &mut budget.syntax_left,
@@ -340,6 +450,8 @@ impl SourceModuleSession {
                             selection_range,
                         },
                         name,
+                        docstring,
+                        is_private,
                     });
                 }
                 Ok::<(), SourceModuleCheckError>(())
@@ -675,4 +787,83 @@ fn syntax_range(
         }
     }
     Ok((start < end).then_some(start..end))
+}
+
+fn extract_doc_comment_node(node: &Syntax) -> Option<String> {
+    let Syntax::Node { kind, args, .. } = node else {
+        return None;
+    };
+    if kind == &Name::from_components(["Lean", "Parser", "Command", "docComment"]) {
+        let mut raw = String::new();
+        for part in args.iter().skip(1) {
+            collect_syntax_atoms(part, &mut raw);
+        }
+        let trimmed = raw.strip_suffix("-/").unwrap_or(&raw).trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if kind == &Name::from_components(["null"]) {
+        for arg in args {
+            if let Some(doc) = extract_doc_comment_node(arg) {
+                return Some(doc);
+            }
+        }
+    }
+    None
+}
+
+fn collect_syntax_atoms(syntax: &Syntax, out: &mut String) {
+    match syntax {
+        Syntax::Atom { val, .. } => out.push_str(val),
+        Syntax::Node { args, .. } => {
+            for arg in args {
+                collect_syntax_atoms(arg, out);
+            }
+        }
+        Syntax::Ident { .. } | Syntax::Missing => {}
+    }
+}
+
+fn extract_decl_modifiers_doc(modifiers: &Syntax) -> Option<String> {
+    node_args(modifiers, "declModifiers")
+        .and_then(|args| args.first())
+        .and_then(extract_doc_comment_node)
+}
+
+fn extract_declaration_doc_text(syntax: &Syntax) -> Option<String> {
+    node_args(syntax, "declaration")
+        .and_then(|args| args.first())
+        .and_then(extract_decl_modifiers_doc)
+}
+
+fn extract_child_doc_text(syntax: &Syntax) -> Option<String> {
+    if let Some(args) = node_args(syntax, "ctor") {
+        return args
+            .first()
+            .and_then(extract_doc_comment_node)
+            .or_else(|| args.get(2).and_then(extract_decl_modifiers_doc));
+    }
+    if let Some(args) = node_args(syntax, "structCtor") {
+        return args.first().and_then(extract_decl_modifiers_doc);
+    }
+    for leaf in [
+        "structSimpleBinder",
+        "structExplicitBinder",
+        "structImplicitBinder",
+        "structInstBinder",
+    ] {
+        if let Some(args) = node_args(syntax, leaf) {
+            return args.first().and_then(|slot| {
+                extract_decl_modifiers_doc(slot).or_else(|| extract_doc_comment_node(slot))
+            });
+        }
+    }
+    None
+}
+
+fn extract_add_decl_doc_text(grammar: &mut SourceGrammar, command: &[u8]) -> Option<String> {
+    let parsed = grammar
+        .enter(|| fln_parse::parse_source_command(command))
+        .ok()?;
+    let args = node_args(parsed.syntax(), "addDocString")?;
+    args.first().and_then(extract_doc_comment_node)
 }

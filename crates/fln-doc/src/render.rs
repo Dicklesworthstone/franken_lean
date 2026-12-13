@@ -350,17 +350,8 @@ pub fn render_site(
         };
 
         // Combined content digest covers rendered HTML/PDF bytes + freshness + format.
-        let mut digest_buf = Vec::new();
-        digest_buf.push(u8::from(page.stale));
-        if let Some(ref h) = html_bytes {
-            digest_buf.extend_from_slice(&(h.len() as u64).to_le_bytes());
-            digest_buf.extend_from_slice(h);
-        }
-        if let Some(ref p) = pdf_bytes {
-            digest_buf.extend_from_slice(&(p.len() as u64).to_le_bytes());
-            digest_buf.extend_from_slice(p);
-        }
-        let page_digest = sha256(&digest_buf);
+        let page_digest =
+            page_artifact_digest(page.stale, html_bytes.as_deref(), pdf_bytes.as_deref());
 
         let html_path = config.output_dir.join(format!("{slug}.html"));
         let pdf_path = config.output_dir.join(format!("{slug}.pdf"));
@@ -415,6 +406,65 @@ pub fn render_site(
         pages_stale,
         output_dir: config.output_dir.clone(),
     })
+}
+
+fn page_artifact_digest(stale: bool, html: Option<&[u8]>, pdf: Option<&[u8]>) -> [u8; 32] {
+    let mut digest_buf = Vec::new();
+    digest_buf.push(u8::from(stale));
+    if let Some(h) = html {
+        digest_buf.extend_from_slice(&(h.len() as u64).to_le_bytes());
+        digest_buf.extend_from_slice(h);
+    }
+    if let Some(p) = pdf {
+        digest_buf.extend_from_slice(&(p.len() as u64).to_le_bytes());
+        digest_buf.extend_from_slice(p);
+    }
+    sha256(&digest_buf)
+}
+
+/// Verify that the on-disk rendered artifacts for `slug` exist, fit within
+/// `max_bytes` each, and hash to `expected` under `format` (with `stale = false`).
+/// Rejects stale, truncated, or tampered on-disk files even if the manifest was left untouched.
+pub fn verify_cached_page_digest(
+    output_dir: &Path,
+    slug: &str,
+    format: OutputFormat,
+    expected: &[u8; 32],
+    max_bytes: usize,
+) -> bool {
+    if slug.is_empty()
+        || slug.contains(['/', '\\'])
+        || slug.contains("..")
+        || slug.bytes().any(|b| b == 0)
+    {
+        return false;
+    }
+    let read_capped = |path: &Path| -> Option<Vec<u8>> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes as u64 {
+            return None;
+        }
+        fs::read(path).ok().filter(|bytes| bytes.len() <= max_bytes)
+    };
+    let html = match format {
+        OutputFormat::Html | OutputFormat::Both => {
+            let Some(bytes) = read_capped(&output_dir.join(format!("{slug}.html"))) else {
+                return false;
+            };
+            Some(bytes)
+        }
+        OutputFormat::Pdf => None,
+    };
+    let pdf = match format {
+        OutputFormat::Pdf | OutputFormat::Both => {
+            let Some(bytes) = read_capped(&output_dir.join(format!("{slug}.pdf"))) else {
+                return false;
+            };
+            Some(bytes)
+        }
+        OutputFormat::Html => None,
+    };
+    &page_artifact_digest(false, html.as_deref(), pdf.as_deref()) == expected
 }
 
 fn render_index_html(site: &FolioSite, rows: &[(String, String, bool, String)]) -> String {

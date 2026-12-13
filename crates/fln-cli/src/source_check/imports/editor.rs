@@ -1,7 +1,7 @@
 //! Editor source closures: accepted open buffers override disk snapshots.
 use super::*;
 use fln_server::dispatch::OpenDocumentSource;
-mod project;
+pub(in crate::source_check) mod project;
 
 pub(in crate::source_check) struct Sources {
     pub(in crate::source_check) names: Vec<Name>,
