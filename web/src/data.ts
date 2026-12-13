@@ -421,60 +421,94 @@ const assertedDisabled = (t: string) => mcpCalls.some((c) => c.tool === t && c.c
 if (named.some((t) => !cli.mcpTools.includes(t)) || !controlOnly.every(assertedDisabled))
   throw new Error("The MCP end-to-end test no longer says what the site says about the agent tools.");
 
-/* ---------- The latest reality check in IMPLEMENTATION_STATUS.md ---------- */
+/* ---------- The reality checks in IMPLEMENTATION_STATUS.md ---------- */
+// Each reality check measured the pin of its day, and a later check need not repeat every measurement: the
+// v4.36.0 audit restates the Prelude rebuild and the kernel count in its own words, but not the parser share
+// or a capsule's size. So each figure comes from the newest check that states it, with that check's date and
+// pin. A heading names only a date, so a check's pin is SUITE.lock's at the commit that added the heading:
+// the oldest commit that changed its occurrence count.
 const statusText = read(paths.status);
-const latestStart = need(statusText.match(/^## Reality check, (\d{4}-\d{2}-\d{2})$/m), "the latest reality check");
-// The reality check measured the pin of its day. Its heading names only a date, so take the pin from
-// SUITE.lock at the commit that added that heading: the oldest commit that changed its occurrence count.
-const realityCommit = need(
-  git("log", "--reverse", "--format=%H", "-S", latestStart[0], rev, "--", paths.status).split("\n")[0] || undefined,
-  "the commit that added the latest reality check",
-);
-const realityPin = need(
-  git("show", `${realityCommit}:SUITE.lock`).match(/^reference \S+ tag=(\S+)/m)?.[1],
-  "the Reference pin at the latest reality check",
-);
-const latest = statusText.slice(latestStart.index!, statusText.indexOf("\n---", latestStart.index!));
-const num = (s: string | undefined, what: string) => Number(need(s, what).replaceAll(",", ""));
-const grab = (re: RegExp, what: string) => need(latest.match(re), what);
-const parser = grab(/\*\*([\d,]+) of ([\d,]+) commands\*\* across ([\d,]+) pinned/, "the parser tree count");
-const rebuild = grab(/verify-rebuild` on pinned Prelude \| Exit 0, all three parts, ([\d,]+) bytes, byte identity/, "the Prelude rebuild");
-const kernelUse = grab(/reported ([\d,]+) of ([\d,]+) kernel LOC/, "the kernel line count");
-const capsule = grab(/The ([\d,]+)-byte capsule verifies (\w+) modules and (\w+) declarations/, "the capsule example");
-const words: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
-const preludeStop = grab(/exits 1 at command (\d+), byte ([\d,]+)/, "the Prelude source stop");
-export const reality = {
-  date: latestStart[1]!,
-  /** The Lean release that check measured: SUITE.lock's pin at the commit that added it. */
-  pin: realityPin,
-  headline: need(latest.match(/^\*\*(FrankenLean can [^*]+)\*\*/m)?.[1], "the status headline"),
-  parserExact: num(parser[1], "parser exact"),
-  parserTotal: num(parser[2], "parser total"),
-  parserFiles: num(parser[3], "parser files"),
-  rebuildBytes: num(rebuild[1], "rebuild bytes"),
-  kernelUsed: num(kernelUse[1], "kernel used"),
-  kernelBudget: num(kernelUse[2], "kernel budget"),
-  capsuleBytes: num(capsule[1], "capsule bytes"),
-  capsuleModules: need(words[capsule[2]!], "capsule modules"),
-  capsuleDeclarations: need(words[capsule[3]!], "capsule declarations"),
-  preludeCommand: num(preludeStop[1], "the Prelude stop command"),
-  /** The vision checklist: what the plan promises and where each part stands. */
-  vision: [...latest.matchAll(/^\| (\d+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$/gm)].map((m) => ({
-    n: Number(m[1]),
-    vision: m[2]!.trim(),
-    state: m[3]!.trim(),
-    done: m[4]!.trim(),
-  })),
-  /** The table of entry points exercised in that check. */
-  live: [...latest.matchAll(/^\| ([^|]+) \| ([^|]+) \|$/gm)]
-    .map((m) => ({ entry: m[1]!.trim(), result: m[2]!.trim() }))
-    .filter((r) => r.entry !== "Entry point" && !/^-+$/.test(r.entry)),
+const checks = [...statusText.matchAll(/^## Reality check, (\d{4}-\d{2}-\d{2})$/gm)]
+  .map((h) => {
+    const body = h.index! + h[0].length;
+    const next = statusText.slice(body).search(/^## /m);
+    return { heading: h[0], date: h[1]!, text: statusText.slice(h.index!, next < 0 ? undefined : body + next) };
+  })
+  .sort((a, b) => b.date.localeCompare(a.date));
+if (checks.length === 0) throw new Error(`The site cannot be built: ${paths.status} holds no reality check.`);
+const checkPins = new Map<string, string>();
+const pinOf = (heading: string) => {
+  if (!checkPins.has(heading)) {
+    const added = need(
+      git("log", "--reverse", "--format=%H", "-S", heading, rev, "--", paths.status).split("\n")[0] || undefined,
+      `the commit that added "${heading}"`,
+    );
+    checkPins.set(heading, need(git("show", `${added}:SUITE.lock`).match(/^reference \S+ tag=(\S+)/m)?.[1], `the pin at "${heading}"`));
+  }
+  return checkPins.get(heading)!;
 };
-if (reality.vision.length < 20 || reality.live.length < 4)
-  throw new Error("The status tables changed shape; the status page would be empty.");
-if (reality.kernelBudget !== kernel.budget)
+/** The newest check stating a figure in any of its known wordings, with that check's date and pin. */
+const stated = (what: string, ...wordings: RegExp[]) => {
+  for (const check of checks)
+    for (const wording of wordings) {
+      const m = check.text.match(wording);
+      if (m) return { m, date: check.date, pin: pinOf(check.heading) };
+    }
+  throw new Error(`The site cannot be built: no reality check in ${paths.status} states ${what}.`);
+};
+const num = (s: string | undefined, what: string) => Number(need(s, what).replaceAll(",", ""));
+const parser = stated("the parser tree count", /\*\*([\d,]+) of ([\d,]+) commands\*\* across ([\d,]+) pinned/);
+const rebuild = stated(
+  "the Prelude rebuild",
+  /verify-rebuild` on pinned Prelude \| Exit 0, all three parts, ([\d,]+) bytes, byte identity/,
+  /Rebuild reported byte identity over three parts and ([\d,]+) bytes/,
+);
+const kernelUse = stated("the kernel line count", /reported ([\d,]+) of ([\d,]+) kernel LOC/, /counted ([\d,]+) of ([\d,]+) kernel lines/);
+const capsule = stated("a sealed capsule's size", /The ([\d,]+)-byte capsule verifies/);
+/**
+ * The road ahead, from the newest check that lists it: the v4.36.0 audit lists the plan's twenty product
+ * promises, each with the test that would settle it; earlier checks list the plan's commitments, each with
+ * its completion condition.
+ */
+const road = (() => {
+  for (const check of checks) {
+    const promises = check.text.search(/^### The twenty product promises/m);
+    if (promises >= 0) {
+      const part = check.text.slice(promises);
+      const end = part.slice(1).search(/^### /m);
+      const table = end < 0 ? part : part.slice(0, end + 1);
+      const items = [...table.matchAll(/^\| (\d+) · ([^|]+) \| [^|]+ \| ([^|]+) \| [^|]+ \|$/gm)].map((m) => ({
+        n: Number(m[1]),
+        name: m[2]!.trim(),
+        next: m[3]!.trim(),
+      }));
+      if (items.length > 0) return { kind: "promises" as const, date: check.date, items };
+    }
+    const items = [...check.text.matchAll(/^\| (\d+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$/gm)].map((m) => ({
+      n: Number(m[1]),
+      name: m[2]!.trim(),
+      next: m[4]!.trim(),
+    }));
+    if (items.length > 0) return { kind: "commitments" as const, date: check.date, items };
+  }
+  throw new Error(`The site cannot be built: no reality check in ${paths.status} lists the road ahead.`);
+})();
+export const reality = {
+  parser: {
+    exact: num(parser.m[1], "parser exact"),
+    total: num(parser.m[2], "parser total"),
+    files: num(parser.m[3], "parser files"),
+    date: parser.date,
+    pin: parser.pin,
+  },
+  rebuild: { bytes: num(rebuild.m[1], "rebuild bytes"), date: rebuild.date, pin: rebuild.pin },
+  kernel: { used: num(kernelUse.m[1], "kernel used"), budget: num(kernelUse.m[2], "kernel budget"), date: kernelUse.date },
+  capsule: { bytes: num(capsule.m[1], "capsule bytes"), date: capsule.date, pin: capsule.pin },
+  road,
+};
+if (reality.road.items.length < 10) throw new Error("The road ahead changed shape; the status page would be nearly empty.");
+if (reality.kernel.budget !== kernel.budget)
   throw new Error("The status document and the CI covenant disagree on the kernel budget.");
-export const statusDate = reality.date;
 /**
  * A figure measured at another Lean release than SUITE.lock's pin names that release; at the pin it
  * says nothing. `short` fits a one-line fact, `sentence` follows a full sentence.

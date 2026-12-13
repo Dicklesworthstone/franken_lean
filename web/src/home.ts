@@ -58,8 +58,8 @@ const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
 const gb = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
 const million = (v: number) => `${(v / 1e6).toFixed(1)}M`;
 /** The kernel's measured size: structure-guard at this commit when the build could run it, else the status check's. */
-const kernelLines = kernel.loc ?? reality.kernelUsed;
-const parserShare = (100 * reality.parserExact) / reality.parserTotal;
+const kernelLines = kernel.loc ?? reality.kernel.used;
+const parserShare = (100 * reality.parser.exact) / reality.parser.total;
 
 /** A section opener in the model of the sibling sites: eyebrow, a heading with one picked-out phrase, a short lede. */
 function opener(o: { id: string; eyebrow: string; heading: string; lede: string }) {
@@ -391,10 +391,10 @@ ${box("wide", 160, 90)}${box("tall", 80, 100)}
 };
 
 const STAGES: [name: string, crates: string, fact: string][] = [
-  ["Parse", "Vellum", `${parserShare.toFixed(2)}% of ${n(reality.parserTotal)} commands in ${n(reality.parserFiles)} files parse to Lean's exact tree${atPin(reality.pin, "short")}`],
+  ["Parse", "Vellum", `${parserShare.toFixed(2)}% of ${n(reality.parser.total)} commands in ${n(reality.parser.files)} files parse to Lean's exact tree${atPin(reality.parser.pin, "short")}`],
   ["Elaborate", "Athanor", `${t2.verdictsAgree} of ${t2.files} differential files reach Lean's verdict; in ${t2.primaryIdentical}, every declaration matches Lean's by name and type${atPin(t2.pin, "short")}`],
   ["Kernel check", "Crucible", `${scorecard.targets} landmarks, ${million(scorecard.declarations)} declaration checks, two kernels, one verdict`],
-  ["Write .olean", "Grimoire", `Lean's Prelude decoded and re-encoded byte for byte: all ${n(reality.rebuildBytes)} bytes${atPin(reality.pin, "short")}`],
+  ["Write .olean", "Grimoire", `Lean's Prelude decoded and re-encoded byte for byte: all ${n(reality.rebuild.bytes)} bytes${atPin(reality.rebuild.pin, "short")}`],
   ["Build", "Ledger", "`lake build +My.Module:olean` writes .olean files that Lean itself imports"],
   ["Serve", "Lantern · Envoy", `A language server, and ${cli.mcpTools.length} MCP tools for agents`],
 ];
@@ -442,7 +442,7 @@ const lcf = () => `<figure class="lcf reveal" aria-labelledby="lcf-cap">
 const trustFacts: [value: string, text: string][] = [
   [
     `≤${n(kernel.budget)}`,
-    `lines in the trusted kernel, counted on every change. ${n(kernelLines)} in use${kernel.loc === undefined ? ` at the status check of ${reality.date}` : ""}.`,
+    `lines in the trusted kernel, counted on every change. ${n(kernelLines)} in use${kernel.loc === undefined ? ` at the status check of ${reality.kernel.date}` : ""}.`,
   ],
   ["0", "lines of `unsafe` in either checker: both crates `forbid(unsafe_code)`."],
   ["0", `third-party crates anywhere beneath either checker. The kernel builds on ${checkers.kernelClosure.length} of the project's own: ${checkers.kernelClosure.join(", ")}.`],

@@ -1,4 +1,4 @@
-import { epochs, n, pin, pinLib, preludeDeclarations, reality, stdlib, unpublished } from "./data";
+import { atPin, epochs, n, pin, pinLib, preludeDeclarations, reality, stdlib, unpublished } from "./data";
 import { chip, copy, escape, icon, paras, repoUrl, terminal, title, type State } from "./parts";
 
 
@@ -99,7 +99,7 @@ const STEPS: Step[] = [
         '# "status": "declarations_verified", "verification_method": "full_recomputation"',
       ]) +
       paras(
-        `Verification needs only the capsule and the \`fln\` binary. In the status check of ${reality.date}, a ${n(reality.capsuleBytes)}-byte capsule verified with \`LEAN_PATH\` pointing nowhere.`,
+        `Verification needs only the capsule and the \`fln\` binary. In the status check of ${reality.capsule.date}${atPin(reality.capsule.pin, "short")}, a ${n(reality.capsule.bytes)}-byte capsule verified with \`LEAN_PATH\` pointing nowhere.`,
       ),
   },
 ];

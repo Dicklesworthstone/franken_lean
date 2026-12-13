@@ -37,10 +37,10 @@ const MILESTONES: [value: string, what: string, detail: string, date: string, pa
     paths.matrix,
   ],
   [
-    n(reality.rebuildBytes),
+    n(reality.rebuild.bytes),
     "bytes of Lean's Prelude rebuilt identically",
-    `\`fln olean verify-rebuild\` decodes Lean's own \`Init.Prelude\` files and re-encodes all three \`.olean\` parts byte for byte.${atPin(reality.pin, "sentence")}`,
-    reality.date,
+    `\`fln olean verify-rebuild\` decodes Lean's own \`Init.Prelude\` files and re-encodes all three \`.olean\` parts byte for byte.${atPin(reality.rebuild.pin, "sentence")}`,
+    reality.rebuild.date,
     IMPLEMENTATION_STATUS,
   ],
   [
@@ -51,10 +51,10 @@ const MILESTONES: [value: string, what: string, detail: string, date: string, pa
     paths.t2,
   ],
   [
-    `${((100 * reality.parserExact) / reality.parserTotal).toFixed(2)}%`,
+    `${((100 * reality.parser.exact) / reality.parser.total).toFixed(2)}%`,
     "of commands parse to Lean's exact syntax tree",
-    `${n(reality.parserExact)} of ${n(reality.parserTotal)} commands across ${n(reality.parserFiles)} files.${atPin(reality.pin, "sentence")}`,
-    reality.date,
+    `${n(reality.parser.exact)} of ${n(reality.parser.total)} commands across ${n(reality.parser.files)} files.${atPin(reality.parser.pin, "sentence")}`,
+    reality.parser.date,
     IMPLEMENTATION_STATUS,
   ],
   [
@@ -80,7 +80,11 @@ const MILESTONES: [value: string, what: string, detail: string, date: string, pa
 export const status = () => `
 <section class="page-head"><div class="wrap"><p class="kick">Roadmap</p><h1 class="d2">${title("From landmark proofs *to all of Lean*.")}</h1>
 <p class="lede">${copy(
-  `FrankenLean already re-verifies ${scorecard.targetsWord} landmark Lean formalizations ${scorecard.speedup.toFixed(1)}× faster than Lean's own checker, re-encodes Lean's Prelude byte for byte, and builds modules that Lean itself imports. The design plan makes ${reality.vision.length} commitments in all. Here is what has landed, with the file behind each number, and the next milestone for every part of the plan.`,
+  `FrankenLean already re-verifies ${scorecard.targetsWord} landmark Lean formalizations ${scorecard.speedup.toFixed(1)}× faster than Lean's own checker, re-encodes Lean's Prelude byte for byte, and builds modules that Lean itself imports. ${
+    reality.road.kind === "promises"
+      ? `The design plan makes ${reality.road.items.length} product promises. Here is what has landed, with the file behind each number, and the test that would settle each promise.`
+      : `The design plan makes ${reality.road.items.length} commitments in all. Here is what has landed, with the file behind each number, and the next milestone for every part of the plan.`
+  }`,
 )}</p>
 <p class="page-note">${copy(
   `Generated from [${IMPLEMENTATION_STATUS}](${repoUrl}/blob/main/${IMPLEMENTATION_STATUS}) and the evidence files it cites, at commit \`${history.head}\`.${unpublished ? ` ${unpublished}` : ""}`,
@@ -94,12 +98,15 @@ export const status = () => `
     `<li><div class="r-head"><p class="r-big num">${escape(value)}</p>${chip("measured", "Measured")}</div><h3>${escape(what)}</h3><p class="r-value">${copy(detail)}</p><p class="r-meta"><span class="num">${escape(date)}</span>${source(path)}</p></li>`,
 ).join("")}</ul></section>
 <section class="block" id="plan" aria-labelledby="plan-title"><h2 class="d3" id="plan-title">${title("The road *ahead*")}</h2><p class="block-lede">${copy(
-  `The ${reality.vision.length} commitments of the [design plan](${repoUrl}/blob/main/COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md), each with the milestone that completes it, quoted from the status check of ${reality.date}.`,
+  reality.road.kind === "promises"
+    ? `The ${reality.road.items.length} product promises of the [design plan](${repoUrl}/blob/main/COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md), each with the test that would settle it, quoted from the status check of ${reality.road.date}.`
+    : `The ${reality.road.items.length} commitments of the [design plan](${repoUrl}/blob/main/COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md), each with the milestone that completes it, quoted from the status check of ${reality.road.date}.`,
 )}</p>
-<ol class="vision">${reality.vision
-  .map(
-    (v) =>
-      `<li><span class="v-n num">${String(v.n).padStart(2, "0")}</span><div class="v-body"><h3>${copy(named(v.vision))}</h3><p class="v-done"><span class="micro">Next milestone</span>${copy(doneWhen(v.done))}</p></div></li>`,
+<ol class="vision">${reality.road.items
+  .map((item) =>
+    reality.road.kind === "promises"
+      ? `<li><span class="v-n num">${String(item.n).padStart(2, "0")}</span><div class="v-body"><h3>${copy(item.name)}</h3><p class="v-done"><span class="micro">What would settle it</span>${copy(item.next)}</p></div></li>`
+      : `<li><span class="v-n num">${String(item.n).padStart(2, "0")}</span><div class="v-body"><h3>${copy(named(item.name))}</h3><p class="v-done"><span class="micro">Next milestone</span>${copy(doneWhen(item.next))}</p></div></li>`,
   )
   .join("")}</ol></section>
 <section class="block" id="read" aria-labelledby="read-title"><h2 class="d3" id="read-title">${title("Read *further*")}</h2>
