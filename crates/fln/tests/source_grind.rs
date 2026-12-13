@@ -332,6 +332,30 @@ const ACCEPT: &[(&str, &str)] = &[
         "axiom promise : False\nexample : False := by grind only [(promise)]",
     ),
     (
+        "explicit_declaration_without_pattern",
+        "axiom promise : False\nexample : False := by grind only [promise]",
+    ),
+    (
+        "bare_name_prefers_a_global_to_a_local",
+        "axiom selectedGlobal : False\nexample (selectedGlobal : True) : False := by grind only [selectedGlobal]",
+    ),
+    (
+        "parenthesized_local_proof",
+        "example (P : Prop) (h : P) : P := by grind only [(h)]",
+    ),
+    (
+        "bad_parameters_are_recoverable_before_search",
+        "example (P : Prop) (h : P) : P := by\n  try grind [h]\n  try grind only [= (h)]\n  try grind only [usr (h)]\n  try grind only [(1 : Nat)]\n  exact h",
+    ),
+    (
+        "invalid_directions_restore_the_goal",
+        "opaque stamp : Nat → Nat := fun x => x\naxiom equal (x y : Nat) : stamp x = stamp y\nexample (a : Nat) : a = a := by\n  try grind only [= equal]\n  try grind only [=_ equal]\n  try grind only [→ equal]\n  rfl",
+    ),
+    (
+        "nullary_theorem_and_constructor_facts",
+        "axiom Flag : Prop\naxiom flag : Flag\ntheorem witnessFlag : Flag := flag\nexample : Flag := by grind [witnessFlag]\ninductive Done : Prop where\n  | ok\nexample : Done := by grind only [Done.ok]",
+    ),
+    (
         "arithmetic_identity",
         "example (a : Nat) : a + 0 = a := by grind only []",
     ),
@@ -488,8 +512,12 @@ const REFUSE: &[(&str, &str)] = &[
         "example (P : Prop) (h : P) : P := by grind [h]",
     ),
     (
-        "explicit_declaration_without_pattern",
-        "axiom promise : False\nexample : False := by grind only [promise]",
+        "explicit_nonproof",
+        "example : True := by grind only [(1 : Nat)]",
+    ),
+    (
+        "bare_fact_is_not_activated_when_omitted",
+        "axiom promise : False\nexample : False := by grind only []",
     ),
     (
         "arithmetic_strict_bound_is_not_nonstrict",
@@ -676,11 +704,12 @@ fn ground_and_quantified_grind_proofs_and_refusals_match_the_live_pin() {
                 return;
             };
             let compiler = library.parent().unwrap().parent().unwrap().join("bin/lean");
-            let version = Command::new(&compiler).arg("--version").output().unwrap();
-            assert!(version.status.success());
-            assert!(
-                String::from_utf8_lossy(&version.stdout)
-                    .contains("8c9756b28d64dab099da31a4c09229a9e6a2ef35")
+            let commit = Command::new(&compiler).arg("--githash").output().unwrap();
+            assert!(commit.status.success(), "{commit:?}");
+            assert_eq!(
+                String::from_utf8(commit.stdout).unwrap().trim(),
+                fln::OLEAN_PIN_COMMIT,
+                "the grind oracle must match the artifact epoch"
             );
             let directory = std::env::temp_dir().join(format!("fln-grind-{}", std::process::id()));
             std::fs::create_dir_all(&directory).unwrap();

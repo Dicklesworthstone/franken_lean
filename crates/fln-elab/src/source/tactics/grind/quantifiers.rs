@@ -517,6 +517,42 @@ fn equality_pattern(
         .then(|| vec![expression]))
 }
 
+/// Inspect all selected terms, even ones the native matcher cannot index.
+/// Only an omission from that overestimate can be a source diagnostic.
+fn check_selected_coverage(
+    context: &mut Context,
+    parameters: &[Parameter],
+    places: &[Expr],
+    premises: &[Expr],
+) -> Result<(), Error> {
+    let mut known = vec![false; parameters.len()];
+    for place in places {
+        let Some(found) = variables(context, parameters, place)? else {
+            return Ok(());
+        };
+        for (known, found) in known.iter_mut().zip(found) {
+            *known |= found;
+        }
+    }
+    if known.iter().all(|&covered| covered) {
+        return Ok(());
+    }
+    // Proof binders were stripped from the telescope below. A class-valued
+    // premise could still determine an output parameter through synthesis.
+    for premise in premises {
+        if context.grind_class_domain(premise)? {
+            return Ok(());
+        }
+    }
+    let ids: Vec<_> = parameters.iter().map(|p| p.id.clone()).collect();
+    if !context.grind_coverage_possible(&ids, known)? {
+        return Err(invalid_parameter(
+            "invalid pattern(s), some theorem parameters cannot be instantiated",
+        ));
+    }
+    Ok(())
+}
+
 impl Theorem {
     fn prepare(
         context: &mut Context,
@@ -562,16 +598,25 @@ impl Theorem {
             }
             let mut conclusion = type_.clone();
             let mut premises = Vec::new();
+            let mut implicit_premise = false;
             while let ExprNode::ForallE {
-                binder_type, body, ..
+                binder_type,
+                body,
+                binder_info,
+                ..
             } = conclusion.node()
             {
                 if body.has_loose_bvars() || !is_prop(context, binder_type)? {
                     break;
                 }
+                implicit_premise |= *binder_info == BinderInfo::InstImplicit;
                 premises.push(binder_type.clone());
                 conclusion = normalize(context, body)?;
             }
+            // A dependent premise or a later data binder leaves the telescope
+            // incomplete. The pin may be able to use those additional inputs.
+            let complete =
+                !implicit_premise && !matches!(conclusion.node(), ExprNode::ForallE { .. });
             let mut patterns = Vec::new();
             let places = if kind == PatternKind::Local {
                 for place in premises.iter().chain(std::iter::once(&conclusion)) {
@@ -623,6 +668,19 @@ impl Theorem {
                             // parameter; merging their coverage would silently
                             // turn `_=_` into a different multi-pattern.
                             let Some(group) = equality_pattern(context, &parameters, side)? else {
+                                if kind != PatternKind::Definition && complete {
+                                    if parameter_at(&parameters, side).is_some() {
+                                        return Err(invalid_parameter(
+                                            "invalid pattern, (non-forbidden) application expected",
+                                        ));
+                                    }
+                                    check_selected_coverage(
+                                        context,
+                                        &parameters,
+                                        std::slice::from_ref(side),
+                                        &premises,
+                                    )?;
+                                }
                                 return Ok(None);
                             };
                             if !patterns.contains(&group) {
@@ -631,8 +689,25 @@ impl Theorem {
                         }
                         Vec::new()
                     }
-                    PatternKind::Forward => premises,
-                    PatternKind::Backward => vec![conclusion],
+                    PatternKind::Forward => {
+                        if complete && premises.is_empty() {
+                            return Err(invalid_parameter(
+                                "invalid `grind` forward theorem, no propositional hypotheses",
+                            ));
+                        }
+                        premises
+                    }
+                    PatternKind::Backward => {
+                        if complete {
+                            check_selected_coverage(
+                                context,
+                                &parameters,
+                                std::slice::from_ref(&conclusion),
+                                &premises,
+                            )?;
+                        }
+                        vec![conclusion]
+                    }
                     PatternKind::LeftRight => {
                         premises.push(conclusion);
                         premises
@@ -659,6 +734,10 @@ impl Theorem {
                 patterns.push(group);
             }
             if patterns.is_empty() {
+                if complete && kind == PatternKind::Forward {
+                    // Every premise was already counted as a possible input.
+                    check_selected_coverage(context, &parameters, &places, &[])?;
+                }
                 return Ok(None);
             }
             if patterns.len() > MAX_PATTERNS {

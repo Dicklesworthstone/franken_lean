@@ -5,7 +5,8 @@
 //! their original proofs; Nat/Int arithmetic replays the native solver's
 //! certificates through the same admitted lemmas as omega. Other theories and
 //! custom configurations remain outside this fragment.
-//! A failure of this fragment is a nonrecoverable capability refusal: it must
+//! Invalid parameters are ordinary errors. Incomplete proof search is a
+//! nonrecoverable capability refusal: it must
 //! never make "try grind; ..." accept a script the pin would already have closed.
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -32,6 +33,9 @@ fn unsupported() -> Error {
     error(TacticError::UnsupportedTactic(parser_kind(&[
         "Tactic", "grind",
     ])))
+}
+fn invalid_parameter(message: impl Into<String>) -> Error {
+    error(TacticError::InvalidGrindParameter(message.into()))
 }
 fn contains_lambda(expression: &Expr) -> bool {
     match expression.node() {
@@ -1213,28 +1217,41 @@ impl Context {
         quantifiers.register_explicit(self, &evidence, &level_params, row)
     }
 
+    /// Bare names use global resolution first, even under a same-named local.
+    /// Parenthesized parameters instead go through ordinary term elaboration.
+    fn grind_parameter_name(&mut self, syntax: &Syntax) -> Result<Option<Name>, Error> {
+        let Syntax::Ident {
+            val, preresolved, ..
+        } = syntax
+        else {
+            return Ok(None);
+        };
+        if !preresolved.is_empty() {
+            return self.resolve_identifier_name(syntax).map(|(name, _)| name);
+        }
+        match self.resolve_global_source_candidates(val)? {
+            Ok(Some(resolved)) => Ok(Some(resolved)),
+            Ok(None) if self.txn.lctx.find_by_user_name(val).is_some() => {
+                Err(invalid_parameter(format!(
+                    "redundant parameter `{}`, `grind` uses local hypotheses automatically",
+                    val.to_display_string()
+                )))
+            }
+            Ok(None) => Err(failure(SourceInferenceError::UnknownConstant(val.clone()))),
+            Err(_) => Err(unsupported()),
+        }
+    }
+
     /// A selected definition contributes its admitted equations, each with its
     /// left-hand side as a trigger. The source command stream realizes those
     /// equations through both checker seats before this tactic can read them.
     fn grind_definition_equations(
         &mut self,
         syntax: &Syntax,
+        resolved: &Name,
         modifier: Option<PatternKind>,
     ) -> Result<Option<Vec<Name>>, Error> {
-        let Syntax::Ident { val, .. } = syntax else {
-            return Ok(None);
-        };
-        if self.txn.lctx.find_by_user_name(val).is_some() {
-            return Ok(None);
-        }
-        let (Some(resolved), explicit_target) = self.resolve_unambiguous_identifier_name(syntax)?
-        else {
-            return Ok(None);
-        };
-        if !explicit_target && self.txn.lctx.find_by_user_name(&resolved).is_some() {
-            return Ok(None);
-        }
-        let Some(fln_env::constants::ConstantInfo::Defn(definition)) = self.txn.env.find(&resolved)
+        let Some(fln_env::constants::ConstantInfo::Defn(definition)) = self.txn.env.find(resolved)
         else {
             return Ok(None);
         };
@@ -1246,35 +1263,34 @@ impl Context {
                 UnificationError::Reducibility(problem),
             )))
         })?;
-        if reducibility.get(&resolved).map_or(
+        if reducibility.get(resolved).map_or(
             definition.hints == fln_env::constants::ReducibilityHints::Abbrev,
             |status| status == crate::reducibility::Reducibility::Reducible,
-        ) || !matches!(
+        ) {
+            return Err(invalid_parameter(format!(
+                "`{}` is a reducible definition, `grind` automatically unfolds them",
+                resolved.to_display_string()
+            )));
+        }
+        if !matches!(
             modifier,
             None | Some(PatternKind::Default | PatternKind::EqualityLeft)
         ) {
-            // At the pin, reducible definitions are already unfolded and an
-            // explicit definition selection accepts only `=` or default.
-            return Err(unsupported());
+            return Err(invalid_parameter(format!(
+                "invalid `grind` parameter, `{}` is a definition, the only acceptable (and redundant) modifier is '='",
+                resolved.to_display_string()
+            )));
         }
-        let Some((_, equations)) = self.rewrite_rule_equations(syntax)? else {
+        let Some((owner, equations)) = self.rewrite_rule_equations(syntax)? else {
             return Err(unsupported());
         };
+        if &owner != resolved {
+            return Err(unsupported());
+        }
         Ok(Some(equations))
     }
 
-    fn grind_lemma(&mut self, syntax: &Syntax) -> Result<(Typed, Vec<Name>), Error> {
-        if let Syntax::Ident { val, .. } = syntax {
-            // Bare local names are redundant parameters at the pin, which
-            // already activates quantified hypotheses automatically.
-            if self.txn.lctx.find_by_user_name(val).is_some() {
-                return Err(unsupported());
-            }
-            let resolved = self
-                .resolve_source_name(val)?
-                .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(val.clone())))?;
-            return self.grind_global_lemma(&resolved);
-        }
+    fn grind_term_parameter(&mut self, syntax: &Syntax, modified: bool) -> Result<Typed, Error> {
         // As for rewrite/simp, do not re-enter the proof driver through a
         // syntax client while this proof worklist frame is active.
         let mut pending = vec![syntax];
@@ -1288,14 +1304,22 @@ impl Context {
             }
         }
         let evidence = self.term(syntax, None)?;
+        let raw_type = self.instantiate(&evidence.type_)?;
         let evidence = Typed {
             value: normalize(self, &evidence.value)?,
-            type_: normalize(self, &evidence.type_)?,
+            type_: normalize(self, &raw_type)?,
         };
         if !is_prop(self, &evidence.type_)? {
-            return Err(unsupported());
+            return Err(invalid_parameter(
+                "invalid `grind` parameter, proof term expected",
+            ));
         }
-        Ok((evidence, Vec::new()))
+        if modified && !matches!(raw_type.node(), ExprNode::ForallE { .. }) {
+            return Err(invalid_parameter(
+                "invalid `grind` parameter, modifier is redundant since the parameter type is not a `forall`",
+            ));
+        }
+        Ok(evidence)
     }
 
     pub(super) fn grind_proof_goal(
@@ -1370,17 +1394,20 @@ impl Context {
                 }
             }
             for (parameter, modifier) in parameters {
+                let declaration = self.grind_parameter_name(parameter)?;
                 if modifier == Some(PatternKind::User) {
                     // The pin uses `usr` only to restore a declaration's user
                     // patterns in `grind only`; ordinary `[thm]` infers patterns.
-                    if !only || !matches!(parameter, Syntax::Ident { .. }) {
-                        return Err(unsupported());
-                    }
-                    let (Some(resolved), _) =
-                        self.resolve_unambiguous_identifier_name(parameter)?
-                    else {
-                        return Err(unsupported());
+                    let Some(resolved) = declaration else {
+                        return Err(invalid_parameter(
+                            "invalid `grind` parameter, only global declarations are allowed with this kind of modifier",
+                        ));
                     };
+                    if !only {
+                        return Err(invalid_parameter(
+                            "the modifier `usr` is only relevant in parameters for `grind only`",
+                        ));
+                    }
                     let mut found = false;
                     for row in &registered {
                         self.tick()?;
@@ -1390,11 +1417,17 @@ impl Context {
                         }
                     }
                     if !found {
-                        return Err(unsupported());
+                        return Err(invalid_parameter(format!(
+                            "invalid use of `usr` modifier, `{}` does not have patterns specified with the command `grind_pattern`",
+                            resolved.to_display_string()
+                        )));
                     }
                     continue;
                 }
-                if let Some(equations) = self.grind_definition_equations(parameter, modifier)? {
+                if let Some(resolved) = &declaration
+                    && let Some(equations) =
+                        self.grind_definition_equations(parameter, resolved, modifier)?
+                {
                     for equation in equations {
                         self.tick()?;
                         let (evidence, level_params) = self.grind_global_lemma(&equation)?;
@@ -1409,7 +1442,13 @@ impl Context {
                     }
                     continue;
                 }
-                let (evidence, level_params) = self.grind_lemma(parameter)?;
+                let (evidence, level_params) = match &declaration {
+                    Some(resolved) => self.grind_global_lemma(resolved)?,
+                    None => (
+                        self.grind_term_parameter(parameter, modifier.is_some())?,
+                        Vec::new(),
+                    ),
+                };
                 if matches!(evidence.type_.node(), ExprNode::ForallE { .. }) {
                     // An unmodified global name takes the pin's `.infer` route, which
                     // prefers minimal indexable triggers; a term parameter does not.
@@ -1425,15 +1464,17 @@ impl Context {
                         return Err(unsupported());
                     }
                 } else {
-                    if modifier.is_some()
-                        || !level_params.is_empty()
-                        || matches!(parameter, Syntax::Ident { .. })
+                    if modifier.is_some() || !level_params.is_empty() {
+                        return Err(unsupported());
+                    }
+                    // isFactDecl (Lean/Elab/Tactic/Grind/Param.lean) asserts
+                    // unindexable ground declarations directly. A nullary
+                    // proposition has no application to index. Keep bare
+                    // applications on the pattern path until we can determine
+                    // their activation, even when all arguments are ground.
+                    if matches!(parameter, Syntax::Ident { .. })
+                        && !matches!(evidence.type_.node(), ExprNode::Const { .. })
                     {
-                        // A bare declaration uses the pin's theorem-pattern
-                        // path even when ground. In particular, `[falseAx]`
-                        // is invalid, while the explicit proof `[(falseAx)]`
-                        // is an extra fact. Ground declaration pattern
-                        // inference is not implemented by this fragment.
                         return Err(unsupported());
                     }
                     state.enqueue(self, evidence)?;

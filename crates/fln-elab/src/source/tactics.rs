@@ -72,6 +72,7 @@ pub enum TacticError {
     /// A non-identifier simp argument whose type does not conclude in a proposition (the
     /// pin's `checkTypeIsProp`).
     InvalidSimpTheorem,
+    InvalidGrindParameter(String),
     ReverseSimpExtension,
     ReverseSimproc(Name),
     DecisionNotTrue,
@@ -343,6 +344,7 @@ impl std::fmt::Display for TacticError {
             Self::InvalidSimpTheorem => {
                 write!(f, "Invalid simp theorem: Expected a proposition")
             }
+            Self::InvalidGrindParameter(message) => f.write_str(message),
             Self::ReverseSimpExtension => {
                 write!(
                     f,
