@@ -3,7 +3,8 @@
 //! Nat emits separate sections for its native equality and ordering decisions.
 //! `StringBootstrap` reads `FLN_REFERENCE_LIB` and emits the complete native
 //! String adapter inventory, including the per-operation membership mask.
-//! Writes only the requested inventory to stdout; never changes a logical declaration.
+//! These modes write to stdout. `AllIntrinsics` and `NatBitwise` regenerate
+//! inventory files in the checkout. No mode changes a logical declaration.
 #![forbid(unsafe_code)]
 use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln::{

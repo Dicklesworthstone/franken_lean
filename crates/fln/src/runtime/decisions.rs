@@ -1,9 +1,9 @@
 //! Runtime representations for admitted constructive decisions.
 //!
 //! Decidable has a uniform constructor layout independent of its proposition;
-//! the proposition and proof fields are static/erased, but its chosen tag is
-//! computed normally. Nat and Bool equality retain their checked fast paths.
-//! Both transformations check the admitted contracts; a familiar name alone
+//! the proposition and proof fields are static/erased. The Boolean result
+//! lives in the seed's constructor tag or the pinned Prelude's data field.
+//! Native decisions check the admitted contracts. A familiar name alone
 //! never authorizes erasure. The logical declarations remain unchanged.
 
 use super::*;
@@ -86,15 +86,15 @@ impl Preparation<'_> {
             LeafView::Str("decLt") => (2, "decLt"),
             _ => return Ok(None),
         };
-        if requested.parent() != name("Nat") {
+        if requested.parent() != name("Nat") || self.csimp_target(requested)?.is_some() {
             return Ok(None);
         }
         let target = name(&format!("_fln_runtime_nat_{suffix}"));
-        if self.text_decisions.natural_primitives[index].is_some() {
-            self.tick()?;
-            return Ok(Some(target));
-        }
         if self.has_extern_attribute(requested)? {
+            if self.text_decisions.natural_primitives[index].is_some() {
+                self.tick()?;
+                return Ok(Some(target));
+            }
             source_intrinsics::check_selected_extern_attribute(
                 self.environment,
                 requested,
@@ -110,6 +110,9 @@ impl Preparation<'_> {
             // extern. Its orderings already return Bool, not Decidable.
             // Leave unrelated source definitions on their usual path.
             return Ok(None);
+        } else if self.text_decisions.natural_primitives[index].is_some() {
+            // The seed contract above also checks the current owner's rules.
+            return Ok(Some(target));
         }
         let decision = Expr::app(
             Expr::const_(name("Decidable"), vec![]),
@@ -138,18 +141,32 @@ impl Preparation<'_> {
                 Expr::bvar(index).expect("fixed native decision argument"),
             );
         }
-        value = self.native_decision_from_bool(&decision, value)?;
+        self.remember_decision_adapter(&target, natural, decision, value)?;
+        self.text_decisions.natural_primitives[index] = Some(binding);
+        Ok(Some(target))
+    }
+
+    /// Install the two-argument constructor wrapper before publishing any
+    /// pending primitive. Both representations use the same strict binders.
+    fn remember_decision_adapter(
+        &mut self,
+        target: &Name,
+        domain: Expr,
+        decision: Expr,
+        comparison: Expr,
+    ) -> Result<(), IngressError> {
+        let mut value = self.native_decision_from_bool(&decision, comparison)?;
         let mut type_ = decision;
         for _ in 0..2 {
             value = Expr::lam(
                 Name::anonymous(),
-                natural.clone(),
+                domain.clone(),
                 value,
                 BinderInfo::Default,
             );
             type_ = Expr::forall_e(
                 Name::anonymous(),
-                natural.clone(),
+                domain.clone(),
                 type_,
                 BinderInfo::Default,
             );
@@ -164,9 +181,7 @@ impl Preparation<'_> {
             hints: fln_env::constants::ReducibilityHints::Abbrev,
             safety: fln_env::constants::DefinitionSafety::Safe,
             all: Vec::new(),
-        })?;
-        self.text_decisions.natural_primitives[index] = Some(binding);
-        Ok(Some(target))
+        })
     }
 
     pub(super) fn native_natural_decision_call(
@@ -216,8 +231,8 @@ impl Preparation<'_> {
         })
     }
 
-    /// Proposition arguments do not affect Decidable's runtime layout: both
-    /// constructors retain their tag and one erased proof slot. Choose a closed
+    /// Proposition arguments do not affect Decidable's runtime layout.
+    /// Both models retain one erased proof slot. Choose a closed
     /// representative only AFTER admission, in the compiler's type plane. The
     /// original proposition, proof and decision are never changed in the logical
     /// environment. In particular, do not evaluate the decision to choose a tag.
@@ -608,10 +623,13 @@ impl Preparation<'_> {
             _ => return Err(unsupported("equality decision carrier")),
         };
         let form_index = usize::from(instance);
-        if self.specializations.equality_decisions_checked[carrier_index][form_index] {
-            // The preparation owns one immutable admitted environment. Reusing
-            // its completed contract is safe, but is still metered work. Only
-            // validation is shared: operands and strict bindings remain dynamic.
+        // The environment is immutable, but csimp resolution uses the rules
+        // captured when each declaration was admitted. Reuse a successful
+        // check across owners only when the journal has no replacements.
+        if self.specializations.equality_decisions_checked[carrier_index][form_index]
+            && (self.csimp.as_ref().is_some_and(|rules| rules.is_empty())
+                || self.specializations.equality_decision_owner == self.csimp_owner)
+        {
             self.tick()?;
             return Ok(None);
         }
@@ -685,6 +703,14 @@ impl Preparation<'_> {
             }
         }
         // A mismatch or resource stop above must never warm this contract.
+        if self.csimp.as_ref().is_some_and(|rules| !rules.is_empty())
+            && self.specializations.equality_decision_owner != self.csimp_owner
+        {
+            self.specializations.equality_decisions_checked = [[false; 2]; 2];
+            self.specializations
+                .equality_decision_owner
+                .clone_from(&self.csimp_owner);
+        }
         self.specializations.equality_decisions_checked[carrier_index][form_index] = true;
         Ok(None)
     }
@@ -755,6 +781,9 @@ impl Preparation<'_> {
         if (!pinned && callee != &name("decide")) || !levels.is_empty() || arguments.len() != 2 {
             return Ok(None);
         }
+        if self.csimp_target(callee)?.is_some() {
+            return Ok(None);
+        }
 
         // The first argument is an admitted proposition, hence static. Keep
         // every runtime initializer inside the decision in its original order.
@@ -801,14 +830,7 @@ impl Preparation<'_> {
                 if !levels.is_empty() {
                     return Ok(None);
                 }
-                let Some(mut result) = self.text_equality_decision(callee, &operands)? else {
-                    return Ok(None);
-                };
-                for (name, type_, value, nondep) in bindings.into_iter().rev() {
-                    self.tick()?;
-                    result = Expr::let_e(name, type_, value, result, nondep);
-                }
-                return Ok(Some(result));
+                return self.text_equality_decision(callee, &operands, bindings);
             }
             let (carrier, instance) = if callee == &name("Nat.decEq") {
                 ("Nat", false)
@@ -821,23 +843,31 @@ impl Preparation<'_> {
             } else {
                 return Ok(None);
             };
-            if !levels.is_empty() || operands.len() != 2 {
+            if !levels.is_empty() || operands.len() != 2 || self.csimp_target(callee)?.is_some() {
                 return Ok(None);
             }
             self.checked_equality_decision_contract(carrier, instance)?;
-            let mut result = if carrier == "Nat" {
+            let result = if carrier == "Nat" {
                 operands
                     .into_iter()
                     .fold(Expr::const_(name("Nat.beq"), vec![]), Expr::app)
             } else {
                 self.bool_equality_value(operands[0].clone(), operands[1].clone())?
             };
-            for (name, type_, value, nondep) in bindings.into_iter().rev() {
-                self.tick()?;
-                result = Expr::let_e(name, type_, value, result, nondep);
-            }
-            return Ok(Some(result));
+            return self.restore_decision_bindings(result, bindings).map(Some);
         }
+    }
+
+    fn restore_decision_bindings(
+        &mut self,
+        mut result: Expr,
+        bindings: Vec<(Name, Expr, Expr, bool)>,
+    ) -> Result<Expr, IngressError> {
+        for (name, type_, value, nondep) in bindings.into_iter().rev() {
+            self.tick()?;
+            result = Expr::let_e(name, type_, value, result, nondep);
+        }
+        Ok(result)
     }
 }
 

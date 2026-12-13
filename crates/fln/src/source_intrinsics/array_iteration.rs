@@ -1,4 +1,5 @@
-//! Authorize only the pin's explicit Array traversal replacement.
+//! Authorize the pin's Array traversal replacements. The five-column
+//! executable dependency check is also used by decision adapters.
 //!
 //! Constant digests bind the complete safe/unsafe traversal models, data
 //! families and computational dependencies. Extension journals are checked
@@ -9,6 +10,12 @@ use super::*;
 const DEPENDENCIES: &str = include_str!("array_iteration/dependencies.txt");
 const SIZE_DEPENDENCIES: &str = include_str!("array_iteration/size_dependencies.txt");
 const GET_DEPENDENCIES: &str = include_str!("array_iteration/get_dependencies.txt");
+
+fn malformed_inventory() -> IngressError {
+    IngressError::UnsupportedNode {
+        kind: "malformed executable dependency inventory",
+    }
+}
 
 fn dependency_name(
     encoded: &str,
@@ -21,14 +28,9 @@ fn dependency_name(
         result = if let Some(text) = component.strip_prefix("s:") {
             Name::str(result, text)
         } else if let Some(number) = component.strip_prefix("n:") {
-            Name::num(
-                result,
-                number
-                    .parse()
-                    .expect("fixed Array iteration numeric name component"),
-            )
+            Name::num(result, number.parse().map_err(|_| malformed_inventory())?)
         } else {
-            unreachable!("fixed Array iteration name component encoding")
+            return Err(malformed_inventory());
         };
     }
     Ok(result)
@@ -116,15 +118,27 @@ pub(crate) fn matches_inventory(
         Selection::Replacement => Err(IngressError::UnsupportedNode {
             kind: "Array iteration dependency has a different selected implementation",
         }),
+        Selection::DifferentModel => Err(IngressError::UnsupportedNode {
+            kind: "Array iteration dependency differs from the exact pinned model",
+        }),
+        Selection::DifferentCompanion => Err(IngressError::UnsupportedNode {
+            kind: "Array iteration dependency has a different recursive companion",
+        }),
+        Selection::DifferentExtern => Err(IngressError::UnsupportedNode {
+            kind: "Array iteration dependency has a different selected extern",
+        }),
     }
 }
 
-/// Callers selecting an optional adapter can leave an explicit replacement
-/// or initializer to the ordinary compiler. Mandatory adapters refuse both.
+/// An optional adapter can decline a different model. Invalid journals,
+/// conflicting ABI symbols and exhausted budgets always propagate as errors.
 pub(crate) enum Selection {
     Pinned,
     Initializer,
     Replacement,
+    DifferentModel,
+    DifferentCompanion,
+    DifferentExtern,
 }
 
 /// Compare journal entries without resolving them through another adapter.
@@ -140,7 +154,7 @@ pub(crate) fn execution_inventory(
 ) -> Result<Selection, IngressError> {
     if inventory.trim().is_empty() {
         return Err(IngressError::UnsupportedNode {
-            kind: "Array iteration requires its exact dependency inventory",
+            kind: "empty executable dependency inventory",
         });
     }
     for line in inventory.lines() {
@@ -149,20 +163,24 @@ pub(crate) fn execution_inventory(
         // whether a native extern is present, and the selected recursive
         // companion (or -). Presence is authority even when a name was absent.
         let mut columns = line.split('\t');
-        let encoded = columns.next().expect("fixed Array dependency name");
-        let digest = columns.next().expect("fixed Array dependency digest");
-        let implementation = columns.next().expect("fixed Array dependency replacement");
-        let native = columns.next().expect("fixed Array dependency extern");
-        let companion = columns.next().expect("fixed Array dependency companion");
-        assert!(columns.next().is_none(), "fixed Array dependency row width");
+        let encoded = columns.next().ok_or_else(malformed_inventory)?;
+        let digest = columns.next().ok_or_else(malformed_inventory)?;
+        let implementation = columns.next().ok_or_else(malformed_inventory)?;
+        let native = columns.next().ok_or_else(malformed_inventory)?;
+        let companion = columns.next().ok_or_else(malformed_inventory)?;
+        if columns.next().is_some()
+            || !matches!(native, "-" | "extern")
+            || digest.len() != 64
+            || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(malformed_inventory());
+        }
         let dependency = dependency_name(encoded, visited, limits)?;
         if environment
             .entry(&dependency)
             .is_none_or(|entry| entry.digest().to_hex() != digest)
         {
-            return Err(IngressError::UnsupportedNode {
-                kind: "Array iteration dependency differs from the exact pinned model",
-            });
+            return Ok(Selection::DifferentModel);
         }
         if initializers.is_some_and(|names| names.contains(&dependency)) {
             return Ok(Selection::Initializer);
@@ -192,23 +210,15 @@ pub(crate) fn execution_inventory(
             Some(dependency_name(companion, visited, limits)?)
         };
         if actual_companion != expected_companion {
-            return Err(IngressError::UnsupportedNode {
-                kind: "Array iteration dependency has a different recursive companion",
-            });
+            return Ok(Selection::DifferentCompanion);
         }
         check_selected_extern_attribute(environment, &dependency, externs, visited, limits)?;
         let has_extern = externs
             .as_ref()
             .is_some_and(|table| table.get(&dependency).is_some());
         if has_extern != (native == "extern") {
-            return Err(IngressError::UnsupportedNode {
-                kind: "Array iteration dependency has a different selected extern",
-            });
+            return Ok(Selection::DifferentExtern);
         }
-        assert!(
-            matches!(native, "-" | "extern"),
-            "fixed Array dependency extern flag",
-        );
     }
     Ok(Selection::Pinned)
 }
