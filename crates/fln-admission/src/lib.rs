@@ -3867,6 +3867,19 @@ pub struct FrontierRunHooks<'a> {
     pub memory: &'a (dyn FrontierMemorySource + Sync),
 }
 
+/// Read-only observation of an accepted module before its decoded constants
+/// are evicted. Calls can overlap and arrive out of order. Only the returned
+/// frontier establishes whether every import closure completed successfully.
+pub type FrontierAdmissionObserver<'a> =
+    dyn Fn(&Name, &Environment, &DecodedOlean, &[OleanCheckedDeclaration]) + Sync + 'a;
+
+#[derive(Default)]
+struct FrontierWorkerContext<'a> {
+    intra_budget: Option<&'a IntraModuleBudget>,
+    projection_cache: Option<&'a CheckerProjectionCache>,
+    observer: Option<&'a FrontierAdmissionObserver<'a>>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct FrontierExecutionOptions {
     /// When true, Phase 0 parses only `.olean` headers/`ModuleData.imports` and
@@ -4111,9 +4124,20 @@ impl Admitted {
         limits: OleanCheckLimits,
         jobs: OleanFrontierJobs,
         on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+        observer: Option<&FrontierAdmissionObserver<'_>>,
     ) -> Result<OleanFrontier<()>, OleanCheckError> {
         let hooks = FrontierRunHooks {
-            check: &|job| self.frontier_check_module(job, options, limits),
+            check: &|job| {
+                self.frontier_check_module_with_budget(
+                    job,
+                    options,
+                    limits,
+                    FrontierWorkerContext {
+                        observer,
+                        ..Default::default()
+                    },
+                )
+            },
             decode: &|index| {
                 decode_olean_module_input_with(&modules[index], limits, CheckerReading::Read)
             },
@@ -5329,8 +5353,11 @@ impl Admitted {
                 },
                 options,
                 limits,
-                intra_budget_ref,
-                projection_cache_ref,
+                FrontierWorkerContext {
+                    intra_budget: intra_budget_ref,
+                    projection_cache: projection_cache_ref,
+                    observer: None,
+                },
             )
         };
         std::thread::scope(|scope| -> Result<(), OleanCheckError> {
@@ -6175,7 +6202,12 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> FrontierDone {
-        self.frontier_check_module_with_budget(job, options, limits, None, None)
+        self.frontier_check_module_with_budget(
+            job,
+            options,
+            limits,
+            FrontierWorkerContext::default(),
+        )
     }
 
     fn frontier_check_module_with_budget(
@@ -6183,20 +6215,12 @@ impl Admitted {
         job: FrontierJob,
         options: &KVMap,
         limits: OleanCheckLimits,
-        intra_budget: Option<&IntraModuleBudget>,
-        projection_cache: Option<&CheckerProjectionCache>,
+        context: FrontierWorkerContext<'_>,
     ) -> FrontierDone {
         let started = std::time::Instant::now();
         let (index, retain) = (job.index, job.retain);
         frontier_guarded(index, retain, started, || {
-            self.frontier_check_module_unguarded(
-                job,
-                options,
-                limits,
-                started,
-                intra_budget,
-                projection_cache,
-            )
+            self.frontier_check_module_unguarded(job, options, limits, started, context)
         })
     }
 
@@ -6206,8 +6230,7 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
         started: std::time::Instant,
-        intra_budget: Option<&IntraModuleBudget>,
-        projection_cache: Option<&CheckerProjectionCache>,
+        context: FrontierWorkerContext<'_>,
     ) -> FrontierDone {
         let index = job.index;
         let retain = job.retain;
@@ -6283,10 +6306,13 @@ impl Admitted {
             options,
             limits,
             &mut checker_bytes,
-            intra_budget,
-            projection_cache,
+            context.intra_budget,
+            context.projection_cache,
         ) {
             Ok(Outcome::Complete(checked)) => {
+                if let Some(observe) = context.observer {
+                    observe(&name, &start, &checked.decoded, &checked.declarations);
+                }
                 let declarations = checked.declarations.len();
                 let policy_summary = CheckerPolicySummary::from_declarations(
                     limits.admission.policy,

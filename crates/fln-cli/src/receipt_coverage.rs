@@ -10,8 +10,10 @@ use fln_hash::domain::{Digest, Domain, DomainHasher};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
 
 pub(super) struct Coverage {
+    scope: &'static str,
     pub(super) fresh: usize,
     pub(super) prior: Vec<String>,
     // Both axes use zero-based module row numbers in the canonical receipt.
@@ -40,11 +42,12 @@ impl Coverage {
         format!(
             concat!(
                 "{{\"schema\":\"fln.check-olean.receipt-coverage/1\",",
-                "\"scope\":\"supplied-roots\",\"verified\":true,",
+                "\"scope\":\"{}\",\"verified\":true,",
                 "\"receiptDigest\":\"{}\",\"suiteLockDigest\":\"{}\",",
                 "\"decisionDigest\":\"{}\",\"freshDecisions\":{},",
                 "\"identicalPriorAdmissions\":{},\"prior\":[{}],\"importRows\":[{}]}}"
             ),
+            self.scope,
             self.receipt.to_hex(),
             self.lock.to_hex(),
             self.decisions.to_hex(),
@@ -114,12 +117,11 @@ fn bind_name(hasher: &mut DomainHasher, name: &Name) {
     hasher.update(&bytes);
 }
 
-pub(super) fn verify(
+fn bind_run(
     path: &Path,
     canonical: &str,
-    checked: &CheckedOleanSet,
     policy: VerificationPolicy,
-) -> Result<Coverage, ReceiptWriteError> {
+) -> Result<(Digest, Digest, DomainHasher), ReceiptWriteError> {
     if policy != VerificationPolicy::Release {
         return Err(mismatch("verification requires the release policy"));
     }
@@ -134,6 +136,28 @@ pub(super) fn verify(
     hasher.update(b"fln.check-olean.receipt-coverage/1\0");
     hasher.update(&receipt.0);
     hasher.update(&lock.0);
+    Ok((receipt, lock, hasher))
+}
+
+fn prior_json(module: &Name, declaration: &Name, origin: &Name) -> String {
+    format!(
+        "{{\"module\":{},\"declaration\":{},\"origin\":{},\"moduleHex\":\"{}\",\"declarationHex\":\"{}\",\"originHex\":\"{}\"}}",
+        json_string(&module.to_display_string()),
+        json_string(&declaration.to_display_string()),
+        json_string(&origin.to_display_string()),
+        bytes_hex(&module.to_canonical_bytes()),
+        bytes_hex(&declaration.to_canonical_bytes()),
+        bytes_hex(&origin.to_canonical_bytes())
+    )
+}
+
+pub(super) fn verify(
+    path: &Path,
+    canonical: &str,
+    checked: &CheckedOleanSet,
+    policy: VerificationPolicy,
+) -> Result<Coverage, ReceiptWriteError> {
+    let (receipt, lock, mut hasher) = bind_run(path, canonical, policy)?;
     let mut fresh = 0;
     let mut prior = Vec::new();
     let mut indices = BTreeMap::new();
@@ -203,12 +227,7 @@ pub(super) fn verify(
                     }
                     hasher.update(&[0]);
                     bind_name(&mut hasher, origin);
-                    prior.push(format!(
-                        "{{\"module\":{},\"declaration\":{},\"origin\":{},\"moduleHex\":\"{}\",\"declarationHex\":\"{}\",\"originHex\":\"{}\"}}",
-                        json_string(&module.name.to_display_string()), json_string(&row.name.to_display_string()),
-                        json_string(&origin.to_display_string()), bytes_hex(&module.name.to_canonical_bytes()),
-                        bytes_hex(&row.name.to_canonical_bytes()), bytes_hex(&origin.to_canonical_bytes())
-                    ));
+                    prior.push(prior_json(&module.name, &row.name, origin));
                 }
             }
         }
@@ -221,6 +240,7 @@ pub(super) fn verify(
         }
     }
     Ok(Coverage {
+        scope: "supplied-roots",
         fresh,
         prior,
         imports,
@@ -228,4 +248,199 @@ pub(super) fn verify(
         lock,
         decisions: hasher.finalize(),
     })
+}
+
+/// Keep only compact evidence after each worker releases its decoded terms.
+/// Repeats must match the worker's actual import environment. A fresh decision
+/// on a subsumed declaration never becomes an owner of the retained binding.
+struct ModuleEvidence {
+    imports: Vec<Name>,
+    fresh: usize,
+    admitted: Vec<[u8; 32]>,
+    repeats: Vec<(Name, [u8; 32])>,
+    digest: Digest,
+}
+
+impl ModuleEvidence {
+    fn capture(
+        module: &Name,
+        before: &fln::Environment,
+        decoded: &fln::DecodedOlean,
+        rows: &[fln::OleanCheckedDeclaration],
+    ) -> Result<Self, ReceiptWriteError> {
+        let mut expected = BTreeMap::new();
+        for info in &decoded.constants {
+            if expected.insert(info.name(), info).is_some() {
+                return Err(mismatch("duplicate declaration in frontier module"));
+            }
+        }
+        let mut fresh = 0;
+        let mut admitted = Vec::new();
+        let mut repeats = Vec::new();
+        let mut hash = DomainHasher::new(Domain::TransparencyLeaf);
+        bind_name(&mut hash, module);
+        for row in rows {
+            let problem = |why: &str| {
+                mismatch(format!(
+                    "{why} for {} in module {}",
+                    row.name.to_display_string(),
+                    module.to_display_string()
+                ))
+            };
+            let info = expected
+                .remove(&row.name)
+                .ok_or_else(|| problem("unexpected decision"))?;
+            if row.checker.is_none() {
+                return Err(problem("no checker agreement"));
+            }
+            bind_name(&mut hash, &row.name);
+            if let Some(decision) = row.policy_decision {
+                if decision
+                    != CheckerPolicyV1.decide(
+                        VerificationPolicy::Release,
+                        decision.content,
+                        decision.risks,
+                    )
+                {
+                    return Err(problem("decision differs from release policy"));
+                }
+                fresh += 1;
+                hash.update(&[1]);
+                hash.update(&decision.content.bytes());
+                if !before.contains(&row.name) {
+                    admitted.push(fln::Environment::decl_content_digest(info).0);
+                }
+            } else {
+                let entry = before
+                    .entry(&row.name)
+                    .ok_or_else(|| problem("missing prior admission"))?;
+                if entry.declaration() != info {
+                    return Err(problem("prior admission is not identical"));
+                }
+                hash.update(&[0]);
+                hash.update(&entry.digest().0);
+                repeats.push((row.name.clone(), entry.digest().0));
+            }
+        }
+        if !expected.is_empty() {
+            return Err(mismatch("missing declaration in frontier decisions"));
+        }
+        Ok(Self {
+            imports: decoded
+                .module
+                .imports
+                .iter()
+                .map(|i| i.module.clone())
+                .collect(),
+            fresh,
+            admitted,
+            repeats,
+            digest: hash.finalize(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FrontierEvidence {
+    modules: Mutex<BTreeMap<Name, Result<ModuleEvidence, ReceiptWriteError>>>,
+}
+
+impl FrontierEvidence {
+    pub(super) fn observe(
+        &self,
+        module: &Name,
+        before: &fln::Environment,
+        decoded: &fln::DecodedOlean,
+        rows: &[fln::OleanCheckedDeclaration],
+    ) {
+        let data = ModuleEvidence::capture(module, before, decoded, rows);
+        if let Ok(mut modules) = self.modules.lock() {
+            modules
+                .entry(module.clone())
+                .and_modify(|slot| *slot = Err(mismatch("duplicate frontier observation")))
+                .or_insert(data);
+        }
+    }
+
+    pub(super) fn verify(
+        self,
+        path: &Path,
+        canonical: &str,
+        policy: VerificationPolicy,
+        ordered: &[&super::NamedOleanBytes],
+    ) -> Result<Coverage, ReceiptWriteError> {
+        let (receipt, lock, mut hasher) = bind_run(path, canonical, policy)?;
+        let mut modules = self
+            .modules
+            .into_inner()
+            .map_err(|_| mismatch("interrupted observation"))?;
+        if modules.len() != ordered.len() {
+            return Err(mismatch("frontier observation count differs from receipt"));
+        }
+        let indices: BTreeMap<_, _> = ordered
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (&m.name, i))
+            .collect();
+        let mut imports = Vec::with_capacity(ordered.len());
+        let mut owners = Vec::with_capacity(ordered.len());
+        let mut fresh = 0;
+        let mut repeats = Vec::new();
+        for (index, module) in ordered.iter().enumerate() {
+            let data = modules
+                .remove(&module.name)
+                .ok_or_else(|| mismatch("missing frontier observation"))??;
+            let edges = data
+                .imports
+                .iter()
+                .map(|name| {
+                    indices
+                        .get(name)
+                        .copied()
+                        .ok_or_else(|| mismatch("missing frontier import"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            imports.push(edges);
+            hasher.update(&data.digest.0);
+            fresh += data.fresh;
+            owners.push(data.admitted);
+            for (name, digest) in data.repeats {
+                repeats.push((index, name, digest));
+            }
+        }
+        // Search dependency edges, never publication order. Unrelated executables
+        // may both define main, even with identical contents.
+        let mut prior = Vec::new();
+        for (index, name, digest) in repeats {
+            let mut seen = vec![false; ordered.len()];
+            seen[index] = true;
+            let mut pending = imports[index].clone();
+            let origin = loop {
+                let Some(next) = pending.pop() else {
+                    return Err(mismatch(format!(
+                        "no imported owner of {}",
+                        name.to_display_string()
+                    )));
+                };
+                if std::mem::replace(&mut seen[next], true) {
+                    continue;
+                }
+                if owners[next].contains(&digest) {
+                    break &ordered[next].name;
+                }
+                pending.extend_from_slice(&imports[next]);
+            };
+            bind_name(&mut hasher, origin);
+            prior.push(prior_json(&ordered[index].name, &name, origin));
+        }
+        Ok(Coverage {
+            scope: "supplied-import-closures",
+            fresh,
+            prior,
+            imports,
+            receipt,
+            lock,
+            decisions: hasher.finalize(),
+        })
+    }
 }

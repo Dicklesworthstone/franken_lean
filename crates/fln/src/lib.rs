@@ -183,15 +183,15 @@ pub use fln_admission::{
     CheckerExecutionLimits, CheckerHighRiskForm, CheckerPolicySummary, CheckerPolicyV1,
     CheckerRiskProfile, CheckerSelectionDecision, CheckerSelectionReason,
     DEFAULT_HIGH_RISK_K1_STEPS, DeclarationPolicyOutcome, DecodedOlean, EngineAdmissionError,
-    EngineAdmissionLimits, FrontierEstimateDirection, FrontierMemorySample, FrontierMemorySource,
-    FrontierRunHooks, HostAllocationFailure, HostProcessMemorySource, IndependentReading,
-    OleanCheckError, OleanCheckLimits, OleanCheckedDeclaration, OleanCompanionPart,
-    OleanDecodeError, OleanDecodeLimits, OleanDecodeMemoryRetry, OleanFrontierEvent,
-    OleanFrontierJobs, OleanFrontierMemoryAttribution, OleanFrontierMemoryRetry, OleanFrontierRow,
-    OleanModuleInput, OleanModulePart, OleanModuleVerdict, PerDeclarationModuleCheck,
-    PerDeclarationModuleOutcome, ProvisionalCounts, ProvisionalDeclarationUnit,
-    ProvisionalDeclarationVerdict, ProvisionalEnvironment, ProvisionalFrontierRow,
-    ProvisionalModuleVerdict, ProvisionalRootSummary, VerificationPolicy,
+    EngineAdmissionLimits, FrontierAdmissionObserver, FrontierEstimateDirection,
+    FrontierMemorySample, FrontierMemorySource, FrontierRunHooks, HostAllocationFailure,
+    HostProcessMemorySource, IndependentReading, OleanCheckError, OleanCheckLimits,
+    OleanCheckedDeclaration, OleanCompanionPart, OleanDecodeError, OleanDecodeLimits,
+    OleanDecodeMemoryRetry, OleanFrontierEvent, OleanFrontierJobs, OleanFrontierMemoryAttribution,
+    OleanFrontierMemoryRetry, OleanFrontierRow, OleanModuleInput, OleanModulePart,
+    OleanModuleVerdict, PerDeclarationModuleCheck, PerDeclarationModuleOutcome, ProvisionalCounts,
+    ProvisionalDeclarationUnit, ProvisionalDeclarationVerdict, ProvisionalEnvironment,
+    ProvisionalFrontierRow, ProvisionalModuleVerdict, ProvisionalRootSummary, VerificationPolicy,
     check_decoded_olean_per_declaration, classify_blocked_eligibility, classify_declaration_risks,
     compute_root_dominators, declaration_content_digest, decode_olean_artifact,
     decode_olean_module_artifacts, decode_olean_module_input, install_host_allocation_failure_hook,
@@ -2152,9 +2152,10 @@ impl Engine {
         limits: OleanCheckLimits,
         jobs: OleanFrontierJobs,
         on_event: &mut dyn FnMut(OleanFrontierEvent<'_>),
+        observer: Option<&FrontierAdmissionObserver<'_>>,
     ) -> Result<OleanFrontier<()>, OleanCheckError> {
         self.admitted()
-            .check_olean_frontier_rows_scheduled(modules, options, limits, jobs, on_event)
+            .check_olean_frontier_rows_scheduled(modules, options, limits, jobs, on_event, observer)
     }
 
     /// Check a closed `.olean` set with Phase-2 provisional exploration past

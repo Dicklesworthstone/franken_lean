@@ -384,10 +384,12 @@ const USAGE: &str = concat!(
     "file byte-for-byte. Receipts attest THIS run; they are not proof\n",
     "certificates and do not widen what the check itself establishes.\n",
     "--verify-receipts PATH rechecks the expected directory roots under the\n",
-    "pinned release policy and compares every byte of the closed run receipt,\n",
+    "pinned release policy and compares every byte of the selected receipt,\n",
     "including the executable and budgets. It also accounts for each fresh\n",
     "decision and identical prior admission. Supply the expected roots\n",
     "independently. Verification covers only those roots and writes nothing.\n",
+    "With --continue, verification requires a complete per-import-closure\n",
+    "frontier receipt. Without it, verification requires one merged environment.\n",
     "--jobs N schedules the strict check over N workers and merges the resulting\n",
     "declarations into one environment in serial order. --max-steps sets the\n",
     "kernel step budget for single artifacts, closed sets and frontier checks.\n",
@@ -1512,12 +1514,12 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
         ));
     }
     if matches!(receipts, Some(ReceiptRequest::Verify(_)))
-        && (continue_on_failure
+        && (provisional
             || olean_epoch.is_some()
             || policy.is_some_and(|p| p != fln::VerificationPolicy::Release))
     {
         return Err(UsageError(
-            "--verify-receipts requires a closed release check at the pinned epoch, without --continue or --olean-epoch".to_owned(),
+            "--verify-receipts requires a release check at the pinned epoch, without --provisional or --olean-epoch".to_owned(),
         ));
     }
     let jobs = jobs.unwrap_or(std::num::NonZeroUsize::MIN);
@@ -10333,7 +10335,7 @@ fn add_module_set_roots(
 #[allow(clippy::too_many_arguments)]
 fn check_olean_module_frontier(
     modules: Vec<NamedOleanBytes>,
-    receipts: Option<PathBuf>,
+    receipts: Option<ReceiptRequest>,
     max_bytes: usize,
     max_steps: Option<u64>,
     policy: fln::VerificationPolicy,
@@ -10468,7 +10470,10 @@ fn check_olean_module_frontier(
                             return render_check_olean_provisional_frontier(&frontier, json, None);
                         }
                         with_frontier_receipts(
-                            receipts.as_deref(),
+                            receipts.as_ref().and_then(|request| match request {
+                                ReceiptRequest::Write(path) => Some(ReceiptTarget::Publish(path)),
+                                ReceiptRequest::Verify(_) => None,
+                            }),
                             &modules,
                             limits,
                             frontier.policy_summary,
@@ -10492,15 +10497,25 @@ fn check_olean_module_frontier(
                     }
                 }
             } else {
+                let evidence = receipt_coverage::FrontierEvidence::default();
+                let observe = |module: &fln::Name, before: &fln::Environment, decoded: &fln::DecodedOlean,
+                               rows: &[fln::OleanCheckedDeclaration]| {
+                    evidence.observe(module, before, decoded, rows);
+                };
+                let verify = matches!(receipts, Some(ReceiptRequest::Verify(_)));
                 match engine.check_olean_frontier_rows_scheduled(
                     &inputs,
                     &fln::KVMap::new(),
                     limits,
                     frontier_jobs,
                     &mut stream,
+                    verify.then_some(&observe as &fln::FrontierAdmissionObserver<'_>),
                 ) {
                     Ok(frontier) => with_frontier_receipts(
-                        receipts.as_deref(),
+                        receipts.as_ref().map(|request| match request {
+                            ReceiptRequest::Write(path) => ReceiptTarget::Publish(path),
+                            ReceiptRequest::Verify(path) => ReceiptTarget::CompareFrontier(path, evidence),
+                        }),
                         &modules,
                         limits,
                         frontier.policy_summary,
@@ -11522,23 +11537,9 @@ fn check_olean(
             }
         };
         if continue_on_failure {
-            let output = match receipts {
-                Some(ReceiptRequest::Write(path)) => Some(path),
-                Some(ReceiptRequest::Verify(_)) => {
-                    return check_olean_failure_with_policy(
-                        "input",
-                        "a frontier cannot verify closed receipts",
-                        false,
-                        Some(policy),
-                        json,
-                        1,
-                    );
-                }
-                None => None,
-            };
             return check_olean_module_frontier(
                 modules,
-                output,
+                receipts,
                 max_bytes,
                 max_steps,
                 policy,
@@ -13622,9 +13623,14 @@ impl WrittenReceiptSet {
     }
 
     fn human_line(&self) -> String {
+        let prefix = if self.schema == FRONTIER_RECEIPT_SCHEMA {
+            "per-module frontier "
+        } else {
+            ""
+        };
         if let Some(coverage) = &self.coverage {
             return format!(
-                "verified release receipts for {} modules, {} fresh decisions, {} identical prior admissions, chain {}, read from {}\n",
+                "verified release {prefix}receipts for {} modules, {} fresh decisions, {} identical prior admissions, chain {}, read from {}\n",
                 self.module_rows,
                 coverage.fresh,
                 coverage.prior.len(),
@@ -13632,11 +13638,6 @@ impl WrittenReceiptSet {
                 self.path.display()
             );
         }
-        let prefix = if self.schema == FRONTIER_RECEIPT_SCHEMA {
-            "per-module frontier "
-        } else {
-            ""
-        };
         format!(
             "{prefix}receipts: policy={} (attestable={}), {} module rows, {} declarations checked, chained to {}, written to {}\n",
             self.policy.as_str(),
@@ -13714,7 +13715,7 @@ struct ReceiptModule {
 /// independent modules that declare incompatible constants under the same name.
 /// Its receipt speaks only for each module checked in its own import closure.
 fn with_frontier_receipts(
-    path: Option<&Path>,
+    target: Option<ReceiptTarget<'_>>,
     modules: &[NamedOleanBytes],
     limits: fln::OleanCheckLimits,
     summary: fln::CheckerPolicySummary,
@@ -13722,7 +13723,7 @@ fn with_frontier_receipts(
     json: bool,
     render: impl FnOnce(Option<&WrittenReceiptSet>) -> MultiplexerOutput,
 ) -> MultiplexerOutput {
-    let Some(path) = path else {
+    let Some(target) = target else {
         return render(None);
     };
     let mut rows = BTreeMap::new();
@@ -13740,7 +13741,7 @@ fn with_frontier_receipts(
         );
     }
     match finish_receipt_rows(
-        ReceiptTarget::Publish(path),
+        target,
         modules,
         limits,
         summary,
@@ -13765,6 +13766,7 @@ fn with_frontier_receipts(
 enum ReceiptTarget<'a> {
     Publish(&'a Path),
     Compare(&'a Path, &'a fln::CheckedOleanSet),
+    CompareFrontier(&'a Path, receipt_coverage::FrontierEvidence),
 }
 
 fn finish_receipt_rows(
@@ -13782,7 +13784,9 @@ fn finish_receipt_rows(
         });
     }
     let path = match target {
-        ReceiptTarget::Publish(path) | ReceiptTarget::Compare(path, _) => path,
+        ReceiptTarget::Publish(path)
+        | ReceiptTarget::Compare(path, _)
+        | ReceiptTarget::CompareFrontier(path, _) => path,
     };
     if matches!(target, ReceiptTarget::Publish(_)) && path.exists() {
         return Err(ReceiptWriteError::Input {
@@ -13811,7 +13815,7 @@ fn finish_receipt_rows(
     // Canonical name order makes root argument order and worker scheduling immaterial.
     let mut ordered: Vec<_> = modules.iter().collect();
     ordered.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    for module in ordered {
+    for &module in &ordered {
         let Some(ReceiptModule {
             declarations,
             summary: module_policy_summary,
@@ -13935,6 +13939,9 @@ fn finish_receipt_rows(
     let coverage = match target {
         ReceiptTarget::Compare(path, checked) => {
             Some(receipt_coverage::verify(path, &jsonl, checked, policy)?)
+        }
+        ReceiptTarget::CompareFrontier(path, evidence) => {
+            Some(evidence.verify(path, &jsonl, policy, &ordered)?)
         }
         ReceiptTarget::Publish(path) => {
             fln::publish_file_atomic_new(jsonl.as_bytes(), path).map_err(|error| {

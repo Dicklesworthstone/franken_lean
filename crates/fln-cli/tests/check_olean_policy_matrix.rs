@@ -482,6 +482,22 @@ fn frontier_receipts_cover_each_import_closure_even_when_modules_cannot_merge() 
         inputs,
     ]);
     assert_eq!(code, Some(0), "{stdout} {stderr}");
+    let (code, stdout, stderr) = run_fln(&[
+        "check-olean",
+        "--continue",
+        "--jobs=4",
+        "--json",
+        "--verify-receipts",
+        path,
+        inputs,
+    ]);
+    assert_eq!(code, Some(0), "{stdout} {stderr}");
+    assert!(stdout.contains("\"scope\":\"supplied-import-closures\""));
+    assert_eq!(extract_json_u64(&stdout, "freshDecisions"), Some(2));
+    assert_eq!(
+        extract_json_u64(&stdout, "identicalPriorAdmissions"),
+        Some(0)
+    );
     let receipt = std::fs::read_to_string(receipt).unwrap();
     assert!(receipt.lines().all(|line| {
         extract_json_str(line, "schema") == Some("fln.check-olean.frontier-receipt/1")
@@ -614,6 +630,21 @@ fn release_replay_requires_the_exact_requested_population_and_terminal_bytes() {
     mismatch(&small, &[&alternate], &[]);
     mismatch(&small, &[&renamed], &[]);
     mismatch(&small, &[&base], &["--max-steps=1000000"]);
+    let frontier = root.join("closures.jsonl");
+    let (code, out, err) = run("--receipts", &frontier, &[&base, &extra], &["--continue"]);
+    assert_eq!(code, Some(0), "{out} {err}");
+    let (code, out, err) = run(
+        verify,
+        &frontier,
+        &[&extra, &base],
+        &["--continue", "--jobs=4"],
+    );
+    assert_eq!(code, Some(0), "{out} {err}");
+    assert_eq!(extract_json_u64(&out, "freshDecisions"), Some(2));
+    assert_eq!(extract_json_u64(&out, "identicalPriorAdmissions"), Some(1));
+    assert!(out.contains("\"module\":\"C\",\"declaration\":\"P\",\"origin\":\"A.B\""));
+    mismatch(&frontier, &[&base, &extra], &[]);
+    mismatch(&full, &[&base, &extra], &["--continue"]);
     let incomplete = root.join("incomplete");
     write_module(&incomplete, &["A", "B"], &base_bytes);
     std::fs::write(incomplete.join("A/B.olean.server"), &base_bytes).unwrap();
@@ -633,7 +664,7 @@ fn release_replay_requires_the_exact_requested_population_and_terminal_bytes() {
         (vec![base.as_path(), &alternate], vec![]),
         (vec![extra.as_path()], vec![]),
         (vec![file.as_path()], vec![]),
-        (vec![base.as_path()], vec!["--continue"]),
+        (vec![base.as_path()], vec!["--continue", "--provisional"]),
         (vec![base.as_path()], vec!["--policy=standard"]),
         (
             vec![base.as_path()],
