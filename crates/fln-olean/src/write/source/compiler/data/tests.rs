@@ -855,6 +855,73 @@ run_cmd liftCoreM do
 }
 
 #[test]
+fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
+    let Some(root) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from) else {
+        assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
+        eprintln!("SKIP: Prelude compiler map comparison requires FLN_REFERENCE_LIB");
+        return;
+    };
+    let bytes = std::fs::read(root.join("Init/Prelude.olean")).unwrap();
+    let view = OleanView::parse(&bytes).unwrap();
+    let constants = DeclDecoder::new(&view, WalkBudget::default())
+        .decode_module_constants()
+        .unwrap();
+    let find = |n: &Name| constants.iter().find(|info| info.name() == n);
+    let mut keep = BTreeSet::new();
+    let mut data = Vec::new();
+    for family in ["Nat", "List", "Option", "Prod", "Except"] {
+        let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
+            panic!("missing pin inductive {family}");
+        };
+        assert!(
+            CompilerData::from_inductive(ind, find, |_| Ok::<_, ()>(()))
+                .unwrap()
+                .is_none()
+        );
+        let row = CompilerData::from_inductive_metadata(ind, find, |_| Ok::<_, ()>(())).unwrap();
+        assert!(row.is_some(), "missing compiler caches for {family}");
+        data.push(row.unwrap());
+        keep.insert(ind.base.name.clone());
+        keep.extend(ind.ctors.iter().cloned());
+        assert_eq!(
+            CompilerData::from_inductive_metadata(ind, find, |_| Err("budget")).unwrap_err(),
+            "budget"
+        );
+    }
+    // Index arguments, proof fields and special runtime carriers are outside
+    // the data-only projection, even when they have type parameters too.
+    for family in ["Fin", "Subtype", "Array", "String", "Eq"] {
+        let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
+            panic!("missing pin control {family}");
+        };
+        assert!(
+            CompilerData::from_inductive_metadata(ind, find, |_| Ok::<_, ()>(()))
+                .unwrap()
+                .is_none(),
+            "{family}"
+        );
+    }
+    let metadata = SourceMetadata {
+        compiler_data: data,
+        ..Default::default()
+    };
+    let encoded = encode(&metadata, WriteBudget::default()).unwrap();
+    let native = OleanView::parse(&encoded.bytes)
+        .unwrap()
+        .extension_payloads(WalkBudget::default(), 64 << 20)
+        .unwrap();
+    let pin = view
+        .extension_payloads(WalkBudget::default(), 64 << 20)
+        .unwrap();
+    let expected = maps(&pin, &keep);
+    assert_eq!(
+        expected.iter().map(BTreeMap::len).collect::<Vec<_>>(),
+        [5, 5, 14, 5, 9]
+    );
+    assert_eq!(maps(&native, &keep), expected);
+}
+
+#[test]
 fn compiler_data_maps_match_the_actual_pin_and_refuse_unsupported_layouts() {
     let Some((lean, directory, bytes)) = fixture() else {
         return;
