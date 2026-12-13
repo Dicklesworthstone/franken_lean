@@ -45,6 +45,7 @@ impl Context {
         expected: &Expr,
     ) -> Result<(Typed, Typed), NatDefinitionElabError> {
         let mut locals = self.txn.lctx.decls().to_vec();
+        self.capture_branch_peer_headers(value, &mut locals)?;
         let outer = LocalContext::new();
 
         // A hole may occur only in a local's type or definition. Capture these

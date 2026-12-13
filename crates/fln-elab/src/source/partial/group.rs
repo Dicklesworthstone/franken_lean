@@ -15,7 +15,9 @@ pub(in crate::source) struct Group {
     pub names: Vec<Name>,
     pub header_only: bool,
     headers: Vec<ConstantVal>,
-    calls: Vec<(FVarId, Expr)>,
+    // A peer can first be referenced after a source branch saved its
+    // telescope. Keep the actual instantiated header with its private ID.
+    calls: Vec<(LocalDecl, Expr)>,
     /// The exact identities closed by the current declaration, never guessed
     /// from binder names (which may be shadowed by ordinary parameters).
     pub captures: Vec<LocalDecl>,
@@ -459,12 +461,16 @@ impl Context {
         }
         let type_ = self.instantiate_params(&header.type_, &header.level_params, &levels)?;
         let marker = FVarId(self.fresh_name()?);
-        self.txn.lctx.add_param(
-            marker.clone(),
-            marker.0.clone(),
-            type_.clone(),
-            BinderInfo::Default,
-        );
+        let local = self
+            .txn
+            .lctx
+            .add_param(
+                marker.clone(),
+                marker.0.clone(),
+                type_.clone(),
+                BinderInfo::Default,
+            )
+            .clone();
         let executable = if self
             .partial
             .as_ref()
@@ -489,11 +495,52 @@ impl Context {
             .and_then(|state| state.group.as_mut())
             .expect("group exists")
             .calls
-            .push((marker.clone(), executable));
+            .push((local, executable));
         Ok(Some(Typed {
             value: Expr::fvar(marker),
             type_,
         }))
+    }
+
+    /// Bind only peer calls made by this initializer, in creation order.
+    /// The executable substitution still belongs to declaration closure.
+    pub(in crate::source) fn capture_branch_peer_headers(
+        &mut self,
+        value: &Expr,
+        locals: &mut Vec<LocalDecl>,
+    ) -> Result<(), NatDefinitionElabError> {
+        let Some(group) = self.partial.as_ref().and_then(|state| state.group.as_ref()) else {
+            return Ok(());
+        };
+        let count = group.calls.len();
+        if count == 0 || !(value.has_fvar() || value.has_expr_mvar()) {
+            return Ok(());
+        }
+        let mut missing = self.elimination_reads(value)?;
+        for local in locals.iter() {
+            self.tick()?;
+            missing.remove(&local.id);
+        }
+        // Never bind a missing variable merely because a term refers to
+        // it. Only a private marker with a known peer header qualifies.
+        for index in 0..count {
+            if missing.is_empty() {
+                break;
+            }
+            self.tick()?;
+            let (local, _) = self
+                .partial
+                .as_ref()
+                .and_then(|state| state.group.as_ref())
+                .and_then(|group| group.calls.get(index))
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            if missing.remove(&local.id) {
+                let mut header = local.clone();
+                header.index = locals.len();
+                locals.push(header);
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::source) fn close_partial_group_references(
@@ -503,7 +550,11 @@ impl Context {
         let Some(group) = self.partial.as_ref().and_then(|state| state.group.as_ref()) else {
             return Ok(());
         };
-        let calls: HashMap<_, _> = group.calls.iter().cloned().collect();
+        let calls: HashMap<_, _> = group
+            .calls
+            .iter()
+            .map(|(local, value)| (local.id.clone(), value.clone()))
+            .collect();
         // The signature must not depend on a recursive function. Closing only
         // values lets the existing free-variable guard reject such a signature.
         term.value = map(self, &term.value, &|_, expr| {

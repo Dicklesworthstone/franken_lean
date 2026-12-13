@@ -687,6 +687,18 @@ end
 "#,
         r#"
 mutual
+ def badLeft.{u} {A : Type u} {n : Nat} (xs : MutualVec A n) : Nat := match xs with
+  | .nil => 0
+  | .cons _ _ tail => let invalid : Bool := badRight tail; 0
+ termination_by structural xs
+ def badRight.{u} {A : Type u} {n : Nat} (xs : MutualVec A n) : Nat := match xs with
+  | .nil => 0
+  | .cons _ _ tail => badLeft tail
+ termination_by structural xs
+end
+"#,
+        r#"
+mutual
  def badLeft.{u} {A : Type u} (n : Nat) (xs : MutualVec A n) : Nat := match xs with
   | .nil => 0
   | .cons k a tail => badRight k (.cons k a tail)
@@ -1395,12 +1407,17 @@ fn header_dependencies_are_not_made_valid_by_sequentializing_the_group() {
         limits.kernel,
         &fln_elab::source::scope::SourceScope::default(),
     );
-    assert!(matches!(
-        result,
-        Err(fln_elab::NatDefinitionElabError::Inference(
-            fln_elab::source::SourceInferenceError::UnknownConstant(_)
-        ))
-    ));
+    // The header failure can carry a source position. Require the pin's
+    // exact missing identifier even when byte offsets are available.
+    assert!(
+        matches!(
+            &result,
+            Err(fln_elab::NatDefinitionElabError::Inference(error))
+                if error.to_string() == "Unknown identifier `carrier`"
+        ),
+        "{:?}",
+        result.as_ref().err()
+    );
     assert!(!base.environment().contains(&name("carrier")));
 }
 
