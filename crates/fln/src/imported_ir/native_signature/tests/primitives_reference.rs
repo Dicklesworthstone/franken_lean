@@ -895,7 +895,8 @@ public section
   byteUseHash ByteArray.hash (byteSeed n)
 @[noinline] def byteBoxedCopy (n : Nat) : Nat :=
   let original := (byteSeed n).push 65
-  byteUseCopy (ByteArray.copySlice original 0 original 1 2) +
+  -- Suppress the default for exact so both Bool arguments reach the closure.
+  byteUseCopy (@ByteArray.copySlice original 0 original 1 2) +
     (original.get! 1).toNat
 @[noinline] def byteBoxedUtf8 (n : Nat) : Nat :=
   byteUsePredicate ByteArray.validateUTF8 (byteSeed n)
