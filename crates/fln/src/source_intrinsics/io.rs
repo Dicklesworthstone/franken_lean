@@ -45,6 +45,8 @@ mod tests {
 
     #[test]
     fn actual_io_result_types_have_a_complete_runtime_interface() {
+        use fln_comp::flbc;
+
         let Some(library) = std::env::var_os("FLN_REFERENCE_LIB").map(std::path::PathBuf::from)
         else {
             assert!(
@@ -60,6 +62,8 @@ mod tests {
         let mut environment = Environment::new();
         for module in [
             "Init/Prelude",
+            // ST.Prim.Ref.set discards the old value returned by Ref.swap.
+            "Init/Control/Basic",
             "Init/System/ST",
             "Init/System/IOError",
             "Init/System/IO",
@@ -158,6 +162,26 @@ mod tests {
                 unreachable!();
             };
             assert_eq!(nat_decimal(&returned.value).as_deref(), Some("42"));
+
+            // Re-enter from the canonical program alone. The reference case
+            // must allocate its own cell and thread the updated world again.
+            let program =
+                flbc::decode_canonical(&execution.flbc_artifact, flbc::CodecLimits::default())
+                    .unwrap();
+            let replay =
+                execute_golem_with_options(&program, &KVMap::new(), VmExecutionLimits::default())
+                    .into_complete()
+                    .unwrap();
+            let VmExit::Returned(replayed) = replay else {
+                panic!("replayed checked action must return");
+            };
+            assert!(!replayed.value.is_scalar());
+            assert_eq!(replayed.value.header().tag, 0);
+            assert_eq!(replayed.value.header().other, 2);
+            let world = replayed.value.try_ctor_child(1).unwrap();
+            assert!(world.is_scalar() && world.unbox() == 0);
+            let value = replayed.value.try_ctor_child(0).unwrap();
+            assert_eq!(nat_decimal(&value).as_deref(), Some("42"));
         }
         for source in [
             "#eval (show ST Nat Nat from fun world => @ST.Out.mk Nat Nat 42 world)",

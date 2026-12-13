@@ -87,9 +87,15 @@ fn actual_platform_width_rebuilds_its_subtype_and_retains_strict_unit_work() {
         );
         let engine = checked_source(
             engine.environment().clone(),
-            // Ignoring the IH erases recursive work. This strict
-            // initializer actually follows the IH before producing Unit.
-            b"def unitWork (n : Nat) : Unit := let spent := Nat.rec (motive := fun _ => Nat) 0 (fun _ ih => ih) n; ()",
+            // A dead source let disappears before lowering. Keep it as a
+            // control and make the live result depend on every recursive step.
+            b"def deadWork (n : Nat) : Unit := let spent := Nat.rec (motive := fun _ => Nat) 0 (fun _ ih => ih) n; ()\n\
+              def unitWork (n : Nat) : Unit := Nat.rec (motive := fun _ => Unit) () (fun _ ih => ih) n",
+        );
+        assert_eq!(
+            evaluation_steps(&engine, "deadWork 20", None),
+            evaluation_steps(&engine, "deadWork 0", None),
+            "the unused source binding is erased"
         );
         let work = evaluation_steps(&engine, "unitWork 20", None)
             - evaluation_steps(&engine, "unitWork 0", None);
