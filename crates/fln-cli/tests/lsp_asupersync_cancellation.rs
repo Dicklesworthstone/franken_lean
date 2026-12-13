@@ -447,9 +447,12 @@ fn real_lake_build_asupersync_region_cancellation_drains_and_recovers() {
     )
     .expect("write lakefile.toml");
 
-    // Multi-module package with real theorems so compilation runs inside the
-    // asupersync ChildRegion long enough to observe active cancellation.
-    let mut dep_src = String::from("prelude\n");
+    // Keep the 80 polymorphic definitions per module so cancellation reaches
+    // a live build. A bare prelude lacks the compiler markers needed for
+    // recovery. The pin also rejects that input (see lake_module_build's
+    // olean_facet_enforces_compiler_prerequisites_like_the_pin).
+    let mut dep_src =
+        String::from("prelude\nunsafe axiom lcErased : Type\nunsafe axiom lcAny : Type\n");
     for i in 0..80 {
         dep_src.push_str(&format!(
             "def dep_{i}.{{u}} {{A : Sort u}} (x : A) : A := x\n"
