@@ -146,8 +146,8 @@ fn assert_example_value(index: usize, type_: &fln::Expr, exit: &VmExit) {
 
 fn assert_dynamic_conversions(engine: &Engine, options: &KVMap) {
     // These functions keep the mantissa, sign and exponent as runtime
-    // parameters. The full import grants executable-body authority to the
-    // actual opaque definitions through their complete private journals.
+    // parameters. The full import checks the v4.36 definitions and their
+    // dependencies before their private arithmetic adapters can be used.
     let source = r#"
 def dynamicScientific64 (m : Nat) (s : Bool) (e : Nat) : Float :=
   Float.ofScientific m s e
@@ -209,7 +209,7 @@ def dynamicInt32 (n : Int) : Float32 := Float32.ofInt n
             options,
             EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
         )
-        .expect("dynamic conversions execute the actual admitted scientific bodies")
+        .expect("dynamic conversions execute against the admitted scientific model")
         .into_complete()
         .expect("dynamic conversion execution completes within its explicit limits");
     let evaluations = &executed.batch.source_evaluation_indices;
@@ -238,6 +238,23 @@ def dynamicInt32 (n : Int) : Float32 := Float32.ofInt n
             Some(expected),
             "dynamic evaluation {index}"
         );
+        if index == 6 {
+            // The source inputs fit tagged Nats. The intermediate 10^340
+            // must still obey the VM budget on a standalone replay.
+            let mut limited = FlbcExecutionLimits::default();
+            limited.vm.max_nat_magnitude_bytes = 8;
+            let stopped = fln::execute_flbc_artifact(&execution.flbc_artifact, options, limited)
+                .expect("a magnitude refusal is not a malformed artifact");
+            assert!(matches!(
+                stopped,
+                fln::Outcome::Inconclusive(ref stop) if matches!(
+                    stop.cause,
+                    fln_core::outcome::InconclusiveCause::ResourceExhausted { ref usage }
+                        if usage.allowed == 8 && usage.observed > 8
+                        && usage.reason == fln_core::diag::ResourceReason::Memory { limit_bytes: 8 }
+                )
+            ));
+        }
         let replay = fln::execute_flbc_artifact(
             &execution.flbc_artifact,
             options,

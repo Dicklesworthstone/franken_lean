@@ -209,7 +209,8 @@ impl Preparation<'_> {
         self.tick()?;
         if !self.floats.checked
             || !(source_intrinsics::float::is_primitive(requested)
-                || integer_constructor(requested))
+                || integer_constructor(requested)
+                || source_intrinsics::float::is_scientific_arithmetic(requested))
         {
             return Err(unsupported(
                 "Float primitive requires its complete admitted model",
@@ -382,6 +383,115 @@ impl Preparation<'_> {
         ))
     }
 
+    /// Round an exact rational in units of the least positive subnormal.
+    /// Emit ordinary Golem arithmetic so calls with runtime parameters and
+    /// partial applications retain VM limits and independent FLBC replay.
+    fn scientific_adapter(
+        &mut self,
+        width: ScientificFloatWidth,
+        arguments: &[Expr],
+    ) -> Result<Expr, IngressError> {
+        use fln_core::expr::FVarId;
+        let (scalar, fraction, unit, convert, scale) = match width {
+            ScientificFloatWidth::Float => ("Float", 52, 1074, "UInt64.toFloat", "Float.scaleB"),
+            ScientificFloatWidth::Float32 => {
+                ("Float32", 23, 149, "UInt64.toFloat32", "Float32.scaleB")
+            }
+        };
+        let mut primitive = |label| {
+            self.float_bind_primitive(&name(label))
+                .map(|private| Expr::const_(private, Vec::new()))
+        };
+        let pow = primitive("Nat.pow")?;
+        let mul = primitive("Nat.mul")?;
+        let div = primitive("Nat.div")?;
+        let add = primitive("Nat.add")?;
+        let sub = primitive("Nat.sub")?;
+        let rem = primitive("Nat.mod")?;
+        let le = primitive("Nat.ble")?;
+        let log = primitive("Nat.log2")?;
+        let shl = primitive("Nat.shiftLeft")?;
+        let word = primitive("UInt64.ofNat")?;
+        let convert = primitive(convert)?;
+        let scale = primitive(scale)?;
+        let positive = primitive("Int.ofNat")?;
+        let negative = primitive("Int.negSucc")?;
+
+        // Build a closed function before applying the caller's expressions.
+        // Strict lets share the power, numerator and divisor, and avoid
+        // duplicating any evaluation of the three source arguments.
+        let number = |n| Expr::lit(Literal::Nat(NatLit::from_u64(n)));
+        let var = |label| Expr::fvar(FVarId(name(label)));
+        let power = apply(pow, [number(10), var("e")]);
+        let numerator = io_result::choose(
+            c("Nat"),
+            var("s"),
+            apply(mul, [var("m"), var("power")]),
+            var("m"),
+        );
+        let scaled = apply(shl.clone(), [numerator, number(unit)]);
+        let denominator = io_result::choose(c("Nat"), var("s"), number(1), var("power"));
+        // Saturating subtraction fixes subnormal spacing at one unit.
+        let units = apply(div.clone(), [var("scaled"), var("denominator")]);
+        let shift = apply(sub.clone(), [Expr::app(log, units), number(fraction)]);
+        let divisor = apply(shl, [var("denominator"), var("shift")]);
+        let quotient = apply(div.clone(), [var("scaled"), var("divisor")]);
+        // For floor quotient q and divisor d, add floor((d - 1 + q%2)/2)
+        // before division. An exact half rounds up precisely when q is odd.
+        let odd = apply(rem, [quotient, number(2)]);
+        let below = apply(sub.clone(), [var("divisor"), number(1)]);
+        let bias = apply(div.clone(), [apply(add.clone(), [below, odd]), number(2)]);
+        let rounded = apply(div, [apply(add, [var("scaled"), bias]), var("divisor")]);
+        // Even a carry fits exactly (at most 2^53 or 2^24). Scaling once
+        // therefore covers the normal boundary and overflow without a second
+        // rounding of the significand.
+        let significand = Expr::app(convert, Expr::app(word, rounded));
+        // Keep the private Int representation local to each scaleB call.
+        // Only a source-level scalar can cross the Boolean branch here.
+        let mut body = io_result::choose(
+            c(scalar),
+            apply(le, [number(unit), var("shift")]),
+            apply(
+                scale.clone(),
+                [
+                    var("significand"),
+                    Expr::app(
+                        negative,
+                        apply(sub.clone(), [number(unit - 1), var("shift")]),
+                    ),
+                ],
+            ),
+            apply(
+                scale,
+                [
+                    var("significand"),
+                    Expr::app(positive, apply(sub, [var("shift"), number(unit)])),
+                ],
+            ),
+        );
+        for (label, ty, value) in [
+            ("significand", scalar, significand),
+            ("divisor", "Nat", divisor),
+            ("shift", "Nat", shift),
+            ("denominator", "Nat", denominator),
+            ("scaled", "Nat", scaled),
+            ("power", "Nat", power),
+        ] {
+            body = body
+                .abstract_fvar(&FVarId(name(label)), 0)
+                .map_err(|_| unsupported("scientific let scope"))?;
+            body = Expr::let_e(name(label), c(ty), value, body, false);
+        }
+        let domains = [c("Nat"), c("Bool"), c("Nat")];
+        for (label, domain) in ["m", "s", "e"].into_iter().zip(&domains).rev() {
+            body = body
+                .abstract_fvar(&FVarId(name(label)), 0)
+                .map_err(|_| unsupported("scientific parameter scope"))?;
+            body = Expr::lam(name(label), domain.clone(), body, BinderInfo::Default);
+        }
+        self.float_adapter(function(&domains, c(scalar)), body, arguments)
+    }
+
     pub(in crate::runtime) fn imported_float_call(
         &mut self,
         head: &Expr,
@@ -394,8 +504,17 @@ impl Preparation<'_> {
         else {
             return Ok(None);
         };
-        if !levels.is_empty()
-            || !source_intrinsics::float::is_primitive(requested)
+        if !levels.is_empty() {
+            return Ok(None);
+        }
+        let scientific = if requested == &name("Float.ofScientific") {
+            Some(ScientificFloatWidth::Float)
+        } else if requested == &name("Float32.ofScientific") {
+            Some(ScientificFloatWidth::Float32)
+        } else {
+            None
+        };
+        if scientific.is_none() && !source_intrinsics::float::is_primitive(requested)
             || source_intrinsic_binding(self.environment, requested).is_some()
         {
             return Ok(None);
@@ -405,6 +524,15 @@ impl Preparation<'_> {
         }
         if !self.imported_float_model()? {
             return Ok(None);
+        }
+        if let Some(width) = scientific {
+            if arguments.len() > 3 {
+                return Ok(None);
+            }
+            if let Some(literal) = self.float_literal(head, arguments)? {
+                return Ok(Some(literal));
+            }
+            return self.scientific_adapter(width, arguments).map(Some);
         }
         let binding = primitive_binding(requested)?;
         if arguments.len() > binding.arguments.len() {
@@ -468,6 +596,15 @@ impl Preparation<'_> {
         for domain in domains.into_iter().rev() {
             body = Expr::lam(Name::anonymous(), domain, body, BinderInfo::Default);
         }
+        self.float_adapter(type_, body, arguments).map(Some)
+    }
+
+    fn float_adapter(
+        &mut self,
+        type_: Expr,
+        body: Expr,
+        arguments: &[Expr],
+    ) -> Result<Expr, IngressError> {
         self.tick()?;
         let serial = self.floats.next_adapter;
         self.floats.next_adapter = serial
@@ -486,6 +623,6 @@ impl Preparation<'_> {
             Expr::bvar(0).map_err(|_| unsupported("Float adapter binder scope"))?,
             false,
         );
-        Ok(Some(apply(wrapper, arguments.iter().cloned())))
+        Ok(apply(wrapper, arguments.iter().cloned()))
     }
 }

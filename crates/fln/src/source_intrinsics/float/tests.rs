@@ -564,6 +564,54 @@ def useLog (f : Nat → Nat) (n : Nat) : Nat := f n
 }
 
 #[test]
+fn dynamic_scientific_rounds_once_in_both_widths_and_replays() {
+    with_fixture(|fixture| {
+        // Pin v4.36.0 toBits checks on ties of both parities, a carry,
+        // and consecutive inputs straddling half the smallest subnormal.
+        execute_and_replay(
+            &Engine::from_environment(fixture.environment.clone()),
+            r#"
+def sci64 (m : Nat) (s : Bool) (e : Nat) : Float := Float.ofScientific m s e
+def sci32 (m : Nat) (s : Bool) (e : Nat) : Float32 := Float32.ofScientific m s e
+def scientificDivide : Bool := true
+#eval sci64 0 true 60
+#eval sci64 9007199254740993 false 0
+#eval sci64 9007199254740995 false 0
+#eval sci64 18014398509481983 false 0
+#eval sci32 16777217 false 0
+#eval sci32 16777219 false 0
+#eval sci32 33554431 false 0
+#eval sci64 24703282292062327 true 340
+#eval sci64 24703282292062328 true 340
+#eval sci32 70064923216240853 true 62
+#eval sci32 70064923216240854 true 62
+#eval sci64 10000000000000001 true 16
+#eval sci32 1 false 39
+#eval Float.ofScientific 125 scientificDivide 2
+#eval Float32.ofScientific 125 scientificDivide 2
+"#,
+            &[
+                Expected::Float(0.0),
+                Expected::Float(9_007_199_254_740_992.0),
+                Expected::Float(9_007_199_254_740_996.0),
+                Expected::Float(18_014_398_509_481_984.0),
+                Expected::Float32(16_777_216.0),
+                Expected::Float32(16_777_220.0),
+                Expected::Float32(33_554_432.0),
+                Expected::Float(0.0),
+                Expected::Float(f64::from_bits(1)),
+                Expected::Float32(0.0),
+                Expected::Float32(f32::from_bits(1)),
+                Expected::Float(1.0),
+                Expected::Float32(f32::INFINITY),
+                Expected::Float(1.25),
+                Expected::Float32(1.25),
+            ],
+        );
+    });
+}
+
+#[test]
 fn actual_float_scaling_accepts_dynamic_logical_ints_and_higher_order_calls() {
     with_fixture(|fixture| {
         execute_and_replay(
@@ -699,10 +747,18 @@ fn actual_float_model_refuses_missing_dependencies_foreign_externs_and_exhaustio
             "UInt64.toNat",
             "Int.ofNat",
             "Int.negSucc",
+            "Nat.pow",
+            "Nat.add",
+            "Nat.sub",
+            "Nat.mul",
+            "Nat.div",
+            "Nat.mod",
+            "Nat.ble",
             "Nat.log2",
             "Nat.shiftLeft",
             "Nat.shiftRight",
         ] {
+            assert!(fixture.externs.contains_key(&name(label)), "{label}");
             let missing = rebuild(fixture, None, Some(&name(label)));
             assert!(
                 matches!(model(&missing), Err(IngressError::UnsupportedNode { .. })),
@@ -713,6 +769,9 @@ fn actual_float_model_refuses_missing_dependencies_foreign_externs_and_exhaustio
             "Float.ofScientific",
             "Float32.ofScientific",
             "Float.ofModel",
+            "Nat.pow",
+            "Nat.div",
+            "Nat.mod",
             "UInt64.ofBitVec",
             "Fin.mk",
             "Int.rec",
@@ -728,6 +787,8 @@ fn actual_float_model_refuses_missing_dependencies_foreign_externs_and_exhaustio
             "Float32.ofBits",
             "Float.scaleB",
             "Float32.scaleB",
+            "Nat.pow",
+            "Nat.ble",
             "UInt64.toNat",
             "Int.ofNat",
             "Int.negSucc",

@@ -4017,8 +4017,10 @@ fn unsupported_floating_constructors_and_cases_never_become_naturals() {
 fn floating_numeric_literals_follow_pinned_integer_conversion() {
     let mut overflow64 = vec![0; 17];
     overflow64[16] = 1;
-    // These constants distinguish numeric conversion from raw bits, retain
-    // the pin's top-64-bit truncation, and detect Float32 double rounding.
+    // These constants distinguish numeric conversion from raw bits. At
+    // 2^64 the binary64 spacing is 4096. v4.36 rounds the two midpoints
+    // to even, and the low bit just above the first midpoint must survive.
+    // The Float32 case separately detects an intermediate binary64 rounding.
     for (ty, literal, expected) in [
         (IrType::Float, IrNat::Small(0), 0),
         (IrType::Float, IrNat::Small(1), 0x3ff0_0000_0000_0000),
@@ -4029,8 +4031,23 @@ fn floating_numeric_literals_follow_pinned_integer_conversion() {
         ),
         (
             IrType::Float,
-            IrNat::Big(vec![2049, 1]),
+            IrNat::Big(vec![2047, 1]),
             0x43f0_0000_0000_0000,
+        ),
+        (
+            IrType::Float,
+            IrNat::Big(vec![2048, 1]),
+            0x43f0_0000_0000_0000,
+        ),
+        (
+            IrType::Float,
+            IrNat::Big(vec![2049, 1]),
+            0x43f0_0000_0000_0001,
+        ),
+        (
+            IrType::Float,
+            IrNat::Big(vec![6144, 1]),
+            0x43f0_0000_0000_0002,
         ),
         (IrType::Float, IrNat::Big(overflow64), 0x7ff0_0000_0000_0000),
         (IrType::Float32, IrNat::Small(0), 0),

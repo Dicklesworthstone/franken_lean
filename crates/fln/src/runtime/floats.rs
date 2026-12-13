@@ -1,4 +1,4 @@
-//! Lower closed scientific literals after checking their complete source model.
+//! Lower scientific conversions after checking their complete source model.
 //! The checked kernel expression is never changed. Imported words cross the
 //! native boundary through private adapters and retain their logical records.
 use super::*;
@@ -162,6 +162,11 @@ impl Preparation<'_> {
                 return Ok(None);
             };
             if !levels.is_empty() {
+                return Ok(None);
+            }
+            // A checked Boolean definition can supply a runtime sign even
+            // when both Nat operands are literals. Only constructors fold.
+            if imported && sign != &name("Bool.true") && sign != &name("Bool.false") {
                 return Ok(None);
             }
             let Some(sign) = source_scalar_constructor_binding(self.environment, sign) else {

@@ -70,6 +70,16 @@ pub(crate) fn is_primitive(requested: &Name) -> bool {
     }
 }
 
+/// Private operands of the scientific conversion. Their selected externs
+/// must match the pin, without granting a general shortcut for Nat calls.
+pub(crate) fn is_scientific_arithmetic(requested: &Name) -> bool {
+    requested.parent() == name("Nat")
+        && matches!(
+            requested.leaf_view(),
+            fln_core::name::LeafView::Str("pow" | "add" | "sub" | "mul" | "div" | "mod" | "ble")
+        )
+}
+
 fn dependency_name(
     encoded: &str,
     visited: &mut usize,
@@ -183,6 +193,7 @@ pub(crate) fn matches(
         // Their selected externs are authority even though the public Int
         // constructors continue to use their ordinary logical record layout.
         let requires_extern = is_primitive(&dependency)
+            || is_scientific_arithmetic(&dependency)
             || dependency == name("Int.ofNat")
             || dependency == name("Int.negSucc");
         if requires_extern
