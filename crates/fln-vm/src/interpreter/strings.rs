@@ -446,7 +446,7 @@ impl Intrinsic {
             Self::SubstringToString => {
                 // lean_string_utf8_extract tests the ABI tag, not whether
                 // the mathematical Nat fits a host usize. On a 64-bit pin,
-                // 2^63 is already a heap Nat and selects the whole string.
+                // 2^63 is already a heap Nat. Only that endpoint is out of range.
                 let begin = raw.start.is_scalar().then(|| raw.start.unbox());
                 let end = raw.stop.is_scalar().then(|| raw.stop.unbox());
                 let text = extract_utf8(bytes, begin, end).ok_or(VmRefusal::InvalidStringObject)?;

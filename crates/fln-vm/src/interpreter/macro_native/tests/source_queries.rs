@@ -200,13 +200,22 @@ fn reprint_retains_original_trivia_raw_identifiers_and_synthetic_spacing() {
 
 #[test]
 fn reprint_uses_the_pins_raw_substring_endpoint_rules() {
+    // v4.36.0 Lean.Syntax.reprint on an identifier with SourceInfo.none
+    // and raw spelling ⟨"aλz", ⟨start⟩, ⟨stop⟩⟩. The heap Nat below is
+    // 2^64. v4.32.0 printed the whole string for either heap endpoint.
     for (start, stop, expected) in [
         (Obj::mk_nat(2), Obj::mk_nat(4), "  "),
         (Obj::mk_nat(0), Obj::mk_nat(2), " aλz "),
         (Obj::mk_nat(1), Obj::mk_nat(3), " λ "),
         (Obj::mk_nat(3), Obj::mk_nat(90), " z "),
-        (Obj::mk_mpz(&[0, 1], false), Obj::mk_nat(0), " aλz "),
-        (Obj::mk_nat(3), Obj::mk_mpz(&[0, 1], false), " aλz "),
+        (Obj::mk_mpz(&[0, 1], false), Obj::mk_nat(0), "  "),
+        (Obj::mk_nat(3), Obj::mk_mpz(&[0, 1], false), " z "),
+        (
+            Obj::mk_mpz(&[0, 1], false),
+            Obj::mk_mpz(&[0, 1], false),
+            "  ",
+        ),
+        (Obj::mk_nat(0), Obj::mk_mpz(&[0, 1], false), " aλz "),
     ] {
         let value = identifier(
             raw("aλz", start, stop),

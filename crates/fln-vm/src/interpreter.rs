@@ -9605,14 +9605,11 @@ const fn is_utf8_first_byte(byte: u8) -> bool {
 
 /// Exact port of the pin's `lean_string_utf8_extract`, including its two
 /// documented quirks: an empty result when `begin` is mid-character, and an
-/// end clamped to the string when `end` is mid-character. A non-scalar
-/// position leaves that side of the slice unbounded (the whole string).
+/// end clamped to the string when `end` is mid-character. Each non-scalar
+/// position is independently out of range in the pinned runtime.
 fn extract_utf8(bytes: &[u8], begin: Option<usize>, end: Option<usize>) -> Option<String> {
-    let (Some(begin), Some(end)) = (begin, end) else {
-        return std::str::from_utf8(bytes)
-            .ok()
-            .map(std::borrow::ToOwned::to_owned);
-    };
+    let begin = begin.unwrap_or(usize::MAX);
+    let end = end.unwrap_or(usize::MAX);
     let size = bytes.len();
     if begin >= end || begin >= size {
         return Some(String::new());
@@ -9995,6 +9992,22 @@ pub fn value_kind(value: &Obj) -> ValueKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substring_heap_endpoints_preserve_the_other_utf8_boundary() {
+        let bytes = "aλ🦀\0z".as_bytes();
+        for (begin, end, expected) in [
+            (Some(1), None, "λ🦀\0z"),
+            (Some(1), Some(usize::MAX), "λ🦀\0z"),
+            (Some(1), Some(7), "λ🦀"),
+            (None, Some(7), ""),
+            (None, None, ""),
+            (Some(2), None, ""),
+            (Some(1), Some(4), "λ🦀\0z"),
+        ] {
+            assert_eq!(extract_utf8(bytes, begin, end).as_deref(), Some(expected));
+        }
+    }
 
     /// The single-source-of-truth ABI-backed `Nat` intrinsics agree with exact
     /// `BigNat` arithmetic across every scalar/heap boundary and honor
