@@ -140,7 +140,6 @@ def read (n : Nat) (token : Token n) (f : Token n -> Nat) : Nat :=
 
 #[test]
 fn explicit_course_history_can_be_specialized_by_nested_matches() {
-    use fln::SourceCheckLimits;
     let source = r#"noncomputable def courseFib (n : Nat) : Nat := Nat.brecOn n (fun k previous =>
   match k with
   | .zero => 0
@@ -160,7 +159,7 @@ theorem courseFib_six : courseFib 6 = 8 := by rfl"#;
         .check_source_files(
             &[source.as_bytes()],
             &KVMap::new(),
-            SourceCheckLimits::new(limits),
+            fln::SourceCheckLimits::new(limits),
         )
         .unwrap_or_else(|e| panic!("{e:?}"))
         .into_complete()
@@ -169,7 +168,7 @@ theorem courseFib_six : courseFib 6 = 8 := by rfl"#;
 
 fn rejects(source: &str) {
     use fln::source_check::SourceCheckError;
-    use fln::{DefinitionFrontendError, EngineExecutionError, SourceCheckLimits};
+    use fln::{DefinitionFrontendError, EngineExecutionError};
     use fln_elab::{NatDefinitionElabError, source::SourceInferenceError};
     use fln_kernel::verdict::{RejectClass, Verdict};
     let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
@@ -182,7 +181,7 @@ fn rejects(source: &str) {
         .check_source_files(
             &[source.as_bytes()],
             &KVMap::new(),
-            SourceCheckLimits::new(limits),
+            fln::SourceCheckLimits::new(limits),
         )
         .expect_err("an ill-typed branch must remain rejected");
     let SourceCheckError::Command { error, .. } = error else {
@@ -237,6 +236,69 @@ def wrong (n : Nat) (token : Token n) : Nat :=
   match n with
   | .zero => token.value
   | .succ k => token.value"#,
+    );
+}
+
+#[test]
+fn pattern_bound_aliases_refine_dependent_siblings_but_user_lets_do_not() {
+    let valid = r#"inductive Res (α : Type) where
+  | err : Nat → Res α
+  | ok : α → Res α
+structure Pack (α : Type) (P : Res α → Prop) where
+  val : Res α
+  prop : P val
+structure Out (α : Type) (P : Res α → Prop) where
+  val : α
+  prop : P (.ok val)
+def refineSibling (α : Type) (P : Res α → Prop) : Pack α P → Res (Out α P) :=
+  fun ⟨a, h⟩ =>
+    match a with
+    | .ok a => .ok ⟨a, h⟩
+    | .err e => .err e"#;
+    reference(valid, true, None);
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = Engine::with_source_seed(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    engine
+        .check_source_files(
+            &[valid.as_bytes()],
+            &KVMap::new(),
+            fln::SourceCheckLimits::new(limits),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .into_complete()
+        .expect("both checking engines finish");
+    // User-written `let` and `generalizing := false` must NOT refine sibling `h`.
+    rejects(
+        r#"inductive Res (α : Type) where
+  | err : Nat → Res α
+  | ok : α → Res α
+structure Out (α : Type) (P : Res α → Prop) where
+  val : α
+  prop : P (.ok val)
+def bad (α : Type) (P : Res α → Prop) (x : Res α) (h : P x) : Res (Out α P) :=
+  let a := x
+  match a with
+  | .ok a => .ok ⟨a, h⟩
+  | .err e => .err e"#,
+    );
+    rejects(
+        r#"inductive Res (α : Type) where
+  | err : Nat → Res α
+  | ok : α → Res α
+structure Pack (α : Type) (P : Res α → Prop) where
+  val : Res α
+  prop : P val
+structure Out (α : Type) (P : Res α → Prop) where
+  val : α
+  prop : P (.ok val)
+def bad (α : Type) (P : Res α → Prop) : Pack α P → Res (Out α P) :=
+  fun ⟨a, h⟩ =>
+    match (generalizing := false) a with
+    | .ok a => .ok ⟨a, h⟩
+    | .err e => .err e"#,
     );
 }
 

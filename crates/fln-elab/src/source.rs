@@ -2472,6 +2472,9 @@ impl Context {
                 return Ok(());
             }
             if generation == self.txn.mvars.assignments().len() + self.txn.universes.len() {
+                if self.solve_self_max_universe_equations(final_pass)? {
+                    continue;
+                }
                 return if final_pass {
                     Err(failure(SourceInferenceError::Unification(Box::new(
                         deferred,
@@ -2491,6 +2494,288 @@ impl Context {
                 };
             }
         }
+    }
+
+    /// Mirror Lean 4's `solveSelfMax` (`Lean/Meta/LevelDefEq.lean:38-44, 116-118`) and
+    /// `tryApproxSelfMax` (`LevelDefEq.lean:50-62, 137-139`) on stalled universe equations
+    /// inside `Context::flush`. The low-level unifier keeps `CyclicUniverse` strict with no
+    /// universe choices; source elaboration resolves `?m =?= max ?m v` via its exact MGU
+    /// `?m := max ?n v` (and, at final pass, `u =?= max u ?m` via `?m := u`).
+    fn solve_self_max_universe_equations(
+        &mut self,
+        allow_approx: bool,
+    ) -> Result<bool, NatDefinitionElabError> {
+        use fln_core::level::LevelView;
+
+        fn level_contains_mvar(level: &Level, target: &LMVarId) -> bool {
+            let mut stack = vec![level];
+            while let Some(cur) = stack.pop() {
+                match cur.view() {
+                    LevelView::MVar(id) if id == target => return true,
+                    LevelView::Succ(inner) => stack.push(inner),
+                    LevelView::Max(a, b) | LevelView::IMax(a, b) => {
+                        stack.push(b);
+                        stack.push(a);
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        fn strict_occurs_max(target: &LMVarId, level: &Level) -> bool {
+            let mut stack = vec![level];
+            while let Some(cur) = stack.pop() {
+                match cur.view() {
+                    LevelView::Max(a, b) => {
+                        stack.push(b);
+                        stack.push(a);
+                    }
+                    LevelView::MVar(id) if id == target => {}
+                    _ => {
+                        if level_contains_mvar(cur, target) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+
+        fn mk_max_args_diff(
+            target: &LMVarId,
+            level: &Level,
+            initial: Level,
+        ) -> Result<Level, NatDefinitionElabError> {
+            let mut leaves = Vec::new();
+            let mut stack = vec![level];
+            while let Some(cur) = stack.pop() {
+                match cur.view() {
+                    LevelView::Max(a, b) => {
+                        stack.push(b);
+                        stack.push(a);
+                    }
+                    LevelView::MVar(id) if id == target => {}
+                    _ => leaves.push(cur.clone()),
+                }
+            }
+            let mut acc = initial;
+            for leaf in leaves {
+                acc = Level::max(acc, leaf)
+                    .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+            }
+            Ok(acc)
+        }
+
+        fn dec_level(
+            cx: &mut Context,
+            level: &Level,
+        ) -> Result<Option<Level>, NatDefinitionElabError> {
+            enum Step<'a> {
+                Visit(&'a Level),
+                Join,
+            }
+            let mut stack = vec![Step::Visit(level)];
+            let mut out: Vec<Level> = Vec::new();
+            while let Some(step) = stack.pop() {
+                cx.tick()?;
+                match step {
+                    Step::Visit(node) => match node.view() {
+                        LevelView::Succ(inner) => out.push(inner.clone()),
+                        LevelView::Max(a, b) => {
+                            stack.push(Step::Join);
+                            stack.push(Step::Visit(b));
+                            stack.push(Step::Visit(a));
+                        }
+                        _ => return Ok(None),
+                    },
+                    Step::Join => {
+                        let b = out.pop().expect("dec_level rhs");
+                        let a = out.pop().expect("dec_level lhs");
+                        out.push(
+                            Level::max(a, b)
+                                .map_err(|_| failure(SourceInferenceError::ResourceLimit))?,
+                        );
+                    }
+                }
+            }
+            Ok(out.pop())
+        }
+
+        let mut expr_stack: Vec<(Expr, Expr, bool)> = Vec::new();
+        for equation in &self.equations {
+            if !equation.policy.selects() {
+                expr_stack.push((equation.sides.0.clone(), equation.sides.1.clone(), false));
+            }
+        }
+        let mut level_pairs: Vec<(Level, Level)> = Vec::new();
+        while let Some((mut left, mut right, reduced)) = expr_stack.pop() {
+            self.tick()?;
+            if left.has_expr_mvar() || left.has_level_mvar() {
+                left = self.instantiate(&left)?;
+            }
+            if right.has_expr_mvar() || right.has_level_mvar() {
+                right = self.instantiate(&right)?;
+            }
+            while let ExprNode::MData { expr, .. } = left.node() {
+                left = expr.clone();
+            }
+            while let ExprNode::MData { expr, .. } = right.node() {
+                right = expr.clone();
+            }
+            match (left.node(), right.node()) {
+                (ExprNode::Sort { level: l }, ExprNode::Sort { level: r }) => {
+                    level_pairs.push((l.clone(), r.clone()));
+                }
+                (
+                    ExprNode::Const {
+                        name: n1,
+                        levels: ls1,
+                    },
+                    ExprNode::Const {
+                        name: n2,
+                        levels: ls2,
+                    },
+                ) if n1 == n2 && ls1.len() == ls2.len() => {
+                    for (l, r) in ls1.iter().zip(ls2) {
+                        level_pairs.push((l.clone(), r.clone()));
+                    }
+                }
+                (ExprNode::App { f: f1, a: a1 }, ExprNode::App { f: f2, a: a2 }) => {
+                    expr_stack.push((a1.clone(), a2.clone(), false));
+                    expr_stack.push((f1.clone(), f2.clone(), false));
+                }
+                (
+                    ExprNode::ForallE {
+                        binder_type: d1,
+                        body: b1,
+                        ..
+                    },
+                    ExprNode::ForallE {
+                        binder_type: d2,
+                        body: b2,
+                        ..
+                    },
+                )
+                | (
+                    ExprNode::Lam {
+                        binder_type: d1,
+                        body: b1,
+                        ..
+                    },
+                    ExprNode::Lam {
+                        binder_type: d2,
+                        body: b2,
+                        ..
+                    },
+                ) => {
+                    expr_stack.push((b1.clone(), b2.clone(), false));
+                    expr_stack.push((d1.clone(), d2.clone(), false));
+                }
+                _ if !reduced
+                    && !left.has_loose_bvars()
+                    && !right.has_loose_bvars()
+                    && !matches!(left.node(), ExprNode::MVar { .. })
+                    && !matches!(right.node(), ExprNode::MVar { .. }) =>
+                {
+                    let l2 = self.whnf(&left)?;
+                    let r2 = self.whnf(&right)?;
+                    if l2 != left || r2 != right {
+                        expr_stack.push((l2, r2, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut normalized_pairs: Vec<(Level, Level)> = Vec::new();
+        for (l, r) in level_pairs {
+            self.tick()?;
+            let mut a = self
+                .txn
+                .universes
+                .instantiate(&l)
+                .map_err(|err| {
+                    failure(SourceInferenceError::Unification(Box::new(
+                        UnificationError::Universe(err),
+                    )))
+                })?
+                .normalize();
+            let mut b = self
+                .txn
+                .universes
+                .instantiate(&r)
+                .map_err(|err| {
+                    failure(SourceInferenceError::Unification(Box::new(
+                        UnificationError::Universe(err),
+                    )))
+                })?
+                .normalize();
+            loop {
+                self.tick()?;
+                if let (Some(da), Some(db)) = (dec_level(self, &a)?, dec_level(self, &b)?) {
+                    a = da.normalize();
+                    b = db.normalize();
+                } else {
+                    break;
+                }
+            }
+            if a == b {
+                continue;
+            }
+            for (lhs, rhs) in [(&a, &b), (&b, &a)] {
+                if let LevelView::MVar(id) = lhs.view()
+                    && self.txn.universes.assignment_permitted(id)
+                    && matches!(rhs.view(), LevelView::Max(_, _))
+                    && level_contains_mvar(rhs, id)
+                    && !strict_occurs_max(id, rhs)
+                {
+                    let fresh = self.level()?;
+                    let replacement = mk_max_args_diff(id, rhs, fresh)?;
+                    self.assign_level(id.clone(), replacement)?;
+                    return Ok(true);
+                }
+            }
+            normalized_pairs.push((a, b));
+        }
+        if allow_approx {
+            for (a, b) in normalized_pairs {
+                self.tick()?;
+                for (lhs, rhs) in [(&a, &b), (&b, &a)] {
+                    if let LevelView::Max(m1, m2) = rhs.view() {
+                        for (other, cand) in [(m1, m2), (m2, m1)] {
+                            if let LevelView::MVar(id) = cand.view()
+                                && other == lhs
+                                && self.txn.universes.assignment_permitted(id)
+                                && !level_contains_mvar(lhs, id)
+                            {
+                                self.assign_level(id.clone(), lhs.clone())?;
+                                return Ok(true);
+                            }
+                        }
+                        if let LevelView::Max(u1, u2) = lhs.view() {
+                            for (other, cand) in [(m1, m2), (m2, m1)] {
+                                if let LevelView::MVar(id) = cand.view()
+                                    && self.txn.universes.assignment_permitted(id)
+                                {
+                                    let chosen = if other == u1 && !level_contains_mvar(u2, id) {
+                                        Some(u2)
+                                    } else if other == u2 && !level_contains_mvar(u1, id) {
+                                        Some(u1)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(chosen) = chosen {
+                                        self.assign_level(id.clone(), chosen.clone())?;
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the pending equations are exactly those a previous non-final

@@ -181,3 +181,34 @@ fn universe_instantiations_work_in_rewrite_and_simp_rule_lists() {
         "def first.{u,v} (A : Sort u) (B : Sort v) (x : A) : A := x\ntheorem first_eq.{u,v} (A : Sort u) (B : Sort v) (x : A) : first A B x = x := by rfl\ntheorem rewrite_ok : first Nat Bool 7 = 7 := by rw [first_eq.{1,1}]\ntheorem simp_ok : first Nat Bool 7 = 7 := by simp only [first_eq.{1,1}]",
     );
 }
+
+#[test]
+fn self_max_universe_equations_solve_for_auto_bound_type_constructors() {
+    let base = engine();
+    checked(
+        &base,
+        "\
+inductive PairT (ε : Type u) (α : Type v) where
+  | left : ε → PairT ε α
+  | right : α → PairT ε α
+class Wrap (m : Type u → Type v) where
+  unit : α → m α
+def LiftT (ε : Type u) (m : Type u → Type v) (α : Type u) : Type v :=
+  m (PairT ε α)
+def headerSelfMax [Wrap m] (x : LiftT ε m α) : m (PairT ε α) := x
+def showSelfMax [Wrap m] (x : LiftT ε m α) : LiftT ε m α :=
+  show m (PairT ε α) from x",
+    );
+    let before = base.logical_root(&KVMap::new());
+    let cyclic = "def bad (α : Type u) (f : Type u → Type u) : f (Type u) := f α";
+    assert!(
+        base.check_source_files(
+            &[cyclic.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .is_err(),
+        "strict universe cycle must remain rejected"
+    );
+    assert_eq!(base.logical_root(&KVMap::new()), before);
+}

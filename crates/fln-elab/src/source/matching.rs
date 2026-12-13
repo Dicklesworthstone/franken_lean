@@ -1073,7 +1073,19 @@ impl Context {
         if well_founded && parts.generated && parts.conditional.is_none() {
             major = self.well_founded_match_input(major)?;
         }
-        if parts.equation.is_some() || parts.generated && !recursive && !well_founded {
+        let matrix_alias_major = !recursive
+            && !well_founded
+            && explicit_motive.is_none()
+            && parts.generalizing
+            && matches!(
+                major.value.node(),
+                ExprNode::FVar { id }
+                    if self.matrix_aliases.contains_key(id)
+                        || self.matrix_aliases.values().any(|alias| alias == &major.value)
+            );
+        if parts.equation.is_some()
+            || (parts.generated || matrix_alias_major) && !recursive && !well_founded
+        {
             // Earlier columns may occur in later discriminant types. The
             // shared elimination engine generalizes that entire dependency
             // cone; treating each split as an independent case loses it.

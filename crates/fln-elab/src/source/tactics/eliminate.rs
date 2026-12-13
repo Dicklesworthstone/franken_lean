@@ -534,6 +534,12 @@ impl Context {
             if self.excluded_local_instances.contains(&old.id) {
                 self.excluded_local_instances.insert(id.clone());
             }
+            if self.matrix_aliases.contains_key(&old.id)
+                && let Some(alias) = &value
+                && matches!(alias.node(), ExprNode::FVar { .. })
+            {
+                self.matrix_aliases.insert(id.clone(), alias.clone());
+            }
             let local = LocalDecl {
                 id: id.clone(),
                 user_name: name,
@@ -904,10 +910,12 @@ impl Context {
             // following its alias back to an outer user FVar.
             return Ok(Some(local));
         }
-        if parts.generated && !recursive {
-            // Matrix columns are checked single-evaluation lets. Follow
-            // exact aliases, not arbitrary reduction, so abstraction also
-            // refines later inputs whose types mention the original local.
+        if !recursive && (parts.generated || parts.generalizing) {
+            // Matrix columns (and pattern-bound source aliases from `fun ⟨a, h⟩ => …`
+            // recorded in `self.matrix_aliases`) are checked single-evaluation lets.
+            // Follow exact aliases — never user-written `let` bindings on a non-generated
+            // match — so abstraction also refines sibling pattern fields and later inputs
+            // whose types mention the original local.
             let course = self
                 .recursion
                 .iter()
@@ -916,6 +924,9 @@ impl Context {
             let mut visited = HashSet::new();
             while let Some(value) = &local.value {
                 self.tick()?;
+                if !parts.generated && !self.matrix_aliases.contains_key(&local.id) {
+                    break;
+                }
                 // A source `let saved := n` is not the structural input `n`.
                 // Following it would generalize `below n` over `saved` and
                 // manufacture a recursive dictionary the pin cannot obtain.
