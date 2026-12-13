@@ -3898,3 +3898,146 @@ fn unexpected_syntax_shape_stop_classifies_as_capability_exit_5_not_rejection() 
         "later capability stop lost: {mixed_stderr}"
     );
 }
+
+#[test]
+fn parser_stops_classify_as_capability_exit_5_while_pin_rules_stay_exit_1() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+
+    // 1. Invalid UTF-8 inside a comment is accepted by the pin (exit 0), so
+    // our whole-file UTF-8 pre-decode stop must be capability exit 5 (FL-INV-07).
+    let non_utf8 = root.join("NonUtf8Comment.lean");
+    std::fs::write(&non_utf8, b"prelude\n-- \xff\n#check Prop\n").unwrap();
+    let pin_utf8 = Command::new(&pinned)
+        .arg(&non_utf8)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(pin_utf8.status.code(), Some(0), "pin utf8: {pin_utf8:?}");
+    assert_eq!(String::from_utf8_lossy(&pin_utf8.stdout), "Prop : Type\n");
+
+    let lean_utf8 = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&non_utf8)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(lean_utf8.status.code(), Some(5), "lean utf8: {lean_utf8:?}");
+    assert!(lean_utf8.stdout.is_empty(), "lean utf8: {lean_utf8:?}");
+    assert!(
+        String::from_utf8_lossy(&lean_utf8.stderr).starts_with("lean: capability:"),
+        "lean utf8 stderr: {}",
+        String::from_utf8_lossy(&lean_utf8.stderr)
+    );
+
+    let check_utf8 = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["check-source", "--json"])
+        .arg(&non_utf8)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(
+        check_utf8.status.code(),
+        Some(5),
+        "check-source utf8: {check_utf8:?}"
+    );
+    let check_utf8_err = String::from_utf8_lossy(&check_utf8.stderr);
+    assert!(
+        check_utf8_err.contains("\"outcome\":\"capability\"")
+            && check_utf8_err.contains("\"authority\":false"),
+        "check-source utf8 stderr: {check_utf8_err}"
+    );
+
+    // 2. Seed-table lexical stop (`§`) classifies as capability exit 5, never exit 1.
+    let lex_stop = root.join("SeedLexStop.lean");
+    std::fs::write(&lex_stop, "prelude\ndef broken : Prop := Prop § Prop\n").unwrap();
+    let lean_lex = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&lex_stop)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(lean_lex.status.code(), Some(5), "lean lex: {lean_lex:?}");
+    assert!(lean_lex.stdout.is_empty(), "lean lex: {lean_lex:?}");
+    assert!(
+        String::from_utf8_lossy(&lean_lex.stderr).starts_with("lean: capability:"),
+        "lean lex stderr: {}",
+        String::from_utf8_lossy(&lean_lex.stderr)
+    );
+
+    // 3. Authoritative pin rules (`ModuleHeader` and `GeneratedParser` syntax)
+    // remain exit-1 rejections positioned on stdout.
+    let bad_header = root.join("BadModuleHeader.lean");
+    std::fs::write(&bad_header, "module\npublic import all Foo\n").unwrap();
+    let pin_header = Command::new(&pinned)
+        .arg(&bad_header)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    let lean_header = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&bad_header)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(
+        pin_header.status.code(),
+        Some(1),
+        "pin header: {pin_header:?}"
+    );
+    assert_eq!(
+        lean_header.status.code(),
+        Some(1),
+        "lean header: {lean_header:?}"
+    );
+    assert!(
+        lean_header.stderr.is_empty(),
+        "lean header: {lean_header:?}"
+    );
+    let lean_header_out = String::from_utf8_lossy(&lean_header.stdout);
+    assert!(
+        lean_header_out.contains(":2:14: error: cannot use `all` with `public import`"),
+        "ModuleHeader stdout: {lean_header_out}"
+    );
+    assert!(
+        String::from_utf8_lossy(&pin_header.stdout)
+            .contains(":2:14: error: cannot use `all` with `public import`"),
+        "pin ModuleHeader stdout: {}",
+        String::from_utf8_lossy(&pin_header.stdout)
+    );
+
+    let bad_syntax = root.join("BadGeneratedSyntax.lean");
+    std::fs::write(&bad_syntax, "prelude\ndef x := (Prop + )\n").unwrap();
+    let lean_syntax = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&bad_syntax)
+        .env("LEAN_PATH", &empty_lib)
+        .output()
+        .unwrap();
+    assert_eq!(
+        lean_syntax.status.code(),
+        Some(1),
+        "lean syntax: {lean_syntax:?}"
+    );
+    assert!(
+        lean_syntax.stderr.is_empty(),
+        "lean syntax: {lean_syntax:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&lean_syntax.stdout).contains(": error: "),
+        "lean syntax stdout: {}",
+        String::from_utf8_lossy(&lean_syntax.stdout)
+    );
+}

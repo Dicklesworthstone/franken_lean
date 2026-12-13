@@ -154,9 +154,12 @@ impl SourceCheckError {
     }
 }
 
-/// Parser execution limits and unsupported descriptions are nonanswers, not
-/// judgments that the source is malformed. Keep this shared by source checking
-/// and inspection paths that retain parser errors in a module header wrapper.
+/// Parser execution limits, unsupported descriptions, seed-table lexical stops,
+/// seed-grammar boundaries, and whole-file UTF-8 decoding stops are nonanswers,
+/// not judgments that the source is malformed (FL-INV-07). Authoritative pin
+/// grammar refusals (`GeneratedParser` `Syntax`/`Recovered`) and header modifier
+/// rules (`ModuleHeader`) remain exit-1 rejections. Keep this shared by source
+/// checking, CLI loaders, and inspection paths.
 pub fn classify_parse_error(
     error: &fln_parse::NatDefinitionParseError,
 ) -> (&'static str, bool, u8) {
@@ -169,7 +172,20 @@ pub fn classify_parse_error(
             ParserFailure::Boundary => ("internal-fault", false, 4),
             ParserFailure::Syntax { .. } | ParserFailure::Recovered { .. } => ("input", false, 1),
         },
-        _ => ("input", false, 1),
+        fln_parse::NatDefinitionParseError::ModuleHeader { .. } => ("input", false, 1),
+        // Fixed pin core lexer refusals (malformed literals, unterminated comments,
+        // unterminated `«` escapes) cannot be overridden by any syntax extension and
+        // remain authoritative exit-1 rejections. Token-table misses (`"token"`, e.g.
+        // `§` or an unimported operator) and empty diagnostics are seed-table stops.
+        fln_parse::NatDefinitionParseError::Lexical { diagnostics }
+            if !diagnostics.is_empty() && diagnostics.iter().all(|d| d.message != "token") =>
+        {
+            ("input", false, 1)
+        }
+        fln_parse::NatDefinitionParseError::OutsideSeedGrammar { .. }
+        | fln_parse::NatDefinitionParseError::Lexical { .. }
+        | fln_parse::NatDefinitionParseError::Source(_) => ("capability", false, 5),
+        fln_parse::NatDefinitionParseError::Build(_) => ("internal-fault", false, 4),
     }
 }
 
@@ -2316,5 +2332,96 @@ mod classify_tests {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_errors_classify_by_fl_inv_07_disposition() {
+        use fln_parse::builtin_interpreter::{CompileError, ParserFailure, ParserResourceLimit};
+        use fln_parse::{BytePos, NatDefinitionExpectation, NatDefinitionParseError};
+
+        assert_eq!(
+            classify_parse_error(&NatDefinitionParseError::GeneratedParser {
+                at: BytePos(0),
+                error: ParserFailure::Syntax {
+                    unexpected: "')'".to_owned(),
+                    expected: vec!["term".to_owned()],
+                    end_at: None,
+                },
+            }),
+            ("input", false, 1),
+        );
+        assert_eq!(
+            classify_parse_error(&NatDefinitionParseError::GeneratedParser {
+                at: BytePos(0),
+                error: ParserFailure::Recovered {
+                    unexpected: "')'".to_owned(),
+                    expected: vec!["term".to_owned()],
+                    end_at: None,
+                },
+            }),
+            ("input", false, 1),
+        );
+        let header_err =
+            crate::source_check::modules::parse_source_header(b"module\npublic import all Foo\n")
+                .unwrap_err();
+        assert_eq!(classify_parse_error(&header_err), ("input", false, 1));
+        assert_eq!(
+            classify_parse_error(&NatDefinitionParseError::Lexical {
+                diagnostics: vec![fln_parse::ParseDiagnostic {
+                    message: "invalid escape sequence",
+                    at: BytePos(0),
+                }],
+            }),
+            ("input", false, 1),
+        );
+
+        for nonanswer in [
+            NatDefinitionParseError::OutsideSeedGrammar {
+                at: BytePos(0),
+                expected: NatDefinitionExpectation::DefinitionKeyword,
+            },
+            NatDefinitionParseError::Lexical {
+                diagnostics: vec![fln_parse::ParseDiagnostic {
+                    message: "token",
+                    at: BytePos(0),
+                }],
+            },
+            NatDefinitionParseError::Source(fln_syntax::source::SourceError::NotUtf8 {
+                at: BytePos(0),
+            }),
+            NatDefinitionParseError::GeneratedParser {
+                at: BytePos(0),
+                error: ParserFailure::Description(CompileError::UnresolvedDecl(
+                    "Test.unsupported".to_owned(),
+                )),
+            },
+        ] {
+            assert_eq!(
+                classify_parse_error(&nonanswer),
+                ("capability", false, 5),
+                "{nonanswer:?}"
+            );
+        }
+
+        assert_eq!(
+            classify_parse_error(&NatDefinitionParseError::GeneratedParser {
+                at: BytePos(0),
+                error: ParserFailure::Resource(ParserResourceLimit::Steps),
+            }),
+            ("resource", false, 3),
+        );
+        assert_eq!(
+            classify_parse_error(&NatDefinitionParseError::Build(
+                fln_parse::build::BuildError::NoSuchToken { index: 0 },
+            )),
+            ("internal-fault", false, 4),
+        );
+        assert_eq!(
+            classify_parse_error(&NatDefinitionParseError::GeneratedParser {
+                at: BytePos(0),
+                error: ParserFailure::Boundary,
+            }),
+            ("internal-fault", false, 4),
+        );
     }
 }

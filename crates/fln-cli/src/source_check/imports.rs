@@ -82,6 +82,19 @@ impl Failure {
             lean_diagnostic: None,
         }
     }
+    pub(super) fn parse(
+        detail: impl Into<String>,
+        error: &fln_parse::NatDefinitionParseError,
+    ) -> Self {
+        let (class, authority, exit) = fln::source_check::classify_parse_error(error);
+        Self {
+            class,
+            detail: detail.into(),
+            authority,
+            exit,
+            lean_diagnostic: None,
+        }
+    }
     pub(super) fn resource(detail: impl Into<String>) -> Self {
         Self {
             class: "resource",
@@ -519,7 +532,7 @@ fn load_with_implicit_init(
     let mut has_headers = implicit_init;
     for (path, source) in paths.iter().zip(&sources) {
         let header = parse_source_header(source)
-            .map_err(|error| Failure::input(format!("{}: {error}", path.display())))?;
+            .map_err(|error| Failure::parse(format!("{}: {error}", path.display()), &error))?;
         has_headers |= !header.imports.is_empty() || header.prelude || header.module_system;
     }
     if !has_headers {
@@ -579,10 +592,10 @@ fn load_with_implicit_init(
     let mut source_imports = BTreeMap::new();
     while cursor < sources.len() {
         let mut header = parse_source_header(&sources[cursor]).map_err(|error| {
-            Failure::input(format!(
-                "module `{}`: {error}",
-                names[cursor].to_display_string()
-            ))
+            Failure::parse(
+                format!("module `{}`: {error}", names[cursor].to_display_string()),
+                &error,
+            )
         })?;
         fln::source_check::modules::validate_source_header(&names[cursor], &header).map_err(
             |error| {
@@ -681,7 +694,10 @@ fn load_package(
             .filter(|bytes| *bytes <= max_bytes)
             .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
         let mut header = parse_source_header(source).map_err(|error| {
-            Failure::input(format!("module `{}`: {error}", name.to_display_string()))
+            Failure::parse(
+                format!("module `{}`: {error}", name.to_display_string()),
+                &error,
+            )
         })?;
         fln::source_check::modules::validate_source_header(name, &header).map_err(|error| {
             let (class, authority, exit) = error.disposition();

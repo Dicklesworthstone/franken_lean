@@ -21096,11 +21096,20 @@ mod tests {
         assert_eq!(documented.exit_code, 0, "{}", documented.stderr);
         assert_eq!(documented.stdout, "43\n");
         // Pin: "unexpected token '#eval'; expected ..." and "unexpected end of input; expected ...".
+        // The seed command parser stops with `OutsideSeedGrammar` here, which classifies as a
+        // capability nonanswer (exit 5, FL-INV-07, fln-parse-gaps-reported-as-rejections-9d6n).
         for source in ["/-- d -/\n#eval 1\n", "def x : Nat := 1\n/-- dangling -/\n"] {
             let refused = lean(source);
-            assert_eq!(refused.exit_code, 1, "{source:?}: {refused:?}");
+            assert_eq!(
+                refused.exit_code,
+                crate::CAPABILITY_NOT_IMPLEMENTED_EXIT,
+                "{source:?}: {refused:?}"
+            );
             assert!(refused.stdout.is_empty(), "{source:?}");
-            assert!(refused.stderr.starts_with("lean: "), "{source:?}");
+            assert!(
+                refused.stderr.starts_with("lean: capability: "),
+                "{source:?}"
+            );
         }
     }
 
@@ -21335,9 +21344,12 @@ mod tests {
             [OsString::from("--stdin")],
             &mut std::io::Cursor::new(bytes),
         );
-        assert_eq!(refused.exit_code, 1);
+        assert_eq!(refused.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
         assert!(refused.stdout.is_empty());
-        assert!(refused.stderr.starts_with("lean: input: "), "{refused:?}");
+        assert!(
+            refused.stderr.starts_with("lean: capability: "),
+            "{refused:?}"
+        );
         assert!(refused.stderr.contains("frontend refused source"));
         assert!(!refused.stderr.contains(SOURCE_RUN_SCHEMA));
         assert!(!refused.stderr.contains("native source batch"));
@@ -22453,11 +22465,11 @@ mod tests {
             OsString::from("--json"),
             source.into_os_string(),
         ]);
-        assert_eq!(output.exit_code, 1);
+        assert_eq!(output.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
         assert!(output.stdout.is_empty());
         assert!(output.stderr.contains("\"outcome\":\"error\""));
-        assert!(output.stderr.contains("\"authority\":true"));
-        assert!(output.stderr.contains("\"class\":\"execution\""));
+        assert!(output.stderr.contains("\"authority\":false"));
+        assert!(output.stderr.contains("\"class\":\"capability\""));
         assert!(output.stderr.contains("frontend refused source"));
         assert!(output.stderr.contains("lexical analysis reported"));
         assert!(output.stderr.contains("\"detailTruncated\":false"));

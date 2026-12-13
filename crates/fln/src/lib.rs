@@ -11680,8 +11680,9 @@ impl EngineExecutionError {
 }
 
 /// Authoritative parse rejections that Lean prints as positioned `error:` lines
-/// on stdout. Engine-side stops (`OutsideSeedGrammar`, `NotUtf8`, `Build`,
-/// parser resource/boundary stops) return `None` to keep operational reporting.
+/// on stdout. Engine-side stops (`OutsideSeedGrammar`, `Lexical`, `NotUtf8`,
+/// `Build`, parser resource/boundary stops) return `None` to keep operational
+/// nonanswer reporting (FL-INV-07).
 pub fn lean_parse_diagnostic(
     error: &fln_parse::NatDefinitionParseError,
 ) -> Option<(fln_parse::BytePos, &'static str, String)> {
@@ -11698,9 +11699,13 @@ pub fn lean_parse_diagnostic(
         fln_parse::NatDefinitionParseError::ModuleHeader { at, reason } => {
             Some((*at, "error", reason.to_string()))
         }
-        fln_parse::NatDefinitionParseError::Lexical { diagnostics } => diagnostics
-            .first()
-            .map(|first| (first.at, "error", first.message.to_owned())),
+        fln_parse::NatDefinitionParseError::Lexical { diagnostics }
+            if !diagnostics.is_empty() && diagnostics.iter().all(|d| d.message != "token") =>
+        {
+            diagnostics
+                .first()
+                .map(|first| (first.at, "error", first.message.to_owned()))
+        }
         _ => None,
     }
 }

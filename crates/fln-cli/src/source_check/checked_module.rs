@@ -17,7 +17,10 @@ use super::imports::{
     self, Failure, MAX_IMPORTS, MAX_MODULES, editor::project::Project, local_source_exists,
     metadata::ordered_roots, module_path, require_olean_roots_present, validate_component,
 };
-use crate::{SOURCE_RUN_KERNEL_STACK_BYTES, read_bounded, source_position_at};
+use crate::{
+    CAPABILITY_NOT_IMPLEMENTED_EXIT, SOURCE_RUN_KERNEL_STACK_BYTES, read_bounded,
+    source_position_at,
+};
 use fln::source_check::inspect::{DocumentSymbolLimits, SourceCheckedDeclarationOrigin};
 use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
 use fln::source_check::modules::{
@@ -310,10 +313,10 @@ pub(crate) fn check_file(
     if std::str::from_utf8(&bytes).is_err() {
         return Err(CheckedModuleError::from_parts(
             &origin,
-            "input",
+            "capability",
             "source is not valid UTF-8".to_owned(),
             false,
-            1,
+            CAPABILITY_NOT_IMPLEMENTED_EXIT,
         ));
     }
     let loaded = load_file_closure(path, bytes, options.max_bytes)
@@ -400,7 +403,7 @@ fn load_file_closure(
     max_bytes: usize,
 ) -> Result<LoadedModuleClosure, Failure> {
     let entry_header = parse_source_header(&entry_bytes)
-        .map_err(|error| Failure::input(format!("{}: {error}", entry.display())))?;
+        .map_err(|error| Failure::parse(format!("{}: {error}", entry.display()), &error))?;
     let parent = entry
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -458,10 +461,10 @@ fn load_file_closure(
 
     while cursor < sources.len() {
         let mut header = parse_source_header(&sources[cursor]).map_err(|error| {
-            Failure::input(format!(
-                "module `{}`: {error}",
-                names[cursor].to_display_string()
-            ))
+            Failure::parse(
+                format!("module `{}`: {error}", names[cursor].to_display_string()),
+                &error,
+            )
         })?;
         validate_source_header(&names[cursor], &header).map_err(|error| {
             let (class, authority, exit) = error.disposition();
@@ -725,10 +728,10 @@ fn check_loaded_closure(
     let source = String::from_utf8(entry_bytes.clone()).map_err(|_| {
         CheckedModuleError::from_parts(
             &origin,
-            "input",
+            "capability",
             "source is not valid UTF-8".to_owned(),
             false,
-            1,
+            CAPABILITY_NOT_IMPLEMENTED_EXIT,
         )
     })?;
     let module_docstrings = extract_module_docstrings(&source);

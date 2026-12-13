@@ -127,7 +127,8 @@ pub(in crate::source_check) fn load(
     if text.len() > max_bytes {
         return Err(Failure::resource("editor source exceeds its byte limit"));
     }
-    let header = parse_source_header(text.as_bytes()).map_err(|e| Failure::input(e.to_string()))?;
+    let header =
+        parse_source_header(text.as_bytes()).map_err(|e| Failure::parse(e.to_string(), &e))?;
     let discovered = match document_path(uri) {
         Ok(path) => project::Project::discover(&path)?,
         Err(_) => None,
@@ -220,7 +221,7 @@ pub(in crate::source_check) fn load(
     let mut cursor = 0usize;
     while cursor < result.sources.len() {
         let mut header = parse_source_header(&result.sources[cursor])
-            .map_err(|e| Failure::input(format!("{}: {e}", result.uris[cursor])))?;
+            .map_err(|e| Failure::parse(format!("{}: {e}", result.uris[cursor]), &e))?;
         fln::source_check::modules::validate_source_header(&result.names[cursor], &header)
             .map_err(|error| {
                 let (class, authority, exit) = error.disposition();

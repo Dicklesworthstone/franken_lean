@@ -432,7 +432,8 @@ fn parse(source: &[u8]) -> Result<ParsedConfig, Failure> {
     }
     let original =
         std::str::from_utf8(source).map_err(|_| Failure::input("lakefile.lean is not UTF-8"))?;
-    let header = parse_source_header(source).map_err(|error| Failure::input(error.to_string()))?;
+    let header =
+        parse_source_header(source).map_err(|error| Failure::parse(error.to_string(), &error))?;
     if header.prelude || header.module_system || header.imports != [Name::from_components(["Lake"])]
     {
         return Err(Failure::unsupported(

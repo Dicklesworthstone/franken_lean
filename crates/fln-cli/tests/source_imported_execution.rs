@@ -691,8 +691,9 @@ fn imported_artifact_publication_keeps_failed_sources_and_existing_outputs_atomi
     assert!(!product.exists() && !sidecar.exists());
 
     // `#guard_msgs` is syntax `Init.Notation` declares, which this `.olean` world does not
-    // reach: the pin reads an unknown token there ("expected token", exit 1), and so does this
-    // door (111d5cc2), a parse refusal at the `#guard_msgs`. Either way nothing is published.
+    // reach: our seed command parser stops with `OutsideSeedGrammar` at `#guard_msgs`, which
+    // classifies as a capability nonanswer (exit 5, FL-INV-07,
+    // fln-parse-gaps-reported-as-rejections-9d6n). Nothing is published.
     workspace.write(
         "Main.lean",
         "prelude\nimport External\n/-- info: 999 -/\n#guard_msgs in\n#eval (42 : Nat)\n",
@@ -700,7 +701,7 @@ fn imported_artifact_publication_keeps_failed_sources_and_existing_outputs_atomi
     assert!(
         workspace
             .run(&entry, None, &emit)
-            .refused("input", 1)
+            .refused("capability", 5)
             .contains("parse refused source")
     );
     assert!(!product.exists() && !sidecar.exists());
@@ -1287,10 +1288,12 @@ fn guard_msgs_exists_only_where_init_notation_is_imported() {
         format!("prelude\nimport Init.Prelude\n{body}"),
     );
     let refused = lean_door(&workspace, &unreached, &lib);
-    assert_eq!(refused.code, 1, "{refused:?}");
+    assert_eq!(refused.code, 5, "{refused:?}");
     assert!(refused.stdout.is_empty(), "{refused:?}");
     assert!(
-        refused.stderr.contains("parse refused source") && refused.stderr.contains("byte 69"),
+        refused.stderr.starts_with("lean: capability: ")
+            && refused.stderr.contains("parse refused source")
+            && refused.stderr.contains("byte 69"),
         "{refused:?}"
     );
 }

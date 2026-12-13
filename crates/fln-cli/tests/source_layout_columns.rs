@@ -448,15 +448,20 @@ fn judge(lib: &Path, root: &Path, refused: &[&str], accepted: &[(&str, &str)]) {
             assert_eq!(code, 1, "the pin rejects {program}");
         }
         let (code, stdout, stderr) = ours(lib, root, &entry);
-        assert_eq!(code, 1, "{program}: {stdout}{stderr}");
-        let positioned = stdout.starts_with(&format!("{}:", entry.display()))
+        let positioned = code == 1
+            && stdout.starts_with(&format!("{}:", entry.display()))
             && stdout.contains(": error")
             && stderr.is_empty();
-        // `OutsideSeedGrammar` is an engine-side grammar stop tracked by
-        // `fln-parse-gaps-reported-as-rejections-9d6n`, not a Lean parse error.
-        let outside_seed =
-            stdout.is_empty() && stderr.contains("outside the bounded source grammar");
-        assert!(positioned || outside_seed, "{program}: {stdout}{stderr}");
+        // `OutsideSeedGrammar` is an engine-side grammar stop (FL-INV-07,
+        // `fln-parse-gaps-reported-as-rejections-9d6n`), reported as capability exit 5.
+        let outside_seed = code == 5
+            && stdout.is_empty()
+            && stderr.starts_with("lean: capability: ")
+            && stderr.contains("outside the bounded source grammar");
+        assert!(
+            positioned || outside_seed,
+            "exit {code} {program}: {stdout}{stderr}"
+        );
     }
     for (index, (program, expected)) in accepted.iter().enumerate() {
         let entry = root.join(format!("Accepted{index}.lean"));

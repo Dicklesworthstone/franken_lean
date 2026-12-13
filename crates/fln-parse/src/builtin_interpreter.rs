@@ -847,6 +847,27 @@ impl BuiltinInterpreter {
             });
         }
         if st.pos < source.len_bytes() {
+            match fln_syntax::trivia::scan_trivia(source, BytePos(st.pos)) {
+                Err(err) => {
+                    return Err(crate::NatDefinitionParseError::Lexical {
+                        diagnostics: vec![crate::ParseDiagnostic {
+                            message: err.message(),
+                            at: view.to_original(err.at()),
+                        }],
+                    });
+                }
+                Ok(token_pos) if token_pos.0 < source.len_bytes() => {
+                    if let Err(err) = lex_token(source, &self.builtin_tokens, token_pos) {
+                        return Err(crate::NatDefinitionParseError::Lexical {
+                            diagnostics: vec![crate::ParseDiagnostic {
+                                message: err.message(),
+                                at: view.to_original(err.at()),
+                            }],
+                        });
+                    }
+                }
+                Ok(_) => {}
+            }
             return Err(crate::NatDefinitionParseError::GeneratedParser {
                 at: view.to_original(BytePos(st.pos)),
                 error: ParserFailure::Syntax {

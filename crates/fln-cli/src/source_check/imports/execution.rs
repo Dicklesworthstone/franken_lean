@@ -544,7 +544,9 @@ fn run_loaded(
             {
                 Ok(headers) => headers,
                 Err(error) if ordinary_lean => {
-                    if let Some((at, tag, message)) = fln::lean_parse_diagnostic(&error)
+                    let (class, authority, exit) = fln::source_check::classify_parse_error(&error);
+                    if exit == 1
+                        && let Some((at, tag, message)) = fln::lean_parse_diagnostic(&error)
                         && let Some(output) = render_lean_diagnostic(
                             &display,
                             &entry_source,
@@ -557,7 +559,10 @@ fn run_loaded(
                     {
                         return Some(output);
                     }
-                    return Some(failure(Failure::input(error.to_string()), presentation));
+                    return Some(failure(
+                        Failure::new(class, &error.to_string(), authority, exit),
+                        presentation,
+                    ));
                 }
                 Err(_) => return None,
             };

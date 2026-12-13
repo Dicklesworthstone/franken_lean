@@ -47,6 +47,10 @@ impl Failure {
     fn input(detail: impl Into<String>) -> Self {
         Self::new("input", detail)
     }
+    fn parse(detail: impl Into<String>, error: &fln_parse::NatDefinitionParseError) -> Self {
+        let (class, _, _) = fln::source_check::classify_parse_error(error);
+        Self::new(class, detail)
+    }
     fn unsupported(detail: impl Into<String>) -> Self {
         Self::new("unsupported", detail)
     }
@@ -63,7 +67,7 @@ impl Failure {
         let (status, exit) = match self.class {
             "cancelled" | "resource" | "inconclusive" => ("inconclusive", 3),
             "internal-fault" => ("internal-fault", 4),
-            "unsupported" => ("unsupported", CAPABILITY_NOT_IMPLEMENTED_EXIT),
+            "unsupported" | "capability" => ("unsupported", CAPABILITY_NOT_IMPLEMENTED_EXIT),
             _ => ("error", 1),
         };
         let detail = BoundedText::new(self.detail);
@@ -614,7 +618,7 @@ fn load_sources_with(
         let source = read_bounded(&path, max_bytes - source_bytes, "Lake module source")?;
         source_bytes += source.len();
         let header = parse_source_header(&source)
-            .map_err(|error| Failure::input(format!("{}: {error}", path.display())))?;
+            .map_err(|error| Failure::parse(format!("{}: {error}", path.display()), &error))?;
         fln::source_check::modules::validate_source_header(&module, &header).map_err(|error| {
             let (class, _, _) = error.disposition();
             Failure::new(class, error.to_string())
