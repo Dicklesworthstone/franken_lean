@@ -40,6 +40,13 @@ impl Context {
             "rewrite keyword",
         )?;
         expect_default_config(config, "default rewrite configuration")?;
+        self.rewrite_rule_sequence(sequence)
+    }
+
+    fn rewrite_rule_sequence<'a>(
+        &mut self,
+        sequence: &'a Syntax,
+    ) -> Result<VecDeque<RewriteRule<'a>>, NatDefinitionElabError> {
         let parts = expect_node(
             sequence,
             &parser_kind(&["Tactic", "rwRuleSeq"]),

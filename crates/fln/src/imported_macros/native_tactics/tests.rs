@@ -911,7 +911,7 @@ fn live_pinned_control_candidates_match_complete_quotations_and_state() {
 }
 
 const COMPOSITE_CANDIDATES: [NativeTacticMacro; 9] = [
-    NativeTacticMacro::Rwa,
+    NativeTacticMacro::RwaAtLegacyLocation,
     NativeTacticMacro::Rw,
     NativeTacticMacro::AndThen,
     NativeTacticMacro::TrivialAssumption,
@@ -986,29 +986,23 @@ fn composite_inputs(candidate: NativeTacticMacro) -> Vec<Syntax> {
 }
 
 #[test]
-fn native_rwa_preserves_rules_and_only_a_single_optional_location() {
-    let inputs = composite_inputs(NativeTacticMacro::Rwa);
-    let without = expanded_control(NativeTacticMacro::Rwa, &inputs[4]);
-    for index in [2, 6, 7] {
-        assert_eq!(
-            expanded_control(NativeTacticMacro::Rwa, &inputs[index]),
-            without,
-            "a capture is optional only for a null node with exactly one child"
-        );
-    }
-    let with = expanded_control(NativeTacticMacro::Rwa, &inputs[5]);
-    for (output, count) in [(&without, 1), (&with, 2)] {
-        let mut pending = vec![output];
-        let mut captures = Vec::new();
-        while let Some(syntax) = pending.pop() {
-            if syntax.kind() == Some(&name("Client.body")) {
-                captures.push(syntax);
-            }
-            if let Syntax::Node { args, .. } = syntax {
-                pending.extend(args);
-            }
+fn legacy_rwa_wraps_the_entire_location_and_preserves_the_rule_capture() {
+    let candidate = NativeTacticMacro::RwaAtLegacyLocation;
+    for input in composite_inputs(candidate) {
+        let output = expanded_control(candidate, &input);
+        let mut rw = &output;
+        // paren → tacticSeq → tacticSeq1Indented → null → rwSeq
+        for index in [1, 0, 0, 0] {
+            rw = argument_ref(rw, index);
         }
-        assert_eq!(captures, vec![&control_body(); count]);
+        assert_eq!(rw.kind(), Some(&name("Lean.Parser.Tactic.rwSeq")));
+        assert_eq!(argument_ref(rw, 2), argument_ref(&input, 1));
+        let location = argument_ref(rw, 3);
+        assert_eq!(location.kind(), Some(&name("null")));
+        assert_eq!(
+            arguments(location),
+            std::slice::from_ref(argument_ref(&input, 2))
+        );
     }
 }
 
@@ -1063,6 +1057,12 @@ fn live_pinned_composite_candidates_match_complete_quotations_and_state() {
     let partition =
         VerifiedPartition::from_pinned_tsv(&std::fs::read_to_string(partition_path).unwrap())
             .unwrap();
+    let removed =
+        name("Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_tacticRwa___1");
+    assert_eq!(
+        NativeTacticMacro::identify(&name("Init.Tactics"), &removed, &partition),
+        None
+    );
     for candidate in COMPOSITE_CANDIDATES {
         assert_eq!(
             NativeTacticMacro::identify(

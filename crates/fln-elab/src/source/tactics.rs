@@ -2409,6 +2409,11 @@ impl Context {
             self.unfold_proof_goal(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "delta"]) {
             self.delta_proof_goal(proof, goal, args)?;
+        } else if kind == &parser_kind(&["Tactic", "rwa"])
+            || kind == &parser_kind(&["Tactic", "rwaAt"])
+        {
+            let at = kind == &parser_kind(&["Tactic", "rwaAt"]);
+            self.rewrite_and_close(proof, goal, args, at)?;
         } else if kind == &parser_kind(&["Tactic", "rwSeq"])
             || kind == &parser_kind(&["Tactic", "rewriteSeq"])
         {

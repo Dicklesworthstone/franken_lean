@@ -37,7 +37,7 @@ pub(super) enum NativeTacticMacro {
     InferInstance,
     Try,
     NoFun,
-    Rwa,
+    RwaAtLegacyLocation,
     Rw,
     AndThen,
     TrivialAssumption,
@@ -99,7 +99,7 @@ impl NativeTacticMacro {
         Self::InferInstance,
         Self::Try,
         Self::NoFun,
-        Self::Rwa,
+        Self::RwaAtLegacyLocation,
         Self::Rw,
         Self::AndThen,
         Self::TrivialAssumption,
@@ -220,8 +220,8 @@ impl NativeTacticMacro {
             Self::NoFun => {
                 "Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_tacticNofun_1"
             }
-            Self::Rwa => {
-                "Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_tacticRwa___1"
+            Self::RwaAtLegacyLocation => {
+                "Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_rwaAtLegacyLocation_1"
             }
             Self::Rw => {
                 "Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_rwSeq_1"
@@ -307,8 +307,8 @@ impl NativeTacticMacro {
             Self::NoFun => {
                 "mirror:Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_tacticNofun_1"
             }
-            Self::Rwa => {
-                "mirror:Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_tacticRwa___1"
+            Self::RwaAtLegacyLocation => {
+                "mirror:Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_rwaAtLegacyLocation_1"
             }
             Self::Rw => {
                 "mirror:Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_rwSeq_1"
@@ -377,7 +377,7 @@ impl NativeTacticMacro {
             Self::InferInstance => "tacticInfer_instance",
             Self::Try => "tacticTry_",
             Self::NoFun => "tacticNofun",
-            Self::Rwa => "tacticRwa__",
+            Self::RwaAtLegacyLocation => "rwaAtLegacyLocation",
             Self::Rw => "rwSeq",
             Self::AndThen => "tactic_<;>_",
             Self::TrivialAssumption
@@ -587,14 +587,16 @@ impl NativeTacticMacro {
                     ],
                 )
             }
-            Self::Rwa => parenthesized(sequence(vec![
+            // Only the deprecated location form is still a macro. Its
+            // capture is mandatory, even when the syntax itself is missing.
+            Self::RwaAtLegacyLocation => parenthesized(sequence(vec![
                 tactic(
                     "rwSeq",
                     vec![
                         atom("rw"),
                         tactic("optConfig", vec![node("null", Vec::new())]),
                         argument(input, 1),
-                        optional(argument(input, 2)),
+                        node("null", vec![argument(input, 2)]),
                     ],
                 ),
                 atom(";"),

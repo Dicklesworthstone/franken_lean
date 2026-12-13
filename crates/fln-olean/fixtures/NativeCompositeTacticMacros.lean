@@ -44,8 +44,8 @@ meta def compositeStateExact : Macro.State → Bool
     scope == 9 && traces == [(`Trace, "keep")] && declarations == [`Prior]
 
 meta def compositeCandidates : List (Macro × Name) :=
-  [(Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_tacticRwa___1,
-    `Lean.Parser.Tactic.tacticRwa__),
+  [(Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_rwaAtLegacyLocation_1,
+    `Lean.Parser.Tactic.rwaAtLegacyLocation),
    (Lean.Parser.Tactic._aux_Init_Tactics___macroRules_Lean_Parser_Tactic_rwSeq_1,
     `Lean.Parser.Tactic.rwSeq),
    (Lean.Parser.Tactic.«_aux_Init_Tactics___macroRules_Lean_Parser_Tactic_tactic_<;>__1»,

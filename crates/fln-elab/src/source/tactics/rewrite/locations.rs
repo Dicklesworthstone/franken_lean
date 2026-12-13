@@ -402,26 +402,124 @@ impl Context {
         if locations.all {
             return self.rewrite_at_all(proof, initial, rules, locations.hypotheses, close);
         }
+        let goal = self.rewrite_explicit_locations(proof, initial.clone(), rules, &locations)?;
+        if !close || !self.rewrite_reflexivity(&goal)? {
+            proof.work.push(Work::Goal(goal));
+        }
+        Ok(true)
+    }
+
+    fn rewrite_explicit_locations(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        mut goal: ProofGoal,
+        rules: VecDeque<RewriteRule<'_>>,
+        locations: &RewriteLocations,
+    ) -> Result<ProofGoal, NatDefinitionElabError> {
         // Resolve every requested name before making a successful prefix.
         for name in &locations.hypotheses {
-            if initial.lctx.find_by_user_name(name).is_none() {
+            if goal.lctx.find_by_user_name(name).is_none() {
                 return Err(error(TacticError::RewriteLocation));
             }
         }
-        let mut goal = initial.clone();
         for rule in rules {
             self.txn.lctx = goal.lctx.clone();
             let equations = self.rewrite_rule_equations(rule.syntax)?;
             let terms = self.rule_terms(rule.syntax, &equations);
             let start = goal.clone();
             goal = self.first_rule_term(proof, &terms, &equations, |cx, proof, term| {
-                cx.rewrite_rule_at_locations(proof, start.clone(), term, rule.reverse, &locations)
+                cx.rewrite_rule_at_locations(proof, start.clone(), term, rule.reverse, locations)
             })?;
         }
-        if !close || !self.rewrite_reflexivity(&goal)? {
-            proof.work.push(Work::Goal(goal));
+        Ok(goal)
+    }
+
+    /// The pin's two builtins (Lean/Elab/Tactic/Rwa.lean). After rewriting
+    /// a hypothesis only that new local can discharge the main goal.
+    pub(in crate::source) fn rewrite_and_close(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        initial: ProofGoal,
+        args: &[Syntax],
+        at: bool,
+    ) -> Result<(), NatDefinitionElabError> {
+        let (keyword, sequence, hypothesis) = match (at, args) {
+            (false, [kw, rules]) => (kw, rules, None),
+            (true, [kw, rules, loc, term]) => {
+                expect_atom(loc, "at", "rwa location")?;
+                // The grammar accepts a term. Resolve it in the original
+                // context and require one local, as getFVarId does. Do not
+                // turn an application or a shadowed name into a location.
+                self.txn.lctx = initial.lctx.clone();
+                let value = self.located_rule_term(term)?.value;
+                let ExprNode::FVar { id } = value.node() else {
+                    return Err(error(TacticError::RewriteLocation));
+                };
+                let local = initial
+                    .lctx
+                    .find(id)
+                    .ok_or_else(|| error(TacticError::RewriteLocation))?;
+                if local.user_name.is_anonymous()
+                    || initial
+                        .lctx
+                        .find_by_user_name(&local.user_name)
+                        .map(|d| &d.id)
+                        != Some(id)
+                {
+                    return Err(error(TacticError::RewriteLocation));
+                }
+                (kw, rules, Some(&local.user_name))
+            }
+            _ => return Err(error(TacticError::MalformedScript)),
+        };
+        expect_atom(keyword, "rwa", "rwa keyword")?;
+        let rules = self.rewrite_rule_sequence(sequence)?;
+        let locations = RewriteLocations {
+            hypotheses: hypothesis.into_iter().cloned().collect(),
+            target: hypothesis.is_none(),
+            all: false,
+        };
+        let boundary = proof.work.len();
+        let goal = self.rewrite_explicit_locations(proof, initial, rules, &locations)?;
+        self.txn.lctx = goal.lctx.clone();
+        if !self.rewrite_reflexivity(&goal)? {
+            let value = if let Some(name) = locations.hypotheses.first() {
+                let local = goal
+                    .lctx
+                    .find_by_user_name(name)
+                    .ok_or_else(|| error(TacticError::RewriteLocation))?;
+                self.flush(false)?;
+                let mut budget = UnificationBudget::new(self.kernel);
+                budget.transparency = UnificationTransparency::Default;
+                let budget = self.tactic_comparison_budget(budget);
+                if !self.assigning_synthetic_opaque(|cx| {
+                    cx.unify_proof_types(&local.type_, &goal.target, budget)
+                })? {
+                    return Err(error(TacticError::NoMatchingAssumption));
+                }
+                Expr::fvar(local.id.clone())
+            } else {
+                self.assumption_tactic_match(&goal)?
+                    .ok_or_else(|| error(TacticError::NoMatchingAssumption))?
+            };
+            self.close_proof_goal(goal, value)?;
         }
-        Ok(true)
+        // Only premises generated by this rewrite are in focus. Leave
+        // unsolved ones in their original position for the next tactic.
+        for item in proof.work[boundary..].iter().rev() {
+            let Work::Goal(side) = item else { continue };
+            self.tick()?;
+            if self.txn.mvars.is_assigned(&side.id) {
+                continue;
+            }
+            self.txn.lctx = side.lctx.clone();
+            if !self.rewrite_reflexivity(side)?
+                && let Some(value) = self.assumption_tactic_match(side)?
+            {
+                self.close_proof_goal(side.clone(), value)?;
+            }
+        }
+        Ok(())
     }
 
     /// One rule at explicit locations: the named hypotheses first, then the target,

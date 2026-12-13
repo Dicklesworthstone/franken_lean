@@ -32,6 +32,21 @@ fn named_hypotheses_transport_in_both_directions() {
     check("def castValue {A B : Type} (h : A = B) (x : A) : B := by rw [h] at x; exact x");
 }
 #[test]
+fn rwa_closes_the_rewritten_goal_without_a_macro_provider() {
+    check(
+        "theorem grouped (P : Nat → Prop) (x y : Nat) (h : x = y) (px : P x) : P y := by rwa [h] at (px)",
+    );
+    check(
+        "theorem reverseRwa (P : Nat → Prop) (x y : Nat) (h : x = y) (px : P x) : P y := by rwa [← h]",
+    );
+    check(
+        "theorem recover (P : Nat → Prop) (x y z : Nat) (h : x = y) (g : z = y) (px : P x) : P x := by\n  first | rwa [h, g] at px | exact px",
+    );
+    check(
+        "theorem keep (P : Nat → Prop) (x y : Nat) (Q : Prop) (h : Q → x = y) (py : P y) (pr : True → Q) : P x := by rwa [h]; exact pr True.intro",
+    );
+}
+#[test]
 fn introduced_locals_and_rule_lists_have_correct_closure_scopes() {
     check(
         "theorem introed (P : Nat -> Prop) (x y z : Nat) : x = y -> y = z -> P x -> P z := by intro h k hx; rewrite [h, k] at hx; exact hx",
@@ -79,6 +94,8 @@ fn failures_and_speculative_prefixes_do_not_leak_context_changes() {
     let options = KVMap::new();
     let root = base.logical_root(&options);
     for source in [
+        "theorem bad (P Q : Nat → Prop) (x y : Nat) (h : x = y) (px : P x) (other : Q y) : Q y := by rwa [h] at px",
+        "theorem bad (P : Nat → Prop) (x y : Nat) (h : x = y) (px : P x) (f : P x → P x) : P y := by rwa [h] at (f px)",
         "theorem bad (P : Nat -> Prop) (x y : Nat) (h : x = y) (hx : P x) : P x := by rewrite [h] at hx; assumption",
         "theorem bad (P : Nat -> Prop) (x y : Nat) (h : x = y) (hx : P x) : P y := by rewrite [h] at missing; exact hx",
         "theorem bad (P : Prop) (x y : Nat) (h : P -> x = y) (Q : Nat -> Prop) (hx : Q x) : Q y := by rewrite [h] at hx; exact hx",
@@ -130,7 +147,9 @@ fn wildcard_symmetry_skips_nonrelations_but_requires_progress() {
     check(
         "theorem nonrelationalGoal (P : Prop) (p : P) (x y : Nat) (h : x = y) : P := by symm at *; have backward : y = x := h; exact p",
     );
-    check("theorem noProgress (P : Prop) (p : P) : P := by fail_if_success symm at *; exact p");
+    check(
+        "theorem noProgress (P : Prop) (p : P) : P := by\n  fail_if_success symm at *\n  exact p",
+    );
     check("theorem targetOnly (x : Nat) : x = x := by symm at *; rfl");
     check(
         "theorem shadowed (x y : Nat) (h : x = y) (h : True) : y = x := by symm at *; symm; rename_i backward; exact backward",
@@ -141,8 +160,47 @@ fn wildcard_symmetry_skips_nonrelations_but_requires_progress() {
 }
 
 #[test]
+fn semicolon_keeps_the_closing_step_inside_the_tactic_argument() {
+    use fln_elab::source::{SourceInferenceError, TacticError};
+    use fln_elab::{NatDefinitionElabError, NatDefinitionFrontendError};
+
+    // When symm fails, the inner exact is skipped. On the pin both
+    // one-line versions leave the original goal open.
+    let base = engine();
+    let options = KVMap::new();
+    let root = base.logical_root(&options);
+    for source in [
+        "theorem restore (x y : Nat) (h : x = y) : x = y := by try (symm at h x); exact h",
+        "theorem noProgress (P : Prop) (p : P) : P := by fail_if_success symm at *; exact p",
+    ] {
+        let refusal = base
+            .check_source_files(
+                &[source.as_bytes()],
+                &options,
+                SourceCheckLimits::new(limits()),
+            )
+            .expect_err("the outer tactic sequence has no closing step");
+        assert!(
+            matches!(
+                &refusal,
+                fln::SourceCheckError::Command { error, .. }
+                    if matches!(error.as_ref(),
+                        fln::EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+                            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                                TacticError::UnsolvedGoals { count: 1 }
+                            ))
+                        ))
+                    )
+            ),
+            "{source}: {refusal:?}"
+        );
+        assert_eq!(base.logical_root(&options), root);
+    }
+}
+
+#[test]
 fn failed_symmetry_locations_roll_back_and_cannot_admit_false_proofs() {
-    check("theorem restore (x y : Nat) (h : x = y) : x = y := by try (symm at h x); exact h");
+    check("theorem restore (x y : Nat) (h : x = y) : x = y := by\n  try (symm at h x)\n  exact h");
     check(
         "theorem restoreGoal (x y : Nat) (h : x = y) : x = y := by first | (symm at h; exact h) | exact h",
     );
