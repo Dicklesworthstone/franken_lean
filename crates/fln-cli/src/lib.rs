@@ -29,6 +29,7 @@ mod lake_build;
 mod lean_deps;
 pub mod mcp_server;
 mod output;
+mod receipt_coverage;
 mod replay_cli;
 pub mod runtime_plane;
 mod search_cli;
@@ -209,7 +210,7 @@ const MERGE_SORT_COMPANION_ONLY_UNSAFE_REC_RESIDUALS: [&str; 3] = [
 
 const USAGE: &str = concat!(
     "Usage:\n",
-    "  fln check-olean [--json] [--olean-epoch TAG] [--policy standard|release|paranoid|compat-bench] [--receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress]] [--jobs N] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
+    "  fln check-olean [--json] [--olean-epoch TAG] [--policy standard|release|paranoid|compat-bench] [--receipts PATH | --verify-receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress]] [--jobs N] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
     "  fln check-source [--json] [--max-bytes BYTES] [--jobs N] [--import-posture P] [--imported-macros PARTITION.tsv [--macro-max-bytes BYTES] [--imported-syntax MODULE]...] PATH...\n",
     "    Check definitions and theorems without executing code. An import with no\n",
     "    source file under the entry's directory is read as an .olean from\n",
@@ -382,6 +383,11 @@ const USAGE: &str = concat!(
     "carry no clock values, so an identical set and byte content reproduce the\n",
     "file byte-for-byte. Receipts attest THIS run; they are not proof\n",
     "certificates and do not widen what the check itself establishes.\n",
+    "--verify-receipts PATH rechecks the expected directory roots under the\n",
+    "pinned release policy and compares every byte of the closed run receipt,\n",
+    "including the executable and budgets. It also accounts for each fresh\n",
+    "decision and identical prior admission. Supply the expected roots\n",
+    "independently. Verification covers only those roots and writes nothing.\n",
     "--jobs N schedules the strict check over N workers and merges the resulting\n",
     "declarations into one environment in serial order. --max-steps sets the\n",
     "kernel step budget for single artifacts, closed sets and frontier checks.\n",
@@ -588,6 +594,12 @@ impl MultiplexerOutput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum ReceiptRequest {
+    Write(PathBuf),
+    Verify(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MultiplexerCommand {
     SourceCheck {
         paths: Vec<PathBuf>,
@@ -603,14 +615,13 @@ enum MultiplexerCommand {
     Help,
     Version,
     CheckOlean {
-        /// The input path, then any further module-set roots (`--continue`
-        /// only). Never empty.
+        /// The input path, then any further module-set roots. Never empty.
         roots: Vec<PathBuf>,
         max_bytes: usize,
         max_steps: Option<u64>,
         json: bool,
         policy: fln::VerificationPolicy,
-        receipts: Option<PathBuf>,
+        receipts: Option<ReceiptRequest>,
         continue_on_failure: bool,
         provisional: Option<std::num::NonZeroUsize>,
         progress: bool,
@@ -1450,27 +1461,31 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
                 continue;
             }
         }
-        let selected = if options && argument == "--receipts" {
-            Some(arguments.next().ok_or_else(|| {
-                UsageError("--receipts requires a following output path".to_owned())
-            })?)
-        } else if options {
-            argument
-                .to_str()
-                .and_then(|value| value.strip_prefix("--receipts="))
+        if options
+            && let Some((key, inline)) = argument.to_str().and_then(|argument| {
+                let (key, value) = argument
+                    .split_once('=')
+                    .map_or((argument, None), |(k, v)| (k, Some(v)));
+                matches!(key, "--receipts" | "--verify-receipts").then_some((key, value))
+            })
+        {
+            let path = inline
                 .map(OsString::from)
-        } else {
-            None
-        };
-        if let Some(path) = selected {
+                .or_else(|| arguments.next())
+                .ok_or_else(|| UsageError(format!("{key} requires a following path")))?;
             if path.is_empty() {
-                return Err(UsageError("--receipts path must not be empty".to_owned()));
+                return Err(UsageError(format!("{key} path must not be empty")));
             }
-            if receipts.replace(PathBuf::from(path)).is_some() {
+            if receipts.is_some() {
                 return Err(UsageError(
-                    "--receipts may be supplied at most once".to_owned(),
+                    "supply only one of --receipts or --verify-receipts, at most once".to_owned(),
                 ));
             }
+            receipts = Some(if key == "--verify-receipts" {
+                ReceiptRequest::Verify(path.into())
+            } else {
+                ReceiptRequest::Write(path.into())
+            });
             continue;
         }
         filtered.push(argument);
@@ -1494,6 +1509,15 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
     if progress && !continue_on_failure {
         return Err(UsageError(
             "--progress streams per-module rows, so it requires --continue".to_owned(),
+        ));
+    }
+    if matches!(receipts, Some(ReceiptRequest::Verify(_)))
+        && (continue_on_failure
+            || olean_epoch.is_some()
+            || policy.is_some_and(|p| p != fln::VerificationPolicy::Release))
+    {
+        return Err(UsageError(
+            "--verify-receipts requires a closed release check at the pinned epoch, without --continue or --olean-epoch".to_owned(),
         ));
     }
     let jobs = jobs.unwrap_or(std::num::NonZeroUsize::MIN);
@@ -11277,7 +11301,7 @@ fn check_olean_module_bytes(
     limits: fln::OleanCheckLimits,
     jobs: fln::OleanFrontierJobs,
     json: bool,
-    receipts_path: Option<PathBuf>,
+    receipts: Option<ReceiptRequest>,
 ) -> MultiplexerOutput {
     let policy = limits.admission.policy;
     let total_bytes = modules.iter().fold(0_usize, |total, module| {
@@ -11312,21 +11336,23 @@ fn check_olean_module_bytes(
                 None,
             ) {
                 Ok(fln::Outcome::Complete(checked)) => {
-                    let written = match receipts_path {
-                        Some(path) => match write_receipt_set(&path, &modules, &checked, limits) {
-                            Ok(written) => Some(written),
-                            Err(error) => {
-                                let (class, exit_code) = error.disposition();
-                                return check_olean_failure_with_policy(
-                                    class,
-                                    &error.to_string(),
-                                    false,
-                                    Some(policy),
-                                    json,
-                                    exit_code,
-                                );
+                    let written = match receipts {
+                        Some(request) => {
+                            match finish_receipt_set(&request, &modules, &checked, limits) {
+                                Ok(written) => Some(written),
+                                Err(error) => {
+                                    let (class, exit_code) = error.disposition();
+                                    return check_olean_failure_with_policy(
+                                        class,
+                                        &error.to_string(),
+                                        false,
+                                        Some(policy),
+                                        json,
+                                        exit_code,
+                                    );
+                                }
                             }
-                        },
+                        }
                         None => None,
                     };
                     render_check_olean_set_success(
@@ -11399,7 +11425,7 @@ fn check_olean(
     policy: fln::VerificationPolicy,
     olean_epoch: Option<String>,
     json: bool,
-    receipts: Option<&Path>,
+    receipts: Option<ReceiptRequest>,
     continue_on_failure: bool,
     provisional: Option<std::num::NonZeroUsize>,
     progress: bool,
@@ -11448,14 +11474,18 @@ fn check_olean(
             1,
         );
     }
-    if let Some(receipts) = receipts
+    if let Some(request) = &receipts
         && !metadata.is_dir()
     {
+        let (key, path) = match request {
+            ReceiptRequest::Write(path) => ("--receipts", path),
+            ReceiptRequest::Verify(path) => ("--verify-receipts", path),
+        };
         return check_olean_failure_with_policy(
             "input",
             &format!(
-                "--receipts {} requires a closed module-set root (a directory); a single import-free artifact writes no receipt set",
-                receipts.display()
+                "{key} {} requires a closed module-set root (a directory); a single import-free artifact writes no receipt set",
+                path.display()
             ),
             false,
             Some(policy),
@@ -11492,9 +11522,23 @@ fn check_olean(
             }
         };
         if continue_on_failure {
+            let output = match receipts {
+                Some(ReceiptRequest::Write(path)) => Some(path),
+                Some(ReceiptRequest::Verify(_)) => {
+                    return check_olean_failure_with_policy(
+                        "input",
+                        "a frontier cannot verify closed receipts",
+                        false,
+                        Some(policy),
+                        json,
+                        1,
+                    );
+                }
+                None => None,
+            };
             return check_olean_module_frontier(
                 modules,
-                receipts.map(Path::to_path_buf),
+                output,
                 max_bytes,
                 max_steps,
                 policy,
@@ -11510,7 +11554,7 @@ fn check_olean(
             check_olean_limits_with_epoch(max_bytes, max_steps, policy, olean_epoch.as_deref()),
             check_olean_jobs(jobs),
             json,
-            receipts.map(Path::to_path_buf),
+            receipts,
         );
     }
     if continue_on_failure {
@@ -13458,6 +13502,7 @@ fn why_trusts_output(report: &WhyTrustsReport, stdout: String) -> MultiplexerOut
 #[derive(Debug)]
 enum ReceiptWriteError {
     Input { detail: String },
+    Coverage { detail: String },
     Resource { detail: String },
 }
 
@@ -13465,6 +13510,7 @@ impl ReceiptWriteError {
     const fn disposition(&self) -> (&'static str, u8) {
         match self {
             Self::Input { .. } => ("input", 1),
+            Self::Coverage { .. } => ("receipt-coverage", 1),
             Self::Resource { .. } => ("resource", 3),
         }
     }
@@ -13474,6 +13520,10 @@ impl fmt::Display for ReceiptWriteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Input { detail } | Self::Resource { detail } => formatter.write_str(detail),
+            Self::Coverage { detail } => write!(
+                formatter,
+                "release recheck accepted, receipt coverage failed: {detail}"
+            ),
         }
     }
 }
@@ -13549,12 +13599,16 @@ struct WrittenReceiptSet {
     module_rows: usize,
     declarations_checked: usize,
     chain: Digest,
+    coverage: Option<receipt_coverage::Coverage>,
 }
 
 impl WrittenReceiptSet {
     fn summary_json(&self) -> String {
+        let verification = self.coverage.as_ref().map_or_else(String::new, |coverage| {
+            format!(",\"coverage\":{}", coverage.json())
+        });
         format!(
-            "{{\"path\":{},\"schema\":{},\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"chain\":{}}}",
+            "{{\"path\":{},\"schema\":{},\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"chain\":{}{verification}}}",
             json_string(&self.path.to_string_lossy()),
             json_string(self.schema),
             json_string(self.policy.as_str()),
@@ -13568,6 +13622,16 @@ impl WrittenReceiptSet {
     }
 
     fn human_line(&self) -> String {
+        if let Some(coverage) = &self.coverage {
+            return format!(
+                "verified release receipts for {} modules, {} fresh decisions, {} identical prior admissions, chain {}, read from {}\n",
+                self.module_rows,
+                coverage.fresh,
+                coverage.prior.len(),
+                self.chain.to_hex(),
+                self.path.display()
+            );
+        }
         let prefix = if self.schema == FRONTIER_RECEIPT_SCHEMA {
             "per-module frontier "
         } else {
@@ -13585,7 +13649,7 @@ impl WrittenReceiptSet {
     }
 }
 
-/// Write one hash-chained JSONL receipt set for a completed closed-set check.
+/// Produce or reproduce one hash-chained JSONL receipt set for a completed closed-set check.
 ///
 /// Every row is `row = H(TransparencyLeaf, prev || canonical_fields)` under
 /// fln-hash's registered domains, with the first `prev` at zero. Rows carry NO
@@ -13595,8 +13659,8 @@ impl WrittenReceiptSet {
 /// verification policy and attestability into the hash chain. The set is
 /// bound to the checking executable and the actual kernel and input limits, then
 /// atomically published without replacing any existing destination.
-fn write_receipt_set(
-    path: &Path,
+fn finish_receipt_set(
+    request: &ReceiptRequest,
     modules: &[NamedOleanBytes],
     checked: &fln::CheckedOleanSet,
     limits: fln::OleanCheckLimits,
@@ -13625,8 +13689,12 @@ fn write_receipt_set(
             },
         )
     });
-    write_receipt_rows(
-        path,
+    let target = match request {
+        ReceiptRequest::Write(path) => ReceiptTarget::Publish(path),
+        ReceiptRequest::Verify(path) => ReceiptTarget::Compare(path, checked),
+    };
+    finish_receipt_rows(
+        target,
         modules,
         limits,
         checked.policy_summary(policy),
@@ -13671,8 +13739,8 @@ fn with_frontier_receipts(
             },
         );
     }
-    match write_receipt_rows(
-        path,
+    match finish_receipt_rows(
+        ReceiptTarget::Publish(path),
         modules,
         limits,
         summary,
@@ -13694,8 +13762,13 @@ fn with_frontier_receipts(
     }
 }
 
-fn write_receipt_rows(
-    path: &Path,
+enum ReceiptTarget<'a> {
+    Publish(&'a Path),
+    Compare(&'a Path, &'a fln::CheckedOleanSet),
+}
+
+fn finish_receipt_rows(
+    target: ReceiptTarget<'_>,
     modules: &[NamedOleanBytes],
     limits: fln::OleanCheckLimits,
     set_policy_summary: fln::CheckerPolicySummary,
@@ -13708,7 +13781,10 @@ fn write_receipt_rows(
             detail: "input and completed receipt module counts differ".to_owned(),
         });
     }
-    if path.exists() {
+    let path = match target {
+        ReceiptTarget::Publish(path) | ReceiptTarget::Compare(path, _) => path,
+    };
+    if matches!(target, ReceiptTarget::Publish(_)) && path.exists() {
         return Err(ReceiptWriteError::Input {
             detail: format!(
                 "refusing to overwrite existing receipt set {}",
@@ -13856,20 +13932,28 @@ fn write_receipt_rows(
         chain.to_hex(),
     ));
 
-    fln::publish_file_atomic_new(jsonl.as_bytes(), path).map_err(|error| {
-        if error.primary_io_error_kind() == Some(std::io::ErrorKind::AlreadyExists) {
-            ReceiptWriteError::Input {
-                detail: format!(
-                    "refusing to overwrite existing receipt set {}",
-                    path.display()
-                ),
-            }
-        } else {
-            ReceiptWriteError::Resource {
-                detail: format!("could not publish {}: {error}", path.display()),
-            }
+    let coverage = match target {
+        ReceiptTarget::Compare(path, checked) => {
+            Some(receipt_coverage::verify(path, &jsonl, checked, policy)?)
         }
-    })?;
+        ReceiptTarget::Publish(path) => {
+            fln::publish_file_atomic_new(jsonl.as_bytes(), path).map_err(|error| {
+                if error.primary_io_error_kind() == Some(std::io::ErrorKind::AlreadyExists) {
+                    ReceiptWriteError::Input {
+                        detail: format!(
+                            "refusing to overwrite existing receipt set {}",
+                            path.display()
+                        ),
+                    }
+                } else {
+                    ReceiptWriteError::Resource {
+                        detail: format!("could not publish {}: {error}", path.display()),
+                    }
+                }
+            })?;
+            None
+        }
+    };
     Ok(WrittenReceiptSet {
         schema,
         path: path.to_path_buf(),
@@ -13878,6 +13962,7 @@ fn write_receipt_rows(
         module_rows: modules.len(),
         declarations_checked,
         chain,
+        coverage,
     })
 }
 
@@ -17160,7 +17245,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             policy,
             olean_epoch,
             json,
-            receipts.as_deref(),
+            receipts,
             continue_on_failure,
             provisional,
             progress,
@@ -23277,7 +23362,7 @@ mod tests {
             super::check_olean_limits(total, None, fln::VerificationPolicy::Release),
             fln::OleanFrontierJobs::SERIAL,
             false,
-            Some(receipts.clone()),
+            Some(super::ReceiptRequest::Write(receipts.clone())),
         );
         assert_eq!(output.exit_code, 0, "{}", output.stderr);
         assert!(
@@ -23340,7 +23425,7 @@ mod tests {
             super::check_olean_limits(total, None, fln::VerificationPolicy::Release),
             fln::OleanFrontierJobs::SERIAL,
             true,
-            Some(receipts),
+            Some(super::ReceiptRequest::Write(receipts)),
         );
         assert_eq!(again.exit_code, 1);
         assert!(
@@ -23393,6 +23478,71 @@ mod tests {
     }
 
     #[test]
+    fn receipt_coverage_refuses_unexplained_or_unselected_declarations() {
+        let name = fln::Name::from_components(["Fixture"]);
+        let bytes = checkable_olean_fixture();
+        let policy = fln::VerificationPolicy::Release;
+        let limits = super::check_olean_limits(bytes.len(), None, policy);
+        let input = fln::OleanModuleInput {
+            name: &name,
+            artifact: &bytes,
+            server_artifact: None,
+            private_artifact: None,
+        };
+        let mut checked = fln::Engine::from_environment(fln::Environment::new())
+            .check_olean_modules(&[input], &fln::KVMap::new(), limits)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let file = unique_scratch_root("coverage").join("run.jsonl");
+        super::finish_receipt_set(
+            &super::ReceiptRequest::Write(file.clone()),
+            &[NamedOleanBytes {
+                name,
+                bytes,
+                server_bytes: None,
+                private_bytes: None,
+            }],
+            &checked,
+            limits,
+        )
+        .unwrap();
+        let canonical = std::fs::read_to_string(&file).unwrap();
+        // Hold the original receipt fixed so these changes specifically test
+        // decision accounting after the byte comparison succeeds.
+        let verify = |set: &fln::CheckedOleanSet| {
+            super::receipt_coverage::verify(&file, &canonical, set, policy)
+        };
+        assert_eq!(verify(&checked).unwrap().fresh, 3);
+        let original = checked.modules[0].declarations.clone();
+        for (mutation, expected) in [
+            ("missing", "missing decision"),
+            ("duplicate", "unexpected or repeated decision"),
+            ("unexplained", "missing prior admission"),
+            ("skipped", "differs from release policy"),
+            ("unreviewed", "no checker agreement"),
+        ] {
+            let rows = &mut checked.modules[0].declarations;
+            match mutation {
+                "missing" => {
+                    rows.pop();
+                }
+                "duplicate" => rows[1] = rows[0].clone(),
+                "unexplained" => rows[0].policy_decision = None,
+                "skipped" => rows[0].policy_decision.as_mut().unwrap().selected = false,
+                "unreviewed" => rows[0].checker = None,
+                _ => unreachable!(),
+            }
+            let Err(super::ReceiptWriteError::Coverage { detail }) = verify(&checked) else {
+                panic!("expected the coverage check to refuse {mutation}");
+            };
+            assert!(detail.contains(expected), "{mutation}: {detail}");
+            checked.modules[0].declarations.clone_from(&original);
+        }
+        assert_eq!(verify(&checked).unwrap().fresh, 3);
+    }
+
+    #[test]
     fn write_receipt_set_refuses_assumption_bearing_environment() {
         let base_name = fln::Name::from_components(["Fixture", "AssumedRcpt"]);
         let base = empty_olean_fixture(&[]);
@@ -23431,8 +23581,8 @@ mod tests {
         checked.engine = fln::Engine::from_environment(env);
         let root = unique_scratch_root("assumed_receipt_refusal");
         let receipts = root.join("assumed.receipts.jsonl");
-        let err = match super::write_receipt_set(
-            &receipts,
+        let err = match super::finish_receipt_set(
+            &super::ReceiptRequest::Write(receipts.clone()),
             &[NamedOleanBytes {
                 name: base_name,
                 bytes: base,

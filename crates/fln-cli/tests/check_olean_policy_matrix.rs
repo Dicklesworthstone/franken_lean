@@ -532,6 +532,126 @@ fn receipt_rows_bind_the_structural_name_even_when_the_display_names_match() {
 }
 
 #[test]
+fn release_replay_requires_the_exact_requested_population_and_terminal_bytes() {
+    let root = scratch_dir("release-coverage");
+    let base = root.join("base");
+    let extra = root.join("extra");
+    let alternate = root.join("alternate");
+    let renamed = root.join("renamed");
+    let base_bytes = encode(&[], &[prop_axiom(n(&["P"]))]);
+    let changed = encode(&[], &[prop_axiom(n(&["Q"]))]);
+    assert_eq!(base_bytes.len(), changed.len());
+    let file = write_module(&base, &["A", "B"], &base_bytes);
+    write_module(&alternate, &["A", "B"], &changed);
+    write_module(&renamed, &["A.B"], &base_bytes);
+    let import = OleanModuleImport {
+        module: n(&["A", "B"]),
+        import_all: false,
+        is_exported: false,
+        is_meta: false,
+    };
+    // A real repeated declaration exercises serial reassembly after the
+    // independently scheduled child has read the same imported axiom.
+    write_module(
+        &extra,
+        &["C"],
+        &encode(
+            &[import],
+            &[prop_axiom(n(&["P"])), id_thm(n(&["keep"]), &n(&["P"]))],
+        ),
+    );
+    let small = root.join("base.jsonl");
+    let full = root.join("full.jsonl");
+    let run = |mode: &str, receipt: &Path, dirs: &[&Path], flags: &[&str]| {
+        let mut args = vec!["check-olean", "--json", mode, receipt.to_str().unwrap()];
+        args.extend_from_slice(flags);
+        args.extend(dirs.iter().map(|dir| dir.to_str().unwrap()));
+        run_fln(&args)
+    };
+    for (path, dirs) in [
+        (&small, vec![base.as_path()]),
+        (&full, vec![base.as_path(), extra.as_path()]),
+    ] {
+        let (code, out, err) = run("--receipts", path, &dirs, &[]);
+        assert_eq!(code, Some(0), "{out} {err}");
+    }
+    let verify = "--verify-receipts";
+    let before = std::fs::read(&full).unwrap();
+    let (code, out, err) = run(verify, &full, &[&extra, &base], &["--jobs=4"]);
+    assert_eq!(code, Some(0), "{out} {err}");
+    assert!(out.contains("\"verified\":true"), "{out}");
+    assert_eq!(extract_json_u64(&out, "freshDecisions"), Some(2));
+    assert_eq!(extract_json_u64(&out, "identicalPriorAdmissions"), Some(1));
+    // Index the edges by the actual structural-name order in the receipt,
+    // independently of display sorting and dependency-first admission order.
+    let modules: Vec<_> = std::str::from_utf8(&before)
+        .unwrap()
+        .lines()
+        .filter_map(|row| extract_json_str(row, "module"))
+        .collect();
+    let edges = match modules.as_slice() {
+        ["C", "A.B"] => "[[1],[]]",
+        ["A.B", "C"] => "[[],[0]]",
+        _ => panic!("wrong modules: {modules:?}"),
+    };
+    assert!(out.contains(&format!("\"importRows\":{edges}")), "{out}");
+    assert!(
+        out.contains("\"module\":\"C\",\"declaration\":\"P\",\"origin\":\"A.B\""),
+        "{out}"
+    );
+    let mismatch = |receipt: &Path, dirs: &[&Path], flags: &[&str]| {
+        let (code, out, err) = run(verify, receipt, dirs, flags);
+        assert_eq!(code, Some(1), "{out} {err}");
+        assert_eq!(
+            extract_json_str(&err, "class"),
+            Some("receipt-coverage"),
+            "{err}"
+        );
+        assert!(err.contains("\"authority\":false") && out.is_empty());
+    };
+    mismatch(&small, &[&extra, &base], &[]);
+    mismatch(&full, &[&base], &[]);
+    mismatch(&small, &[&alternate], &[]);
+    mismatch(&small, &[&renamed], &[]);
+    mismatch(&small, &[&base], &["--max-steps=1000000"]);
+    let incomplete = root.join("incomplete");
+    write_module(&incomplete, &["A", "B"], &base_bytes);
+    std::fs::write(incomplete.join("A/B.olean.server"), &base_bytes).unwrap();
+    let (code, out, err) = run(verify, &small, &[&incomplete], &[]);
+    assert_eq!(code, Some(1), "{out} {err}");
+    assert!(
+        err.contains("has .olean.server but no .olean.private"),
+        "{err}"
+    );
+    let damaged = root.join("interrupted.jsonl");
+    std::fs::write(&damaged, &before[..before.len() - 1]).unwrap();
+    mismatch(&damaged, &[&base, &extra], &[]);
+    let trailing = root.join("trailing.jsonl");
+    std::fs::write(&trailing, [before.as_slice(), b"\n"].concat()).unwrap();
+    mismatch(&trailing, &[&base, &extra], &[]);
+    for (dirs, flags) in [
+        (vec![base.as_path(), &alternate], vec![]),
+        (vec![extra.as_path()], vec![]),
+        (vec![file.as_path()], vec![]),
+        (vec![base.as_path()], vec!["--continue"]),
+        (vec![base.as_path()], vec!["--policy=standard"]),
+        (
+            vec![base.as_path()],
+            vec!["--receipts", full.to_str().unwrap()],
+        ),
+    ] {
+        let (code, out, err) = run(verify, &small, &dirs, &flags);
+        assert!(matches!(code, Some(1 | 2)), "{out} {err}");
+        assert!(!out.contains("\"verified\":true"));
+    }
+    let (code, out, err) = run(verify, &small, &[&base], &[]);
+    assert_eq!(code, Some(0), "{out} {err}");
+    assert_eq!(extract_json_u64(&out, "freshDecisions"), Some(1));
+    assert_eq!(extract_json_u64(&out, "identicalPriorAdmissions"), Some(0));
+    assert_eq!(std::fs::read(full).unwrap(), before);
+}
+
+#[test]
 fn strict_check_merges_package_roots_and_reproduces_the_serial_receipt() {
     let root = scratch_dir("strict-package-roots");
     let library = root.join("library");
