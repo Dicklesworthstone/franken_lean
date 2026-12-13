@@ -2982,6 +2982,8 @@ impl Context {
             Plain(&'a [Syntax]),
             /// Arguments between separator atoms (`,` in `⟨a, b⟩`, `then`/`else` in `bif`).
             Separated(&'a [Syntax], &'static [&'static str]),
+            /// Two explicit operands of an infix notation (`lhs op rhs`), in application order.
+            Pair(&'a Syntax, &'a Syntax),
         }
         impl<'a> Arguments<'a> {
             fn split_first(self) -> Option<(&'a Syntax, Self)> {
@@ -2997,6 +2999,9 @@ impl Context {
                         items[start..]
                             .split_first()
                             .map(|(first, rest)| (first, Arguments::Separated(rest, separators)))
+                    }
+                    Arguments::Pair(first, second) => {
+                        Some((first, Arguments::Plain(std::slice::from_ref(second))))
                     }
                 }
             }
@@ -4825,6 +4830,52 @@ impl Context {
                                             return Err(NatDefinitionElabError::UnexpectedSyntax {
                                                 expected: "a product of types, not a dependent pair",
                                             });
+                                        }
+                                        let notation = match crate::instances::numeric::notation(
+                                            intrinsic.spelling(),
+                                        ) {
+                                            Some((class, method))
+                                                if self.has_numeric_class(class)? =>
+                                            {
+                                                Some(Name::from_components([class, method]))
+                                            }
+                                            _ => None,
+                                        };
+                                        // Plain `infix`/`infixl`/`infixr` notations elaborate as
+                                        // ordinary applications so expected-type propagation and
+                                        // `Attempt::Argument` postponement work identically to
+                                        // `f a b` (e.g. `(fun ⟨a, h⟩ => …) <$> x` postpones its
+                                        // pattern lambda until `x` constrains `?α`).
+                                        let direct_application = match (&intrinsic, notation) {
+                                            (
+                                                BoundedInfixIntrinsic::Fixed { intrinsic, .. },
+                                                None,
+                                            ) => Some((intrinsic.clone(), &parts[0], &parts[2])),
+                                            (BoundedInfixIntrinsic::Fixed { .. }, Some(name))
+                                            | (BoundedInfixIntrinsic::ScalarBeq, Some(name)) => {
+                                                Some((name, &parts[0], &parts[2]))
+                                            }
+                                            (
+                                                BoundedInfixIntrinsic::Membership {
+                                                    negated: false,
+                                                },
+                                                None,
+                                            ) => Some((
+                                                Name::from_components(["Membership", "mem"]),
+                                                &parts[2],
+                                                &parts[0],
+                                            )),
+                                            _ => None,
+                                        };
+                                        if let Some((name, first, second)) = direct_application {
+                                            let function = self.constant(&name)?;
+                                            tasks.push(Task::Apply(
+                                                function,
+                                                Arguments::Pair(first, second),
+                                                expected,
+                                                false,
+                                            ));
+                                            continue;
                                         }
                                         tasks.push(Task::Infix(intrinsic, expected));
                                         tasks.push(Task::Visit(&parts[2], None, true));

@@ -66,8 +66,21 @@ pub(super) fn postponed_leaf(syntax: &Syntax) -> bool {
         matches!(syntax, Syntax::Node { kind, args, .. }
             if *kind == Name::from_components(["null"]) && args.is_empty())
     };
-    match syntax {
+    let mut current = syntax;
+    while let Ok(Some(inner)) = parenthesized_inner(current) {
+        current = inner;
+    }
+    match current {
         Syntax::Node { kind, args, .. } => {
+            if *kind == parser_kind(&["Term", "app"]) {
+                let Some(mut head) = args.first() else {
+                    return false;
+                };
+                while let Ok(Some(inner)) = parenthesized_inner(head) {
+                    head = inner;
+                }
+                return head.kind() == Some(&parser_kind(&["Term", "dotIdent"]));
+            }
             *kind == parser_kind(&["Term", "anonymousCtor"])
                 || *kind == parser_kind(&["Term", "dotIdent"])
                 // `↑e` (`elabCoe`'s `tryPostponeIfNoneOrMVar`).

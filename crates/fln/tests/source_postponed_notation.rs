@@ -220,3 +220,72 @@ fn postponed_notation_cannot_turn_resource_stops_into_tactic_success() {
     }
     assert!(stopped > 0, "the bounded controls must exhaust work");
 }
+
+#[test]
+fn infix_applications_postpone_pattern_lambdas_and_eq_postpones_applied_dot_idents() {
+    let base = check(
+        &engine(),
+        r#"
+class Functor (f : Type u → Type v) : Type (max (u + 1) v) where
+  map : {α β : Type u} → (α → β) → f α → f β
+
+structure Box (α : Type) where
+  val : α
+
+instance : Functor Box where
+  map f b := Box.mk (f b.val)
+
+structure Pair where
+  x : Nat
+  y : Nat
+
+inductive Maybe (α : Type) where
+  | none : Maybe α
+  | some (a : α) : Maybe α
+
+structure Tagged where
+  value : Maybe Nat
+  tag : Nat
+
+inductive Res (α : Type) where
+  | ok (a : α) (t : Nat) : Res α
+  | err (code : Nat) : Res α
+"#,
+    );
+    let root = base.logical_root(&KVMap::new());
+    check(
+        &base,
+        r#"
+def firstField (b : Box Pair) : Box Nat :=
+  (fun ⟨x, _⟩ => x) <$> b
+
+theorem first_field_val : (firstField (Box.mk (Pair.mk 7 9))).val = 7 := by rfl
+
+def pickTagged (b : Box Tagged) : Box (Maybe Nat) :=
+  (fun
+    | ⟨Maybe.some a, _⟩ => Maybe.some a
+    | ⟨Maybe.none, _⟩ => Maybe.none) <$> b
+
+theorem pick_tagged_some : (pickTagged (Box.mk (Tagged.mk (Maybe.some 5) 1))).val = Maybe.some 5 := by rfl
+theorem pick_tagged_none : (pickTagged (Box.mk (Tagged.mk Maybe.none 1))).val = Maybe.none := by rfl
+
+def isOk (r : Res Nat) (a t : Nat) : Prop := r = .ok a t
+def isOkParen (r : Res Nat) (a t : Nat) : Prop := r = (.ok a t)
+
+theorem is_ok_refl : isOk (.ok 3 4) 3 4 := by rfl
+theorem is_ok_paren_refl : isOkParen (.ok 3 4) 3 4 := by rfl
+"#,
+    );
+    for invalid in [
+        "def bad (r : Res Nat) (a t : Nat) : Prop := r = .missing a t",
+        "def bad (b : Box Pair) : Box Nat := (fun ⟨a, b, c⟩ => a) <$> b",
+        "def bad (b : Box Pair) : Box (Maybe Nat) := (fun ⟨x, _⟩ => x) <$> b",
+    ] {
+        assert!(
+            base.check_source_files(&[invalid.as_bytes()], &KVMap::new(), limits())
+                .is_err(),
+            "unexpectedly accepted invalid infix/dot-ident case:\n{invalid}"
+        );
+        assert_eq!(base.logical_root(&KVMap::new()), root);
+    }
+}
