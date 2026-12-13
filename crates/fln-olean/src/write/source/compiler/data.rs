@@ -11,8 +11,8 @@
 //! Nonrecursive single-field wrappers use their underlying field's carrier and
 //! persist both trivial-structure caches. Erased fields, wider scalars, annotated
 //! field domains, aliases, dependencies and mutual families are excluded.
-//! The metadata path additionally covers Nat and uniform type parameters,
-//! without authorizing constructor lowering for these families.
+//! The metadata path additionally covers Nat, String, uniform parameters and
+//! wrappers with provably erased fields. These do not authorize FIR lowering.
 //! Object fields precede Bool scalar bytes; each group preserves source order.
 //! The layout records are extracted from `ToImpureType.lean` and `Irrelevant.lean`.
 //! A separate metadata-only projection covers computed implementations with
@@ -21,7 +21,7 @@
 
 use super::*;
 use fln_core::expr::BinderInfo;
-use fln_env::constants::InductiveVal;
+use fln_env::constants::{DefinitionSafety, InductiveVal, ReducibilityHints};
 
 mod words;
 
@@ -33,8 +33,15 @@ pub struct CompilerData {
     name: Name,
     carrier: IrType,
     recursive: bool,
-    mono_unboxed: Option<Expr>,
+    trivial: Option<TrivialField>,
     constructors: Vec<DataConstructor>,
+}
+
+#[derive(Debug, Clone)]
+struct TrivialField {
+    parameters: u32,
+    index: usize,
+    mono_type: Expr,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +143,148 @@ fn family_application<E>(
             .all(|(level, param)| matches!(level.view(), LevelView::Param(n) if n == param)))
 }
 
+/// A direct application is a proof's type only when the entire spine
+/// consumes a telescope ending in Prop. In particular, an argument of a
+/// predicate is not itself proof-irrelevant. Do not guess through reduction.
+fn proof_domain<'a, E>(
+    mut ty: &Expr,
+    domains: &[&Expr],
+    fields: usize,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    let mut arguments = 0usize;
+    while let ExprNode::App { f, .. } = ty.node() {
+        charge(1)?;
+        arguments += 1;
+        ty = f;
+    }
+    let mut signature = match ty.node() {
+        ExprNode::BVar { idx } => {
+            let Some(offset) = (*idx as usize).checked_sub(fields) else {
+                return Ok(false);
+            };
+            let Some(domain) = domains.iter().rev().nth(offset) else {
+                return Ok(false);
+            };
+            *domain
+        }
+        ExprNode::Const { name, levels } => {
+            charge(1)?;
+            let Some(info) = find(name) else {
+                return Ok(false);
+            };
+            let base = info.constant_val();
+            if base.name != *name || base.level_params.len() != levels.len() {
+                return Ok(false);
+            }
+            &base.type_
+        }
+        _ => return Ok(false),
+    };
+    for _ in 0..arguments {
+        charge(1)?;
+        let ExprNode::ForallE { body, .. } = signature.node() else {
+            return Ok(false);
+        };
+        signature = body;
+    }
+    Ok(matches!(signature.node(), ExprNode::Sort { level } if level.is_zero()))
+}
+
+fn is_opt_param(definition: &fln_env::constants::DefinitionVal) -> bool {
+    let [u] = definition.base.level_params.as_slice() else {
+        return false;
+    };
+    let ExprNode::Lam {
+        binder_type, body, ..
+    } = definition.value.node()
+    else {
+        return false;
+    };
+    if !matches!(binder_type.node(), ExprNode::Sort { level }
+        if matches!(level.view(), LevelView::Param(n) if n == u))
+    {
+        return false;
+    }
+    let ExprNode::Lam {
+        binder_type, body, ..
+    } = body.node()
+    else {
+        return false;
+    };
+    matches!(binder_type.node(), ExprNode::BVar { idx: 0 })
+        && matches!(body.node(), ExprNode::BVar { idx: 1 })
+}
+
+/// The metadata projection can unfold a closed, one-step type abbreviation
+/// or remove the default value of a checked optParam. The latter must really
+/// return its first argument. Leave every other application to the ordinary
+/// family/field checks, including borrowed annotations and dependent types.
+fn metadata_domain<'a, E>(
+    ty: &Expr,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Expr, E> {
+    charge(1)?;
+    match ty.node() {
+        ExprNode::Const { name, levels }
+            if levels.is_empty()
+                && let Some(ConstantInfo::Defn(alias)) = find(name)
+                && alias.base.name == *name
+                && alias.base.level_params.is_empty()
+                && alias.safety == DefinitionSafety::Safe
+                && alias.hints == ReducibilityHints::Abbrev
+                && matches!(alias.base.type_.node(), ExprNode::Sort { level } if *level == Level::one())
+                && matches!(alias.value.node(), ExprNode::Const { levels, .. } if levels.is_empty()) =>
+        {
+            Ok(alias.value.clone())
+        }
+        ExprNode::App { f, .. }
+            if let ExprNode::App { f, a } = f.node()
+                && let ExprNode::Const { name, levels } = f.node()
+                && name == &Name::from_components(["optParam"])
+                && levels.len() == 1
+                && let Some(ConstantInfo::Defn(opt)) = find(name)
+                && opt.base.name == *name
+                && opt.safety == DefinitionSafety::Safe
+                && is_opt_param(opt) =>
+        {
+            Ok(a.clone())
+        }
+        _ => Ok(ty.clone()),
+    }
+}
+
+/// String has a primitive runtime representation. Check its logical input
+/// and the proof's dependency here. The regular telescope walk also checks
+/// the validity predicate's arity and Prop result and the constructor result.
+fn string_fields<'a>(ty: &Expr, find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>) -> bool {
+    let ExprNode::ForallE {
+        binder_type, body, ..
+    } = ty.node()
+    else {
+        return false;
+    };
+    let bytes = Name::from_components(["ByteArray"]);
+    if !matches!(binder_type.node(), ExprNode::Const { name, levels }
+        if *name == bytes && levels.is_empty())
+        || !matches!(find(&bytes), Some(ConstantInfo::Induct(ind))
+            if ind.base.name == bytes && ind.base.level_params.is_empty()
+                && ind.num_params == 0 && ind.num_indices == 0 && !ind.is_unsafe
+                && matches!(ind.base.type_.node(), ExprNode::Sort { level } if *level == Level::one()))
+    {
+        return false;
+    }
+    let ExprNode::ForallE { binder_type, .. } = body.node() else {
+        return false;
+    };
+    matches!(binder_type.node(), ExprNode::App { f, a }
+        if matches!(f.node(), ExprNode::Const { name, levels }
+            if levels.is_empty() && name == &Name::str(bytes, "IsValidUTF8"))
+            && matches!(a.node(), ExprNode::BVar { idx: 0 }))
+}
+
 impl CompilerData {
     /// The declaration owning these compiler caches.
     pub fn name(&self) -> &Name {
@@ -156,18 +305,8 @@ impl CompilerData {
     /// Its persisted constructor layout still describes the source field;
     /// consumers must distinguish that cache from the actual value carrier.
     pub fn unboxed_field(&self) -> Option<&IrType> {
-        // A recursive singleton retains its constructor allocation. Only a
-        // nonrecursive primitive field can erase the enclosing family here.
-        if self.recursive {
-            return None;
-        }
-        let [constructor] = self.constructors.as_slice() else {
-            return None;
-        };
-        let [field] = constructor.fields.as_slice() else {
-            return None;
-        };
-        Some(field)
+        let trivial = self.trivial.as_ref()?;
+        self.constructors.first()?.fields.get(trivial.index)
     }
 
     /// Canonical constructor order and its field carriers in source order.
@@ -202,7 +341,8 @@ impl CompilerData {
     /// `monoTypeExt`, `trivialStructureInfoExt`) for a checked inductive,
     /// including structures and sums whose fields are other closed monomorphic
     /// inductives. Also handles Nat and uniform families built from direct
-    /// type-parameter fields and recursive calls. Does not widen FIR lowering
+    /// type-parameter fields, recursive calls, and trivial wrappers with
+    /// checked proof fields. Does not widen FIR lowering
     /// (`from_inductive`).
     pub fn from_inductive_metadata<'a, E>(
         inductive: &InductiveVal,
@@ -349,9 +489,14 @@ impl CompilerData {
             if name == logical && name == &Name::from_components(["Lean", "Name"]));
         let metadata = matches!(profile, DataProfile::Metadata);
         let nat = metadata && name == &Name::from_components(["Nat"]);
+        let string = metadata && name == &Name::from_components(["String"]);
         let parametric = metadata && inductive.num_params != 0;
         if name.is_anonymous()
-            || (runtime_special_family(name) && !computed_name && !nat)
+            || (runtime_special_family(name) && !computed_name && !nat && !string)
+            || (string
+                && (parametric
+                    || inductive.is_rec
+                    || inductive.ctors.as_slice() != [Name::str(name.clone(), "ofByteArray")]))
             || (!parametric
                 && (!inductive.base.level_params.is_empty() || inductive.num_params != 0))
             || inductive.num_indices != 0
@@ -363,11 +508,12 @@ impl CompilerData {
         {
             return Ok(None);
         }
-        // Each parameter is a type (never Prop or a term index). Its binder
-        // erases from the constructor's runtime arguments, but a field of that
-        // type is a boxed polymorphic value in LCNF.
+        // Uniform type parameters erase. For a trivial wrapper we can also
+        // project predicates and Nat parameters since the result is the
+        // relevant field itself, not a dependent family application.
         let mut result = without_metadata(&inductive.base.type_, charge)?;
         let mut domains = Vec::new();
+        let mut wrapper_only = false;
         let mut mono_family = Expr::const_(name.clone(), Vec::new());
         for _ in 0..inductive.num_params {
             charge(1)?;
@@ -378,7 +524,19 @@ impl CompilerData {
                 return Ok(None);
             };
             if !matches!(binder_type.node(), ExprNode::Sort { level } if level.is_never_zero()) {
-                return Ok(None);
+                wrapper_only = true;
+                let mut range = binder_type;
+                while let ExprNode::ForallE { body, .. } = range.node() {
+                    charge(1)?;
+                    range = body;
+                }
+                if !matches!(binder_type.node(), ExprNode::Sort { .. })
+                    && !matches!(binder_type.node(), ExprNode::Const { name, levels }
+                        if levels.is_empty() && name == &Name::from_components(["Nat"]))
+                    && !matches!(range.node(), ExprNode::Sort { level } if level.is_zero())
+                {
+                    return Ok(None);
+                }
             }
             domains.push(binder_type);
             mono_family = Expr::app(
@@ -396,6 +554,7 @@ impl CompilerData {
         charge(inductive.ctors.len())?;
         let mut constructors = Vec::with_capacity(inductive.ctors.len());
         let mut recursive_fields = Vec::new();
+        let mut trivial = None;
         for (index, ctor_name) in inductive.ctors.iter().enumerate() {
             charge(1)?;
             let Some(ConstantInfo::Ctor(ctor)) = find(ctor_name) else {
@@ -407,9 +566,6 @@ impl CompilerData {
                 || ctor.num_params != inductive.num_params
                 || ctor.is_unsafe
                 || ctor.base.level_params != inductive.base.level_params
-                // A trivial parametric wrapper requires a separate substituted
-                // result and a parameter-aware trivial-structure descriptor.
-                || (parametric && !inductive.is_rec && inductive.ctors.len() == 1 && ctor.num_fields == 1)
                 // The internal all-boxed representation and lean_alloc_ctor
                 // require num_objs <= LEAN_MAX_CTOR_NUM_OBJS. Keep this total
                 // source-field bound even for packed public layouts, including
@@ -423,6 +579,12 @@ impl CompilerData {
             let mut binders: Vec<(Name, Expr, BinderInfo)> =
                 Vec::with_capacity(ctor.num_fields as usize);
             let mut ty = &ctor.base.type_;
+            if string {
+                charge(1)?;
+                if ctor.num_fields != 2 || !string_fields(ty, find) {
+                    return Ok(None);
+                }
+            }
             for domain in &domains {
                 charge(1)?;
                 let ExprNode::ForallE {
@@ -439,7 +601,11 @@ impl CompilerData {
                 }
                 binders.push((
                     binder_name.clone(),
-                    Expr::const_(Name::from_components(["lcErased"]), vec![]),
+                    if matches!(domain.node(), ExprNode::Const { .. }) {
+                        binder_type.clone()
+                    } else {
+                        Expr::const_(Name::from_components(["lcErased"]), vec![])
+                    },
                     *binder_info,
                 ));
                 ty = body;
@@ -459,8 +625,15 @@ impl CompilerData {
                 // toLCNFType.visitForall can retain a `borrowed` annotation.
                 // Its mono type is not the plain constant inferred by stripping
                 // metadata. Keep annotated domains outside this exact profile.
-                let field_type = binder_type;
+                let normalized;
+                let field_type = if metadata {
+                    normalized = metadata_domain(binder_type, find, charge)?;
+                    &normalized
+                } else {
+                    binder_type
+                };
                 let (field, mono_field_type) = match field_type.node() {
+                    _ if string && fields.is_empty() => (IrType::Object, field_type.clone()),
                     _ if inductive.is_rec
                         && family_application(
                             field_type,
@@ -476,17 +649,24 @@ impl CompilerData {
                         recursive_fields.push((index, fields.len()));
                         (IrType::Object, mono_family.clone())
                     }
+                    _ if metadata
+                        && proof_domain(field_type, &domains, fields.len(), find, charge)? =>
+                    {
+                        (
+                            IrType::Erased,
+                            Expr::const_(Name::from_components(["lcErased"]), vec![]),
+                        )
+                    }
                     ExprNode::BVar { idx }
-                        if idx
-                            .checked_sub(fields.len() as u32)
-                            .is_some_and(|offset| offset < inductive.num_params) =>
+                        if let Some(offset) = (*idx as usize).checked_sub(fields.len())
+                            && let Some(domain) = domains.iter().rev().nth(offset)
+                            && matches!(domain.node(), ExprNode::Sort { level } if !level.is_zero()) =>
                     {
                         (
                             IrType::TObject,
                             Expr::const_(Name::from_components(["lcAny"]), vec![]),
                         )
                     }
-                    _ if parametric => return Ok(None),
                     ExprNode::Const { name, levels }
                         if levels.is_empty() && name == &Name::from_components(["Nat"]) =>
                     {
@@ -505,12 +685,25 @@ impl CompilerData {
                     ExprNode::Const {
                         name: field_name,
                         levels,
-                    } if levels.is_empty() && matches!(profile, DataProfile::Metadata) => {
+                    } if levels.is_empty() && metadata && !parametric => {
                         let Some(ConstantInfo::Induct(field_inductive)) = find(field_name) else {
                             return Ok(None);
                         };
+                        if field_inductive.base.name != *field_name {
+                            return Ok(None);
+                        }
+                        // Fields use the logical Name carrier. Its computed
+                        // hash belongs to the physical implementation only.
+                        let nested = if field_name == &Name::from_components(["Lean", "Name"]) {
+                            DataProfile::Computed {
+                                logical: field_name,
+                                carrier: None,
+                            }
+                        } else {
+                            profile
+                        };
                         let Some(field_data) =
-                            Self::project(field_inductive, find, charge, profile, visited)?
+                            Self::project(field_inductive, find, charge, nested, visited)?
                         else {
                             return Ok(None);
                         };
@@ -521,7 +714,8 @@ impl CompilerData {
                             return Ok(None);
                         }
                         let mono_ty = field_data
-                            .mono_unboxed
+                            .trivial
+                            .map(|field| field.mono_type)
                             .unwrap_or_else(|| field_type.clone());
                         (field_data.carrier, mono_ty)
                     }
@@ -567,15 +761,28 @@ impl CompilerData {
             // MonoTypes.toMonoType recursively removes a trivial wrapper
             // from the constructor result as well as from its uses. Recursive
             // singletons are not trivial structures and keep the family result.
-            let result_type = if !parametric
-                && !inductive.is_rec
-                && inductive.ctors.len() == 1
-                && binders.len() == 1
-            {
-                binders[0].1.clone()
-            } else {
-                mono_family.clone()
-            };
+            // String retains its own carrier despite the erased proof.
+            if !string && !inductive.is_rec && inductive.ctors.len() == 1 {
+                let mut relevant = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| **f != IrType::Erased);
+                if let Some((index, _)) = relevant.next()
+                    && relevant.next().is_none()
+                {
+                    trivial = Some(TrivialField {
+                        parameters: inductive.num_params,
+                        index,
+                        mono_type: binders[domains.len() + index].1.clone(),
+                    });
+                }
+            }
+            if wrapper_only && trivial.is_none() {
+                return Ok(None);
+            }
+            let result_type = trivial
+                .as_ref()
+                .map_or_else(|| mono_family.clone(), |field| field.mono_type.clone());
             let mono_type = binders
                 .into_iter()
                 .rev()
@@ -606,31 +813,21 @@ impl CompilerData {
         }
         let nullary = constructors
             .iter()
-            .filter(|ctor| ctor.fields.is_empty())
+            .filter(|ctor| ctor.fields.iter().all(|field| *field == IrType::Erased))
             .count();
-        let carrier =
-            if !inductive.is_rec && constructors.len() == 1 && constructors[0].fields.len() == 1 {
-                constructors[0].fields[0].clone()
-            } else if nullary == constructors.len() {
-                if constructors.len() == 1 {
-                    IrType::Tagged
-                } else {
-                    IrType::UInt8
-                }
-            } else if nullary == 0 {
-                IrType::Object
+        let carrier = if let Some(field) = &trivial {
+            constructors[0].fields[field.index].clone()
+        } else if nullary == constructors.len() {
+            if constructors.len() == 1 {
+                IrType::Tagged
             } else {
-                IrType::TObject
-            };
-        let mono_unboxed =
-            if !inductive.is_rec && constructors.len() == 1 && constructors[0].fields.len() == 1 {
-                match constructors[0].mono_type.node() {
-                    ExprNode::ForallE { binder_type, .. } => Some(binder_type.clone()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+                IrType::UInt8
+            }
+        } else if nullary == 0 {
+            IrType::Object
+        } else {
+            IrType::TObject
+        };
         for (constructor, field) in recursive_fields {
             charge(1)?;
             constructors[constructor].fields[field] = carrier.clone();
@@ -639,7 +836,7 @@ impl CompilerData {
             name: name.clone(),
             carrier,
             recursive: inductive.is_rec,
-            mono_unboxed,
+            trivial,
             constructors,
         }))
     }
@@ -670,16 +867,16 @@ fn extension_names() -> [Name; 5] {
 
 impl Encoder {
     fn compiler_data_trivial(&mut self, row: &CompilerData) -> WResult<Obj> {
-        if row.unboxed_field().is_none() {
+        let Some(trivial) = &row.trivial else {
             return Ok(Obj::mk_nat(layout::OPTION_NONE));
-        }
+        };
         let mut fields = (0..ir::LCNF_TRIVIAL_STRUCTURE_INFO_POINTERS)
             .map(|_| Obj::mk_nat(0))
             .collect::<Vec<_>>();
         fields[ir::LCNF_TRIVIAL_STRUCTURE_INFO_CTOR_NAME] = self.name(&row.constructors[0].name)?;
-        // This exact profile has no parameters and one relevant field at zero.
-        fields[ir::LCNF_TRIVIAL_STRUCTURE_INFO_NUM_PARAMS] = Obj::mk_nat(0);
-        fields[ir::LCNF_TRIVIAL_STRUCTURE_INFO_FIELD_IDX] = Obj::mk_nat(0);
+        fields[ir::LCNF_TRIVIAL_STRUCTURE_INFO_NUM_PARAMS] =
+            self.nat_u64(u64::from(trivial.parameters))?;
+        fields[ir::LCNF_TRIVIAL_STRUCTURE_INFO_FIELD_IDX] = self.nat_u64(trivial.index as u64)?;
         let info = self.ctor(0, fields, &[])?;
         let mut fields = (0..layout::OPTION_SOME_POINTERS)
             .map(|_| Obj::mk_nat(0))
@@ -754,6 +951,7 @@ impl Encoder {
                 }
                 for ty in &ctor.fields {
                     let field = match ty {
+                        IrType::Erased => Obj::mk_nat(usize::from(ir::LCNF_CTOR_FIELD_ERASED)),
                         IrType::Object | IrType::TObject => {
                             let mut slots = (0..ir::LCNF_CTOR_FIELD_OBJECT_POINTERS)
                                 .map(|_| Obj::mk_nat(0))

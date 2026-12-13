@@ -435,6 +435,7 @@ fn compiler_data_rejects_allocator_overflow_even_without_constructor_code() {
 
 #[derive(Debug, PartialEq, Eq)]
 enum FieldValue {
+    Erased,
     Object {
         index: usize,
         ty: Expr,
@@ -539,6 +540,13 @@ fn maps(blocks: &[OpaqueExtensionBlock], keep: &BTreeSet<Name>) -> Vec<BTreeMap<
                         let fields = (0..array.array_view().0)
                             .map(|index| {
                                 let field = array.array_child(index);
+                                if field.is_scalar() {
+                                    assert_eq!(
+                                        field.unbox(),
+                                        usize::from(ir::LCNF_CTOR_FIELD_ERASED)
+                                    );
+                                    return FieldValue::Erased;
+                                }
                                 match field.obj_tag() {
                                     tag if tag == usize::from(ir::LCNF_CTOR_FIELD_OBJECT) => {
                                         assert_eq!(
@@ -855,6 +863,76 @@ run_cmd liftCoreM do
 }
 
 #[test]
+fn erased_fields_keep_source_indices_without_consuming_runtime_slots() {
+    use fln_env::constants::{AxiomVal, ConstantVal};
+    let mut predicate = AxiomVal {
+        base: ConstantVal {
+            name: name("Fact"),
+            level_params: Vec::new(),
+            type_: Expr::sort(Level::zero()),
+        },
+        is_unsafe: false,
+    };
+    let fact = Expr::const_(name("Fact"), vec![]);
+    let nat = Expr::const_(name("Nat"), vec![]);
+    let (family, mut constants) = closed_family(
+        "ProofFirst",
+        false,
+        vec![vec![fact.clone(), nat.clone(), fact.clone()]],
+    );
+    assert!(project_closed(&family, &constants).is_none());
+    // An absent declaration cannot justify erasure.
+    assert!(
+        CompilerData::from_inductive_metadata(
+            &family,
+            |n| constants.iter().find(|c| c.name() == n),
+            |_| Ok::<_, ()>(()),
+        )
+        .unwrap()
+        .is_none()
+    );
+    constants.push(ConstantInfo::Axiom(predicate.clone()));
+    let find = |n: &Name| constants.iter().find(|c| c.name() == n);
+    let mut work = 0;
+    let row = CompilerData::from_inductive_metadata(&family, find, |amount| {
+        work += amount;
+        Ok::<_, ()>(())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.unboxed_field(), Some(&IrType::TObject));
+    assert_eq!(row.trivial.as_ref().unwrap().index, 1);
+    assert_eq!(row.trivial.as_ref().unwrap().mono_type, nat);
+    assert_eq!(
+        row.constructors[0].fields,
+        [IrType::Erased, IrType::TObject, IrType::Erased]
+    );
+    // Running out during the traversal must not yield a partial layout.
+    let mut remaining = work - 1;
+    assert_eq!(
+        CompilerData::from_inductive_metadata(&family, find, |amount| {
+            remaining = remaining.checked_sub(amount).ok_or("spent")?;
+            Ok::<_, &str>(())
+        })
+        .unwrap_err(),
+        "spent"
+    );
+
+    // A function returning Prop is not a proof until fully applied.
+    predicate.base.type_ = Expr::forall_e(
+        name("x"),
+        nat,
+        Expr::sort(Level::zero()),
+        BinderInfo::Default,
+    );
+    constants[1] = ConstantInfo::Axiom(predicate);
+    let mut find = |n: &Name| constants.iter().find(|c| c.name() == n);
+    assert!(!proof_domain(&fact, &[], 0, &mut find, &mut |_| Ok::<_, ()>(())).unwrap());
+    let applied = Expr::app(fact, Expr::const_(name("Nat.zero"), vec![]));
+    assert!(proof_domain(&applied, &[], 0, &mut find, &mut |_| Ok::<_, ()>(())).unwrap());
+}
+
+#[test]
 fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
     let Some(root) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from) else {
         assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
@@ -867,9 +945,50 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
         .decode_module_constants()
         .unwrap();
     let find = |n: &Name| constants.iter().find(|info| info.name() == n);
+    // A declaration spelling optParam that no longer returns its first
+    // argument must not cause the defaulted parser field to be projected.
+    let parser = find(&name("Lean.ParserDescr"))
+        .and_then(|c| match c {
+            ConstantInfo::Induct(ind) => Some(ind),
+            _ => None,
+        })
+        .expect("missing pin parser family");
+    let mut opt = find(&name("optParam"))
+        .and_then(|c| match c {
+            ConstantInfo::Defn(def) => Some(def.clone()),
+            _ => None,
+        })
+        .expect("missing pin optParam");
+    opt.value = Expr::const_(name("Bool"), vec![]);
+    let forged = ConstantInfo::Defn(opt);
+    assert!(
+        CompilerData::from_inductive_metadata(
+            parser,
+            |n| if n == forged.name() {
+                Some(&forged)
+            } else {
+                find(n)
+            },
+            |_| Ok::<_, ()>(()),
+        )
+        .unwrap()
+        .is_none()
+    );
     let mut keep = BTreeSet::new();
     let mut data = Vec::new();
-    for family in ["Nat", "List", "Option", "Prod", "Except"] {
+    for family in [
+        "Nat",
+        "String",
+        "List",
+        "Option",
+        "Prod",
+        "Except",
+        "Decidable",
+        "Subtype",
+        "Fin",
+        "ULift",
+        "Lean.ParserDescr",
+    ] {
         let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
             panic!("missing pin inductive {family}");
         };
@@ -887,10 +1006,25 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
             CompilerData::from_inductive_metadata(ind, find, |_| Err("budget")).unwrap_err(),
             "budget"
         );
+        // The primitive String cache requires its checked representation
+        // and validity predicate. Neither is inferred from String's name.
+        if family == "String" {
+            for absent in ["ByteArray", "ByteArray.IsValidUTF8"] {
+                let absent = name(absent);
+                assert!(
+                    CompilerData::from_inductive_metadata(
+                        ind,
+                        |n| find(n).filter(|info| info.name() != &absent),
+                        |_| Ok::<_, ()>(()),
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+            }
+        }
     }
-    // Index arguments, proof fields and special runtime carriers are outside
-    // the data-only projection, even when they have type parameters too.
-    for family in ["Fin", "Subtype", "Array", "String", "Eq"] {
+    // Indexed inductives and unsupported runtime carriers remain excluded.
+    for family in ["Array", "ByteArray", "Eq"] {
         let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
             panic!("missing pin control {family}");
         };
@@ -916,7 +1050,7 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
     let expected = maps(&pin, &keep);
     assert_eq!(
         expected.iter().map(BTreeMap::len).collect::<Vec<_>>(),
-        [5, 5, 14, 5, 9]
+        [11, 11, 38, 11, 27]
     );
     assert_eq!(maps(&native, &keep), expected);
 }
