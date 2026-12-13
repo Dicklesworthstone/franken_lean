@@ -31,7 +31,7 @@ const LAKEFILE_TOML: &str = concat!(
 /// Literal bytes from `docs/NATIVE_LAKE.md` (`Proofs/Base.lean`).
 const PROOFS_BASE_LEAN: &str = concat!(
     "prelude\n",
-    "def Proofs.identity (A : Type) (a : A) : A := a\n",
+    "noncomputable def Proofs.identity (A : Type) (a : A) : A := a\n",
     "theorem Proofs.keep (P : Prop) (h : P) : P := h\n",
 );
 
@@ -39,7 +39,7 @@ const PROOFS_BASE_LEAN: &str = concat!(
 const PROOFS_LEAN: &str = concat!(
     "prelude\n",
     "import Proofs.Base\n",
-    "def Proofs.again (A : Type) (a : A) : A := Proofs.identity A a\n",
+    "noncomputable def Proofs.again (A : Type) (a : A) : A := Proofs.identity A a\n",
 );
 
 /// Literal bytes from `docs/NATIVE_LAKE.md` (`consumer/Use.lean`).
@@ -287,7 +287,7 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         (
             &decls[0],
             "Proofs.identity",
-            "def Proofs.identity (A : Type) (a : A) : A := a",
+            "noncomputable def Proofs.identity (A : Type) (a : A) : A := a",
         ),
         (
             &decls[1],
@@ -529,14 +529,16 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         &m_proof_only,
         concat!(
             "prelude\n",
-            "def Proofs.identity (A : Type) (a : A) : A := a\n",
+            "noncomputable def Proofs.identity (A : Type) (a : A) : A := a\n",
             "theorem Proofs.keep (P : Prop) (h : P) : P := (fun (x : P) => x) h\n",
         ),
     )
     .expect("write m_proof_only");
     fs::write(
         &m_left,
-        format!("{PROOFS_BASE_LEAN}def Proofs.leftOnly (A : Type) (a : A) : A := a\n"),
+        format!(
+            "{PROOFS_BASE_LEAN}noncomputable def Proofs.leftOnly (A : Type) (a : A) : A := a\n"
+        ),
     )
     .expect("write m_left");
     fs::write(
@@ -548,9 +550,9 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         &m_conflict,
         concat!(
             "prelude\n",
-            "def Proofs.identity (A : Type) (a : A) : A := a\n",
+            "noncomputable def Proofs.identity (A : Type) (a : A) : A := a\n",
             "theorem Proofs.keep (P : Prop) (h : P) : P := h\n",
-            "def Proofs.leftOnly (A : Type) (a : A) : A := Proofs.identity A a\n",
+            "noncomputable def Proofs.leftOnly (A : Type) (a : A) : A := Proofs.identity A a\n",
         ),
     )
     .expect("write m_conflict");
@@ -846,7 +848,7 @@ fn missing_and_changed_imports_invalidate_docs_diff_and_merge() {
         &base_c,
         concat!(
             "prelude\n",
-            "def Proofs.identity (A : Type) (a : A) : A := (fun (x : A) => x) a\n",
+            "noncomputable def Proofs.identity (A : Type) (a : A) : A := (fun (x : A) => x) a\n",
             "theorem Proofs.keep (P : Prop) (h : P) : P := h\n",
         ),
     )

@@ -230,15 +230,19 @@ fn checked_lean_configuration_builds_real_modules_and_refuses_atomically() {
     for (source, declaration) in [("first", "original"), ("second", "changed")] {
         package.write(
             &format!("sources/{source}/proofs/Support.lean"),
-            "prelude\ndef Support.identity (A : Type) (a : A) : A := a\n",
+            "prelude\nnoncomputable def Support.identity (A : Type) (a : A) : A := a\n",
         );
         package.write(
             &format!("sources/{source}/proofs/Demo/Base.lean"),
-            format!("prelude\nimport Support\ndef Demo.{declaration} (A : Type) (a : A) : A := Support.identity A a\n"),
+            format!(
+                "prelude\nimport Support\nnoncomputable def Demo.{declaration} (A : Type) (a : A) : A := Support.identity A a\n"
+            ),
         );
         package.write(
             &format!("sources/{source}/proofs/Demo.lean"),
-            format!("prelude\nimport Demo.Base\ndef Demo.exported (A : Type) (a : A) : A := Demo.{declaration} A a\n"),
+            format!(
+                "prelude\nimport Demo.Base\nnoncomputable def Demo.exported (A : Type) (a : A) : A := Demo.{declaration} A a\n"
+            ),
         );
         package.write(
             &format!("sources/{source}/proofs/Demo/Unused.lean"),
@@ -299,7 +303,7 @@ fn checked_lean_configuration_builds_real_modules_and_refuses_atomically() {
     // Independently re-admit the produced closure and check a downstream client.
     package.write(
         "Use.lean",
-        "prelude\nimport Demo\ndef imported (A : Type) (a : A) : A := Demo.exported A a\n",
+        "prelude\nimport Demo\nnoncomputable def imported (A : Type) (a : A) : A := Demo.exported A a\n",
     );
     let checked = success(
         Command::new(env!("CARGO_BIN_EXE_fln"))

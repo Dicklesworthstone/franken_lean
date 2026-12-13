@@ -1161,6 +1161,7 @@ impl Engine {
             None,
             None,
             None,
+            false,
             None,
         )
     }
@@ -1194,6 +1195,7 @@ impl Engine {
         mut public: Option<&mut modules::visibility::PublicWorld<'_>>,
         original_source: Option<(&[u8], fln_parse::BytePos)>,
         mut macros: Option<&mut crate::imported_macros::source::FileSession<'_>>,
+        check_compiler_prerequisites: bool,
         cancellation: Option<&dyn crate::CancellationProbe>,
     ) -> Result<Outcome<SourceFileCheck>, SourceCheckError> {
         if cancellation.is_some_and(crate::CancellationProbe::is_cancelled) {
@@ -1762,7 +1764,7 @@ impl Engine {
                     }
                 }
                 let exported = scope.exports_declaration() && public.is_some();
-                let (next, admitted) = if let Some(parsed) = expanded {
+                let (mut next, admitted) = if let Some(parsed) = expanded {
                     let admitted = if let Some(public) = public.as_deref_mut() {
                         if exported {
                             public.admit_command_syntax(
@@ -1901,6 +1903,53 @@ impl Engine {
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     }
                 };
+                if check_compiler_prerequisites {
+                    let noncomputable = crate::runtime::check_source_compiler_prerequisites(
+                        next.environment(),
+                        &admitted,
+                        crate::IngressLimits::default(),
+                        scope.noncomputable_section,
+                    )
+                    .map_err(|error| command_error(file, count, start, error))?;
+                    if !noncomputable.is_empty() {
+                        if exported && let Some(public) = public.as_deref_mut() {
+                            // Preserve the checked public/private split, mirroring
+                            // `evaluate_source_program` (`crates/fln/src/lib.rs`).
+                            let mut tagged_public = public.engine().clone();
+                            for &declaration in &noncomputable {
+                                tagged_public.environment = source_records::tag_noncomputable(
+                                    &tagged_public,
+                                    &admitted.admissions[declaration].declaration,
+                                    &Name::anonymous(),
+                                    &scope,
+                                )
+                                .map_err(|error| command_error(file, count, start, error))?;
+                            }
+                            next = match public
+                                .publish(&next, tagged_public, Vec::new(), &scope, options)
+                                .map_err(|error| command_error(file, count, start, error))?
+                            {
+                                Outcome::Complete(engine) => engine,
+                                Outcome::Inconclusive(reason) => {
+                                    return Ok(Outcome::Inconclusive(reason));
+                                }
+                                Outcome::InternalFault(fault) => {
+                                    return Ok(Outcome::InternalFault(fault));
+                                }
+                            };
+                        } else {
+                            for &declaration in &noncomputable {
+                                next.environment = source_records::tag_noncomputable(
+                                    &next,
+                                    &admitted.admissions[declaration].declaration,
+                                    &Name::anonymous(),
+                                    &scope,
+                                )
+                                .map_err(|error| command_error(file, count, start, error))?;
+                            }
+                        }
+                    }
+                }
                 theorems += admitted
                     .admissions
                     .iter()

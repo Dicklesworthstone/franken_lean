@@ -53,8 +53,8 @@ impl Drop for Package {
 }
 
 const CONFIG: &str = "name = \"checked\"\ndefaultTargets = [\"Library\"]\n[[lean_lib]]\nname = \"Library\"\nroots = [\"Lib\"]\n";
-const BASE: &str = "prelude\ndef Lib.identity (A : Type) (a : A) : A := a\n";
-const TOP: &str = "prelude\nimport Lib.Base\ndef Lib.again (A : Type) (a : A) : A := Lib.identity A a\ntheorem Lib.proof (P : Prop) (h : P) : P := h\n";
+const BASE: &str = "prelude\nnoncomputable def Lib.identity (A : Type) (a : A) : A := a\n";
+const TOP: &str = "prelude\nimport Lib.Base\nnoncomputable def Lib.again (A : Type) (a : A) : A := Lib.identity A a\ntheorem Lib.proof (P : Prop) (h : P) : P := h\n";
 const MODULE_BASE: &str = "module\nprelude\npublic inductive Token where\n | left\n | right\nprivate def hidden (x : Token) : Token := x\n@[expose] public def identity (x : Token) : Token := x\nprivate theorem localProof (P : Prop) (h : P) : P := h\npublic theorem keep (P : Prop) (h : P) : P := localProof P h\n";
 const MODULE_TOP: &str = "module\nprelude\npublic import Lib.Base\npublic theorem forwards (P : Prop) (h : P) : P := keep P h\n";
 const FAMILY_PARTS: [&str; 3] = ["olean", "olean.server", "olean.private"];
@@ -2637,11 +2637,11 @@ fn builds_real_module_closure_and_downstream_source_imports_it() {
     let consumer = Package::new("name = \"consumer\"\n[[lean_lib]]\nname = \"Consumer\"\n");
     consumer.write(
         "Consumer.lean",
-        "prelude\nimport Consumer.Helper\ndef downstream (A : Type) (a : A) : A := Consumer.forward A a\n",
+        "prelude\nimport Consumer.Helper\nnoncomputable def downstream (A : Type) (a : A) : A := Consumer.forward A a\n",
     );
     consumer.write(
         "Consumer/Helper.lean",
-        "prelude\nimport Lib.Top\ndef Consumer.forward (A : Type) (a : A) : A := Lib.again A a\n",
+        "prelude\nimport Lib.Top\nnoncomputable def Consumer.forward (A : Type) (a : A) : A := Lib.again A a\n",
     );
     let out = Command::new(env!("CARGO_BIN_EXE_lake"))
         .arg("--dir")
@@ -2698,7 +2698,7 @@ fn rebuilds_changed_bytes_and_never_trusts_forged_or_stale_outputs() {
     );
     package.write(
         "Lib/Base.lean",
-        format!("{BASE}def Lib.second (A : Type) (a : A) : A := a\n"),
+        format!("{BASE}noncomputable def Lib.second (A : Type) (a : A) : A := a\n"),
     );
     std::fs::File::options()
         .write(true)
@@ -2732,7 +2732,7 @@ fn source_failure_and_multiple_target_failure_preserve_every_previous_artifact()
     }
     package.write(
         "Lib/Base.lean",
-        format!("{BASE}def Lib.newValue (A : Type) (a : A) : A := a\n"),
+        format!("{BASE}noncomputable def Lib.newValue (A : Type) (a : A) : A := a\n"),
     );
     package.write("Lib/Bad.lean", "prelude\ninvalid !!!\n");
     failure(&package.build(&["+Lib.Top:olean", "+Lib.Bad:olean"]));
@@ -2891,7 +2891,7 @@ fn cycles_leaked_sibling_declarations_and_resource_overflow_never_publish() {
     package.write("Lib/Base.lean", BASE);
     package.write(
         "Lib/Sibling.lean",
-        "prelude\ndef leak (A : Type) (a : A) : A := Lib.identity A a\n",
+        "prelude\nnoncomputable def leak (A : Type) (a : A) : A := Lib.identity A a\n",
     );
     package.write(
         "Lib/Top.lean",
@@ -2952,7 +2952,7 @@ fn external_imports_build_identically_at_one_and_several_jobs() {
     library.write("Lib/Base.lean", BASE);
     library.write(
         "Lib/Left.lean",
-        "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := Lib.identity A a\n",
+        "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := Lib.identity A a\n",
     );
     library.write(
         "Lib/Right.lean",
@@ -2963,7 +2963,7 @@ fn external_imports_build_identically_at_one_and_several_jobs() {
         let consumer = Package::new("name = \"consumer\"\n[[lean_lib]]\nname = \"Consumer\"\n");
         consumer.write(
             "Consumer.lean",
-            "prelude\nimport Lib.Left\nimport Lib.Right\ndef Consumer.value (A : Type) (a : A) : A := Lib.left A a\ntheorem Consumer.proof (P : Prop) (h : P) : P := Lib.right P h\n",
+            "prelude\nimport Lib.Left\nimport Lib.Right\nnoncomputable def Consumer.value (A : Type) (a : A) : A := Lib.left A a\ntheorem Consumer.proof (P : Prop) (h : P) : P := Lib.right P h\n",
         );
         let output = Command::new(env!("CARGO_BIN_EXE_lake"))
             .arg("--dir")
@@ -3316,15 +3316,15 @@ fn executable_module_facets_build_checked_dependencies_and_reuse_their_records()
     );
     package.write(
         "dep/code/Shared/Base.lean",
-        "prelude\ndef Shared.identity (A : Type) (a : A) : A := a\n",
+        "prelude\nnoncomputable def Shared.identity (A : Type) (a : A) : A := a\n",
     );
     package.write(
         "src/proofs/Lib/Base.lean",
-        "prelude\nimport Shared.Base\ndef Lib.identity (A : Type) (a : A) : A := Shared.identity A a\n",
+        "prelude\nimport Shared.Base\nnoncomputable def Lib.identity (A : Type) (a : A) : A := Shared.identity A a\n",
     );
     package.write(
         "src/app/App/Main.lean",
-        "prelude\nimport Lib.Base\ndef App.identity (A : Type) (a : A) : A := Lib.identity A a\n",
+        "prelude\nimport Lib.Base\nnoncomputable def App.identity (A : Type) (a : A) : A := Lib.identity A a\n",
     );
     package.write("src/app/App/Main/Child.lean", BASE);
     package.write("src/app/App/Unused.lean", "not a Lean module");
@@ -3394,15 +3394,15 @@ fn explicit_executable_roots_do_not_replace_library_import_sources() {
     ));
     package.write(
         "app/App/Main.lean",
-        "prelude\ndef executableOrigin (A : Type) (a : A) : A := a\n",
+        "prelude\nnoncomputable def executableOrigin (A : Type) (a : A) : A := a\n",
     );
     package.write(
         "lib/App/Main.lean",
-        "prelude\ndef libraryOrigin (A : Type) (a : A) : A := a\n",
+        "prelude\nnoncomputable def libraryOrigin (A : Type) (a : A) : A := a\n",
     );
     package.write(
         "lib/App/Use.lean",
-        "prelude\nimport App.Main\ndef consumer (A : Type) (a : A) : A := libraryOrigin A a\n",
+        "prelude\nimport App.Main\nnoncomputable def consumer (A : Type) (a : A) : A := libraryOrigin A a\n",
     );
     success(&package.build(&["+App.Main:olean"]));
     assert!(inspect(&package.artifact("App.Main")).contains("executableOrigin"));
@@ -3513,4 +3513,48 @@ fn executable_module_ir_facets_execute_in_the_pinned_reference() {
     assert!(warm.contains("\"modules_cached\":1"), "{warm}");
     assert_eq!(std::fs::read(artifact.with_extension("ir")).unwrap(), bytes);
     assert!(!package.0.join(".lake/build/bin/runner").exists());
+}
+
+#[test]
+fn olean_facet_enforces_compiler_prerequisites_like_the_pin() {
+    let config = "name = \"p\"\n[[lean_lib]]\nname = \"Shared\"\n";
+    let rejected_src = "prelude\ndef Shared.identity (A : Type) (a : A) : A := a\n";
+    let package = Package::new(config);
+    package.write("Shared.lean", rejected_src);
+    let err = failure(&package.build(&["+Shared:olean"]));
+    assert!(err.contains("\"class\":\"compilation\""), "{err}");
+    assert!(err.contains("Unknown constant `lcAny`"), "{err}");
+    assert!(!package.artifact("Shared").exists());
+
+    if let Some(reference) = pinned_family_reference() {
+        let pin_lake = reference.parent().unwrap().join("lake");
+        if pin_lake.is_file() {
+            let pin_pkg = Package::new(config);
+            pin_pkg.write("Shared.lean", rejected_src);
+            let pin_out = Command::new(&pin_lake)
+                .current_dir(&pin_pkg.0)
+                .args(["build", "+Shared:olean"])
+                .output()
+                .unwrap();
+            assert_eq!(pin_out.status.code(), Some(1), "{pin_out:?}");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&pin_out.stdout),
+                String::from_utf8_lossy(&pin_out.stderr)
+            );
+            assert!(combined.contains("Unknown constant `lcAny`"), "{combined}");
+            assert!(!pin_pkg.artifact("Shared").exists());
+        }
+    }
+
+    for accepted_src in [
+        "prelude\nnoncomputable def Shared.identity (A : Type) (a : A) : A := a\n",
+        "prelude\nnoncomputable section\ndef Shared.identity (A : Type) (a : A) : A := a\nend\n",
+    ] {
+        let ok_pkg = Package::new(config);
+        ok_pkg.write("Shared.lean", accepted_src);
+        let report = success(&ok_pkg.build(&["+Shared:olean"]));
+        assert!(report.contains("\"modules_built\":1"), "{report}");
+        assert!(ok_pkg.artifact("Shared").is_file());
+    }
 }

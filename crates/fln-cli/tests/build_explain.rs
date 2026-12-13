@@ -88,11 +88,9 @@ impl Drop for Package {
     }
 }
 
-const BASE: &str = "prelude\ndef Lib.identity (A : Type) (a : A) : A := a\n";
-const LEFT: &str =
-    "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := Lib.identity A a\n";
-const RIGHT: &str =
-    "prelude\nimport Lib.Base\ndef Lib.right (A : Type) (a : A) : A := Lib.identity A a\n";
+const BASE: &str = "prelude\nnoncomputable def Lib.identity (A : Type) (a : A) : A := a\n";
+const LEFT: &str = "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := Lib.identity A a\n";
+const RIGHT: &str = "prelude\nimport Lib.Base\nnoncomputable def Lib.right (A : Type) (a : A) : A := Lib.identity A a\n";
 const TOP: &str =
     "prelude\nimport Lib.Left\nimport Lib.Right\ntheorem Lib.top (P : Prop) (h : P) : P := h\n";
 
@@ -225,7 +223,8 @@ fn a_body_edit_is_named_with_the_hashes_of_its_old_and_new_bytes() {
     assert_eq!(clean.field("reference_decision"), "up-to-date");
     assert!(clean.changed("changed_inputs").is_empty());
 
-    let edited = "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := a\n";
+    let edited =
+        "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := a\n";
     package.write("Lib/Left.lean", edited);
     for target in ["Lib.Top", "+Lib.Top:olean", "Lib/Top.lean"] {
         let report = package.explained(&[target], None);
@@ -272,7 +271,7 @@ fn the_native_decision_is_unavailable_and_no_cache_outcome_is_invented() {
     package.built("+Lib.Top:olean", None);
     package.write(
         "Lib/Base.lean",
-        format!("{BASE}def Lib.more (A : Type) (a : A) : A := a\n"),
+        format!("{BASE}noncomputable def Lib.more (A : Type) (a : A) : A := a\n"),
     );
     let report = package.explained(&[], None);
     assert_eq!(report.field("native_decision"), "unavailable");
@@ -315,7 +314,7 @@ fn comment_whitespace_and_magic_text_move_only_the_hashes() {
         package.explained(&[], None).field("reference_decision"),
         "up-to-date"
     );
-    let edit = "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := a\n";
+    let edit = "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := a\n";
     let churned = "prelude\nimport Lib.Base\n-- axiom Lib.bad : False\n-- fln-interface-change\n\ndef Lib.left  (A : Type)\n    (a : A) : A := a   \n";
     let only_churn = format!("{LEFT}\n-- fln-interface-change\n-- axiom Lib.bad : False\n  \n");
     let mut reports = Vec::new();

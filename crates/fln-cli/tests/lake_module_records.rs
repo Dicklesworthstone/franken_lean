@@ -99,11 +99,9 @@ impl Drop for Package {
 }
 
 const MODULES: [&str; 4] = ["Lib.Base", "Lib.Left", "Lib.Right", "Lib.Top"];
-const BASE: &str = "prelude\ndef Lib.identity (A : Type) (a : A) : A := a\n";
-const LEFT: &str =
-    "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := Lib.identity A a\n";
-const RIGHT: &str =
-    "prelude\nimport Lib.Base\ndef Lib.right (A : Type) (a : A) : A := Lib.identity A a\n";
+const BASE: &str = "prelude\nnoncomputable def Lib.identity (A : Type) (a : A) : A := a\n";
+const LEFT: &str = "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := Lib.identity A a\n";
+const RIGHT: &str = "prelude\nimport Lib.Base\nnoncomputable def Lib.right (A : Type) (a : A) : A := Lib.identity A a\n";
 const TOP: &str =
     "prelude\nimport Lib.Left\nimport Lib.Right\ntheorem Lib.top (P : Prop) (h : P) : P := h\n";
 
@@ -215,7 +213,7 @@ fn a_body_edit_rebuilds_exactly_the_module_and_its_dependents() {
     let before = package.artifacts();
     package.write(
         "Lib/Left.lean",
-        "prelude\nimport Lib.Base\ndef Lib.left (A : Type) (a : A) : A := a\n",
+        "prelude\nimport Lib.Base\nnoncomputable def Lib.left (A : Type) (a : A) : A := a\n",
     );
     let edited = package.build();
     assert_eq!(edited.count("modules_cached"), 2);
@@ -266,7 +264,7 @@ fn a_content_change_under_a_preserved_mtime_rebuilds() {
         .unwrap();
     package.write(
         "Lib/Base.lean",
-        format!("{BASE}def Lib.second (A : Type) (a : A) : A := a\n"),
+        format!("{BASE}noncomputable def Lib.second (A : Type) (a : A) : A := a\n"),
     );
     package.set_mtime("Lib/Base.lean", modified);
     let changed = package.build();
@@ -343,7 +341,7 @@ fn recheck_consults_and_writes_no_record() {
     let stored = records();
     package.write(
         "Lib/Base.lean",
-        format!("{BASE}def Lib.extra (A : Type) (a : A) : A := a\n"),
+        format!("{BASE}noncomputable def Lib.extra (A : Type) (a : A) : A := a\n"),
     );
     let output = package.run(&["--import-posture", "recheck"], "+Lib.Top:olean");
     assert!(output.status.success(), "{output:?}");

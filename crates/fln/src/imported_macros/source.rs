@@ -1432,6 +1432,7 @@ impl Engine {
                 None,
                 None,
                 Some(&mut session),
+                false,
                 None,
             ) {
                 Ok(outcome) => outcome.map_complete(Ok),

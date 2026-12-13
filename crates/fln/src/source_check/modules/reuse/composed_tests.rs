@@ -14,19 +14,21 @@ fn source_limits() -> SourceModuleCheckLimits {
 
 /// Real native source compilation supplies independently owned declaration deltas.
 fn source_diamond(extra_base: &str) -> Artifacts {
-    let base = format!("prelude\ndef baseId.{{u}} {{A : Sort u}} (x : A) : A := x\n{extra_base}\n");
+    let base = format!(
+        "prelude\nnoncomputable def baseId.{{u}} {{A : Sort u}} (x : A) : A := x\n{extra_base}\n"
+    );
     let files = [
         (
             "Main",
-            "prelude\nimport Left\nimport Right\ndef run.{u} {A : Sort u} (x : A) : A := leftId (rightId x)",
+            "prelude\nimport Left\nimport Right\nnoncomputable def run.{u} {A : Sort u} (x : A) : A := leftId (rightId x)",
         ),
         (
             "Left",
-            "prelude\nimport Base\ndef leftId.{u} {A : Sort u} (x : A) : A := baseId x",
+            "prelude\nimport Base\nnoncomputable def leftId.{u} {A : Sort u} (x : A) : A := baseId x",
         ),
         (
             "Right",
-            "prelude\nimport Base\ndef rightId.{u} {A : Sort u} (x : A) : A := baseId x",
+            "prelude\nimport Base\nnoncomputable def rightId.{u} {A : Sort u} (x : A) : A := baseId x",
         ),
         ("Base", base.as_str()),
     ];
@@ -122,7 +124,7 @@ fn same_source_contexts(council: &SourceOleanImport, composed: &SourceOleanImpor
             _ => unreachable!(),
         };
         let source = format!(
-            "prelude\nimport {module}\ndef selected.{{u}} {{A : Sort u}} (x : A) : A := {callee} x\n"
+            "prelude\nimport {module}\nnoncomputable def selected.{{u}} {{A : Sort u}} (x : A) : A := {callee} x\n"
         );
         let check = |receipt: &SourceOleanImport| {
             receipt
@@ -464,8 +466,10 @@ fn extending_a_verified_closure_checks_the_delta_and_preserves_each_source_world
 #[test]
 fn changed_dependency_bytes_invalidate_transitive_module_records() {
     on_import_stack(|| {
-        let first = source_diamond("def Base.original.{u} {A : Sort u} (x : A) : A := x");
-        let changed = source_diamond("def Base.changed.{u} {A : Sort u} (x : A) : A := x");
+        let first =
+            source_diamond("noncomputable def Base.original.{u} {A : Sort u} (x : A) : A := x");
+        let changed =
+            source_diamond("noncomputable def Base.changed.{u} {A : Sort u} (x : A) : A := x");
         for module in ["Left", "Right", "Main"] {
             let bytes = |artifacts: &Artifacts| {
                 artifacts

@@ -1134,25 +1134,25 @@ mod tests {
     fn simp_journals_survive_a_fresh_persisted_build_session() {
         for (library, rule) in [
             (
-                "prelude\ndef wrap.{u} {A : Sort u} (x : A) : A := x\n\
+                "prelude\nnoncomputable def wrap.{u} {A : Sort u} (x : A) : A := x\n\
                  attribute [reducible] wrap\nattribute [simp] wrap",
                 "wrap",
             ),
             (
                 "prelude\ninductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
-                 def wrap.{u} {A : Sort u} (x : A) : A := x\n\
+                 noncomputable def wrap.{u} {A : Sort u} (x : A) : A := x\n\
                  @[simp 900] theorem unwrap.{u} {A : Sort u} (x : A) : wrap x = x := by rfl\n\
                  attribute [irreducible] wrap",
                 "unwrap",
             ),
             (
-                "prelude\ndef wrap.{u} {A : Sort u} (x : A) : A := x\n\
+                "prelude\nnoncomputable def wrap.{u} {A : Sort u} (x : A) : A := x\n\
                  attribute [reducible] wrap\nattribute [simp] wrap\nattribute [-simp] wrap",
                 "wrap",
             ),
             (
                 "prelude\ninductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
-                 def wrap.{u} {A : Sort u} (x : A) : A := x\n\
+                 noncomputable def wrap.{u} {A : Sort u} (x : A) : A := x\n\
                  @[simp 900] theorem unwrap.{u} {A : Sort u} (x : A) : wrap x = x := by rfl\n\
                  attribute [irreducible] wrap\nattribute [-simp] unwrap",
                 "unwrap",
@@ -1162,7 +1162,7 @@ mod tests {
                 ("Base", library),
                 (
                     "Main",
-                    "prelude\nimport Base\ndef use.{u} {A : Sort u} (x : A) : A := wrap x",
+                    "prelude\nimport Base\nnoncomputable def use.{u} {A : Sort u} (x : A) : A := wrap x",
                 ),
             ];
             let store = Memory::default();
@@ -1197,7 +1197,7 @@ mod tests {
                 "Base",
                 "prelude\n\
                  inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
-                 def wrap.{u} {A : Sort u} (x : A) : A := x\n\
+                 noncomputable def wrap.{u} {A : Sort u} (x : A) : A := x\n\
                  @[method_specs_simp] theorem unwrap.{u} {A : Sort u} (x : A) : wrap x = x := by rfl\n\
                  attribute [irreducible] wrap",
             ),
@@ -1235,7 +1235,7 @@ mod tests {
     fn source_grammar_journal_validation_in_persisted_records_matches_replay() {
         let graph = [(
             "Main",
-            "prelude\ndef identity.{u} {A : Sort u} (x : A) : A := x\n",
+            "prelude\nnoncomputable def identity.{u} {A : Sort u} (x : A) : A := x\n",
         )];
         let store = Memory::default();
         let identity = checker(b"grammar-journal-parse");
@@ -1342,7 +1342,7 @@ mod tests {
         let graph = [
             (
                 "Base",
-                "prelude\ninductive First where | mk\ninductive Second where | mk\nclass Choice (A : Type) where\n  value : A\n@[default_instance] def firstChoice : Choice First := Choice.mk First.mk\ndef secondChoice : Choice Second := Choice.mk Second.mk",
+                "prelude\naxiom lcAny : Type\naxiom lcErased : Type\ninductive First where | mk\ninductive Second where | mk\nclass Choice (A : Type) where\n  value : A\n@[default_instance] def firstChoice : Choice First := Choice.mk First.mk\ndef secondChoice : Choice Second := Choice.mk Second.mk",
             ),
             (
                 "Left",
@@ -1500,11 +1500,15 @@ mod tests {
     }
 
     const IMPLEMENTED_BY_SOURCE: &str = "prelude\n\
+        axiom lcAny : Type\n\
+        axiom lcErased : Type\n\
         def first.{u} (A : Sort u) (x y : A) : A := x\n\
         def second.{u} (A : Sort u) (x y : A) : A := y\n\
         @[implemented_by second] def logical.{v} (A : Sort v) (x y : A) : A := x";
 
     const EXTERN_SOURCE: &str = r##"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 @[extern c inline "#1" cpp "foreign_λ"] axiom logical.{u} : (A : Sort u) -> A -> A -> A
 @[extern "first", extern "last"] axiom last.{u} : (A : Sort u) -> A -> A
 @[extern] axiom adhoc.{u} : (A : Sort u) -> A -> A
@@ -1548,6 +1552,8 @@ mod tests {
     #[test]
     fn csimp_proof_and_selected_constant_survive_a_persisted_diamond() {
         let source = "prelude\n\
+            axiom lcAny : Type\n\
+            axiom lcErased : Type\n\
             inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
             noncomputable def logical (A : Type) (x y : A) : A := x\n\
             def executable (A : Type) (x y : A) : A := x\n\
@@ -1896,7 +1902,7 @@ mod tests {
             (
                 "Right",
                 "module\nprelude\npublic import Base\nimport all Base\n\
-                 def witness (P : Token -> Type) (x : P Token.left) : P hidden := x\n\
+                 noncomputable def witness (P : Token -> Type) (x : P Token.left) : P hidden := x\n\
                  public def fromRight : Token := hidden\n",
             ),
             (

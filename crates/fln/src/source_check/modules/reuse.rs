@@ -527,8 +527,10 @@ mod tests {
     fn a_record_forged_onto_other_declarations_is_refused_by_the_roots() {
         let lib = n("Lib");
         let roots = [lib.clone()];
-        let first = built_lib("prelude\ndef Lib.v.{u} {A : Sort u} (x : A) : A := x\n");
-        let other = built_lib("prelude\ndef Lib.w.{u} {A : Sort u} (x : A) : A := x\n");
+        let first =
+            built_lib("prelude\nnoncomputable def Lib.v.{u} {A : Sort u} (x : A) : A := x\n");
+        let other =
+            built_lib("prelude\nnoncomputable def Lib.w.{u} {A : Sort u} (x : A) : A := x\n");
         assert_ne!(first, other);
         let input = |artifact: &'static [u8]| -> Vec<OleanModuleInput<'static>> {
             let name: &'static Name = Box::leak(Box::new(n("Lib")));

@@ -45,13 +45,13 @@ name = "Proofs"
 EOF
 cat > Proofs/Base.lean <<'EOF'
 prelude
-def Proofs.identity (A : Type) (a : A) : A := a
+noncomputable def Proofs.identity (A : Type) (a : A) : A := a
 theorem Proofs.keep (P : Prop) (h : P) : P := h
 EOF
 cat > Proofs.lean <<'EOF'
 prelude
 import Proofs.Base
-def Proofs.again (A : Type) (a : A) : A := Proofs.identity A a
+noncomputable def Proofs.again (A : Type) (a : A) : A := Proofs.identity A a
 EOF
 
 lake build +Proofs:olean

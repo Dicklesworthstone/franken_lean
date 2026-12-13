@@ -969,6 +969,7 @@ pub(super) fn run_collecting(
                             public.as_mut(),
                             Some((module.source, header.body_start)),
                             session,
+                            collect_artifacts,
                             cancellation,
                         )
                     }
