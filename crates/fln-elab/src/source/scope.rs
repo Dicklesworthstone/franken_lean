@@ -356,6 +356,17 @@ pub(super) fn is_root_qualified(name: &Name) -> bool {
     first == Name::from_components(["_root_"])
 }
 
+/// Remove a leading `_root_` component from `name`, returning `None` if `name`
+/// is not `_root_`-qualified or has no components after `_root_`.
+pub(super) fn strip_root_prefix(name: &Name) -> Option<Name> {
+    if !is_root_qualified(name) {
+        return None;
+    }
+    let parts = components(name).ok()?;
+    let rest = parts.get(1..)?;
+    (!rest.is_empty()).then(|| Name::from_components(rest.iter().map(String::as_str)))
+}
+
 /// `eraseDups` (first occurrence kept), then one answer, none, or every candidate in
 /// the order the pin's elaborator tries them: `resolveGlobalName`'s list reversed.
 fn settle(name: &Name, found: Vec<Name>) -> Result<Option<Name>, ScopeError> {

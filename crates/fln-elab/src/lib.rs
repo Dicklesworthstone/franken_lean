@@ -171,8 +171,10 @@ impl NatDefinitionFrontendError {
                 source::SourceInferenceError::InvalidMainType { offset },
             )) => *offset,
             Self::Elaborate(NatDefinitionElabError::Inference(
-                source::SourceInferenceError::UnknownConstantAt { offset, .. }
-                | source::SourceInferenceError::UnknownMemberConstantAt { offset, .. },
+                source::SourceInferenceError::UnknownConstantAt { offset, .. },
+            )) => *offset,
+            Self::Elaborate(NatDefinitionElabError::Inference(
+                source::SourceInferenceError::UnknownMemberConstantAt { offset, .. },
             )) => Some(*offset),
             Self::Elaborate(_) => None,
         }
@@ -463,19 +465,19 @@ fn with_pin_unknown_name_wording(
     error: NatDefinitionElabError,
     environment: &Environment,
 ) -> NatDefinitionElabError {
-    let (name, offset) = match error {
-        NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(name)) => {
-            (name, None)
-        }
-        NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstantAt {
-            name,
-            offset,
-        }) => (name, Some(offset)),
-        error => return error,
-    };
-    let unknown = |name: Name| match offset {
-        Some(offset) => source::SourceInferenceError::UnknownConstantAt { name, offset },
-        None => source::SourceInferenceError::UnknownConstant(name),
+    let (name, offset, note) =
+        match error {
+            NatDefinitionElabError::Inference(source::SourceInferenceError::UnknownConstant(
+                name,
+            )) => (name, None, None),
+            NatDefinitionElabError::Inference(
+                source::SourceInferenceError::UnknownConstantAt { name, offset, note },
+            ) => (name, offset, note),
+            error => return error,
+        };
+    let unknown = |name: Name| match (offset, note) {
+        (None, None) => source::SourceInferenceError::UnknownConstant(name),
+        (offset, note) => source::SourceInferenceError::UnknownConstantAt { name, offset, note },
     };
     // A reserved equation name (`f.eq_4` beyond `f`'s equations) resolves as a name at the
     // pin, so it is an unknown identifier even though `f` is a constant.

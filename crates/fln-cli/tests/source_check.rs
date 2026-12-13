@@ -3475,32 +3475,62 @@ fn lean_door_positions_unknown_identifier_refusals_at_offending_syntax() {
     let empty_lib = root.join("empty-lib");
     std::fs::create_dir_all(&empty_lib).unwrap();
 
-    for (label, source, first_line_only) in [
-        ("prelude-check-nat", "prelude\n\n#check Nat\n", false),
-        (
-            "prelude-def-dotted",
-            "prelude\n\ndef f := Nat.zero\n",
-            false,
-        ),
+    for (label, source) in [
+        ("prelude-check-nat", "prelude\n\n#check Nat\n"),
+        ("prelude-def-dotted", "prelude\n\ndef f := Nat.zero\n"),
         (
             "prelude-def-marker",
             "prelude\ndef marker := Marker.token\n",
-            false,
         ),
         (
             "prelude-auto-implicit-off",
             "prelude\nset_option autoImplicit false in\ndef marker : Marker := Marker.token\n",
-            true,
         ),
         (
             "prelude-member-constant",
             "prelude\ninductive T where | a\ndef f := T.nope\n",
-            false,
         ),
         (
             "prelude-multiline-crlf",
             "prelude\r\ninductive T where | a\r\ndef f : T :=\r\n  missing\r\n",
-            false,
+        ),
+        (
+            "prelude-relaxed-auto-implicit-off",
+            "prelude\nset_option relaxedAutoImplicit false in\ndef f : Marker := Marker\n",
+        ),
+        (
+            "module-private-decl-note",
+            "module\nprelude\ninductive N where\n  | z : N\npublic def f : N := N.z\n",
+        ),
+        (
+            "module-private-decl-beats-auto-off",
+            "module\nprelude\ninductive N where\n  | z : N\nset_option autoImplicit false in\npublic def f : N := N.z\n",
+        ),
+        (
+            "module-exposed-body-private-decl-note",
+            "module\nprelude\ninductive N where\n  | z : N\n@[expose] public def f : Type := N\n",
+        ),
+        (
+            "prelude-print-missing",
+            "prelude\ninductive N where\n  | z : N\n#print missing\n",
+        ),
+        ("prelude-print-sig-missing", "prelude\n#print sig missing\n"),
+        (
+            "prelude-print-axioms-missing",
+            "prelude\n#print axioms missing\n",
+        ),
+        (
+            "prelude-opt-param-missing",
+            "prelude\ninductive N where\n  | z : N\ndef f (x : N := N.z) : N := x\n",
+        ),
+        (
+            "prelude-tuple-prod-mk-missing",
+            "prelude\naxiom α : Type\n#check (α, α)\n",
+        ),
+        ("prelude-unit-tuple-missing", "prelude\n#check ()\n"),
+        (
+            "prelude-explicit-root-prod-mk",
+            "prelude\n#check _root_.Prod.mk\n",
         ),
     ] {
         let path = root.join(format!("UnknownIdent_{label}.lean"));
@@ -3523,14 +3553,6 @@ fn lean_door_positions_unknown_identifier_refusals_at_offending_syntax() {
         assert!(ours.stderr.is_empty(), "{label} ours stderr: {ours:?}");
         let pin_stdout = String::from_utf8_lossy(&pin.stdout);
         let ours_stdout = String::from_utf8_lossy(&ours.stdout);
-        if first_line_only {
-            assert_eq!(
-                ours_stdout.lines().next(),
-                pin_stdout.lines().next(),
-                "{label}: first line diverged\nours: {ours_stdout}\npin:  {pin_stdout}"
-            );
-        } else {
-            assert_eq!(ours_stdout, pin_stdout, "{label}: stdout diverged from pin");
-        }
+        assert_eq!(ours_stdout, pin_stdout, "{label}: stdout diverged from pin");
     }
 }

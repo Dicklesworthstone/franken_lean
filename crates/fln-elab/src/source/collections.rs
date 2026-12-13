@@ -332,9 +332,9 @@ fn expand_subtype(args: Vec<Syntax>, pattern: bool) -> Result<Syntax, NatDefinit
     Ok(application(head, vec![lambda]))
 }
 
-fn pair(first: Syntax, second: Syntax) -> Syntax {
+fn pair(first: Syntax, second: Syntax, info: SourceInfo) -> Syntax {
     let head = Syntax::Ident {
-        info: SourceInfo::None,
+        info,
         raw_val: ByteSpan::default().into(),
         // The macro's quoted `Prod.mk` is resolved where the macro is defined.
         val: Name::from_components(["_root_", "Prod", "mk"]),
@@ -346,7 +346,11 @@ fn pair(first: Syntax, second: Syntax) -> Syntax {
 impl Context {
     /// A tuple's body `[e "," [es,*]]` as `mkPairs` builds it (`expandTuple`,
     /// `Lean/Elab/BuiltinNotation.lean:414`): `Prod.mk e₀ (Prod.mk e₁ … eₙ)`, nested right.
-    fn expand_pairs(&mut self, mut body: Syntax) -> Result<Syntax, NatDefinitionElabError> {
+    fn expand_pairs(
+        &mut self,
+        mut body: Syntax,
+        info: SourceInfo,
+    ) -> Result<Syntax, NatDefinitionElabError> {
         let parts = expect_null_args(&body, "tuple body")?;
         let [_, separator, rest] = parts else {
             return Err(failure(SourceInferenceError::Scope));
@@ -376,7 +380,7 @@ impl Context {
         let mut tuple = elements.pop().expect("a tuple has two elements");
         while let Some(element) = elements.pop() {
             self.tick()?;
-            tuple = pair(element, tuple);
+            tuple = pair(element, tuple, info);
         }
         Ok(tuple)
     }
@@ -413,15 +417,29 @@ impl Context {
         if kind == &parser_kind(&["Term", "tuple"]) {
             parenthesis_hygiene_name(&args[0])?;
             expect_atom(&args[2], ")", "empty tuple closer")?;
+            let tuple_info = match (
+                deprecated::syntax_span(&args[0]),
+                deprecated::syntax_span(&args[2]),
+            ) {
+                (Some((pos, _)), Some((_, end_pos))) => SourceInfo::Synthetic {
+                    pos: fln_syntax::source::BytePos(pos),
+                    end_pos: fln_syntax::source::BytePos(end_pos),
+                    canonical: false,
+                },
+                _ => SourceInfo::None,
+            };
             if !expect_null_args(&args[1], "tuple optional body")?.is_empty() {
-                return self.expand_pairs(std::mem::replace(&mut args[1], null(Vec::new())));
+                return self.expand_pairs(
+                    std::mem::replace(&mut args[1], null(Vec::new())),
+                    tuple_info,
+                );
             }
             // The pinned expandTuple macro chooses Unit.unit, whose universe
             // is fixed. A generic PUnit.unit would accept additional types.
             // Root qualification preserves that macro reference under local
             // binders and namespaces; ordinary constant checking still applies.
             return Ok(Syntax::Ident {
-                info: SourceInfo::None,
+                info: tuple_info,
                 raw_val: ByteSpan::default().into(),
                 val: Name::from_components(["_root_", "Unit", "unit"]),
                 preresolved: Vec::new(),
