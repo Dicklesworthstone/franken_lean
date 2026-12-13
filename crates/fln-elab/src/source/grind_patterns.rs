@@ -234,7 +234,8 @@ pub fn compile(
         }
         patterns.push(expression);
     }
-    let captured = context.capture_grind_patterns(&patterns)?;
+    let (captured, found) = context.capture_grind_patterns(&patterns)?;
+    context.check_grind_coverage(&locals, data_params, &found)?;
     let row = GrindPattern {
         declaration,
         num_params,

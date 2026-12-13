@@ -1,6 +1,9 @@
 //! End-to-end native propositional logic: source -> synthesis -> both checkers.
 #![forbid(unsafe_code)]
 use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, Name, SourceCheckLimits};
+use fln_elab::NatDefinitionElabError;
+use fln_elab::grind_patterns::GrindPatternError;
+use fln_elab::source::{SourceInferenceError, TacticError};
 use fln_env::constants::ConstantInfo;
 
 fn engine() -> (Engine, EngineAdmissionLimits) {
@@ -24,6 +27,34 @@ fn check(source: &str) {
         .unwrap_or_else(|e| panic!("{source}\n{e:?}"))
         .into_complete()
         .unwrap();
+}
+
+fn elaboration_error(
+    engine: &Engine,
+    limits: EngineAdmissionLimits,
+    source: &str,
+    expected: (&str, bool, u8),
+) -> NatDefinitionElabError {
+    let options = KVMap::new();
+    let before = engine.logical_root(&options);
+    let error = engine
+        .check_source_files(
+            &[source.as_bytes()],
+            &options,
+            SourceCheckLimits::new(limits),
+        )
+        .unwrap_err();
+    assert_eq!(engine.logical_root(&options), before);
+    assert_eq!(error.disposition(), expected, "{source}\n{error:?}");
+    let fln::SourceCheckError::Command { error, .. } = error else {
+        panic!("{source}\n{error:?}");
+    };
+    let fln::EngineExecutionError::Frontend(fln::DefinitionFrontendError::Elaborate(reason)) =
+        *error
+    else {
+        panic!("{source}\n{error:?}");
+    };
+    reason
 }
 
 #[test]
@@ -429,31 +460,32 @@ fn empty_matches_over_inhabited_types_are_refused() {
     }
 }
 
-/// A `where` declaration's doc comment is its `letRecDecl`'s first slot and means nothing to the
-/// kernel: the declaration checks with it, and a false statement about it is still refused. An
-/// attribute on it (`@[specialize]`) is refused, not dropped.
+/// A doc comment and a bare specialization hint preserve the local definition.
+/// This checks the elaborated proof, without making a claim about optimization.
 #[test]
 fn where_declarations_carry_doc_comments() {
     check(
         "def wd (n : Nat) : Nat := go n where\n  /-- The step. -/\n  go (k : Nat) : Nat := k + 1\n\
-         theorem wd_ok : wd 2 = 3 := rfl\n",
+         theorem wd_ok : wd 2 = 3 := rfl\n\
+         def wa (n : Nat) : Nat := go n where\n  @[specialize] go (k : Nat) : Nat := k\n\
+         theorem wa_ok : wa 2 = 2 := rfl\n",
     );
     let (engine, limits) = engine();
-    for source in [
+    elaboration_error(
+        &engine,
+        limits,
         "def wd (n : Nat) : Nat := go n where\n  /-- The step. -/\n  go (k : Nat) : Nat := k + 1\n\
          theorem wd_wrong : wd 2 = 2 := rfl\n",
-        "def wa (n : Nat) : Nat := go n where\n  @[specialize] go (k : Nat) : Nat := k\n",
-    ] {
+        ("elaboration", false, 1),
+    );
+    for attribute in ["unknown", "specialize 23"] {
+        let source = format!(
+            "def wa (n : Nat) : Nat := go n where\n  @[{attribute}] go (k : Nat) : Nat := k\n"
+        );
+        let error = elaboration_error(&engine, limits, &source, ("capability", false, 5));
         assert!(
-            !matches!(
-                engine.check_source_files(
-                    &[source.as_bytes()],
-                    &KVMap::new(),
-                    SourceCheckLimits::new(limits),
-                ),
-                Ok(fln::Outcome::Complete(_))
-            ),
-            "{source}"
+            matches!(error, NatDefinitionElabError::UnexpectedSyntax { .. }),
+            "{source}\n{error:?}"
         );
     }
 }
@@ -669,9 +701,93 @@ fn several_elimination_targets_are_refused_not_misread() {
     }
 }
 
-/// `show`, `erw`, `rw_mod_cast`, `subst_eqs`, `open … in`, and a `rw`/`simp` configuration
-/// (`(occs := [1])`, `(config := …)`, `(maxSteps := 10)`) parse as the pin's trees; the checker
-/// refuses each file, all of which the pin accepts.
+#[test]
+fn rewrite_occurrences_select_the_requested_match() {
+    check(
+        "theorem ro1 (a b : Nat) (h : a = b) : b = a := by\n  rw (occs := [1]) [h]\n\
+         theorem chooseSecond (a b : Nat) (h : a = b) : a + a = a + b := by\n  rw (occs := [2]) [h]\n",
+    );
+    let (engine, limits) = engine();
+    for (source, expected) in [
+        (
+            "theorem ro2 (a b : Nat) (h : a = b) : b = a := by\n  rw (occs := [2]) [h]\n",
+            TacticError::RewriteNoMatch,
+        ),
+        (
+            "theorem chooseFirst (a b : Nat) (h : a = b) : a + a = a + b := by\n  rw (occs := [1]) [h]\n",
+            TacticError::UnsolvedGoals { count: 1 },
+        ),
+    ] {
+        assert_eq!(
+            elaboration_error(&engine, limits, source, ("elaboration", false, 1)),
+            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(expected)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn tactic_open_resolves_names_only_inside_its_body() {
+    let prefix = "namespace LocalProof\ntheorem inside (n : Nat) : n = n := rfl\nend LocalProof\n";
+    let source = format!(
+        "{prefix}theorem oi1 (n : Nat) : n = n := by\n  open Nat in rfl\n\
+         theorem oi2 (n : Nat) : n = n := by\n  open LocalProof in exact inside n\n"
+    );
+    check(&source);
+    let (engine, limits) = engine();
+    let error = elaboration_error(
+        &engine,
+        limits,
+        &format!("{source}theorem outside (n : Nat) : n = n := by\n  exact inside n\n"),
+        ("elaboration", false, 1),
+    );
+    assert!(matches!(
+        error,
+        NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstantAt { .. })
+    ));
+}
+
+#[test]
+fn subst_eqs_follows_dependent_hypotheses_and_preserves_siblings() {
+    check(
+        r#"
+        theorem l6 (a b : Nat) (h : a = b) : b = a := by
+          subst_eqs
+          rfl
+        theorem chain (a b c : Nat) (h : a = b) (k : b = c) : c = a := by subst_eqs; rfl
+        theorem dependent (P : Nat → Prop) (a b : Nat) (h : a = b) (p : P a) : P b := by subst_eqs; assumption
+        theorem injEq (a b : Nat) (h : Nat.succ a = Nat.succ b) : a = b := by subst_eqs; rfl
+        theorem contraEq (a : Nat) (h : Nat.succ a = Nat.zero) : False := by subst_eqs
+        theorem heteroEq (a b : Nat) (h : HEq a b) : b = a := by subst_eqs; rfl
+        theorem sibling (a b : Nat) (h : a = b) : And (b = a) (a = b) := by constructor; subst_eqs; rfl; exact h
+        theorem rollback (a b : Nat) (h : a = b) : a = b := by first | subst_eqs; fail | exact h
+        theorem skipEq (a b c : Nat) (f : Nat → Nat) (h : f a = f b) (k : b = c) : b = c := by subst_eqs; rfl
+        theorem noEq (P : Prop) (h : P) : P := by subst_eqs; exact h
+        theorem leftVar (a b : Nat) (h : a = Nat.succ b) : Nat.succ b = a := by subst_eqs; rfl
+        theorem shadow (a b c : Nat) (h : a = b) (h : b = c) : a = c := by subst_eqs; rfl
+        theorem rightName (a b : Nat) (h : b = a) : a = b := by subst_eqs; exact Eq.refl a
+        theorem natForward (n : Nat) (h : n = Nat.succ n) : False := by subst_eqs
+        theorem natReverse (n : Nat) (h : Nat.succ n = n) : False := by subst_eqs
+        theorem natTwice (n : Nat) (h : n = Nat.succ (Nat.succ n)) : False := by subst_eqs
+        theorem natChain (a b : Nat) (h : a = b) (k : b = Nat.succ a) : False := by subst_eqs
+        theorem stuck (x : Nat) (f : Nat → Nat) (h : x = f x) : x = f x := by subst_eqs; exact h
+        "#,
+    );
+    let (engine, limits) = engine();
+    for source in [
+        "theorem lost (a b : Nat) (h : a = b) : a = b := by subst_eqs; exact h",
+        "theorem wrong (a b c : Nat) (h : a = b) : a = c := by subst_eqs; rfl",
+        "theorem noInject (a b : Nat) (f : Nat → Nat) (h : f a = f b) : a = b := by subst_eqs; rfl",
+        "theorem noGoal (a : Nat) (h : Nat.succ a = Nat.zero) : False := by subst_eqs; rfl",
+        "theorem stale (a : Nat) (h : a = a) : a = a := by subst_eqs; exact h",
+        "theorem wrongName (a b : Nat) (h : b = a) : a = b := by subst_eqs; exact Eq.refl b",
+        "theorem notCyclic (n m : Nat) (h : Nat.succ n = m) : False := by subst_eqs",
+    ] {
+        elaboration_error(&engine, limits, source, ("elaboration", false, 1));
+    }
+}
+
+/// These files check on the pin and still fail in the native source seed.
 #[test]
 fn tactics_the_checker_does_not_run_are_refused_not_misread() {
     check("theorem wo4 (n : Nat) : n = n := by\n  cases n with rfl\n");
@@ -679,12 +795,9 @@ fn tactics_the_checker_does_not_run_are_refused_not_misread() {
     for source in [
         "theorem l1 (n : Nat) : n = n := by\n  show n = n\n  rfl\n",
         "theorem l2 (a b : Nat) (h : a = b) : b = a := by\n  erw [h]\n",
-        "theorem l6 (a b : Nat) (h : a = b) : b = a := by\n  subst_eqs\n  rfl\n",
         "theorem l10 (a b : Nat) (h : a = b) : b = a := by\n  rw_mod_cast [h]\n",
-        "theorem ro1 (a b : Nat) (h : a = b) : b = a := by\n  rw (occs := [1]) [h]\n",
         "theorem ro3 (n : Nat) : n + 0 = n := by\n  simp (config := { decide := true })\n",
         "theorem ro4 (n : Nat) : n + 0 = n := by\n  simp +arith (maxSteps := 10)\n",
-        "theorem oi1 (n : Nat) : n = n := by\n  open Nat in rfl\n",
     ] {
         assert!(
             !matches!(
@@ -1151,25 +1264,23 @@ fn inductive_modifiers_are_refused_after_parsing() {
     }
 }
 
-/// A tactic `have ⟨a, b⟩ := h` parses as the pin's `letPatDecl`; the tactic elaborator reads a
-/// named declaration only, so it refuses the proof after parsing rather than drop the pattern.
 #[test]
-fn tactic_pattern_bindings_are_refused_after_parsing() {
+fn tactic_pattern_bindings_keep_their_projection_types() {
+    check(
+        "theorem tp (p q : Prop) (h : And p q) : p := by\n  have ⟨hp, hq⟩ := h\n  exact hp\n\
+         theorem tpR (p q : Prop) (h : And p q) : q := by\n  have ⟨hp, hq⟩ := h\n  exact hq\n",
+    );
     let (engine, limits) = engine();
-    let source =
-        "theorem tp (p q : Prop) (h : And p q) : p := by\n  have ⟨hp, hq⟩ := h\n  exact hp\n";
-    match engine.check_source_files(
-        &[source.as_bytes()],
-        &KVMap::new(),
-        SourceCheckLimits::new(limits),
-    ) {
-        Ok(fln::Outcome::Complete(_)) => panic!("{source}"),
-        Ok(_) => {}
-        Err(error) => assert!(
-            format!("{error:?}").contains("Elaborate"),
-            "{source}\n{error:?}"
-        ),
-    }
+    let error = elaboration_error(
+        &engine,
+        limits,
+        "theorem tp (p q : Prop) (h : And p q) : p := by\n  have ⟨hp, hq⟩ := h\n  exact hq\n",
+        ("elaboration", false, 1),
+    );
+    assert!(matches!(
+        error,
+        NatDefinitionElabError::Inference(SourceInferenceError::ConversionRefused(_))
+    ));
 }
 
 /// Constructor docs: an `inductive` without `where` whose constructors carry doc comments is
@@ -1507,6 +1618,53 @@ fn grind_patterns_record_full_telescope_groups_and_preserve_alternatives() {
     assert_eq!(rows[2].declaration, Name::from_components(["gpPlain"]));
     assert_eq!((rows[2].num_params, rows[2].data_params), (0, 0));
     assert_eq!(rows[2].patterns, vec![constant("True")]);
+}
+
+#[test]
+fn grind_coverage_distinguishes_missing_data_from_inferable_instances() {
+    let (engine, limits) = engine();
+    let declarations = "axiom gpF : Nat → Nat\naxiom gpG : Nat → Nat\n\
+        axiom gpBoth (x y : Nat) : gpF x = gpG y\n\
+        axiom gpPred (x : Nat) : Prop\n\
+        axiom gpPrem (x : Nat) (h : gpPred x) : gpF x = x\n\
+        class GPChoice where\n  value : Nat\n\
+        axiom gpInst [i : GPChoice] (x : Nat) : gpF x = x\n\
+        axiom gpExplicit (i : GPChoice) (x : Nat) : gpF x = x\n";
+    check(&format!(
+        "{declarations}grind_pattern gpBoth => gpF x, gpG y\ngrind_pattern gpPrem => gpF x\n"
+    ));
+    for rule in [
+        "gpBoth => gpF x, gpG x",
+        "gpPrem => gpF 0",
+        "gpInst => gpF 0",
+    ] {
+        let source = format!("{declarations}grind_pattern {rule}\n");
+        let error = elaboration_error(&engine, limits, &source, ("elaboration", false, 1));
+        assert!(
+            matches!(
+                error,
+                NatDefinitionElabError::Inference(SourceInferenceError::GrindPattern(
+                    GrindPatternError::Invalid(_)
+                ))
+            ),
+            "{source}\n{error:?}"
+        );
+    }
+    // Lean accepts both binder styles. The native matcher still requires
+    // direct bindings for these dictionaries, so no row can be published.
+    for name in ["gpInst", "gpExplicit"] {
+        let source = format!("{declarations}grind_pattern {name} => gpF x\n");
+        let error = elaboration_error(&engine, limits, &source, ("capability", false, 5));
+        assert!(
+            matches!(
+                error,
+                NatDefinitionElabError::Inference(SourceInferenceError::GrindPattern(
+                    GrindPatternError::Unsupported(_)
+                ))
+            ),
+            "{source}\n{error:?}"
+        );
+    }
 }
 
 #[test]

@@ -75,15 +75,47 @@ fn pattern(level: Level, alpha: Expr, value: Expr) -> Expr {
 }
 
 #[test]
+fn coverage_follows_the_type_of_a_pattern_variable_but_not_the_reverse() {
+    let env = fixture();
+    let mut context = Context::new(&env, budget());
+    let alpha = FVarId(context.fresh_name().unwrap());
+    let x = FVarId(context.fresh_name().unwrap());
+    context.txn.lctx.add_param(
+        alpha.clone(),
+        n("alpha"),
+        Expr::sort(Level::one()),
+        BinderInfo::Implicit,
+    );
+    context.txn.lctx.add_param(
+        x.clone(),
+        n("x"),
+        Expr::fvar(alpha.clone()),
+        BinderInfo::Default,
+    );
+    let locals = [alpha, x];
+    // Knowing x also determines alpha. Knowing alpha cannot produce x.
+    context
+        .check_grind_coverage(&locals, 2, &std::collections::HashSet::from([0]))
+        .unwrap();
+    assert!(matches!(
+        context.check_grind_coverage(&locals, 2, &std::collections::HashSet::from([1])),
+        Err(NatDefinitionElabError::Inference(
+            SourceInferenceError::GrindPattern(GrindPatternError::Invalid(_))
+        ))
+    ));
+}
+
+#[test]
 fn repeated_support_variables_are_captured_once_and_reimported_without_fake_constants() {
     let env = fixture();
     let u = Level::param(n("u"));
     let raw = pattern(u.clone(), b(1), b(0));
     let mut context = Context::new(&env, budget());
     context.level_params = vec![n("u")];
-    let captured = context
+    let (captured, found) = context
         .capture_grind_patterns(&[raw.clone(), raw.clone()])
         .unwrap();
+    assert_eq!(found, std::collections::HashSet::from([0, 1]));
     assert_eq!(
         captured,
         CapturedPatterns {
@@ -115,9 +147,10 @@ fn ground_wrappers_and_symbol_order_come_from_registration_not_a_later_match() {
     let env = fixture();
     let raw = pattern(Level::one(), c("Nat"), c("value"));
     let mut context = Context::new(&env, budget());
-    let captured = context
+    let (captured, found) = context
         .capture_grind_patterns(std::slice::from_ref(&raw))
         .unwrap();
+    assert!(found.is_empty());
     assert_eq!(
         captured.patterns,
         [pattern(
@@ -146,7 +179,7 @@ fn ground_wrappers_and_symbol_order_come_from_registration_not_a_later_match() {
         c("Nat"),
         Expr::lit(Literal::Nat(NatLit::from_u64(7))),
     );
-    let capture = context.capture_grind_patterns(&[literal]).unwrap();
+    let (capture, _) = context.capture_grind_patterns(&[literal]).unwrap();
     assert_eq!(capture.symbols, [n("tag")]);
     import_captured(
         &env,
@@ -191,7 +224,7 @@ fn forged_proof_counts_symbols_and_application_types_are_invalid_not_deferred() 
     let u = Level::param(n("u"));
     let raw = pattern(u.clone(), b(1), b(0));
     let mut context = Context::new(&env, budget());
-    let capture = context
+    let (capture, _) = context
         .capture_grind_patterns(std::slice::from_ref(&raw))
         .unwrap();
     let proof = Expr::const_(n("rule"), vec![u]);

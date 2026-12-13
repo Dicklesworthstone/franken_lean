@@ -78,16 +78,95 @@ impl Context {
     pub(super) fn capture_grind_patterns(
         &mut self,
         patterns: &[Expr],
-    ) -> Result<CapturedPatterns, NatDefinitionElabError> {
+    ) -> Result<(CapturedPatterns, HashSet<u32>), NatDefinitionElabError> {
         let mut capture = Capture::default();
         let mut normalized = Vec::with_capacity(patterns.len());
         for pattern in patterns {
             normalized.push(self.capture_grind_pattern(pattern, false, &mut capture, 0)?);
         }
-        Ok(CapturedPatterns {
-            patterns: normalized,
-            symbols: capture.symbols,
-        })
+        Ok((
+            CapturedPatterns {
+                patterns: normalized,
+                symbols: capture.symbols,
+            },
+            capture.found,
+        ))
+    }
+
+    /// A missing direct match is not necessarily an invalid trigger. In the
+    /// pin's checkCoverage, types of matched variables can determine earlier
+    /// binders, instances may be synthesized and proofs may remain premises.
+    /// Only diagnose a definite omission here. Registry validation still
+    /// requires direct coverage for every argument the native matcher needs.
+    pub(super) fn check_grind_coverage(
+        &mut self,
+        locals: &[FVarId],
+        data_params: u32,
+        found: &HashSet<u32>,
+    ) -> Result<(), NatDefinitionElabError> {
+        let known: Vec<_> = (0..locals.len() as u32)
+            .rev()
+            .map(|idx| found.contains(&idx))
+            .collect();
+        if known.iter().take(data_params as usize).all(|&b| b)
+            || self.grind_coverage_possible(locals, known)?
+        {
+            return Ok(());
+        }
+        Err(registry_error(GrindPatternError::Invalid(
+            "invalid pattern(s), the following theorem parameters cannot be instantiated",
+        )))
+    }
+
+    /// The declaration and tactic paths both pass flags in telescope order.
+    /// True means only that missing coverage has not been established.
+    pub(in crate::source) fn grind_coverage_possible(
+        &mut self,
+        locals: &[FVarId],
+        mut known: Vec<bool>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if locals.len() != known.len() {
+            return Err(failure(SourceInferenceError::Scope));
+        }
+        // A telescope domain can depend only on earlier parameters, so one
+        // reverse pass computes the transitive closure. Overestimate instance
+        // synthesis (including possible output parameters) to avoid rejecting
+        // a rule that only the pin knows how to instantiate.
+        for (index, id) in locals.iter().enumerate().rev() {
+            self.tick()?;
+            let local = self
+                .txn
+                .lctx
+                .find(id)
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            let domain = local.type_.clone();
+            if !known[index]
+                && local.binder_info != BinderInfo::InstImplicit
+                && !self.grind_class_domain(&domain)?
+            {
+                if proposition(self, &domain)? {
+                    // A premise requires its inputs, it does not supply them.
+                    continue;
+                }
+                return Ok(false);
+            }
+            dependencies(self, &domain, locals, &mut known)?;
+        }
+        Ok(true)
+    }
+
+    pub(in crate::source) fn grind_class_domain(
+        &mut self,
+        domain: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let tail = self.grind_type_tail(domain, UnificationTransparency::Abbreviations)?;
+        let mut head = &tail;
+        while let ExprNode::App { f, .. } = head.node() {
+            self.tick()?;
+            head = f;
+        }
+        Ok(matches!(head.node(), ExprNode::Const { name, .. }
+            if self.instance_registry()?.is_class(name)))
     }
 
     /// Open a bounded type telescope only for classifying a formal argument.
@@ -198,33 +277,22 @@ impl Context {
                     } else {
                         ArgKind::Relevant
                     }
-                } else if styles[index] == BinderInfo::InstImplicit {
+                } else if styles[index] == BinderInfo::InstImplicit
+                    || self.grind_class_domain(domain)?
+                {
                     ArgKind::Instance
                 } else {
-                    let tail =
-                        self.grind_type_tail(domain, UnificationTransparency::Abbreviations)?;
-                    let mut class_head = &tail;
-                    while let ExprNode::App { f, .. } = class_head.node() {
+                    let mut domain_head = domain;
+                    while let ExprNode::App { f, .. } = domain_head.node() {
                         self.tick()?;
-                        class_head = f;
+                        domain_head = f;
                     }
-                    let is_class = matches!(class_head.node(), ExprNode::Const { name, .. }
-                        if self.instance_registry()?.is_class(name));
-                    if is_class {
-                        ArgKind::Instance
+                    if matches!(domain_head.node(), ExprNode::Const { name, .. }
+                        if *name == Name::from_components(["outParam"]))
+                    {
+                        ArgKind::OutParameter
                     } else {
-                        let mut domain_head = domain;
-                        while let ExprNode::App { f, .. } = domain_head.node() {
-                            self.tick()?;
-                            domain_head = f;
-                        }
-                        if matches!(domain_head.node(), ExprNode::Const { name, .. }
-                            if *name == Name::from_components(["outParam"]))
-                        {
-                            ArgKind::OutParameter
-                        } else {
-                            ArgKind::Relevant
-                        }
+                        ArgKind::Relevant
                     }
                 };
                 kinds.push(kind);
