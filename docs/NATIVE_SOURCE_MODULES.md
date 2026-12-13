@@ -11,6 +11,29 @@ the declarations they produce.
 cargo run --locked -p fln-cli -- check-source --json examples/native_modules/Main.lean
 ```
 
+Expect one completed check with `files=3`, `commands=10`, `theorems=2` and
+`executed=false`. Pass only `Main.lean`. It imports `Library.Records`, which
+imports `Library.Basic`. The checker resolves both from the entry directory.
+
+To compare with Lean v4.36.0, run the following from the repository root
+with the pinned `lean` on your path. The two object files go in a fresh
+directory so a previous build cannot supply a missing dependency.
+
+```sh
+(
+  set -e
+  cd examples/native_modules
+  out=$(mktemp -d)
+  mkdir "$out/Library"
+  export LEAN_PATH="$out"
+  lean -o "$out/Library/Basic.olean" Library/Basic.lean
+  lean -o "$out/Library/Records.olean" Library/Records.lean
+  lean Main.lean
+)
+```
+
+All three commands should exit successfully. There is no `#eval` output.
+
 ## Local resolution
 
 The directory containing the entry file is the module root. A plain `import A.B`

@@ -58,14 +58,31 @@ during this reconstruction. Runtime projections still retain strict receivers.
 Defaults, inherited class fields, nested objects, proof-accepting function fields,
 and ground proposition parameters are supported. Erased proof domains also compose
 with the native single-family function-child recursor path; recursive child
-selection remains lazy and its ordinary runtime inputs are retained. A `Decidable p` is data, not
-a proof: its constructor tag remains observable while its evidence is erased.
+selection remains lazy and its ordinary runtime inputs are retained.
+For [`Decidable p`](NATIVE_DECIDABLE.md), the choice remains observable
+after proof erasure. The standalone seed records it in a constructor tag.
+The imported v4.36.0 Prelude stores it in a Boolean field.
 This does not yet implement every source proposition conditional or generated
 decision procedure. Real value-dependent data layouts remain unsupported.
 Updating a field does not authorize reuse of an old proof about a different
 value; replacement evidence must pass the unchanged admission checks.
 
-See `examples/native_proof_erasure.lean` and `examples/native_proof_data.lean`.
+## Running the proof examples
+
+From the repository root, run both programs and replay the second program's
+bytecode in a separate process.
+
+```sh
+out=$(mktemp -d)
+fln run --json examples/native_proof_erasure.lean
+fln run --json --emit-flbc "$out/proof.flbc" examples/native_proof_data.lean
+fln flbc run --json "$out/proof.flbc"
+```
+
+Both source runs should report `finalValue` 42 and exit successfully.
+Replay should report `returnValue` 42. The second example checks a default
+proof with `by rfl` and passes the proof to a callback that adds two to 40.
+
 Engine regressions cover runtime strictness versus erased evidence, full mutual
 folds, nested proof projections, decision tags, rejected proofs, resource stops,
 and repeatable bytecode. A successful execution also reproduces the check-only

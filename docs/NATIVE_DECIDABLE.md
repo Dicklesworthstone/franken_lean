@@ -5,19 +5,20 @@ and `Decidable`, the transparent definition `Not`, and checked definitions of
 `ite`, `dite`, and `decide`. Every seed candidate crosses the same K1 and independent
 checker admission path as user declarations. None is a new axiom.
 
-`Decidable p` is a registered class with two constructors: `Decidable.isFalse`
-requires a proof of `Not p`, and `Decidable.isTrue` requires a proof of `p`.
-Constructor order and proof-field types follow the pinned Prelude. The recursor
-is regenerated and checked; its proof fields do not turn the decision itself
-into proof-irrelevant data. Instances for `True`, `False`, and negation are
-ordinary checked definitions. No classical fallback synthesizes arbitrary
-propositions. Unknown decisions remain unresolved obligations.
+The standalone seed registers `Decidable p` with two constructors.
+`Decidable.isFalse` requires a proof of `Not p`, and `Decidable.isTrue`
+requires a proof of `p`. The imported v4.36.0 Prelude has **one** constructor,
+`Decidable.intro`, carrying a Boolean and a proof that the Boolean reflects
+`p`. It defines `isFalse` and `isTrue` as abbreviations usable in patterns.
+The runtime checks the actual representation before erasing the proof.
+Instances for `True`, `False`, and negation are ordinary checked definitions.
+Unknown decisions remain unresolved obligations.
 
 Both implicit instance parameters and eligible ordinary local dictionaries use
 the existing transactional instance search. Users may define and register their
 own decisions for any supported predicate. `decide p` maps the actual decision
 to a Boolean. `dite p yes no` supplies the proof or refutation to the selected
-function; `ite p yes no` ignores that evidence. These functions accept result
+function. `ite p yes no` ignores that evidence. These functions accept result
 sorts including propositions, types and function values.
 
 All source arguments and annotations remain ordinary typing obligations even
@@ -26,5 +27,26 @@ execute a VM/backend and does not trust a host computation of the proposition.
 
 Run `fln check-source --json examples/native_decisions.lean` for a user-defined
 predicate, a registered instance, dependent branch functions and computed checks.
-This is a bounded library slice, not full Prelude ingestion. Arithmetic decision
-instances, classical reasoning, and the `decide` tactic are separate capabilities.
+Expect ten commands, six theorems and `executed=false`. For examples of
+the `decide` tactic, see [decision tactics](NATIVE_DECISION_TACTICS.md).
+
+The standalone seed supports equality on `Nat`, including `Nat.decEq` passed
+as a function. Its `String.decEq` returns a Boolean. For the standard
+`Decidable` instances on `String` and `Char`, import the library explicitly.
+
+Save this as `Decisions.lean`. The import also provides the printing
+instances that Lean needs for `#eval`.
+
+```lean
+prelude
+import Init.Data.Repr
+
+def same (n m : Nat) : Bool := if _h : n = m then true else false
+#eval same 18446744073709551616 18446744073709551616
+#eval decide ("λ😀" = "λ")
+#eval decide ('λ' = 'λ')
+```
+
+Run `fln run --json Decisions.lean` and compare the evaluation values with
+`lean Decisions.lean` on v4.36.0. Both should return `true`, `false`, `true`
+in that order and exit successfully.

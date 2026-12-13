@@ -27,6 +27,40 @@ selection, post-admission specialization, closure conversion, FIR/FLBC
 validators and Golem. Private compiler definitions never enter the logical
 environment or replace either declaration checker.
 
+## Running the example on both toolchains
+
+The checked-in file supplies its own `Pure`, `Bind` and `Id` for the standalone
+seed. `fln run` returns 42 there. Lean v4.36.0 already defines those names.
+It reports three duplicate declarations and exits with status 1 even though
+it prints 42. Check the exit status when comparing results.
+
+For a shared input, save this as `Portable.lean`. The import supplies the
+classes, the `Id` instance and the printing support.
+
+```lean
+prelude
+import Init.Data.Repr
+
+def keep (_ignored : Nat) {A : Type} (x : A) : A := x
+
+def step (_ignored : Nat) {M : Type -> Type} [Pure M] [Bind M]
+    (action : M Nat) : M Nat := do
+  let x ← action
+  return (x + 1)
+
+#eval keep 9 (step 0 (M := Id) (41 : Nat) : Id Nat)
+```
+
+Run these in a fresh directory with Lean v4.36.0 and `fln` on your path.
+All three should exit successfully. Look for 42 in the Lean output, the
+evaluation in the module's `outputs` array and the replay's `returnValue`.
+
+```sh
+lean Portable.lean
+fln run --json --emit-flbc Portable.flbc Portable.lean
+fln flbc run --json Portable.flbc
+```
+
 ## Boundaries
 
 Static arguments must be closed and have domains independent of retained
