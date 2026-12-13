@@ -41,7 +41,7 @@
 | Provenance | Every declaration, instance selection, simp firing, and kernel verdict is a node in a typed causal graph: impact cones, semantic blame slices, semantic diff, `fln why-trusts`, and conflict-aware semantic merge that re-checks through the kernel. |
 | Evidence | Compatibility is never a percentage: per-surface evidence levels L0–L4, per-release levels R0–R5, a machine-checked claim matrix, and documentation CI that rejects wording stronger than the evidence permits. |
 | Safety | `forbid(unsafe_code)` everywhere except three named, ledgered boundary crates. The kernel crate contains zero project-authored unsafe. |
-| Dependencies | **Closed, governed universe.** `std` + the pinned nightly + the FrankenSuite (asupersync, frankensqlite, franken_networkx, frankensearch, frankentui, franken_markdown, fastmcp_rust, atp) and its reviewed transitive closure, pinned and allowlisted per package. Today `fln-cli` links the locked asupersync runtime for Lake builds and LSP. No `fln-*` crate depends directly on serde, tokio, LLVM or gmp-sys. Suite dependencies such as serde enter through the reviewed allowlist. |
+| Dependencies | The host `fln-cli` build uses asupersync for Lake, LSP and MCP. Envoy uses fastmcp-core, fastmcp-protocol, fastmcp-server and fastmcp-transport. The other pinned suite repositories are outside the CLI's normal dependency graph. No `fln-*` crate depends directly on serde, tokio, LLVM or gmp-sys. Suite dependencies such as serde enter through the reviewed allowlist. |
 
 ---
 
@@ -53,9 +53,10 @@ cd my-mathlib-project        # lakefile.lean, lean-toolchain, everything as-is
 lake build                   # defaults unavailable; +Module:olean checks modules, +Module:ir adds supported native IR
 code .                       # vscode-lean4 connects to the daemon and cannot tell
 
-# The Independent Judge: re-check every mathlib olean on a foreign-blooded kernel
-fln check-olean --receipts receipts.jsonl ~/.elan/toolchains/leanprover--lean4---v4.32.0/lib/lean
-#   → minutes, with proof certificates and a transparency-logged receipt set
+# Check the pinned toolchain, including executables with separate main declarations.
+lib="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/lib/lean"
+fln check-olean --continue --jobs 8 --max-bytes 2147483648 --receipts toolchain.jsonl "$lib"
+fln check-olean --continue --jobs 8 --max-bytes 2147483648 --verify-receipts toolchain.jsonl "$lib"
 
 # What does this theorem actually trust?
 fln why-trusts Mathlib.Analysis.SpecialFunctions.Log.Basic.log_pos .lake/build/lib/lean
@@ -187,7 +188,8 @@ lake build && lake test
 lean --server                      # the daemon behind the standard wire dialect
 
 # The Independent Judge
-fln check-olean --receipts receipts.jsonl <dir>    # re-check oleans on the foreign kernel
+fln check-olean --receipts run.jsonl modules/           # one closed set of imports
+fln check-olean --verify-receipts run.jsonl modules/    # recheck the expected roots
 fln seal-capsule --output proof.flnpack capsule-modules/  # check and pack a closed module set
 fln verify-capsule --require-semantic --json proof.flnpack # re-check its declarations offline
 
@@ -219,6 +221,33 @@ captured closures, bit and precision conversions, and native string output. Run
 [`examples/native_floats.lean`](examples/native_floats.lean) with `lean` or
 `fln run`; [the numeric source guide](docs/NATIVE_FLOATS.md) explains dictionary
 selection, exact literal rounding, and the remaining runtime boundaries.
+
+### Checking receipt coverage
+
+Choose the expected directories independently of the receipt. A successful
+check of a single base module says nothing about a dependent module that was
+left out. Use a new output path for each run. Verification reads the receipt,
+rechecks the supplied objects under the release policy, and compares the
+entire stream, including the terminal row. Use the same executable and budgets
+for both commands. You can change the worker count and directory order.
+
+By default the declarations must coexist in one environment. Use `--continue`
+on both commands to check each module against its own imports. This allows
+unrelated executables to define different `main` functions. The two receipt
+formats are distinct. With `--json`, a successful verification reports fresh
+checker decisions and the origin of each identical prior admission under
+`receipts.coverage`. Provisional runs cannot verify receipts.
+
+The toolchain directory above excludes Mathlib. To check the pinned toolchain,
+Mathlib and its packages together, run the [population check](scripts/tribunal/check_judge_population.py)
+from the FrankenLean checkout with a trusted local build, a materialized corpus
+and a fresh output directory.
+
+```bash
+python3 -I -S scripts/tribunal/check_judge_population.py \
+  --fln target/release/fln --toolchain "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0" \
+  --mathlib /path/to/mathlib4 --jobs 8 --run-dir /path/to/new-run
+```
 
 ### Checking source with imported macros
 
@@ -318,6 +347,14 @@ printf '%s\n' 'prelude' 'theorem keep (P : Prop) (h : P) : P := h' |
 import-free theorem check need no Lean installation. Ordinary source files
 implicitly import `Init`; provide the pinned compiled library via `LEAN_PATH`
 or install it with elan when you want to check those files.
+
+After this build, run `python3 -I -S scripts/ci/suite_consumers.py` to check
+the host CLI's selected features, direct and transitive suite packages and
+checkout revisions offline. A vendored source directory alone establishes
+no dependency. The CLI currently has no normal dependency on atp,
+franken_markdown, franken_networkx, frankensearch, frankensqlite, frankentorch
+or frankentui. The lab, cancellation and MCP process tests exercise the
+runtime and transport described above.
 
 **3. Embedded, as a Rust library:**
 

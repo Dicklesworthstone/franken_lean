@@ -81,8 +81,14 @@ The leapfrog is not one trick; it is the *composition* of eight bets, each at or
 
 ### What we stand on (the closed dependency universe)
 
-- `/dp/asupersync` — the operating system: structured-concurrency runtime (regions, obligations, `Cx` capability contexts, three-lane scheduler), the **lab runtime** (virtual time, DPOR, chaos, crashpacks), RaptorQ, the full networking stack, macaroons, region heaps. Elaboration of one declaration *is* a region; FrankenLean is a prover written in the asupersync programming model.
-- `/dp/frankensqlite` — the durable store, linked directly as an embedded database: the Ledger's CAS metadata, the build-event journal, the Tribunal's evidence store, Bloodhound's index shards, Palimpsest's trace archives.
+The list below describes the design. The host `fln-cli` build currently uses
+the dedicated `SUITE.lock` checkouts of asupersync and fastmcp_rust. The
+other pinned repositories remain outside its normal dependency graph.
+Run `python3 -I -S scripts/ci/suite_consumers.py` to inspect that graph and
+the selected features. The process tests exercise the named consumers.
+
+- `/dp/asupersync` supplies runtime contexts and child regions for Lake and LSP, the MCP runtime, and the lab runtime used by determinism tests. A region for every elaborated declaration remains a design target.
+- `/dp/frankensqlite` is planned as the embedded store for the Ledger's CAS metadata, the build-event journal, the Tribunal's evidence, Bloodhound's index shards and Palimpsest's trace archives.
 - `/dp/franken_networkx` — the graph brain (dependency DAGs, dominators for invalidation cones, SCCs for mutual blocks) and the **CGSE determinism doctrine** (registered tie-break policies, witness ledgers), generalized here to elaboration itself.
 - `/dp/frankensearch` — two-tier hybrid lexical+semantic search powering Bloodhound (library search, premise retrieval, the MCP `search_lemmas` tool). Bundled embedder; no network, no Python.
 - `/dp/frankentui` — build progress, the terminal InfoView (`fln goals`), Tribunal dashboards.
@@ -121,7 +127,7 @@ Implementation follows the plan, not ad-hoc invention. Read in this order:
 
 These are the constitutional, non-negotiable rules from §3 of the plan. Violating any of them is a revert.
 
-1. **The dependency universe is closed (D1).** Allowed: `std`, the pinned Rust nightly, and the Dicklesworthstone-owned FrankenSuite (asupersync, frankensqlite, franken_networkx, frankensearch, frankentui, franken_markdown, fastmcp_rust, atp), together with the suite's reviewed transitive closure, pinned, allowlisted per package, and audited. Nothing else. **No `fln-*` crate depends directly on serde, tokio, rocksdb, LLVM, cranelift, gmp-sys or an external SAT solver. Ever.** Such a package may appear only inside the suite's closure, with an allowlist row naming it and the reason. The suite was admitted, not linked, by operator decision on 2026-09-27 (bead `fln-g1mc`, resolving `franken_lean-z8j.1.18`): `Cargo.lock` holds no FrankenSuite package yet. When it is linked, `asupersync` brings `serde`, which it depends on unconditionally. What §21.2 does not list as built-in-house is not in the program.
+1. **The dependency universe is closed (D1).** Allowed: `std`, the pinned Rust nightly, and the Dicklesworthstone-owned FrankenSuite (asupersync, frankensqlite, franken_networkx, frankensearch, frankentui, franken_markdown, fastmcp_rust, atp), together with the suite's reviewed transitive closure, pinned, allowlisted per package, and audited. Nothing else. **No `fln-*` crate depends directly on serde, tokio, rocksdb, LLVM, cranelift, gmp-sys or an external SAT solver. Ever.** Such a package may appear only inside the suite's closure, with an allowlist row naming it and the reason. The operator admitted the suite on 2026-09-27 (bead `fln-g1mc`, resolving `franken_lean-z8j.1.18`). The current CLI selects `asupersync` and four fastmcp crates. `serde` enters transitively through reviewed dependencies. What §21.2 does not list as built-in-house is not in the program.
 
 2. **Two inherited external tools, both optional (D2).** A system C compiler *only* for `--backend c` (as upstream `leanc`), system `git` *only* for Lake-compatible dependency fetching (as upstream Lake) — both under the full subprocess protocol, both absent from `--reproducible` artifact sets. Nothing else is ever spawned: no cc at check time, no CaDiCaL, no curl, no LaTeX. The Reference toolchain is *not* a third tool.
 

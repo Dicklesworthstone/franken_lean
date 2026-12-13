@@ -663,8 +663,9 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
         sites: &SITES_DOCS_CI,
         claim_type: ClaimType::Invariant,
         state: ClaimState::Targeted,
-        evidence: "This module is the enforcing slice and governs twenty-four rows over five \
-                   documents plus three censuses. The claim as written implies coverage of all \
+        evidence: "This module governs twenty-four rows over five documents and three \
+                   censuses. Thirteen standing overclaims remain after correcting the suite \
+                   integration guidance. The claim as written implies coverage of all \
                    documentation, which is not true and is why GOVERNED_SCOPE exists. Promote \
                    only when franken_lean-n8hw delivers the full matrix.",
         enforcement: Enforcement::Acknowledged,
@@ -741,12 +742,14 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
         sites: &SITES_SUITE,
         claim_type: ClaimType::BoundedModel,
         state: ClaimState::Targeted,
-        evidence: "Cargo.lock holds 33 packages with zero external source entries — every one \
-                   is a workspace member. No FrankenSuite crate is wired in as a path or git \
-                   dependency. The PROHIBITION half of D1 (no serde, no tokio, no LLVM) is \
-                   OBSERVED and stronger than claimed: there are no external dependencies at \
-                   all. Only the integration half is unsupported.",
-        enforcement: Enforcement::Acknowledged,
+        evidence: "One region per declaration remains a target. The selected host fln-cli \
+                   graph uses the dedicated asupersync and fastmcp_rust checkouts. \
+                   scripts/ci/suite_consumers.py checks their revisions, normal edges and \
+                   selected features. The process controls are asupersync_lab_determinism, \
+                   lsp_asupersync_cancellation and cache_replay_mcp_e2e. The remaining \
+                   pinned repositories have no normal CLI edge. D1 is independently \
+                   enforced by structure-guard's dependency and closure checks.",
+        enforcement: Enforcement::Enforced,
     },
     ClaimRow {
         id: "DAEMON-WARM-ATTACH-SLO",
@@ -884,13 +887,12 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
         id: "README-SUITE-LINKED",
         sites: &SITES_README_SUITE_LINKED,
         claim_type: ClaimType::BoundedModel,
-        state: ClaimState::Targeted,
-        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19). The Dependencies row said \
-                   the FrankenSuite was linked by operator decision on 2026-09-27. The decision \
-                   admitted it; nothing links it. Cargo.lock holds 33 packages, all workspace \
-                   members, with no external source entry (the same fact SUITE-INTEGRATION \
-                   cites). AGENTS.md still says the suite was linked; that copy is not governed \
-                   by this row.",
+        state: ClaimState::Observed,
+        evidence: "The 2026-09-27 decision admitted the suite. The present host CLI has \
+                   direct normal dependencies on asupersync and fastmcp core, protocol, \
+                   server and transport. The Envoy process tests exercise stdio transport \
+                   and protocol negotiation. This observation excludes dev-only edges, \
+                   unused optional features and the other admitted backends.",
         enforcement: Enforcement::Enforced,
     },
     ClaimRow {
@@ -1096,7 +1098,7 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 27] = [
         "B8-DOCS-CI-ENFORCES-WORDING",
         Citation::OccursExactly {
             path: "crates/fln-conformance/tests/witness_claim_matrix.rs",
-            needle: "report.acknowledged, 14",
+            needle: "report.acknowledged, 13",
             count: 1,
         },
     ),
@@ -1144,14 +1146,14 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 27] = [
             count: 1,
         },
     ),
-    // The strongest citation in the table: D1's prohibition is that the lock carries no
-    // external package. One dependency edge and this fires.
+    // These citations protect the bounded replacement wording. The live CLI
+    // graph, checkout identities and feature selection are tested separately.
     (
         "SUITE-INTEGRATION",
         Citation::OccursExactly {
-            path: "Cargo.lock",
-            needle: "source = ",
-            count: 0,
+            path: "AGENTS.md",
+            needle: "A region for every elaborated declaration remains a design target.",
+            count: 1,
         },
     ),
     (
@@ -1216,9 +1218,9 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 27] = [
     (
         "README-SUITE-LINKED",
         Citation::OccursExactly {
-            path: "Cargo.lock",
-            needle: "source = ",
-            count: 0,
+            path: "README.md",
+            needle: "Envoy uses fastmcp-core, fastmcp-protocol, fastmcp-server and fastmcp-transport.",
+            count: 1,
         },
     ),
     (

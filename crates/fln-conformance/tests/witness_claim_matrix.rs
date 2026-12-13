@@ -113,8 +113,9 @@ fn the_matrix_and_the_censuses_are_clean_against_the_real_tree() {
 
     assert_eq!(report.rows(), CLAIM_MATRIX.len(), "every row was decided");
     assert_eq!(
-        report.enforced, 9,
-        "nine repairs are protected: the fln-olean header (86035037), the README install \
+        report.enforced, 10,
+        "ten repairs are protected: suite scope (fln-suite-witness-ajn8), \
+         the fln-olean header (86035037), the README install \
          one-liner (a368ea0b), the README bench-apparatus inventory \
          (fln-bench-apparatus-empty-referent-bkw6), and six README sentences corrected by \
          franken_lean-z8j.1.19"
@@ -124,7 +125,7 @@ fn the_matrix_and_the_censuses_are_clean_against_the_real_tree() {
         "the <= 12 KLOC covenant is earned and recorded as such, so the matrix does not imply \
          the whole B3 sentence is unsupported"
     );
-    assert_eq!(report.acknowledged, 14, "the standing overclaims");
+    assert_eq!(report.acknowledged, 13, "the standing overclaims");
     assert_eq!(
         report.censuses,
         CONCEPT_CENSUS.len(),
@@ -261,6 +262,7 @@ fn the_matrix_states_what_it_does_not_govern() {
 #[test]
 fn a_repaired_overclaim_coming_back_is_caught() {
     for id in [
+        "SUITE-INTEGRATION",
         "OLEAN-WRITE-CRATE-HEADER",
         "INSTALL-ONELINER-RUNNABLE",
         "README-DROP-IN-TODAY",
@@ -294,6 +296,35 @@ fn a_repaired_overclaim_coming_back_is_caught() {
             "expected Regressed for {id}: {faults:?}"
         );
     }
+}
+
+#[test]
+fn suite_claims_follow_the_host_cli_graph_and_pinned_checkouts() {
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-S", "-B", "scripts/ci/suite_consumers.py"])
+        .current_dir(workspace_root())
+        .output()
+        .expect("launch the test-only offline Cargo graph check");
+    assert!(
+        output.status.success(),
+        "suite dependencies: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).expect("UTF-8 dependency evidence");
+    for control in [
+        "no direct edge",
+        "wrong revision",
+        "dev-only",
+        "disabled optional",
+        "feature disabled",
+        "linked without consumer",
+    ] {
+        assert!(
+            report.contains(control),
+            "missing {control} control: {report}"
+        );
+    }
+    println!("{report}");
 }
 
 /// The install one-liner occurred **twice** in one document; a repair of one site would have
