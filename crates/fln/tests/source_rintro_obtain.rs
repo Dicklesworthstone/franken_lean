@@ -8,27 +8,22 @@ const FIXTURES: &str = concat!(
     include_str!("fixtures/rintro_obtain.tsv")
 );
 
-fn cases() -> impl Iterator<Item = (&'static str, bool, String)> {
+fn cases() -> impl Iterator<Item = (&'static str, &'static str, String)> {
     FIXTURES
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {
             let fields: Vec<_> = line.splitn(3, '\t').collect();
             assert_eq!(fields.len(), 3, "malformed empty-matrix fixture");
-            let accepted = match fields[1] {
-                "accept" => true,
-                "reject" => false,
-                _ => panic!("unknown verdict"),
-            };
-            (fields[0], accepted, fields[2].replace("\\n", "\n"))
+            (fields[0], fields[1], fields[2].replace("\\n", "\n"))
         })
 }
 
 fn verify(engine: &Engine, stack: usize) {
     let options = KVMap::new();
     let root = engine.logical_root(&options);
-    let mut counts = [0usize; 2];
-    for (id, accepted, source) in cases() {
+    let mut counts = [0usize; 3];
+    for (id, verdict, source) in cases() {
         let result = engine.check_source_files(
             &[source.as_bytes()],
             &options,
@@ -36,16 +31,29 @@ fn verify(engine: &Engine, stack: usize) {
         );
         match result {
             Ok(Outcome::Complete(checked)) => {
-                assert!(accepted, "{id}: incorrectly accepted {source}");
+                assert_eq!(verdict, "accept", "{id}: incorrectly accepted {source}");
                 assert!(
                     checked.engine.environment().constants().count()
                         > engine.environment().constants().count()
                 );
                 counts[0] += 1;
             }
+            Err(error) if verdict == "input" => {
+                assert_eq!(error.disposition(), ("input", false, 1), "{id}: {error:?}");
+                assert!(
+                    matches!(error, fln::SourceCheckError::Command { offset, .. }
+                    if source.get(offset..) == Some("h")),
+                    "{id}: {error:?}"
+                );
+                counts[2] += 1;
+            }
             Err(error) => {
-                assert!(!accepted, "{id}: {source}\n{error:?}");
-                assert_eq!(error.disposition().0, "elaboration", "{id}: {error:?}");
+                assert_eq!(verdict, "reject", "{id}: {source}\n{error:?}");
+                assert_eq!(
+                    error.disposition(),
+                    ("elaboration", false, 1),
+                    "{id}: {error:?}"
+                );
                 counts[1] += 1;
             }
             Ok(_) => panic!("{id}: a nonanswer is not a verdict"),
@@ -55,12 +63,9 @@ fn verify(engine: &Engine, stack: usize) {
             root,
             "{id}: input environment changed"
         );
-        eprintln!(
-            "RINTRO_OBTAIN {id} {}",
-            if accepted { "accept" } else { "reject" }
-        );
+        eprintln!("RINTRO_OBTAIN {id} {verdict}");
     }
-    assert_eq!(counts, [84, 53]);
+    assert_eq!(counts, [86, 55, 2]);
     engine
         .check_source_files(
             &[b"def retry : Nat := 42"],

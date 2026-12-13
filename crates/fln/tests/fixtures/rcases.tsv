@@ -38,7 +38,9 @@ clear_required_index	accept	theorem f (n : Nat) (h : n = n) : n = n := by rcases
 clear_nested_tail	accept	theorem f (p q r : Prop) (h : p ∧ q ∧ r) : r := by rcases h with ⟨-, -, hr⟩; exact hr
 explicit_implicit_field	accept	inductive Hidden : Prop where | mk {n : Nat} (h : n = 0)\ntheorem f (h : Hidden) (k : (n : Nat) → n = 0 → True) : True := by rcases h with @⟨n, hn⟩; exact k n hn
 explicit_nested_tail	accept	inductive Hidden : Prop where | mk {n : Nat} (h : n = 0)\ninductive Wrapped : Prop where | mk (h : Hidden)\ntheorem f (h : Wrapped) (k : (n : Nat) → n = 0 → True) : True := by rcases h with @⟨n, hn⟩; exact k n hn
-rfl_failed_branch_restores_context	accept	theorem f (n : Nat) (h : (n = 0) ∧ True) : (n = 0) ∧ True := by\n  first\n  | rcases h with ⟨rfl, (bad : False)⟩\n  | exact h
+# Without grouping, the next bar continues the rcases pattern and the final h is trailing input.
+rfl_ungrouped_branch	input	theorem f (n : Nat) (h : (n = 0) ∧ True) : (n = 0) ∧ True := by\n  first\n  | rcases h with ⟨rfl, (bad : False)⟩\n  | exact h
+rfl_failed_branch_restores_context	accept	theorem f (n : Nat) (h : (n = 0) ∧ True) : (n = 0) ∧ True := by\n  first\n  | (rcases h with ⟨rfl, (bad : False)⟩)\n  | exact h
 rfl_removes_right_name	reject	theorem f (n m : Nat) (h : n = m) : m = m := by rcases h with rfl; exact Eq.refl m
 rfl_requires_equation	reject	theorem f (h : True) : True := by rcases h with rfl; exact True.intro
 rfl_does_not_search_other_equations	reject	theorem f (n : Nat) (h : n = 0) : True := by rcases n with rfl; exact True.intro
@@ -60,13 +62,17 @@ multiple_tail_patterns	accept	theorem f (p q r : Prop) (hp : p) (h : q ∧ r) : 
 multiple_missing_pattern	accept	theorem f (p q r : Prop) (h : p ∧ q) (k : r) : q ∧ r := by rcases h, k with ⟨⟨hp, hq⟩⟩; exact And.intro hq k
 multiple_repeated_target_leaf	accept	theorem f (p q : Prop) (h : p ∧ q) : q := by rcases h, h with ⟨⟨hp, hq⟩, _⟩; exact hq
 multiple_default_leaves_targets	accept	theorem f (p q : Prop) (h : p ∧ q) (k : q) : p ∧ q := by rcases h, k; exact h
-multiple_annotation_frozen_before_shadow	accept	theorem f (p q : Prop) (h : p ∧ q) (k : q) : q := by rcases h, k with ⟨⟨q, hq⟩, (hk : q)⟩; exact k
+multiple_annotation_frozen_before_shadow	accept	theorem f (p q : Prop) (h : p ∧ q) (k : q) : q := by rcases h, k with ⟨⟨q, hq⟩, hk : q⟩; exact k
+multiple_parenthesized_annotation_sees_shadow	reject	theorem f (p q : Prop) (h : p ∧ q) (k : q) : q := by rcases h, k with ⟨⟨q, hq⟩, (hk : q)⟩; exact k
 indexed_clear_replaced_by_constant	accept	inductive ZeroOnly : Nat → Prop where | mk : ZeroOnly 0\ntheorem f (n : Nat) (h : ZeroOnly n) : True := by rcases n, h with ⟨-, ⟨⟩⟩; exact True.intro
 indexed_clear_replaced_by_field	accept	inductive Holds : Nat → Prop where | mk (n : Nat) : Holds n\ntheorem f (n : Nat) (h : Holds n) : True := by rcases n, h with ⟨-, ⟨k⟩⟩; exact True.intro
-multiple_failure_restores_context	accept	theorem f (n : Nat) (h : n = 0) (k : (n = 0) ∧ True) : n = 0 := by\n  first\n  | rcases h, k with ⟨rfl, ⟨(bad : False), _⟩⟩\n  | exact h
+multiple_ungrouped_branch	input	theorem f (n : Nat) (h : n = 0) (k : (n = 0) ∧ True) : n = 0 := by\n  first\n  | rcases h, k with ⟨rfl, ⟨(bad : False), _⟩⟩\n  | exact h
+multiple_failure_restores_context	accept	theorem f (n : Nat) (h : n = 0) (k : (n = 0) ∧ True) : n = 0 := by\n  first\n  | (rcases h, k with ⟨rfl, ⟨(bad : False), _⟩⟩)\n  | exact h
 multiple_unknown_later_target	reject	theorem f (h : False) : True := by rcases h, missing with ⟨⟨⟩, _⟩
 multiple_target_cannot_use_earlier_pattern	reject	theorem f (p q : Prop) (h : p ∧ q) : q := by rcases h, hq with ⟨⟨hp, hq⟩, _⟩; exact hq
-multiple_wrong_later_annotation	reject	theorem f (h : False) (k : True) : True := by rcases h, k with ⟨⟨⟩, (_ : Nat)⟩
+multiple_wrong_later_annotation	reject	theorem f (h : False) (k : True) : True := by rcases h, k with ⟨⟨⟩, _ : Nat⟩
+multiple_unreachable_nested_annotation	accept	theorem f (h : False) (k : True) : True := by rcases h, k with ⟨⟨⟩, (_ : Nat)⟩
+multiple_reachable_nested_annotation	reject	theorem f (h : True) (k : True) : True := by rcases h, k with ⟨⟨⟩, (_ : Nat)⟩; exact k
 multiple_annotation_retains_original_scope	reject	theorem f (n : Nat) (h : n = 0) (k : n = 0) : True := by rcases h, k with ⟨rfl, (hk : n = 0)⟩; exact True.intro
 multiple_repeated_target_destructure	reject	theorem f (p q : Prop) (h : p ∧ q) : q := by rcases h, h with ⟨⟨hp, hq⟩, ⟨_, _⟩⟩; exact hq
 indexed_clear_removes_replacement_field	reject	inductive Holds : Nat → Prop where | mk (n : Nat) : Holds n\ntheorem f (p : Prop) (use : Nat → p) (n : Nat) (h : Holds n) : p := by rcases n, h with ⟨-, ⟨k⟩⟩; exact use k

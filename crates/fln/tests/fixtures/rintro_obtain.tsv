@@ -59,5 +59,6 @@ rintro_clear_through_indexed_cases	accept	inductive ZeroOnly : Nat → Prop wher
 rintro_clear_through_indexed_field	accept	inductive Holds : Nat → Prop where | mk (n : Nat) : Holds n\ntheorem f : (n : Nat) → Holds n → True := by rintro - ⟨k⟩; exact True.intro
 obtain_multiple_later_target_checked	reject	theorem f (h : False) : True := by obtain ⟨⟨⟩, _⟩ := h, missing
 obtain_multiple_pattern_not_in_value_scope	reject	theorem f (p q : Prop) (h : p ∧ q) : q := by obtain ⟨⟨hp, hq⟩, _⟩ := h, hq; exact hq
-obtain_multiple_bad_later_annotation	reject	theorem f (h : False) (k : True) : True := by obtain ⟨⟨⟩, (_ : Nat)⟩ := h, k
+obtain_multiple_unreachable_annotation	accept	theorem f (h : False) (k : True) : True := by obtain ⟨⟨⟩, (_ : Nat)⟩ := h, k
+obtain_multiple_bad_later_annotation	reject	theorem f (h : True) (k : True) : True := by obtain ⟨⟨⟩, (_ : Nat)⟩ := h, k; exact k
 rintro_indexed_clear_hides_field	reject	inductive Holds : Nat → Prop where | mk (n : Nat) : Holds n\ntheorem f (p : Prop) (use : Nat → p) : (n : Nat) → Holds n → p := by rintro - ⟨k⟩; exact use k

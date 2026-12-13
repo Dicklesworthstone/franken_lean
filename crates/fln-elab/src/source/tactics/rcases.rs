@@ -12,6 +12,7 @@ enum Pattern<'a> {
     One(Option<Name>),
     Substitute,
     Clear,
+    Paren(usize),
     Explicit(usize),
     Tuple(Vec<usize>),
     Alts(Vec<usize>),
@@ -20,6 +21,7 @@ enum Pattern<'a> {
 
 enum Parse<'a> {
     Visit(&'a Syntax),
+    Paren,
     Explicit,
     Tuple(usize),
     Alts(usize),
@@ -79,7 +81,7 @@ fn pattern_name(arena: &[Pattern<'_>], mut index: usize) -> Option<Name> {
     loop {
         match &arena[index] {
             Pattern::One(name) => return name.clone(),
-            Pattern::Typed(inner, _) => index = *inner,
+            Pattern::Paren(inner) | Pattern::Typed(inner, _) => index = *inner,
             Pattern::Alts(items) if items.len() == 1 => index = items[0],
             _ => return None,
         }
@@ -90,6 +92,7 @@ fn pattern_tuple(arena: &[Pattern<'_>], mut index: usize) -> (bool, Vec<usize>) 
     let mut explicit = false;
     loop {
         match &arena[index] {
+            Pattern::Paren(inner) => index = *inner,
             Pattern::Explicit(inner) => {
                 explicit = true;
                 index = *inner;
@@ -138,6 +141,10 @@ impl Context {
                         };
                         expect_atom(open, "(", "rcases parenthesis")?;
                         expect_atom(close, ")", "rcases parenthesis")?;
+                        // Only a directly typed pattern constrains target
+                        // elaboration. A parenthesized annotation is checked
+                        // later in each surviving branch (RCases.rcasesCore).
+                        pending.push(Parse::Paren);
                         pending.push(Parse::Visit(inner));
                         continue;
                     } else if node == &kind(&["rcasesPatMed"]) {
@@ -194,6 +201,7 @@ impl Context {
                         return Err(error(TacticError::UnsupportedTactic(node.clone())));
                     }
                 }
+                Parse::Paren => Pattern::Paren(values.pop().ok_or_else(malformed)?),
                 Parse::Explicit => Pattern::Explicit(values.pop().ok_or_else(malformed)?),
                 Parse::Tuple(count) => {
                     let start = values.len().checked_sub(count).ok_or_else(malformed)?;
@@ -507,6 +515,13 @@ impl Context {
                 _ => None,
             };
             match arena[subject.pattern].clone() {
+                Pattern::Paren(inner) => {
+                    subjects.push(Subject {
+                        pattern: inner,
+                        ..subject
+                    });
+                    pending.push(Step::Match(goal, subjects, clears));
+                }
                 Pattern::One(name) => {
                     if subject.rename
                         && let Some(name) = name
