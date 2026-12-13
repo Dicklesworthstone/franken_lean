@@ -9,7 +9,7 @@
 # is a serialized candidate group: every candidate is synced and validated before
 # atomic renames, and any interrupted candidate makes all consumers refuse.
 #
-# Usage: scripts/extract/gen_extern_census.sh [generate|--check|--validate|--self-test|--recover]
+# Usage: scripts/extract/gen_extern_census.sh [generate|--materialize|--check|--validate|--self-test|--recover]
 
 set -euo pipefail
 
@@ -182,6 +182,7 @@ manifest_prefix() { # extern observed-000 observed-001 observed-002 partition
   printf '# EXTERN_BUILTIN_ENVIRONMENT.txt — GENERATED publication envelope.\n'
   printf 'schema fln-extern-builtin-environment/1\n'
   printf 'extractor\tlean-reference-environment-walk-v2\n'
+  printf 'suite-lock-sha256\t%s\n' "$SUITE_ROOT"
   printf 'extern-census-sha256\t%s\n' "$(sha256sum "$extern_path" | awk '{print $1}')"
   printf 'builtin-environment-sha256\t%s\n' \
     "$(observed_group_sha256 "$observed_000_path" "$observed_001_path" "$observed_002_path")"
@@ -362,6 +363,25 @@ generate_candidates() {
   local scratch
   scratch="$(mktemp -d "$STAGING_PARENT/fln-extern-builtin-stage.XXXXXX")"
   generate_scratch "$scratch"
+  # A consumer may reconstruct missing shards, but may never bless a new
+  # envelope by regenerating the very pin it is supposed to check.
+  if [ "$MODE" = --materialize ]; then
+    local authority
+    for authority in "$MANIFEST" "$EXTERN"; do
+      if cmp -s "$authority" "$scratch/$(basename "$authority")"; then
+        continue
+      elif [ "$?" -eq 1 ]; then
+        note "violation reason=census_pin_mismatch: regenerated $(basename "$authority") differs"
+        if [ "$authority" = "$MANIFEST" ]; then
+          diff -u "$authority" "$scratch/$(basename "$authority")" >&2 || :
+        fi
+        # Private status for the materializer. A failed walk may also exit 1.
+        exit 4
+      else
+        reject "authority_unreadable" "cannot compare $authority"
+      fi
+    done
+  fi
   stage_scratch_candidates "$scratch"
 }
 
@@ -390,7 +410,7 @@ generate_scratch() { # scratch-dir
 }
 
 case "$MODE" in
-  generate)
+  generate|--materialize)
     generate_candidates
     publish_candidates
     note "published exact extern/builtin census via synced candidates and atomic renames"

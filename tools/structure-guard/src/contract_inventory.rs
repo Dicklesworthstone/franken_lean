@@ -1740,6 +1740,7 @@ fn parse_census_manifest(text: &str) -> Result<CensusManifest, InventoryError> {
         "manifest-root",
         "module-count",
         "partition-policy-sha256",
+        "suite-lock-sha256",
         "toolchain-api-count",
         "unresolved-count",
         "user-facing-data-count",
@@ -1831,6 +1832,9 @@ fn parse_census_manifest(text: &str) -> Result<CensusManifest, InventoryError> {
             )
         })?
         .to_string();
+    // The extractor validates the lock digest against all three shard headers.
+    // Even a checkout without shards must carry a well-formed binding.
+    sha("suite-lock-sha256")?;
     Ok(CensusManifest {
         extern_sha256: sha("extern-census-sha256")?,
         builtin_sha256: sha("builtin-environment-sha256")?,

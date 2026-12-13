@@ -5,7 +5,7 @@ Rust projection (bead franken_lean-pw6t).
 Joins four authorities into one canonical row per `@[extern]` declaration at the
 pin:
 
-  contracts/extern_census.tsv            the 954 extern rows (tracked)
+  contracts/extern_census.tsv            the pin's extern rows (tracked)
   contracts/builtin_environment*.tsv     telescope, hashes, safety, attributes,
                                          effect class (untracked shards; verified
                                          against EXTERN_BUILTIN_ENVIRONMENT.txt
@@ -216,16 +216,45 @@ def verify_shards():
     never a failure and never a pass."""
     if not ENVELOPE.is_file():
         raise GenerationFault(f"{relative(ENVELOPE)} is missing")
+    for source in [ENVELOPE, EXTERN_CENSUS, *ENV_SHARDS, PARTITION_SHARD]:
+        if source.with_name(source.name + CANDIDATE_SUFFIX).exists():
+            raise GenerationFault(f"{relative(source)}: interrupted census publication")
     envelope = {}
     for line in read_text(ENVELOPE).splitlines():
         if line.startswith("#") or not line.strip():
             continue
         key, _, value = line.partition("\t")
+        if key in envelope:
+            raise GenerationFault(f"duplicate census envelope field: {key}")
         envelope[key] = value
     if any(not shard.is_file() for shard in [*ENV_SHARDS, PARTITION_SHARD]):
         raise ShardsAbsent("builtin environment/partition shards are not on disk")
-    payload = b"".join(shard.read_bytes() for shard in ENV_SHARDS)
-    group = hashlib.sha256(payload).hexdigest()
+    lock = sha256_file(SUITE_LOCK)
+    if envelope.get("suite-lock-sha256") != lock:
+        raise GenerationFault("census envelope disagrees with SUITE.lock; regenerate the census")
+    prefix, _, root = ENVELOPE.read_bytes().rpartition(b"\nmanifest-root\tsha256:")
+    if root != hashlib.sha256(prefix + b"\n").hexdigest().encode("ascii") + b"\n":
+        raise GenerationFault("census envelope manifest-root mismatch")
+    policy = ROOT / "ci" / "BUILTIN_PARTITION_POLICY.txt"
+    if envelope.get("partition-policy-sha256") != sha256_file(policy):
+        raise GenerationFault("partition-policy-sha256 disagrees with the census policy")
+    digest = hashlib.sha256()
+    for shard in ENV_SHARDS:
+        with shard.open("rb") as stream:
+            bindings = []
+            for line in stream:
+                digest.update(line)
+                if line.startswith(b"constant_count\t"):
+                    break
+                if line.startswith(b"suite_lock_sha256\t"):
+                    bindings.append(line)
+            else:
+                raise GenerationFault(f"{relative(shard)}: missing constant_count")
+            if bindings != [b"suite_lock_sha256\t" + lock.encode("ascii") + b"\n"]:
+                raise GenerationFault(f"{relative(shard)}: suite_lock_sha256 disagrees with SUITE.lock")
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+    group = digest.hexdigest()
     if group != envelope.get("builtin-environment-sha256"):
         raise GenerationFault(
             "builtin-environment group digest disagrees with the envelope: "
@@ -243,6 +272,8 @@ def verify_shards():
             "extern-census digest disagrees with the envelope: "
             f"got {extern}, envelope says {envelope.get('extern-census-sha256')}"
         )
+    if lock != sha256_file(SUITE_LOCK):
+        raise GenerationFault("SUITE.lock changed during census verification")
     return {
         "builtin-environment-sha256": group,
         "builtin-partition-sha256": partition,

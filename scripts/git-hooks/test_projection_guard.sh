@@ -116,6 +116,25 @@ git add -A
 out=$(run_commit -q -m base 2>&1); code=$?
 check 'baseline consistent commit is accepted' 0 '' "$code" "$out"
 
+# The pin stays fixed. Changing only the nightly invalidates all three
+# environment headers, including when the unstaged envelope is already fresh.
+mkdir -p contracts
+envelope=contracts/EXTERN_BUILTIN_ENVIRONMENT.txt
+write_envelope() {
+    printf 'suite-lock-sha256\t%s\n' "$(sha256sum SUITE.lock | cut -d' ' -f1)" > "$envelope"
+}
+printf 'reference fixed\nnightly old\n' > SUITE.lock
+write_envelope
+git add SUITE.lock "$envelope"
+out=$(run_commit -q -m 'initial census' 2>&1); code=$?
+check 'matching lock and census are accepted' 0 '' "$code" "$out"
+printf 'reference fixed\nnightly new\n' > SUITE.lock
+write_envelope
+out=$(run_commit -q -o SUITE.lock -m 'nightly only' 2>&1); code=$?
+check 'nightly-only bump without its census is refused' 1 'suite-lock-sha256' "$code" "$out"
+out=$(run_commit -q -o SUITE.lock "$envelope" -m 'nightly and census' 2>&1); code=$?
+check 'repinned census in the same commit is accepted' 0 '' "$code" "$out"
+
 # --- case 1: source changes, projection absent from the commit ---------------
 write_source '{"id":"fln-a","title":"a"}' '{"id":"fln-b","title":"b"}' '{"id":"fln-c","title":"c"}'
 republish

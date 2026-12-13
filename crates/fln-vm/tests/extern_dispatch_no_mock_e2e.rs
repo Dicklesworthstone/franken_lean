@@ -7,7 +7,7 @@
 //!    artifacts and the real oracle-side inputs on this machine (typed skip when
 //!    the untracked shards are absent — the generator's exit 3, never a pass).
 //! 2. **A mirror tree** inside a guard-owned scratch root: the generator, the
-//!    contract, and the projection copied; the shards and lock files symlinked.
+//!    contract, lock and projection copied, the unmodified shards symlinked.
 //!    `--check` is clean through the links; a planted leftover candidate is
 //!    drift and refuses; `--recover` completes the interrupted state and the
 //!    final validation names the planted garbage; restoring the good artifact
@@ -104,11 +104,12 @@ fn the_real_generator_reports_no_drift_and_a_valid_contract() {
 /// Materialize the mirror tree: the small authorities copied, the big ones
 /// symlinked so the mirror's generator reads exactly the bytes the real one
 /// would. Returns the scratch guard and the mirror root.
-fn materialize_mirror(scratch: &ScratchRoot, real: &Path) -> PathBuf {
+fn materialize_mirror(scratch: &ScratchRoot, real: &Path, private: Option<&str>) -> PathBuf {
     let mirror = scratch.join("mirror");
     for dir in [
         "scripts/extract",
         "contracts",
+        "ci",
         "crates/fln-vm/src",
         "tribunal/epochs",
     ] {
@@ -119,6 +120,10 @@ fn materialize_mirror(scratch: &ScratchRoot, real: &Path) -> PathBuf {
             .unwrap_or_else(|error| panic!("copy {relative}: {error}"));
     };
     let link = |relative: &str| {
+        if Some(relative) == private {
+            copy(relative);
+            return;
+        }
         #[cfg(unix)]
         let linked = std::os::unix::fs::symlink(real.join(relative), mirror.join(relative));
         #[cfg(windows)]
@@ -126,6 +131,9 @@ fn materialize_mirror(scratch: &ScratchRoot, real: &Path) -> PathBuf {
         linked.unwrap_or_else(|error| panic!("link {relative}: {error}"));
     };
     copy("scripts/extract/gen_extern_rows.py");
+    copy("scripts/extract/census_materialize.sh");
+    copy("contracts/CONTRACT_HANDOFF.txt");
+    copy("ci/BUILTIN_PARTITION_POLICY.txt");
     copy("contracts/EXTERN_ROW_CONTRACT.txt");
     copy("contracts/EXTERN_BUILTIN_ENVIRONMENT.txt");
     copy("SUITE.lock");
@@ -160,6 +168,82 @@ fn materialize_mirror(scratch: &ScratchRoot, real: &Path) -> PathBuf {
     mirror
 }
 
+#[cfg(unix)]
+#[test]
+fn materializer_and_vm_refuse_lock_drift_before_reusing_any_shard() {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+    let real = repo_root();
+    let verify = |root: &Path| {
+        Command::new("bash")
+            .arg(root.join("scripts/extract/census_materialize.sh"))
+            .arg("--verify-only")
+            .current_dir(root)
+            .output()
+            .expect("launch the product gate's census verifier")
+    };
+    let warm = verify(&real);
+    if warm.status.code() == Some(3)
+        && stderr_of(&warm).contains("reason=census_absent")
+        && std::env::var_os("FLN_REQUIRE_REFERENCE").is_none()
+    {
+        eprintln!("TYPED SKIP: census absent, lock drift was not tested");
+        return;
+    }
+    assert!(warm.status.success(), "{}", stderr_of(&warm));
+    let refused = |root: &Path, reason: &str| {
+        for output in [verify(root), run_generator(root, "--check")] {
+            assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+            assert!(
+                stderr_of(&output).contains(reason),
+                "{}",
+                stderr_of(&output)
+            );
+        }
+    };
+    let scratch = ScratchRoot::create(EXTERN_E2E_PREFIX, "extern-e2e", "lock").unwrap();
+    let root = materialize_mirror(&scratch, &real, None);
+    let mut lock = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("SUITE.lock"))
+        .unwrap();
+    writeln!(lock, "\n# same reference, different lock bytes").unwrap();
+    refused(&root, "SUITE.lock");
+
+    for relative in [
+        "contracts/builtin_environment.tsv",
+        "contracts/builtin_environment.001.tsv",
+        "contracts/builtin_environment.002.tsv",
+    ] {
+        let scratch = ScratchRoot::create(EXTERN_E2E_PREFIX, "extern-e2e", "header").unwrap();
+        let root = materialize_mirror(&scratch, &real, Some(relative));
+        let path = root.join(relative);
+        assert!(path.symlink_metadata().unwrap().is_file());
+        let mut reader = BufReader::new(std::fs::File::open(&path).unwrap());
+        let mut line = String::new();
+        let prefix = "suite_lock_sha256\t";
+        let mut offset = 0;
+        loop {
+            line.clear();
+            let len = reader.read_line(&mut line).unwrap();
+            assert!(len > 0 && !line.starts_with("constant_count\t"));
+            if line.starts_with(prefix) {
+                break;
+            }
+            offset += len;
+        }
+        let mut copy = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        copy.seek(SeekFrom::Start((offset + prefix.len()) as u64))
+            .unwrap();
+        let digit = if line.as_bytes()[prefix.len()] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        copy.write_all(&[digit]).unwrap();
+        refused(&root, "suite_lock_sha256");
+    }
+}
+
 #[test]
 fn mirror_check_refusal_recover_and_final_state() {
     let real = repo_root();
@@ -174,7 +258,7 @@ fn mirror_check_refusal_recover_and_final_state() {
 
     let scratch = ScratchRoot::create(EXTERN_E2E_PREFIX, "extern-e2e", "mirror")
         .expect("create the mirror scratch root");
-    let mirror = materialize_mirror(&scratch, &real);
+    let mirror = materialize_mirror(&scratch, &real, None);
 
     // A mirror of the real artifacts is byte-clean through the links.
     let clean = run_generator(&mirror, "--check");

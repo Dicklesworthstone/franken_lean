@@ -3,12 +3,12 @@
 # against the pins that are checked in (bead fln-census-out-of-git-2ya9).
 #
 # The four census shards are 231.7 MB of the ~232 MB governed contract surface.
-# They remain tracked until removal receives explicit authorization. They are
+# They are generated locally and excluded from Git. They are
 # derived, not authored: gen_extern_census.sh walks a Reference binary pin-verified
 # against SUITE.lock and every projection is deterministic ("derived, never
 # remembered"). The compact material needed to check a future materialization is:
 #
-#   contracts/EXTERN_BUILTIN_ENVIRONMENT.txt   774 B, sha256 per census group
+#   contracts/EXTERN_BUILTIN_ENVIRONMENT.txt   lock and census group SHA-256
 #   contracts/CONTRACT_HANDOFF.txt             exact bytes= per shard
 #   SUITE.lock                                 the Reference pin itself
 #
@@ -102,7 +102,7 @@ done
 # ---- read the committed pins -----------------------------------------------------
 envelope_field() {
   local key="$1" value
-  value="$(awk -v key="$key" '$1 == key { print $2; exit }' "$ENVELOPE")"
+  value="$(awk -v key="$key" '$1 == key { print $2 }' "$ENVELOPE")"
   [ -n "$value" ] || setup_fault "envelope has no '$key' field"
   printf '%s\n' "$value"
 }
@@ -122,6 +122,24 @@ handoff_bytes() {
 
 ENV_SHA="$(envelope_field builtin-environment-sha256)"
 PARTITION_SHA="$(envelope_field builtin-partition-sha256)"
+SUITE_SHA="$(sha256sum "$SUITE_LOCK" | cut -d' ' -f1)"
+if [ "$(envelope_field manifest-root)" != "sha256:$(sed '$d' "$ENVELOPE" | sha256sum | cut -d' ' -f1)" ]; then
+  violation "manifest_root_mismatch" "the census envelope does not match its own root"
+fi
+if [ "$(envelope_field suite-lock-sha256)" != "$SUITE_SHA" ]; then
+  violation "suite_lock_mismatch" \
+    "regenerate the census and extern rows with this SUITE.lock before materializing"
+fi
+for input in "$ROOT/contracts/extern_census.tsv" "$ROOT/ci/BUILTIN_PARTITION_POLICY.txt"; do
+  [ -r "$input" ] || setup_fault "missing $input"
+  case "$input" in
+    */extern_census.tsv) binding=extern-census-sha256 ;;
+    *) binding=partition-policy-sha256 ;;
+  esac
+  if [ "$(envelope_field "$binding")" != "$(sha256sum "$input" | cut -d' ' -f1)" ]; then
+    violation "census_pin_mismatch" "$binding disagrees with $input"
+  fi
+done
 PIN_TAG="$(sed -E 's/.*tag=([^ ]+).*/\1/' <<<"$(grep -E '^reference ' "$SUITE_LOCK")")"
 [ -n "$PIN_TAG" ] || setup_fault "cannot read the Reference pin tag from $SUITE_LOCK"
 
@@ -134,6 +152,13 @@ census_matches_pins() {
   local path relative expected actual
   for path in "$OBSERVED" "$OBSERVED_001" "$OBSERVED_002" "$PARTITION"; do
     [ -f "$path" ] || return 1
+  done
+  for path in "$OBSERVED" "$OBSERVED_001" "$OBSERVED_002"; do
+    actual="$(awk -F '\t' '$1 == "suite_lock_sha256" { print $2 } $1 == "constant_count" { found=1; exit } END { if (!found) print "missing constant_count" }' "$path")"
+    if [ "$actual" != "$SUITE_SHA" ]; then
+      note "suite_lock_sha256 mismatch: $path has $actual, expected $SUITE_SHA"
+      return 1
+    fi
   done
   for path in "$OBSERVED" "$OBSERVED_001" "$OBSERVED_002" "$PARTITION"; do
     relative="${path#"$ROOT/"}"
@@ -153,6 +178,9 @@ census_matches_pins() {
   if [ "$actual" != "$PARTITION_SHA" ]; then
     note "builtin-partition digest mismatch: got $actual, pin says $PARTITION_SHA"
     return 1
+  fi
+  if [ "$(sha256sum "$SUITE_LOCK" | cut -d' ' -f1)" != "$SUITE_SHA" ]; then
+    inconclusive "governed_source_changed" "SUITE.lock changed during census verification"
   fi
   return 0
 }
@@ -190,8 +218,15 @@ if [ -x "$LEAN" ]; then
   note "regenerating census from the pinned Reference (tag=$PIN_TAG)"
   # Hand the held publication lock (fd 200) down: the generator re-opening it would
   # block on this script's own lock until its timeout.
-  FLN_EXTERN_CENSUS_LOCK_INHERITED=1 "$GENERATOR" generate \
-    || inconclusive "census_generate_failed" "gen_extern_census.sh could not publish"
+  if FLN_EXTERN_CENSUS_LOCK_INHERITED=1 "$GENERATOR" --materialize; then
+    note "generated census matched the committed authorities"
+  else
+    status=$?
+    if [ "$status" -eq 4 ]; then
+      violation "census_pin_mismatch" "generator refused the committed census"
+    fi
+    inconclusive "census_generate_failed" "gen_extern_census.sh could not publish"
+  fi
   if census_matches_pins; then
     note "census regenerated from the pin and matches the committed pins"
     exit 0

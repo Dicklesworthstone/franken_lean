@@ -205,6 +205,23 @@ path_changes_in_prospective_tree() {
 repo_root=$(git rev-parse --show-toplevel) || undecided 'not inside a git work tree'
 cd "$repo_root" || undecided "cannot enter $repo_root"
 
+# Every environment shard embeds the hash of the whole lock, even when
+# only the Rust nightly or a sibling changes. Check the prospective blobs
+# before the same stale census reaches every product-gate worker.
+census_envelope=contracts/EXTERN_BUILTIN_ENVIRONMENT.txt
+if path_changes_in_prospective_tree SUITE.lock || path_changes_in_prospective_tree "$census_envelope"; then
+    lock_hash=$(git cat-file blob :SUITE.lock | sha256sum | cut -d' ' -f1) \
+        || undecided 'cannot hash the prospective SUITE.lock'
+    bound_hash=$(git cat-file blob ":$census_envelope" | awk -F '\t' '$1 == "suite-lock-sha256" {print $2}') \
+        || undecided 'cannot read the prospective census envelope'
+    if [ "$bound_hash" != "$lock_hash" ]; then
+        say 'REFUSED — census suite-lock-sha256 does not match the prospective SUITE.lock'
+        say 'Run scripts/extract/gen_extern_census.sh generate, then python3 -I -S scripts/extract/gen_extern_rows.py.'
+        say 'Republish the contract inventory and handoff and commit the tracked projections with the lock.'
+        exit 1
+    fi
+fi
+
 # ---- rustfmt on the prospective tree ----------------------------------------
 # Bead fln-fmt-check-at-commit-time-ofo5. product-gate's first stage is
 # `cargo fmt --check`, and when it fails clippy and every workspace test are

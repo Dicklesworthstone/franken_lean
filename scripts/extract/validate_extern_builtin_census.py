@@ -657,6 +657,7 @@ def validate(args: argparse.Namespace) -> dict[str, int | str]:
     manifest = _parse_manifest(manifest_data, args.manifest)
     expected_manifest = {
         "extractor": "lean-reference-environment-walk-v2",
+        "suite-lock-sha256": expected_observed_bindings["suite_lock_sha256"],
         "extern-census-sha256": hashlib.sha256(extern_data).hexdigest(),
         "builtin-environment-sha256": hashlib.sha256(
             b"".join(observed_data)
