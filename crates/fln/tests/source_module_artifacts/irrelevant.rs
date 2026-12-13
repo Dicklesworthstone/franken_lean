@@ -222,7 +222,8 @@ fn irrelevant_headers_do_not_hide_unsupported_runtime_definitions() {
         ),
         // Transparent aliases do not expose an opaque type's representation.
         (
-            "public def Lib.unsupported (x : Lib.opaqueType) : Lib.opaqueType := x\n",
+            "public axiom lcAny : Type\npublic axiom lcErased : Type\n\
+             public def Lib.unsupported (x : Lib.opaqueType) : Lib.opaqueType := x\n",
             "source export carrier",
         ),
     ] {

@@ -180,6 +180,8 @@ fn ordinary_defaults_survive_compiled_modules_with_actual_field_dependencies() {
     use fln_elab::reducibility::{Reducibility, known_status};
 
     let base = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 universe u
 inductive Marker where | left | right
 structure Bundle (A : Type u) (fallback : A) where
@@ -328,6 +330,8 @@ fn inherited_overrides_and_proof_helpers_survive_a_physical_module_roundtrip() {
     // Inherited overrides retain their declared and frozen helper distinction
     // through ordinary definition serialization, including proof defaults.
     let base = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 inductive Token where | left | right
 structure Parent (A : Type) (P : Prop) where
   value : A
@@ -405,7 +409,8 @@ theorem proofDefault (P : Prop) (w : P) : P := (selected P w).holds
 fn polymorphic_and_proof_structures_preserve_checked_interfaces() {
     let built = compiled(&[(
         "Main",
-        "prelude\nstructure Box.{u} (A : Type u) where\n  value : A\n\
+        "prelude\naxiom lcAny : Type\naxiom lcErased : Type\n\
+         structure Box.{u} (A : Type u) where\n  value : A\n\
          structure Evidence (P : Prop) : Prop where\n  proof : P\n\
          structure Package where\n  carrier : Type\n  value : carrier\n\
          structure Detailed extends Package where\n  extra : carrier\n",
@@ -510,6 +515,7 @@ fn module_public_proof_projections_export_as_axioms_with_private_theorems() {
     let built = compiled(&[(
         "Main",
         "module\nprelude\npublic section\n\
+         axiom lcAny : Type\naxiom lcErased : Type\n\
          inductive Token where | left | right\n\
          inductive Same {α : Type} (a : α) : α -> Prop where | refl : Same a a\n\
          structure Witness where\n  value : Token\n  valid : Same value value\n\
@@ -585,6 +591,8 @@ instance instBoxedSub [SubCls m] [BaseCls m] : SubCls (Boxed ρ m) where
             r#"module
 prelude
 public section
+axiom lcAny : Type
+axiom lcErased : Type
 inductive Same {α : Sort u} (a : α) : α → Prop where
   | refl : Same a a
 class Tag (α : Type u) where

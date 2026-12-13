@@ -4,6 +4,8 @@ use super::*;
 use source_extensions::DiscrTreeKey as Key;
 
 const CARRIER: &str = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 inductive Token where
   | left
   | right
@@ -87,6 +89,8 @@ end Regional
 #[test]
 fn aliases_can_hide_instance_telescopes_targets_and_dependent_prerequisites() {
     let source = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 universe u
 inductive Token where
   | left

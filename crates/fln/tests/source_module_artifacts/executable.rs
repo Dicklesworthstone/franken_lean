@@ -6,6 +6,7 @@ use fln_elab::externs::{ExternEntry, ExternTable};
 use fln_elab::implemented_by::ImplementedByTable;
 
 const BASE: &str = r##"prelude
+import Init.Prelude
 def right.{v} (A : Sort v) (x y : A) : A := y
 @[implemented_by right] def logical.{u} (A : Sort u) (x y : A) : A := x
 @[extern c inline "#1" cpp "foreign_λ"] axiom foreign.{u} : (A : Sort u) -> A -> A
@@ -21,6 +22,7 @@ def left.{u} (A : Sort u) (x y : A) : A := x
 "#;
 
 const UNBOX_BASE: &str = r#"prelude
+import Init.Prelude
 namespace Boxing
 structure Prod (A : Type) (B : Type) where
   /-- The constructor spelling used by Init.Prelude. -/
@@ -39,6 +41,7 @@ end Boxing
 "#;
 
 const ANONYMOUS_CONSTRUCTOR_BASE: &str = r#"prelude
+import Init.Prelude
 namespace Tagging
 @[pp_using_anonymous_constructor] structure Pair (A : Type) where
   first : A
@@ -64,6 +67,7 @@ fn coercion_functions_survive_metadata_only_modules_and_diamond_imports() {
     use fln_elab::delaborator_tags::{CoeFnInfo, CoeFnKind, DelaboratorTags};
 
     let built = compiled(&[
+        COMPILER_PRELUDE,
         ("Main", "prelude\nimport Left\nimport Right"),
         (
             "Left",
@@ -76,6 +80,7 @@ fn coercion_functions_survive_metadata_only_modules_and_diamond_imports() {
         (
             "Base",
             r#"prelude
+import Init.Prelude
 namespace Coercion
 inductive A where | mk
 def a : A := A.mk
@@ -141,7 +146,7 @@ end Coercion
         }
     }
     aliases::reference_import_stdout(
-        &built,
+        &library_only(built),
         r#"prelude
 import Lean
 import Main
@@ -193,6 +198,8 @@ protected def Nat.castVal {R : Type} [CastBox R] : Nat → R :=
             r#"module
 prelude
 public section
+axiom lcAny : Type
+axiom lcErased : Type
 inductive Nat where
   | zero
   | succ (n : Nat)
@@ -213,6 +220,7 @@ inductive Nat where
 #[test]
 fn anonymous_constructor_tags_survive_owned_artifacts_and_diamond_imports() {
     let built = compiled(&[
+        COMPILER_PRELUDE,
         ("Main", "prelude\nimport Left\nimport Right"),
         ("Left", "prelude\nimport Base"),
         ("Right", "prelude\nimport Base"),
@@ -242,7 +250,7 @@ fn anonymous_constructor_tags_survive_owned_artifacts_and_diamond_imports() {
             .iter()
             .map(|artifact| metadata(&artifact.bytes).pp_anonymous_constructor.len())
             .collect::<Vec<_>>(),
-        [9, 0, 0, 0]
+        [0, 9, 0, 0, 0]
     );
     let receipt = imported(&built);
     let after =
@@ -254,7 +262,7 @@ fn anonymous_constructor_tags_survive_owned_artifacts_and_diamond_imports() {
             .iter()
             .map(|report| report.pp_anonymous_constructor)
             .collect::<Vec<_>>(),
-        [9, 0, 0, 0]
+        [0, 9, 0, 0, 0]
     );
     // Both nullary paths use the admitted structure table after physical import.
     let mut printer = fln::pretty::Printer::new(receipt.engine.environment());
@@ -270,7 +278,7 @@ fn anonymous_constructor_tags_survive_owned_artifacts_and_diamond_imports() {
         );
     }
     aliases::reference_import_stdout(
-        &built,
+        &library_only(built),
         r#"prelude
 import Lean
 import Main
@@ -297,10 +305,13 @@ run_cmd do
 
 #[test]
 fn anonymous_constructor_tags_follow_target_visibility_in_a_private_section() {
-    let built = compiled(&[(
-        "Main",
-        r#"module
+    let built = compiled(&[
+        COMPILER_PRELUDE,
+        (
+            "Main",
+            r#"module
 prelude
+public import Init.Prelude
 public structure Visible (A : Type) where
   value : A
 structure Hidden (A : Type) where
@@ -312,8 +323,9 @@ attribute [pp_using_anonymous_constructor] visible hidden
 @[pp_using_anonymous_constructor] public axiom visibleA : Type
 @[pp_using_anonymous_constructor] axiom hiddenA : Type
 "#,
-    )]);
-    let exported: std::collections::BTreeSet<_> = metadata(&built.artifacts[0].bytes)
+        ),
+    ]);
+    let exported: std::collections::BTreeSet<_> = metadata(&built.artifacts[1].bytes)
         .pp_anonymous_constructor
         .into_iter()
         .collect();
@@ -321,7 +333,7 @@ attribute [pp_using_anonymous_constructor] visible hidden
         exported,
         std::collections::BTreeSet::from([name("Visible"), name("visible"), name("visibleA")])
     );
-    assert_eq!(metadata(&built.artifacts[0].bytes).unbox, [name("Visible")]);
+    assert_eq!(metadata(&built.artifacts[1].bytes).unbox, [name("Visible")]);
     let before = fln_elab::delaborator_tags::DelaboratorTags::read(
         built.checked.checked.engine.environment(),
     )
@@ -340,7 +352,7 @@ attribute [pp_using_anonymous_constructor] visible hidden
             .unwrap()
     );
     aliases::reference_import_stdout(
-        &built,
+        &library_only(built),
         r#"prelude
 import Lean
 import Main
@@ -353,6 +365,35 @@ run_cmd do
         true,
         Some(""),
     );
+}
+
+#[test]
+fn executable_attribute_misses_require_a_closed_registry() {
+    let engine = Engine::builder().build_empty();
+    let root = engine.logical_root(&KVMap::new());
+    let probe = |imports: &str, attr: &str| {
+        let source = format!(
+            "prelude\n{imports}axiom A : Type\nattribute [pp_using_anonymous_constructor, {attr}] A"
+        );
+        let mut inputs = vec![("Main", source.as_str())];
+        if !imports.is_empty() {
+            inputs.push(("Base", "prelude\naxiom Other : Type"));
+        }
+        let err = build(&engine, &inputs, OleanWriteBudget::default()).unwrap_err();
+        assert_eq!(engine.logical_root(&KVMap::new()), root);
+        err
+    };
+    let unknown = probe("", "notRegistered");
+    assert_eq!(unknown.disposition(), ("elaboration", false, 1));
+    assert!(unknown.to_string().contains("notRegistered"));
+    for err in [
+        probe("", "unknown_parser"),
+        probe("", "My.extension"),
+        probe("", "inline"),
+        probe("import Base\n", "notRegistered"),
+    ] {
+        assert_eq!(err.disposition(), ("capability", false, 5), "{err:?}");
+    }
 }
 
 #[test]
@@ -379,7 +420,11 @@ fn invalid_anonymous_constructor_attribute_forms_and_imported_retagging_are_refu
             format!("prelude\nimport Base\nattribute [pp_using_anonymous_constructor] {target}");
         let error = build(
             &engine,
-            &[("Main", &source), ("Base", ANONYMOUS_CONSTRUCTOR_BASE)],
+            &[
+                COMPILER_PRELUDE,
+                ("Main", &source),
+                ("Base", ANONYMOUS_CONSTRUCTOR_BASE),
+            ],
             OleanWriteBudget::default(),
         )
         .unwrap_err();
@@ -396,6 +441,7 @@ fn invalid_anonymous_constructor_attribute_forms_and_imported_retagging_are_refu
 #[test]
 fn unbox_tags_survive_artifacts_and_diamond_imports_without_reexporting_inherited_tags() {
     let built = compiled(&[
+        COMPILER_PRELUDE,
         ("Main", "prelude\nimport Left\nimport Right"),
         ("Left", "prelude\nimport Base"),
         ("Right", "prelude\nimport Base"),
@@ -416,7 +462,7 @@ fn unbox_tags_survive_artifacts_and_diamond_imports_without_reexporting_inherite
             .iter()
             .map(|artifact| metadata(&artifact.bytes).unbox.len())
             .collect::<Vec<_>>(),
-        [3, 0, 0, 0]
+        [0, 3, 0, 0, 0]
     );
     let receipt = imported(&built);
     assert_eq!(
@@ -429,7 +475,7 @@ fn unbox_tags_survive_artifacts_and_diamond_imports_without_reexporting_inherite
             .iter()
             .map(|report| report.unbox)
             .collect::<Vec<_>>(),
-        [3, 0, 0, 0]
+        [0, 3, 0, 0, 0]
     );
     let probe = "theorem first (A B : Type) (a : A) (b : B) (P : A -> Prop) (h : P a) :\n\
         P ((Boxing.Prod.mk a b).fst) := h";
@@ -441,7 +487,7 @@ fn unbox_tags_survive_artifacts_and_diamond_imports_without_reexporting_inherite
         .unwrap();
     // The pin reads the serialized tag extension itself, not our native journal.
     aliases::reference_import_stdout(
-        &built,
+        &library_only(built),
         r#"prelude
 import Lean
 import Main
@@ -488,7 +534,7 @@ fn invalid_unbox_attributes_and_imported_target_updates_are_refused_atomically()
         let source = format!("prelude\nimport Base\nattribute [unbox] {target}");
         let error = build(
             &engine,
-            &[("Main", &source), ("Base", UNBOX_BASE)],
+            &[COMPILER_PRELUDE, ("Main", &source), ("Base", UNBOX_BASE)],
             OleanWriteBudget::default(),
         )
         .unwrap_err();
@@ -505,16 +551,20 @@ fn invalid_unbox_attributes_and_imported_target_updates_are_refused_atomically()
 
 #[test]
 fn unbox_export_follows_target_visibility_for_a_mixed_private_section_command() {
-    let built = compiled(&[(
-        "Main",
-        "module\nprelude\n\
+    let built = compiled(&[
+        COMPILER_PRELUDE,
+        (
+            "Main",
+            "module\nprelude\n\
+         public import Init.Prelude\n\
          public structure Visible (A : Type) where\n  value : A\n\
          structure Hidden (A : Type) where\n  value : A\n\
          attribute [unbox] Visible Hidden\n\
          @[unbox] public structure InlineVisible (A : Type) where\n  value : A\n\
          @[unbox] structure InlineHidden (A : Type) where\n  value : A\n",
-    )]);
-    let exported: std::collections::BTreeSet<_> = metadata(&built.artifacts[0].bytes)
+        ),
+    ]);
+    let exported: std::collections::BTreeSet<_> = metadata(&built.artifacts[1].bytes)
         .unbox
         .into_iter()
         .collect();
@@ -531,7 +581,7 @@ fn unbox_export_follows_target_visibility_for_a_mixed_private_section_command() 
         tags
     );
     aliases::reference_import_stdout(
-        &built,
+        &library_only(built),
         r#"prelude
 import Lean
 import Main
@@ -549,6 +599,7 @@ run_cmd do
 #[test]
 fn executable_attributes_export_owned_final_maps_across_a_diamond() {
     let built = compiled(&[
+        COMPILER_PRELUDE,
         ("Main", MAIN),
         ("Left", "prelude\nimport Base"),
         ("Right", "prelude\nimport Base"),
@@ -613,6 +664,7 @@ fn executable_attributes_export_owned_final_maps_across_a_diamond() {
     assert_eq!(
         counts,
         [
+            (name("Init.Prelude"), 0, 0),
             (name("Base"), 1, 1),
             (name("Left"), 0, 0),
             (name("Right"), 0, 0),
@@ -620,7 +672,7 @@ fn executable_attributes_export_owned_final_maps_across_a_diamond() {
         ]
     );
     aliases::reference_import_stdout(
-        &built,
+        &library_only(built),
         r##"prelude
 import Lean
 import Main
@@ -666,6 +718,7 @@ fn public_opaque_implemented_by_keeps_private_targets_and_imported_validation() 
             "module\n\
              prelude\n\
              public section\n\
+             axiom lcAny : Type\naxiom lcErased : Type\n\
              namespace First\n\
              private unsafe def runtime.{u} (A : Sort u) (x y : A) : A := y\n\
              @[implemented_by runtime] opaque logical.{u} (A : Sort u) (x y : A) : A := x\n\
@@ -751,7 +804,9 @@ fn public_opaque_private_implementation_errors_preserve_visibility_and_atomicity
     .into_iter()
     .enumerate()
     {
-        let source = format!("module\nprelude\npublic section\n{body}\n");
+        let source = format!(
+            "module\nprelude\npublic section\naxiom lcAny : Type\naxiom lcErased : Type\n{body}\n"
+        );
         let error = build(&engine, &[("Main", &source)], OleanWriteBudget::default()).unwrap_err();
         assert_eq!(error.disposition().2, 1, "{source}: {error:?}");
         if index < 2 {
@@ -765,6 +820,7 @@ fn public_opaque_private_implementation_errors_preserve_visibility_and_atomicity
     }
 
     let base = "module\nprelude\n\
+        public axiom lcAny : Type\npublic axiom lcErased : Type\n\
         unsafe def hidden (A : Type) (x y : A) : A := y\n\
         public section\n\
         @[implemented_by hidden] opaque original (A : Type) (x y : A) : A := x\n";
@@ -795,29 +851,84 @@ fn public_opaque_private_implementation_errors_preserve_visibility_and_atomicity
 
 #[test]
 fn invalid_executable_attributes_and_post_compilation_updates_are_refused_atomically() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
     let engine = Engine::builder().build_empty();
     let root = engine.logical_root(&KVMap::new());
+    let pin = aliases::pinned_lean();
+    let check = |source: &str, accepted_by_pin: bool| {
+        if let Some(pin) = &pin {
+            let mut child = Command::new(pin)
+                .arg("--stdin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(source.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if accepted_by_pin { 0 } else { 1 }),
+                "{source}: {output:?}",
+            );
+        }
+        let error = build(&engine, &[("Main", source)], OleanWriteBudget::default()).unwrap_err();
+        if accepted_by_pin {
+            // The final journal cannot reconstruct prior compilation decisions.
+            // An unsupported update must not be reported as a Lean rejection.
+            assert_eq!(
+                error.disposition(),
+                ("capability", false, 5),
+                "{source}: {error:?}"
+            );
+        } else {
+            assert_eq!(error.disposition().2, 1, "{source}: {error:?}");
+        }
+        assert_eq!(engine.logical_root(&KVMap::new()), root);
+    };
+    let with_markers = |source: &str| {
+        source.replacen(
+            "prelude\n",
+            "prelude\naxiom lcAny : Type\naxiom lcErased : Type\n",
+            1,
+        )
+    };
     for source in [
         "prelude\n@[implemented_by missing] def f (A : Type) (x : A) : A := x",
         "prelude\n@[implemented_by f] def f (A : Type) (x : A) : A := x",
         "prelude\ndef target (A : Type) (x : A) : A := x\n@[implemented_by target] def f (A : Type) : Type := A",
         "prelude\ndef target (A : Type) (x : A) : A := x\n@[local implemented_by target] def f (A : Type) (x : A) : A := x",
         "prelude\n@[scoped extern \"symbol\"] axiom f : Type",
-        // The pin's earlier generated IR is not reconstructible from a final
-        // journal, so these post-compilation updates are explicitly unsupported.
+    ] {
+        check(source, false);
+        check(&with_markers(source), false);
+    }
+    // Without the compiler markers these stop at the first polymorphic
+    // definition. With them the pin accepts all three later updates.
+    for source in [
         "prelude\ndef target (A : Type) (x : A) : A := x\ndef f (A : Type) (x : A) : A := x\nattribute [implemented_by target] f",
-        "prelude\naxiom f : Type\nattribute [extern \"symbol\"] f",
         "prelude\ndef target (A : Type) (x : A) : A := x\naxiom f : (A : Type) -> A -> A\nattribute [implemented_by target] f\nattribute [implemented_by target] f",
-        // Standalone `attribute [extern ...]` is allowed on constructors and
-        // non-theorem generated structure projections (`ExternAttr.lean:66-73`),
-        // never on ordinary definitions, theorem projections, or duplicates.
         "prelude\ndef f (A : Type) (x : A) : A := x\nattribute [extern \"symbol\"] f",
+    ] {
+        check(source, false);
+        check(&with_markers(source), true);
+    }
+    // ExternAttr.afterSet selects when to compile, not when the
+    // attribute is legal. These are accepted even in a bare prelude.
+    for source in [
+        "prelude\naxiom f : Type\nattribute [extern \"symbol\"] f",
         "prelude\ninductive UnitP : Prop where | intro : UnitP\nstructure PropBox where\n  proof : UnitP\nattribute [extern \"symbol\"] PropBox.proof",
         "prelude\ninductive N : Type where | z : N\nstructure Box where\n  mk ::\n  val : N\nattribute [extern \"first\"] Box.mk\nattribute [extern \"second\"] Box.mk",
     ] {
-        let error = build(&engine, &[("Main", source)], OleanWriteBudget::default()).unwrap_err();
-        assert_eq!(error.disposition().2, 1, "{source}: {error:?}");
-        assert_eq!(engine.logical_root(&KVMap::new()), root);
+        check(source, true);
+        check(&with_markers(source), true);
     }
 
     // Positive control: initial standalone `attribute [extern ...]` on a
@@ -881,6 +992,7 @@ fn private_decl_bridges_private_proofs_without_leaking_private_types() {
             "module\n\
              prelude\n\
              public section\n\
+             axiom lcAny : Type\naxiom lcErased : Type\n\
              inductive N : Type where | z : N | s : N -> N\n\
              inductive P : N -> Prop where | ok (n : N) : P n\n\
              inductive Q : N -> Prop where | ok (n : N) : Q n\n\
@@ -1066,6 +1178,7 @@ fn unsafe_opaque_declarations_follow_pinned_safety_and_visibility_rules() {
             "module\n\
              prelude\n\
              public section\n\
+             axiom lcAny : Type\naxiom lcErased : Type\n\
              inductive N : Type where | z : N | s : N -> N\n\
              class Inhabited (α : Type) where default : α\n\
              export Inhabited (default)\n\
@@ -1608,7 +1721,9 @@ fn exposed_private_replacements_preserve_signature_and_logical_visibility_checks
                 false,
             ),
         ] {
-            let source = format!("module\nprelude\n{body}");
+            let source = format!(
+                "module\nprelude\npublic axiom lcAny : Type\npublic axiom lcErased : Type\n{body}"
+            );
             let error =
                 build(&engine, &[("Main", &source)], OleanWriteBudget::default()).unwrap_err();
             assert_eq!(error.disposition().2, 1, "{source}: {error:?}");
@@ -2049,6 +2164,7 @@ fn unsupported_extern_abis_and_exhaustion_leave_all_companions_unchanged() {
     let mut unsupported = compiled(&[(
         "Main",
         "module\nprelude\n\
+         public axiom lcAny : Type\npublic axiom lcErased : Type\n\
          @[extern \"foreign_dependent\"] public axiom dependent (A : Type) : A -> A\n",
     )]);
     let before = executable_companions(&unsupported.artifacts[0]);
@@ -2084,6 +2200,7 @@ fn extern_abi_retains_borrows_erased_slots_and_tagged_return_contracts() {
     let mut built = compiled(&[(
         "Main",
         "module\nprelude\n\
+         public axiom lcAny : Type\npublic axiom lcErased : Type\n\
          public inductive Value where | left | right\n\
          public inductive Proof : Prop where | intro\n\
          public inductive Packet where | empty | pair (first second : Packet) \

@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 use super::*;
 
-const BASE: &str = "prelude\ninductive First where | mk\ninductive Second where | mk\nclass Choice (A : Type) where\n  value : A\n@[default_instance 2000] def firstChoice : Choice First := Choice.mk First.mk\ndef secondChoice : Choice Second := Choice.mk Second.mk";
+const BASE: &str = "prelude\naxiom lcAny : Type\naxiom lcErased : Type\n\
+    inductive First where | mk\ninductive Second where | mk\nclass Choice (A : Type) where\n  value : A\n@[default_instance 2000] def firstChoice : Choice First := Choice.mk First.mk\ndef secondChoice : Choice Second := Choice.mk Second.mk";
 
 fn assert_choice(engine: &Engine, selected: &str) {
     let root = engine.logical_root(&KVMap::new());

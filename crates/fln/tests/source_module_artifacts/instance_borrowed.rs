@@ -46,6 +46,8 @@ fn assert_declared_annotations(engine: &Engine) {
 #[test]
 fn borrowed_instance_parameters_preserve_exact_keys_and_physical_dictionary_selection() {
     let source = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 inductive Token where
   | left
   | right

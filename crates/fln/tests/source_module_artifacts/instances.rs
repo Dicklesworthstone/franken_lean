@@ -374,7 +374,8 @@ fn instance_artifacts_are_byte_stable_and_writer_exhaustion_preserves_reusable_m
 #[test]
 fn generic_instance_prerequisites_keep_absolute_telescope_positions() {
     let source = format!(
-        "{CLASS}\ninstance mapperId (A : Type) : Mapper A := Mapper.mk (fun x => x)\nclass Adapter (A : Type) where\n  apply : A -> A\ninstance adapter (A : Type) [d : Mapper A] : Adapter A := Adapter.mk (fun x => Mapper.apply x)"
+        "{CLASS}\naxiom lcAny : Type\naxiom lcErased : Type\n\
+         instance mapperId (A : Type) : Mapper A := Mapper.mk (fun x => x)\nclass Adapter (A : Type) where\n  apply : A -> A\ninstance adapter (A : Type) [d : Mapper A] : Adapter A := Adapter.mk (fun x => Mapper.apply x)"
     );
     let built = compiled(&[("Main", &source)]);
     let rows = metadata(&built.artifacts[0].bytes).instances;
@@ -403,6 +404,8 @@ fn dependent_function_prerequisites_survive_public_artifacts_and_physical_import
     let source = r#"module
 prelude
 public section
+axiom lcAny : Type
+axiom lcErased : Type
 universe u v
 inductive ExportToken where
   | left
@@ -522,7 +525,8 @@ theorem chosenCorrect (P : ExportToken -> Prop) (h : P ExportToken.right) : P ch
 fn output_parameters_preserve_the_dependency_order_of_instance_prerequisites() {
     for (annotation, expected_outputs) in [("outParam", &[0u32][..]), ("semiOutParam", &[][..])] {
         let source = format!(
-            "{PICK}\ndef {annotation}.{{u}} (A : Sort u) : Sort u := A\nclass Need (A : Type) where\n  value : Token\nclass Choose (A : {annotation} Type) where\n  value : A\ninstance needToken : Need Token := Need.mk Token.right\ninstance chooseToken : Choose Token := Choose.mk Token.right\ninstance combined {{A : Type}} [need : Need A] [choice : Choose A] : Pick := Pick.mk (@Need.value A need)"
+            "{PICK}\naxiom lcAny : Type\naxiom lcErased : Type\n\
+             def {annotation}.{{u}} (A : Sort u) : Sort u := A\nclass Need (A : Type) where\n  value : Token\nclass Choose (A : {annotation} Type) where\n  value : A\ninstance needToken : Need Token := Need.mk Token.right\ninstance chooseToken : Choose Token := Choose.mk Token.right\ninstance combined {{A : Type}} [need : Need A] [choice : Choose A] : Pick := Pick.mk (@Need.value A need)"
         );
         let built = compiled(&[("Main", &source)]);
         assert_choice(&built.checked.checked.engine, "right");
@@ -565,6 +569,8 @@ fn dependent_function_prerequisites_schedule_outputs_before_waiting_inputs() {
     for annotation in ["outParam", "semiOutParam"] {
         let source = format!(
             r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 inductive Token where
   | left
   | right
@@ -630,7 +636,8 @@ instance combined {{A B : Type}} [ready : Ready B]
 #[test]
 fn generic_and_specific_paths_preserve_selection_across_the_compiled_boundary() {
     let source = format!(
-        "{PICK}\nclass Mark (A : Type) where\n  apply : A -> Token\ninstance specific : Mark Token := Mark.mk (fun x => Token.right)\ninstance generic (A : Type) : Mark A := Mark.mk (fun x => Token.left)"
+        "{PICK}\naxiom lcAny : Type\naxiom lcErased : Type\n\
+         class Mark (A : Type) where\n  apply : A -> Token\ninstance specific : Mark Token := Mark.mk (fun x => Token.right)\ninstance generic (A : Type) : Mark A := Mark.mk (fun x => Token.left)"
     );
     let built = compiled(&[("Main", &source)]);
     let rows = metadata(&built.artifacts[0].bytes).instances;

@@ -50,9 +50,33 @@ fn build(
     )
 }
 
-const LIB: &str = "prelude\ndef identity.{u} {A : Sort u} (x : A) : A := x";
-const MAIN: &str =
-    "prelude\nimport Lib\nimport Lib\ndef use.{u} {A : Sort u} (x : A) : A := identity x";
+// These import tests need exactly one logical declaration in each module.
+// A bare prelude has no lcAny/lcErased for executable polymorphism.
+const LIB: &str = "prelude\nnoncomputable def identity.{u} {A : Sort u} (x : A) : A := x";
+const MAIN: &str = "prelude\nimport Lib\nimport Lib\nnoncomputable def use.{u} {A : Sort u} (x : A) : A := identity x";
+
+#[test]
+fn executable_identity_requires_compiler_markers_at_the_artifact_boundary() {
+    let initial = Engine::builder().build_empty();
+    let definition = "def identity.{u} {A : Sort u} (x : A) : A := x";
+    for (markers, missing) in [("", "lcAny"), ("axiom lcAny : Type\n", "lcErased")] {
+        let source = format!("prelude\n{markers}{definition}");
+        let error = build(&initial, &[("Main", &source)], OleanWriteBudget::default()).unwrap_err();
+        assert_eq!(error.disposition(), ("compilation", false, 1));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Unknown constant `{missing}`")),
+            "{error}"
+        );
+    }
+    let source = format!("prelude\naxiom lcAny : Type\naxiom lcErased : Type\n{definition}");
+    let result = build(&initial, &[("Main", &source)], OleanWriteBudget::default())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(result.artifacts[0].report.constants, 3);
+}
 
 #[test]
 fn artifacts_are_separate_importable_deltas_rechecked_by_both_engines() {
@@ -185,7 +209,10 @@ fn implicit_init_is_a_real_dependency_and_preserves_both_pinned_import_rows() {
     let result = build(
         &initial,
         &[
-            ("Main", "def use.{u} {A : Sort u} (x : A) : A := identity x"),
+            (
+                "Main",
+                "noncomputable def use.{u} {A : Sort u} (x : A) : A := identity x",
+            ),
             ("Init", LIB),
         ],
         OleanWriteBudget::default(),
@@ -215,7 +242,7 @@ fn explicit_import_phases_survive_export_and_fresh_checked_import() {
         let main = format!(
             "{header}public import Lib\npublic meta import Lib\n\
              meta import all Lib\nimport Lib\nmeta import Lib\n\
-             public def use.{{u}} {{A : Sort u}} (x : A) : A := identity x"
+             public noncomputable def use.{{u}} {{A : Sort u}} (x : A) : A := identity x"
         );
         let mut files = vec![("Main", main.as_str()), ("Lib", LIB)];
         if implicit_init {
@@ -307,7 +334,7 @@ fn changing_an_import_phase_invalidates_cached_artifacts() {
         SourceModuleInput {
             name: &names[0],
             source: b"module\nprelude\npublic import Wrapper\n\
-                      public def use.{u} {A : Sort u} (x : A) : A := identity x",
+                      public noncomputable def use.{u} {A : Sort u} (x : A) : A := identity x",
         },
         SourceModuleInput {
             name: &names[1],
@@ -392,7 +419,7 @@ fn native_extension_effects_are_not_silently_lost_in_serialization() {
         &initial,
         &[(
             "Main",
-            "prelude\nclass Container (A : Type) where\n  value : A\ninstance wrapped (A : Type) (a : A) : Container A := Container.mk a",
+            "prelude\naxiom lcAny : Type\naxiom lcErased : Type\nclass Container (A : Type) where\n  value : A\ninstance wrapped (A : Type) (a : A) : Container A := Container.mk a",
         )],
         OleanWriteBudget::default(),
     )
@@ -500,11 +527,11 @@ fn external_dependency_edges_and_local_imports_preserve_transitive_visibility() 
         &[
             (
                 "Main",
-                "prelude\nimport Local\ndef final.{u} {A : Sort u} (x : A) : A := middle x",
+                "prelude\nimport Local\nnoncomputable def final.{u} {A : Sort u} (x : A) : A := middle x",
             ),
             (
                 "Local",
-                "prelude\nimport Api\ndef middle.{u} {A : Sort u} (x : A) : A := use x",
+                "prelude\nimport Api\nnoncomputable def middle.{u} {A : Sort u} (x : A) : A := use x",
             ),
         ],
         OleanWriteBudget::default(),

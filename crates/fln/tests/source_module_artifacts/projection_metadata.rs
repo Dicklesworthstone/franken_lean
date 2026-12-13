@@ -27,6 +27,7 @@ fn projection(
 fn projection_maps_preserve_logical_indices_receiver_provenance_and_visibility() {
     let source = r#"module
 prelude
+public import Init.Prelude
 public section
 inductive ProjectionToken where
   | left
@@ -39,8 +40,13 @@ structure ProjectionRecord (A : Type) where
 private structure ProjectionHidden where
   value : ProjectionToken
 "#;
-    let built = compiled(&[("Main", source)]);
-    let artifact = &built.artifacts[0];
+    // Keep the compiler markers in the module that owns them. The native
+    // round trip needs only those two declarations from Init.Prelude.
+    let built = compiled(&[("Main", source), COMPILER_PRELUDE]);
+    assert_eq!(built.artifacts.len(), 2);
+    assert_eq!(built.artifacts[0].name, name("Init.Prelude"));
+    let artifact = &built.artifacts[1];
+    assert_eq!(artifact.name, name("Main"));
     let mut expected = vec![
         projection("ProjectionClass.evidence", "ProjectionClass.mk", 2, 0, true),
         projection("ProjectionClass.apply", "ProjectionClass.mk", 2, 1, true),
@@ -72,8 +78,9 @@ private structure ProjectionHidden where
     }
     // The ordinary field keeps its creation-time bit after the pin registers
     // its structure as a class. This does not retroactively change its receiver.
+    // Give Lean our unchanged Main and let it resolve its own full Prelude.
     aliases::reference_import(
-        &built,
+        &library_only(built),
         r#"module
 import Lean
 public import Main
@@ -98,6 +105,8 @@ run_cmd do
 #[test]
 fn reducible_ofnat_projection_keeps_literal_instance_selection_after_physical_import() {
     let source = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 universe u
 inductive Nat where
   | zero

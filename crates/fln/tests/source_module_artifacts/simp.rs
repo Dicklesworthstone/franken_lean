@@ -4,11 +4,15 @@ use super::*;
 use fln_elab::source::scope::simp;
 use fln_olean::source_extensions::{DiscrTreeKey, SimpKind};
 
+// Supply the compiler markers for the polymorphic functions in these
+// prelude-free libraries. The reference path imports them from Init.
 // Match Init.Prelude's index promotion: the constructor's explicit `a` becomes
 // a fixed parameter while keeping Eq.refl's independently checked binder style.
-const EQUALITY: &str = "inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
+const EQUALITY: &str = "axiom lcAny : Type\naxiom lcErased : Type\n\
+    inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
     def rfl.{u} {A : Sort u} {a : A} : Eq a a := @Eq.refl A a\n";
 const WRAP: &str = "prelude\n\
+    axiom lcAny : Type\naxiom lcErased : Type\n\
     inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
     def wrap.{u} {A : Sort u} (x : A) : A := x\n\
     attribute [reducible] wrap\n\
@@ -691,7 +695,7 @@ fn ordinary_simp_definitions_without_equality_keep_an_explicit_export_refusal() 
     let initial = Engine::builder().build_empty();
     let body = "@[simp] def wrap.{u} {A : Sort u} (x : A) : A := x";
     accepted(&initial, body);
-    let source = format!("prelude\n{body}");
+    let source = format!("prelude\naxiom lcAny : Type\naxiom lcErased : Type\n{body}");
     let error = build(&initial, &[("Main", &source)], OleanWriteBudget::default()).unwrap_err();
     assert!(matches!(error,
         SourceModuleBuildError::Check(SourceModuleCheckError::Extension { extension, .. })
@@ -848,6 +852,7 @@ fn private_equation_requests_preserve_public_simp_artifacts() {
     for first in ["wrap.eq_1 x", "by rw [wrap]"] {
         let source = format!(
             "module\nprelude\n\
+             public axiom lcAny : Type\npublic axiom lcErased : Type\n\
              public inductive Eq.{{u}} {{A : Sort u}} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
              @[expose] public def wrap.{{u}} {{A : Sort u}} (x : A) : A := x\n\
              theorem first.{{u}} {{A : Sort u}} (x : A) : wrap x = x := {first}\n\
@@ -1166,7 +1171,7 @@ fn definition_time_equation_options_survive_compilation_and_physical_import() {
     let files = [
         SourceModuleInput {
             name: &imported_module,
-            source: b"prelude\ndef plain.{u} {A : Sort u} (x : A) : A := x",
+            source: b"prelude\naxiom lcAny : Type\naxiom lcErased : Type\ndef plain.{u} {A : Sort u} (x : A) : A := x",
         },
         SourceModuleInput {
             name: &module,
@@ -1728,13 +1733,26 @@ fn method_specs_simp_attribute_persists_without_entering_default_simp() {
             .iter()
             .any(|entry| entry.rule.declaration == name("idN_simple"))
     );
+    // The reference accepts this opaque proof, unlike the opaque data below.
+    let proof = r#"prelude
+inductive N where | z
+inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a
+def wrap (n : N) : N := n
+@[method_specs_simp] opaque witness (n : N) : Eq (wrap n) n := Eq.refl n
+"#;
+    let error = build(&initial, &[("Main", proof)], OleanWriteBudget::default()).unwrap_err();
+    assert_eq!(error.disposition(), ("capability", false, 5), "{error:?}");
     for bad in [
         "prelude\n@[method_specs_simp] inductive Bad where | a\n",
         "prelude\n@[method_specs_simp] structure Bad where\n  x : Prop\n",
         "prelude\ninductive N where | z\n@[method_specs_simp] opaque badOpaque (n : N) : N := n\n",
     ] {
         let err = build(&initial, &[("Main", bad)], OleanWriteBudget::default()).unwrap_err();
-        assert_eq!(err.disposition().2, 1, "must refuse invalid target: {bad}");
+        assert_eq!(
+            err.disposition().2,
+            1,
+            "must refuse invalid target: {bad} {err:?}"
+        );
     }
     assert!(initial.environment().is_empty());
 }

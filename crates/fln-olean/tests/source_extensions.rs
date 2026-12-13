@@ -1426,7 +1426,7 @@ fn ext_decode_preserves_priorities_repeats_and_refuses_forged_shapes() {
     use fln_olean::source_extensions::{Decoder, EXT_EXTENSION, ExtEntry};
     use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
     use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget};
-    let rows = vec![
+    let rows = [
         ExtEntry {
             declaration: n("StateT.ext"),
             priority: 1000,

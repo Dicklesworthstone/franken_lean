@@ -3,25 +3,27 @@
 use super::*;
 use fln_olean::source_extensions::{InlineEntry, InlineKind};
 
-const BASE: &str = "prelude\n@[macro_inline] def keepFirst.{u} {A : Sort u} (x y : A) : A := x";
+const KEEP_FIRST: &str = "@[macro_inline] def keepFirst.{u} {A : Sort u} (x y : A) : A := x";
+const MARKERS: &str = "axiom lcAny : Type\naxiom lcErased : Type";
 const MAIN: &str = concat!(
     "prelude\nimport Left\nimport Right\n",
     "@[noinline, macro_inline] def lastLazy.{u} {A : Sort u} (x y : A) : A := x\n",
     "@[macro_inline, noinline] def lastStrict.{u} {A : Sort u} (x y : A) : A := x\n",
 );
 
-fn files() -> [(&'static str, &'static str); 4] {
+fn files(base: &str) -> [(&'static str, &str); 4] {
     [
         ("Main", MAIN),
         ("Left", "prelude\nimport Base"),
         ("Right", "prelude\nimport Base"),
-        ("Base", BASE),
+        ("Base", base),
     ]
 }
 
 #[test]
 fn macro_inline_exports_only_owned_final_attributes_across_a_diamond() {
-    let built = compiled(&files());
+    let base = format!("prelude\n{MARKERS}\n{KEEP_FIRST}");
+    let built = compiled(&files(&base));
     let rows: Vec<_> = built
         .artifacts
         .iter()
@@ -64,8 +66,9 @@ fn macro_inline_exports_only_owned_final_attributes_across_a_diamond() {
 
 #[test]
 fn macro_inline_artifacts_reuse_checked_cache_and_obey_aggregate_limits() {
-    let names: Vec<_> = files().iter().map(|(module, _)| name(module)).collect();
-    let sources = files();
+    let base = format!("prelude\n{MARKERS}\n{KEEP_FIRST}");
+    let sources = files(&base);
+    let names: Vec<_> = sources.iter().map(|(module, _)| name(module)).collect();
     let inputs: Vec<_> = names
         .iter()
         .zip(&sources)
@@ -137,14 +140,13 @@ fn fresh_native_and_pinned_consumers_do_not_evaluate_discarded_arguments() {
             std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
             "the actual pinned Prelude and runtime oracle are required"
         );
-        eprintln!("SKIP: pinned v4.32.0 lib/lean is unavailable");
+        eprintln!("SKIP: pinned v4.36.0 lib/lean is unavailable");
         return;
     };
     const STACK: usize = 256 * 1024 * 1024;
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
-            let built = compiled(&files());
             let path = lib.join("Init/Prelude.olean");
             let exported = std::fs::read(&path).unwrap();
             let server = std::fs::read(path.with_extension("olean.server")).unwrap();
@@ -156,6 +158,26 @@ fn fresh_native_and_pinned_consumers_do_not_evaluate_discarded_arguments() {
                 server_artifact: Some(&server),
                 private_artifact: Some(&private),
             }];
+            let import_limits = SourceOleanImportLimits::new(OleanCheckLimits::new(
+                STACK,
+                Budget::for_stack_bytes(STACK),
+            ));
+            let producer = Engine::builder()
+                .build_empty()
+                .import_olean_modules_for_source(
+                    &inputs,
+                    std::slice::from_ref(&prelude),
+                    &KVMap::new(),
+                    import_limits,
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let base = format!("prelude\nimport Init.Prelude\n{KEEP_FIRST}");
+            let built = build(&producer.engine, &files(&base), OleanWriteBudget::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
             inputs.extend(built.artifacts.iter().map(|artifact| OleanModuleInput {
                 name: &artifact.name,
                 artifact: &artifact.bytes,
@@ -166,12 +188,9 @@ fn fresh_native_and_pinned_consumers_do_not_evaluate_discarded_arguments() {
                 .build_empty()
                 .import_olean_modules_for_source(
                     &inputs,
-                    &[prelude.clone(), name("Main")],
+                    &[name("Main")],
                     &KVMap::new(),
-                    SourceOleanImportLimits::new(OleanCheckLimits::new(
-                        STACK,
-                        Budget::for_stack_bytes(STACK),
-                    )),
+                    import_limits,
                 )
                 .unwrap()
                 .into_complete()

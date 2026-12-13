@@ -44,6 +44,20 @@ mod tagged_return;
 
 const CLASS: &str = "prelude\nclass Mapper (A : Type) where\n  apply : A -> A";
 
+// Keep compiler markers in their owning module. The native importer checks
+// this small closure from scratch. The oracle supplies its own full Prelude
+// and consumes the same physical library modules.
+const COMPILER_PRELUDE: (&str, &str) = (
+    "Init.Prelude",
+    "module\nprelude\npublic axiom lcAny : Type\npublic axiom lcErased : Type\n",
+);
+
+fn library_only(mut built: SourceModuleBuild) -> SourceModuleBuild {
+    assert_eq!(built.artifacts[0].name, name("Init.Prelude"));
+    built.artifacts.remove(0);
+    built
+}
+
 fn compiled(files: &[(&str, &str)]) -> SourceModuleBuild {
     build(
         &Engine::builder().build_empty(),
@@ -88,6 +102,74 @@ fn metadata(bytes: &[u8]) -> source_extensions::SourceExtensions {
         .extension_payloads(fln::OleanWalkBudget::default(), 4 * 1024 * 1024)
         .unwrap();
     source_extensions::decode(&blocks, DecodeLimits::default()).unwrap()
+}
+
+#[test]
+fn pin_compiles_identical_clients_of_native_higher_kinded_classes() {
+    use std::process::Command;
+
+    const LIBRARY: &str = r#"prelude
+class Feed (m : Type → Type) where
+  feed : {α β : Type} → m α → (α → m β) → m β
+class Wrap (m : Type → Type) where
+  wrap : {α : Type} → α → m α
+class Chain (m : Type → Type) extends Feed m, Wrap m where
+"#;
+    const CLIENT: &str = r#"prelude
+import Init.Prelude
+import Main
+
+@[instance_reducible] def combine {m : Type → Type} (f : Feed m) (w : Wrap m) : Chain m :=
+  @Chain.mk m f w
+def run {m : Type → Type} [Chain m] {α : Type} (x : m α) : m α :=
+  Feed.feed x Wrap.wrap
+"#;
+    let built = compiled(&[("Main", LIBRARY)]);
+    assert_eq!(imported(&built).modules[0].classes, 3);
+    let Some(lean) =
+        std::env::var_os("FLN_REFERENCE_LEAN").or_else(|| std::env::var_os("FLN_REFERENCE_BIN"))
+    else {
+        assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
+        eprintln!("SKIP: downstream class compilation requires pinned Lean");
+        return;
+    };
+    let pin = Command::new(&lean).arg("--githash").output().unwrap();
+    assert!(pin.status.success());
+    assert_eq!(
+        String::from_utf8(pin.stdout).unwrap().trim(),
+        fln::OLEAN_PIN_COMMIT
+    );
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("fln-classes-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let compile = |provider: &str, module: &str, source: &str| {
+        let dir = root.join(provider);
+        let input = format!("{module}.lean");
+        let output = format!("{module}.olean");
+        std::fs::write(dir.join(&input), source).unwrap();
+        let run = Command::new(&lean)
+            .current_dir(&dir)
+            .env("LEAN_PATH", &dir)
+            .args(["-o", &output, &input])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{provider} {module} {run:?}");
+        std::fs::read(dir.join(output)).unwrap()
+    };
+    std::fs::create_dir(root.join("reference")).unwrap();
+    std::fs::create_dir(root.join("native")).unwrap();
+    compile("reference", "Main", LIBRARY);
+    std::fs::write(root.join("native/Main.olean"), &built.artifacts[0].bytes).unwrap();
+    let reference = compile("reference", "Client", CLIENT);
+    let native = compile("native", "Client", CLIENT);
+    assert!(!reference.is_empty());
+    assert!(
+        native == reference,
+        "downstream class consumer differs from pin"
+    );
 }
 
 #[test]
@@ -251,7 +333,7 @@ fn structures_and_explicit_reducibility_survive_a_compiled_module_boundary() {
     use fln_elab::reducibility::{Reducibility, ReducibilityTable};
     let built = compiled(&[(
         "Main",
-        "prelude\nstructure Holder (A : Type) where\n  value : A\ndef hidden (A : Type) (x : A) : A := x\nattribute [irreducible] hidden",
+        "prelude\naxiom lcAny : Type\naxiom lcErased : Type\nstructure Holder (A : Type) where\n  value : A\ndef hidden (A : Type) (x : A) : A := x\nattribute [irreducible] hidden",
     )]);
     let before = ReducibilityTable::read(built.checked.checked.engine.environment()).unwrap();
     let receipt = imported(&built);
@@ -503,7 +585,7 @@ fn imported_reducibility_artifacts_are_identical_after_cache_reuse() {
         },
         SourceModuleInput {
             name: &names[1],
-            source: b"prelude\nimport Base\nset_option allowUnsafeReducibility true\nattribute [reducible] alias\ndef useAlias (A : Type) (x : A) : alias A := x",
+            source: b"prelude\nimport Base\nset_option allowUnsafeReducibility true\nattribute [reducible] alias\nnoncomputable def useAlias (A : Type) (x : A) : alias A := x",
         },
     ];
     let cold = session
@@ -584,6 +666,8 @@ fn output_parameters_and_output_only_universes_keep_the_pinned_metadata() {
     let built = compiled(&[(
         "Main",
         r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 def outParam.{u} (A : Sort u) : Sort u := A
 class Convert.{u,v} (A : Type u) (B : outParam (Type v)) where
   convert : A -> B
@@ -675,8 +759,9 @@ fn warm_class_artifacts_remain_byte_identical_and_writer_failures_preserve_cache
 fn polymorphic_instances_survive_compilation_and_dual_checked_import() {
     let initial = Engine::builder().build_empty();
     let root = initial.logical_root(&KVMap::new());
-    let source =
-        format!("{CLASS}\ninstance mapperId (A : Type) : Mapper A := Mapper.mk (fun x => x)");
+    let source = format!(
+        "{CLASS}\naxiom lcAny : Type\naxiom lcErased : Type\ninstance mapperId (A : Type) : Mapper A := Mapper.mk (fun x => x)"
+    );
     let built = build(&initial, &[("Main", &source)], OleanWriteBudget::default())
         .unwrap()
         .into_complete()

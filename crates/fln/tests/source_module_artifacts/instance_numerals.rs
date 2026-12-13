@@ -4,6 +4,8 @@ use super::*;
 use source_extensions::DiscrTreeKey as Key;
 
 const NUMERALS: &str = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
 universe u
 inductive Nat where
   | zero
