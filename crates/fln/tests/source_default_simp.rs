@@ -1238,8 +1238,17 @@ fn default_rule_discrimination_preserves_occurrences_aliases_and_premises() {
         )],
     )
     .engine;
-    checked(
+    // On the pin, simp? selects and_self for all four goals. A conjunction
+    // theorem registers its components, so paired_truth alone cannot replace
+    // this rule from Init.SimpLemmas in the source seed.
+    let with_and_self = checked(
         &base,
+        &["@[simp] theorem and_self (p : Prop) : (p ∧ p) = p :=\n  \
+           propext (Iff.intro (fun h => And.left h) (fun h => And.intro h h))"],
+    )
+    .engine;
+    checked(
+        &with_and_self,
         &[concat!(
             "theorem fact_goal : True ∧ True := by simp\n",
             "theorem fact_occurrence : (True ∧ True) = True := by simp\n",
@@ -1254,6 +1263,31 @@ fn default_rule_discrimination_preserves_occurrences_aliases_and_premises() {
             "theorem missing_fact (n : Nat) : guarded_wrap n = n := by simp\n",
         ),
     );
+}
+
+#[test]
+fn an_atomic_simp_fact_is_required_for_each_indexed_use() {
+    let base = checked(
+        &engine(),
+        &[concat!(
+            "inductive Ready : Prop where | make\n",
+            "@[simp] theorem ready : Ready := Ready.make\n",
+            "abbrev ReadyAlias : Prop := Ready\n",
+            "def guarded (n : Nat) : Nat := n\n",
+            "@[simp] theorem unlock (n : Nat) (h : Ready) : guarded n = n := by rfl\n",
+        )],
+    )
+    .engine;
+    let erased = checked(&base, &["attribute [-simp] ready"]).engine;
+    for goal in [
+        "theorem direct : Ready := by simp",
+        "theorem occurrence : Ready = True := by simp",
+        "theorem alias_goal : ReadyAlias := by simp",
+        "theorem premise (n : Nat) : guarded n = n := by simp",
+    ] {
+        checked(&base, &[goal]);
+        refused_with_tactic(&erased, goal, TacticError::SimplificationNoProgress);
+    }
 }
 
 // The axiomatic head cannot disappear by definitional reduction. Every positive

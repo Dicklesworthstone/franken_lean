@@ -355,17 +355,41 @@ fn public_simp_and_protected_attributes_work_in_both_worlds_without_exposing_pro
         .unwrap();
     let api = "module\nprelude\npublic inductive Good : Prop where\n| make\n@[simp] public theorem good : Good := Good.make\n@[simp] public theorem notFalse : Not False := by\n  intro h\n  exact h\nnamespace API\n@[expose] public def wrap (n : Nat) : Nat := n\n@[simp] public protected theorem unwrap (n : Nat) : wrap n = n := by rfl\nend API\ntheorem localUse : Good := by simp\ntheorem localEquation (n : Nat) : API.wrap n = n := by simp";
     let main = "module\nprelude\npublic import Api\npublic theorem importedProp : Good := by simp\npublic theorem importedEquation (n : Nat) : API.wrap n = n := by simp\npublic theorem importedRefutation : Not False := by simp";
+    // A negated simp rule rewrites its argument to False. Here that
+    // rewrites False to itself. The seed lacks Init.SimpLemmas' separate
+    // not_false_eq_true, which is what closes this goal at the pin.
+    let error = check(&base, &[("Main", main), ("Api", api)]).unwrap_err();
+    assert!(
+        matches!(&error, SourceModuleCheckError::Source {
+            module,
+            error: fln::SourceCheckError::Command { command: 2, error, .. },
+        } if module == &n("Main") && matches!(error.as_ref(),
+            fln::EngineExecutionError::Frontend(fln::DefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::Tactic(
+                        fln_elab::source::TacticError::SimplificationNoProgress
+                    )
+                )
+            ))
+        )),
+        "{error:?}"
+    );
+    let with_equality = format!(
+        "{api}\n@[simp] public theorem notFalseEq : (Not False) = True :=\n  \
+         propext (Iff.intro (fun _ => True.intro) (fun _ => notFalse))"
+    );
+    let api = with_equality.as_str();
     let local = complete(&base, &[("Api", api)]);
     let imported = complete(&base, &[("Main", main), ("Api", api)]);
     for checked in [&local, &imported] {
         let rows =
             fln_elab::source::scope::simp::read(checked.checked.engine.environment()).unwrap();
-        for name in ["good", "notFalse", "API.unwrap"] {
+        for name in ["good", "notFalse", "notFalseEq", "API.unwrap"] {
             assert!(rows.iter().any(|row| row.declaration == n(name)), "{name}");
         }
     }
     let env = imported.checked.engine.environment();
-    for name in ["good", "notFalse", "API.unwrap"] {
+    for name in ["good", "notFalse", "notFalseEq", "API.unwrap"] {
         assert!(matches!(env.find(&n(name)), Some(ConstantInfo::Axiom(_))));
     }
     assert!(!env.contains(&private("Api", "localUse")));

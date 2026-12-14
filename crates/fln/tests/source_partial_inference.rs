@@ -357,15 +357,32 @@ fn inferred_signatures_and_companions_survive_checked_module_roundtrip() {
 
     let base = Engine::builder().build_empty();
     let name = Name::from_components(["Inferred"]);
-    let source = br#"prelude
-universe u
+    // A bare prelude has neither the polymorphic compiler markers nor
+    // the products and equalities used by the generated matchers.
+    let compiler = r#"unsafe axiom lcAny : Type
+unsafe axiom lcErased : Type
+universe v w
+structure PProd (α : Sort v) (β : Sort w) where
+  fst : α
+  snd : β
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort v where | unit
+abbrev Unit : Type := PUnit
+abbrev Unit.unit : Unit := PUnit.unit
+"#;
+    let data = r#"universe u
 class Inhabited (A : Sort u) where
   default : A
 def default {A : Sort u} [inst : Inhabited A] : A := Inhabited.default
 inductive Flag where
   | stop
   | again
-partial def rotate (flag : Flag) := match flag with
+"#;
+    let equality = r#"inductive Eq {α : Sort v} : α → α → Prop where | refl (a : α) : Eq a a
+inductive HEq : {α : Sort v} → α → {β : Sort v} → β → Prop where
+  | refl (a : α) : HEq a a
+"#;
+    let body = r#"partial def rotate (flag : Flag) := match flag with
   | Flag.stop => Flag.again
   | Flag.again => rotate Flag.stop
 partial def keep := fun {A : Type} (x : A) (flag : Flag) => match flag with
@@ -373,17 +390,25 @@ partial def keep := fun {A : Type} (x : A) (flag : Flag) => match flag with
   | Flag.again => keep x Flag.stop
 def after : Flag := keep (rotate Flag.stop) Flag.again
 "#;
-    let build = base
-        .compile_source_modules(
+    let compile = |source: &str| {
+        base.compile_source_modules(
             &[SourceModuleInput {
                 name: &name,
-                source,
+                source: source.as_bytes(),
             }],
             &name,
             &KVMap::new(),
             SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
             OleanWriteBudget::default(),
         )
+    };
+    let error = compile(&format!("prelude\n{data}{body}")).unwrap_err();
+    assert_eq!(error.disposition(), ("compilation", false, 1));
+    assert!(
+        error.to_string().contains("Unknown constant `lcAny`"),
+        "{error}"
+    );
+    let build = compile(&format!("prelude\n{compiler}{data}{equality}{body}"))
         .unwrap()
         .into_complete()
         .unwrap();
