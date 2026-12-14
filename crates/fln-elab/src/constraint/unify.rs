@@ -2203,6 +2203,12 @@ impl Engine<'_> {
             if self.try_shared_head_congruence(&lazy_left, &lazy_right, locals, pending)? {
                 return Ok(());
             }
+            if let Some((left, right)) =
+                self.unfold_non_projection_step(&lazy_left, &lazy_right, locals)?
+            {
+                pending.push_front((left, right, locals.clone()));
+                return Ok(());
+            }
         }
         // At instances and implicit transparency the pin's `isExprDefEqExpensive` reduces
         // both sides with `whnfCore` alone. A shared head's arguments are then
@@ -2267,6 +2273,15 @@ impl Engine<'_> {
                 {
                     return Ok(());
                 }
+            }
+            // Keep a record receiver available for the next congruence trial.
+            // Eagerly reducing both sides of p.x = id (Foo.mk x h).x loses
+            // the constructor that determines p, including its proof fields.
+            if let Some((left, right)) =
+                self.unfold_non_projection_step(&lazy_left, &lazy_right, locals)?
+            {
+                pending.push_front((left, right, locals.clone()));
+                return Ok(());
             }
             let left = if self.head_is_defn(&lazy_left) {
                 self.whnf_for_comparison(&lazy_left, locals)?

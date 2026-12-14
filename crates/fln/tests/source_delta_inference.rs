@@ -686,6 +686,40 @@ axiom wrapped (p : Foo) : P (wrap p.x)
 }
 
 #[test]
+fn polymorphic_identity_preserves_projection_inference() {
+    // The pinned Prelude's id is implicit-reducible, unlike an ordinary
+    // wrapper definition. Inference must retain both the data and proof fields.
+    let declarations = r#"
+axiom P : Nat → Prop
+axiom Q : Nat → Prop
+structure Foo where
+  x : Nat
+  h : Q x
+@[implicit_reducible] def id.{u} {α : Sort u} (x : α) : α := x
+axiom projected (p : Foo) : P p.x
+axiom wrapped (p : Foo) : P (id p.x)
+"#;
+    let base = check(&engine(), declarations).engine;
+    let forward = "theorem forward (x : Nat) (h : Q x) : P (id { x, h : Foo }.x) := projected _";
+    check(&base, forward);
+    check(
+        &base,
+        "theorem backward (x : Nat) (h : Q x) : P ({ x, h : Foo }.x) := wrapped _",
+    );
+    refuses_source_conversion(
+        &base,
+        "theorem missing (x : Nat) (h : Q x) : P x := projected _",
+        "missing",
+    );
+    let opaque = check(
+        &engine(),
+        &format!("{declarations}attribute [irreducible] id"),
+    )
+    .engine;
+    refuses_source_conversion(&opaque, forward, "forward");
+}
+
+#[test]
 fn source_projection_reducibility_overrides_abbreviation_hints() {
     let class = "class Choice where\n  value : Nat\n";
     let proofs = [

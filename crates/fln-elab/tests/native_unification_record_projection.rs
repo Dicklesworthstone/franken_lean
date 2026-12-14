@@ -11,7 +11,8 @@ use fln_elab::lctx::LocalDecl;
 use fln_elab::mvar::MetavarKind;
 use fln_elab::records::{RecordBudget, RecordSpec, record_declarations};
 use fln_elab::txn::ElabTxn;
-use fln_env::environment::{DeclarationBudget, Environment};
+use fln_env::constants::{ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints};
+use fln_env::environment::{DeclarationBudget, DeclarationCommitted, Environment};
 use fln_env::pmap::CollisionBudget;
 use fln_kernel::Declaration;
 use fln_kernel::capability::{Published, admit};
@@ -179,6 +180,171 @@ fn unchanged(actual: &ElabTxn, before: &ElabTxn) {
     assert_eq!(actual.lctx, before.lctx);
     assert_eq!(actual.options, before.options);
     assert_eq!(actual.seed, before.seed);
+}
+
+fn projection_transaction(status: fln_elab::reducibility::Reducibility) -> ElabTxn {
+    let mut txn = transaction();
+    let projection = record_declarations(
+        &spec(
+            "PairN",
+            vec![],
+            vec![
+                binder("left", constant("Nat")),
+                binder("right", constant("Nat")),
+            ],
+        ),
+        RecordBudget::default(),
+    )
+    .unwrap()
+    .into_iter()
+    .find(|declaration| {
+        matches!(declaration, Declaration::Defn(value) if value.base.name == name("PairN.left"))
+    })
+    .expect("the record builder generates its named left projection");
+    let identity = Declaration::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: name("identity"),
+            level_params: vec![],
+            type_: Expr::forall_e(
+                name("n"),
+                constant("Nat"),
+                constant("Nat"),
+                BinderInfo::Default,
+            ),
+        },
+        value: Expr::lam(
+            name("n"),
+            constant("Nat"),
+            Expr::bvar(0).unwrap(),
+            BinderInfo::Default,
+        ),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![name("identity")],
+    });
+    for declaration in [projection, identity] {
+        let admitted = admit(&txn.env, declaration, budget().kernel)
+            .into_complete()
+            .expect("fixture admission must answer");
+        let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted)
+        else {
+            panic!("fixture definition must pass ordinary kernel admission");
+        };
+        let Outcome::Complete(Published::Committed(DeclarationCommitted::Published(result))) =
+            checked.publish(
+                DeclarationBudget::default(),
+                CollisionBudget::default(),
+                None,
+            )
+        else {
+            panic!("checked fixture definition must publish");
+        };
+        txn.env = result.environment;
+    }
+    txn.env = fln_elab::reducibility::register(&txn.env, &name("identity"), status).unwrap();
+    txn
+}
+
+#[test]
+fn projection_inference_opens_wrappers_at_their_own_transparency() {
+    use fln_elab::reducibility::Reducibility;
+
+    for (transparency, status, accepted) in [
+        (
+            UnificationTransparency::Abbreviations,
+            Reducibility::Reducible,
+            true,
+        ),
+        (
+            UnificationTransparency::Instances,
+            Reducibility::InstanceReducible,
+            true,
+        ),
+        (
+            UnificationTransparency::Implicit,
+            Reducibility::ImplicitReducible,
+            true,
+        ),
+        (
+            UnificationTransparency::Default,
+            Reducibility::ImplicitReducible,
+            true,
+        ),
+        (
+            UnificationTransparency::Abbreviations,
+            Reducibility::InstanceReducible,
+            false,
+        ),
+        (
+            UnificationTransparency::Instances,
+            Reducibility::ImplicitReducible,
+            false,
+        ),
+        (
+            UnificationTransparency::Implicit,
+            Reducibility::Semireducible,
+            false,
+        ),
+        (
+            UnificationTransparency::Default,
+            Reducibility::Irreducible,
+            false,
+        ),
+    ] {
+        for reversed in [false, true] {
+            let mut txn = projection_transaction(status);
+            let receiver = goal(&mut txn, "receiver", constant("PairN"));
+            let known = mk("PairN", [numeral(7), numeral(9)]);
+            let left = Expr::app(constant("PairN.left"), Expr::mvar(receiver.clone()));
+            let projected = Expr::app(constant("PairN.left"), known.clone());
+            let right = Expr::app(
+                constant("identity"),
+                Expr::app(constant("identity"), projected),
+            );
+            let (left, right) = if reversed {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let before = txn.clone();
+            let mut limits = budget();
+            limits.transparency = transparency;
+            let result = txn.unify(&left, &right, limits);
+            if accepted {
+                let report = result.unwrap_or_else(|error| {
+                    panic!("{transparency:?}, {status:?}, reversed={reversed}: {error:?}")
+                });
+                assert_eq!(txn.mvars.get_assigned_expr(&receiver), Some(&known));
+                assert_eq!(report.expression_assignments, vec![receiver]);
+                assert!(report.kernel_checks > 0);
+                assert!(report.residual_metavariables.is_empty());
+            } else {
+                assert!(
+                    matches!(result, Err(UnificationError::Deferred(_))),
+                    "{transparency:?}, {status:?}, reversed={reversed}: {result:?}"
+                );
+                unchanged(&txn, &before);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_projected_value_alone_cannot_invent_the_other_record_fields() {
+    let mut txn = projection_transaction(fln_elab::reducibility::Reducibility::ImplicitReducible);
+    let receiver = goal(&mut txn, "receiver", constant("PairN"));
+    let before = txn.clone();
+    let mut limits = budget();
+    limits.transparency = UnificationTransparency::Implicit;
+    assert!(matches!(
+        txn.unify(
+            &Expr::app(constant("PairN.left"), Expr::mvar(receiver)),
+            &Expr::app(constant("identity"), numeral(7)),
+            limits,
+        ),
+        Err(UnificationError::Deferred(_))
+    ));
+    unchanged(&txn, &before);
 }
 
 #[test]

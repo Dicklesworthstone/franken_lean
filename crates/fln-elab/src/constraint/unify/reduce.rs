@@ -811,6 +811,50 @@ impl Engine<'_> {
         Ok(projection.is_some())
     }
 
+    /// The pin's `unfoldNonProjFnDefEq`: expose the non-projection first,
+    /// so a subsequent same-head comparison can infer the record receiver.
+    /// Intermediate transparency modes must do this before their eager WHNF,
+    /// just as the Default-mode delta ordering does below.
+    pub(super) fn unfold_non_projection_step(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<(Expr, Expr)>, UnificationError> {
+        if !self.budget.proj || !(left.has_expr_mvar() || right.has_expr_mvar()) {
+            return Ok(None);
+        }
+        let (Some(left_candidate), Some(right_candidate)) =
+            (self.delta_candidate(left)?, self.delta_candidate(right)?)
+        else {
+            return Ok(None);
+        };
+        let left_projection = self.is_generated_projection(&left_candidate.name)?;
+        let right_projection = self.is_generated_projection(&right_candidate.name)?;
+        if left_projection == right_projection {
+            return Ok(None);
+        }
+        let (candidate, unfold_left) = if left_projection {
+            (right_candidate, false)
+        } else {
+            (left_candidate, true)
+        };
+        if !self
+            .budget
+            .transparency
+            .can_unfold(&self.work.env, &candidate.name, candidate.hints)
+            .map_err(UnificationError::Reducibility)?
+        {
+            return Ok(None);
+        }
+        let unfolded = self.unfold_delta(candidate, locals)?;
+        Ok(Some(if unfold_left {
+            (unfolded, right.clone())
+        } else {
+            (left.clone(), unfolded)
+        }))
+    }
+
     /// The ordinary conversion rung from the pin's `isDefEqDelta` and
     /// `unfoldDefEq` (Meta/ExprDefEq.lean). Quick metavariable assignments have
     /// already run. Prefer keeping a projection folded, then unfolding reducible

@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Provision the locked suite dependencies
+        run: bash scripts/ci/checkout_asupersync.sh
       - name: Retain exact source identity
         shell: bash
         run: |
@@ -37,6 +39,17 @@ jobs:
           channel="$(python3 -I -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
           rustc -Vv | tee target/unifier-integration/compiler.txt
+      - name: Test projection inference across transparency modes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln-elab \
+            --test native_unification_record_projection \
+            --test native_unification_definition_congruence \
+            --test native_unification_projection_pending --no-fail-fast \
+            2>&1 | tee target/unifier-integration/projection-inference.log
+          cargo test --locked -p fln --test source_delta_inference --no-fail-fast \
+            2>&1 | tee target/unifier-integration/source-delta-inference.log
       - name: Test pending synthesis and assignment safety
         run: cargo test --locked -p fln-elab --test native_unification_pending --no-fail-fast
       - name: Test higher-order and pending source instances
