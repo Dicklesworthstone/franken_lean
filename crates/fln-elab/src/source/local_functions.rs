@@ -654,7 +654,14 @@ impl Context {
         if build.omitted.is_none() {
             build.result_type = Some(signature.value.clone());
         }
-        let type_ = self.forall_captured(&build.parameters, signature.value)?;
+        // Calls against the placeholder must see the written argument names,
+        // just like calls against the completed helper.
+        let (header, lambdas) = build.parameters.split_at(build.header_parameters);
+        let mut type_ = self.forall_captured(lambdas, signature.value)?;
+        if let Some(written) = &build.written_result_type {
+            type_ = self.local_function_header_type(written, &type_)?;
+        }
+        let type_ = self.forall_captured(header, type_)?;
         self.txn.lctx = build.saved.clone();
         let name = self.fresh_name()?;
         let placeholder = MVarId(name.clone());

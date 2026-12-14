@@ -768,6 +768,27 @@ theorem computed : (collect (Chain.cons 2 (Chain.cons 3 Chain.nil))).count = 5 :
 }
 
 #[test]
+fn recursive_calls_use_the_declared_argument_names_before_replay() {
+    // The body calls its argument `items`. Callers see the declared `xs`,
+    // even while the accumulator type still has to be inferred.
+    checked(
+        &engine(),
+        r#"
+inductive Chain (A : Type) where
+  | nil : Chain A
+  | cons (head : A) (tail : Chain A) : Chain A
+def count {A : Type} (bs : Chain A) : Nat :=
+  let rec loop : (A : Type) → (xs : Chain A) → _ := fun B items r =>
+    match items with
+    | Chain.nil => r
+    | Chain.cons _ tail => loop B tail (Nat.succ r)
+  loop (xs := bs) A Nat.zero
+theorem computed : count (Chain.cons 2 Chain.nil) = 1 := by rfl
+"#,
+    );
+}
+
+#[test]
 fn inferred_recursive_headers_preserve_dependent_names_and_opaque_tails() {
     execute(
         r#"
