@@ -11078,7 +11078,7 @@ pub(super) fn query(
         &mut Context::new(environment, kernel),
         evaluate,
     )
-    .map(|(declaration, _)| declaration)
+    .map(|query| query.declaration)
 }
 
 /// [`query`] with names resolved in a source scope (namespaces, `open`). With the candidate
@@ -11098,13 +11098,24 @@ pub(super) fn query_scoped(
         &mut Context::scoped(environment, kernel, scope)?,
         evaluate,
     )
+    .map(|query| (query.declaration, query.section_variables))
 }
 
 /// The query candidate and the ordered declarations it needs in its scratch environment.
 pub struct ElaboratedCheck {
     pub declaration: Declaration,
     pub section_variables: Vec<usize>,
+    /// Query-only metavariables closed over after the section-variable binders.
+    /// They are parameters of the checked candidate, not admitted assumptions.
+    pub query_metavariables: usize,
     pub auxiliary_declarations: Vec<Declaration>,
+}
+
+struct QueryTerm {
+    term: Typed,
+    level_params: Vec<Name>,
+    section_variables: Vec<usize>,
+    query_metavariables: usize,
 }
 
 pub(super) fn check_with_auxiliaries(
@@ -11125,12 +11136,9 @@ pub(super) fn check_with_auxiliaries(
             false,
         ));
     }
-    let (declaration, section_variables) = query_in(syntax, name, &mut context, false)?;
-    Ok(ElaboratedCheck {
-        declaration,
-        section_variables,
-        auxiliary_declarations: context.auxiliary_declarations,
-    })
+    let mut query = query_in(syntax, name, &mut context, false)?;
+    query.auxiliary_declarations = context.auxiliary_declarations;
+    Ok(query)
 }
 
 fn query_in(
@@ -11138,14 +11146,19 @@ fn query_in(
     name: Name,
     context: &mut Context,
     evaluate: bool,
-) -> Result<(Declaration, Vec<usize>), NatDefinitionElabError> {
+) -> Result<ElaboratedCheck, NatDefinitionElabError> {
     let saved_unsafe = context.txn.allow_unsafe;
     context.txn.allow_unsafe = evaluate;
     let query = query_term(syntax, &name, context, evaluate);
     context.txn.allow_unsafe = saved_unsafe;
-    let (term, level_params, section) = query?;
-    Ok((
-        query_declaration(
+    let QueryTerm {
+        term,
+        level_params,
+        section_variables,
+        query_metavariables,
+    } = query?;
+    Ok(ElaboratedCheck {
+        declaration: query_declaration(
             name,
             term,
             level_params,
@@ -11155,8 +11168,10 @@ fn query_in(
                 DefinitionSafety::Safe
             },
         ),
-        section,
-    ))
+        section_variables,
+        query_metavariables,
+        auxiliary_declarations: Vec::new(),
+    })
 }
 
 /// [`query_elaboration`], whose completed elaboration publishes its deprecated uses.
@@ -11165,7 +11180,7 @@ fn query_term(
     name: &Name,
     context: &mut Context,
     evaluate: bool,
-) -> Result<(Typed, Vec<Name>, Vec<usize>), NatDefinitionElabError> {
+) -> Result<QueryTerm, NatDefinitionElabError> {
     let query = query_elaboration(syntax, name, context, evaluate)?;
     context.publish_deprecated_uses()?;
     context.flush_simp_arg_lints();
@@ -11177,7 +11192,7 @@ fn query_elaboration(
     name: &Name,
     context: &mut Context,
     evaluate: bool,
-) -> Result<(Typed, Vec<Name>, Vec<usize>), NatDefinitionElabError> {
+) -> Result<QueryTerm, NatDefinitionElabError> {
     if evaluate {
         let module = context
             .source_scope
@@ -11293,7 +11308,7 @@ fn query_elaboration(
             }
             term.value = value;
         }
-        return context.close_query_section(term, Vec::new());
+        return context.close_query_section(term, Vec::new(), 0);
     }
     // `#reduce e` (`elabReduce`, Lean/Elab/BuiltinCommand.lean:459): `e` elaborated with no
     // expected type, its universe holes made parameters, then its normal form
@@ -11314,6 +11329,7 @@ fn query_elaboration(
                 type_: term.type_,
             },
             level_params,
+            0,
         );
     }
     // `#print` (`Lean/Elab/Print.lean`): its identifier or string is elaborated as `#check`
@@ -11417,6 +11433,14 @@ fn query_elaboration(
         }
     }
     context.complete_local_functions()?;
+    // The pin allows unresolved inference metavariables in `#check` output. Close them
+    // into parameters of this scratch candidate before generalizing universes, so their
+    // dependent types are checked as well. Executable terms and declarations remain closed.
+    let (term, query_metavariables) = if !evaluate && printed.is_none() {
+        context.close_query_metavariables(term)?
+    } else {
+        (term, 0)
+    };
     // `#check` generalizes universe metavariables the term leaves open to fresh
     // parameters `u_1`, `u_2`, … (the pin's `levelMVarToParam`), so `#check @List.map`
     // has a type; `#eval` needs a closed, concrete term and keeps the refusal.
@@ -11429,9 +11453,14 @@ fn query_elaboration(
     // `#eval` compiles its term (`codegen.rs`); `#check` does not.
     if evaluate {
         context.check_compiled_recursors(&term)?;
-        return Ok((term, level_params, Vec::new()));
+        return Ok(QueryTerm {
+            term,
+            level_params,
+            section_variables: Vec::new(),
+            query_metavariables,
+        });
     }
-    context.close_query_section(term, level_params)
+    context.close_query_section(term, level_params, query_metavariables)
 }
 
 impl Context {
@@ -11465,6 +11494,98 @@ impl Context {
         self.constant(&resolved).map(Some)
     }
 
+    /// Make a query's unresolved inference holes explicit parameters of its scratch
+    /// candidate. Nothing is assigned in the elaborator's metavariable context and no
+    /// assumption is added to the environment: both checkers review the whole telescope.
+    /// Dependencies come first, including holes occurring only in another hole's type.
+    fn close_query_metavariables(
+        &mut self,
+        term: Typed,
+    ) -> Result<(Typed, usize), NatDefinitionElabError> {
+        if let Some(error) = self.postponed_application_errors.first() {
+            return Err(error.clone());
+        }
+        self.resolve_instances(true)?;
+        self.resume_postponed_eliminators(true)?;
+        self.flush(true)?;
+        let mut term = Typed {
+            value: self.instantiate(&term.value)?,
+            type_: self.instantiate(&term.type_)?,
+        };
+        let mut roots = self.txn.mvars.collect_mvars(&term.value);
+        roots.extend(self.txn.mvars.collect_mvars(&term.type_));
+        let ordered = self.source_capture_goal_order(&roots)?;
+        let mut replacements = crate::mvar::MetavarStore::new();
+        let mut parameters = Vec::new();
+        for id in ordered {
+            self.tick()?;
+            let declaration = self
+                .txn
+                .mvars
+                .get_decl(&id)
+                .cloned()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            // Synthetic proof obligations and failed instance searches are not query
+            // parameters. They retain their ordinary error or capability outcome.
+            if declaration.kind != MetavarKind::Natural {
+                return Err(failure(SourceInferenceError::UnresolvedHoles {
+                    count: roots.len(),
+                }));
+            }
+            let type_ = replacements.instantiate(&self.instantiate(&declaration.type_)?);
+            if type_.has_expr_mvar() {
+                return Err(failure(SourceInferenceError::UnresolvedHoles {
+                    count: self.txn.mvars.collect_mvars(&type_).len(),
+                }));
+            }
+            let name = self.fresh_name()?;
+            let parameter = FVarId(name.clone());
+            replacements.declare(
+                id.clone(),
+                declaration.user_name,
+                type_.clone(),
+                LocalContext::new(),
+                MetavarKind::Natural,
+                0,
+                None,
+            );
+            replacements
+                .assign(
+                    id,
+                    Expr::fvar(parameter.clone()),
+                    AssignmentJustification::SyntheticHole,
+                )
+                .map_err(|error| {
+                    failure(SourceInferenceError::Unification(Box::new(
+                        UnificationError::Metavariable(error),
+                    )))
+                })?;
+            parameters.push((parameter, name, type_));
+        }
+        term.value = replacements.instantiate(&term.value);
+        term.type_ = replacements.instantiate(&term.type_);
+        let count = parameters.len();
+        for (id, name, domain) in parameters.into_iter().rev() {
+            self.tick()?;
+            term.value = term
+                .value
+                .abstract_fvar(&id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            term.type_ = term
+                .type_
+                .abstract_fvar(&id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            term.value = Expr::lam(
+                name.clone(),
+                domain.clone(),
+                term.value,
+                BinderInfo::Default,
+            );
+            term.type_ = Expr::forall_e(name, domain, term.type_, BinderInfo::Default);
+        }
+        Ok((term, count))
+    }
+
     /// The pin elaborates `#check` and `#synth` with every section variable in the local
     /// context (`runTermElabM`, vendored `Lean/Elab/Command.lean`) and prints the term with
     /// those variables as they are named there. The candidate here is closed over the variables
@@ -11476,7 +11597,8 @@ impl Context {
         &mut self,
         mut term: Typed,
         mut level_params: Vec<Name>,
-    ) -> Result<(Typed, Vec<Name>, Vec<usize>), NatDefinitionElabError> {
+        query_metavariables: usize,
+    ) -> Result<QueryTerm, NatDefinitionElabError> {
         let section = self.section_parameters(&[term.value.clone(), term.type_.clone()], false)?;
         let declared = self.source_scope.variables.locals().decls();
         let positions = section
@@ -11517,7 +11639,12 @@ impl Context {
                 level_params.push(level);
             }
         }
-        Ok((term, level_params, positions))
+        Ok(QueryTerm {
+            term,
+            level_params,
+            section_variables: positions,
+            query_metavariables,
+        })
     }
 }
 

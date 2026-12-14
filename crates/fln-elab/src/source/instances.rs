@@ -636,7 +636,7 @@ impl Context {
     /// Dependency order for closing a whole source context. The stack is
     /// explicit and each metavariable is visited once, including types of
     /// synthetic holes which ordinary term traversal cannot see.
-    fn source_capture_goal_order(
+    pub(super) fn source_capture_goal_order(
         &mut self,
         roots: &HashSet<MVarId>,
     ) -> Result<Vec<MVarId>, NatDefinitionElabError> {

@@ -135,6 +135,27 @@ fn lean_keeps_completed_query_output_before_a_later_source_failure() {
     assert!(recovered.stderr.is_empty(), "{recovered:?}");
 }
 
+#[test]
+fn lean_prints_unresolved_query_parameters_without_exposing_scratch_binders() {
+    let source = "prelude\n#check _\n#check (_ : Prop)\n#check (fun x => x)\n#check Prop\n";
+    let expected = "?m.2 : ?m.1\n?m.1 : Prop\nfun x => x : ?m.1 → ?m.1\nProp : Type\n";
+    let path = file(source);
+    let installed = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(installed.status.code(), Some(0), "{installed:?}");
+    assert_eq!(String::from_utf8_lossy(&installed.stdout), expected);
+    assert!(installed.stderr.is_empty(), "{installed:?}");
+
+    let mut input = std::io::Cursor::new(source.as_bytes());
+    let library = fln_cli::run_lean_with_input([OsString::from("--stdin")], &mut input);
+    assert_eq!(library.exit_code, 0, "{library:?}");
+    assert_eq!(library.stdout, expected);
+    assert!(library.stderr.is_empty(), "{library:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
+}
+
 /// A false `by rfl` is refused while elaborating the command at `at`, as at the
 /// pin ("Tactic `rfl` failed: The left-hand side … is not definitionally equal to
 /// the right-hand side"), and is never left for the kernel to reject.

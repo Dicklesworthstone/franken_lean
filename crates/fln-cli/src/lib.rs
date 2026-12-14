@@ -14398,9 +14398,10 @@ fn render_lean_source_check_line(
     let opened = match &checked.declaration {
         fln::Declaration::Defn(definition) => Some(
             printer
-                .open_section_variables(
+                .open_query_variables(
                     checked.scope.variables.declared(),
                     &checked.section_variables,
+                    checked.query_metavariables,
                     &definition.value,
                     &checked.checked_type,
                 )

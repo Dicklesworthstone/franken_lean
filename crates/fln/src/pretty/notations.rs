@@ -287,9 +287,10 @@ end
                 panic!("expected query")
             };
             let (value, _) = printer
-                .open_section_variables(
+                .open_query_variables(
                     check.scope.variables.declared(),
                     &check.section_variables,
+                    check.query_metavariables,
                     &definition.value,
                     &check.checked_type,
                 )

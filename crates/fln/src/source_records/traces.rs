@@ -246,6 +246,7 @@ impl Engine {
                         checker: admission.checker,
                         scope,
                         section_variables: Vec::new(),
+                        query_metavariables: 0,
                         notations: Default::default(),
                         rendering_environment: None,
                     },

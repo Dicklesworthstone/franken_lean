@@ -99,25 +99,33 @@ impl Printer<'_> {
     /// `variables`, the scope's whole `variable` list. Each is shown as the pin's message shows
     /// that variable, free in its local context: a variable a later one shadows shows as `x✝`
     /// (`LocalContext.sanitizeNames`), whether or not the later one is used. Returns the value
-    /// and type under the binders.
-    pub fn open_section_variables(
+    /// and type under the binders. Query metavariables follow the section variables and
+    /// are displayed as `?m.1`, `?m.2`, …, with their checked dependent types in scope.
+    pub fn open_query_variables(
         &mut self,
         variables: &[LocalDecl],
         positions: &[usize],
+        query_metavariables: usize,
         value: &Expr,
         type_: &Expr,
     ) -> Result<(Expr, Expr), Unsupported> {
         let mut value = value.clone();
         let mut type_ = type_.clone();
-        if positions.is_empty() {
+        if positions.is_empty() && query_metavariables == 0 {
             return Ok((value, type_));
         }
         let names = shown_names(variables)?;
-        for &position in positions {
-            self.tick()?;
-            let shown = names
+        let section_names = positions.iter().map(|&position| {
+            names
                 .get(position)
-                .ok_or(Unsupported("a section variable outside its scope"))?;
+                .cloned()
+                .ok_or(Unsupported("a section variable outside its scope"))
+        });
+        let metavariable_names =
+            (0..query_metavariables).map(|index| Ok(format!("?m.{}", index + 1)));
+        for shown in section_names.chain(metavariable_names) {
+            self.tick()?;
+            let shown = shown?;
             let (
                 ExprNode::Lam {
                     binder_type,
@@ -129,11 +137,9 @@ impl Printer<'_> {
                 },
             ) = (value.node(), type_.node())
             else {
-                return Err(Unsupported(
-                    "a #check candidate without its section binders",
-                ));
+                return Err(Unsupported("a #check candidate without its query binders"));
             };
-            self.bind(shown.clone(), binder_type);
+            self.bind(shown, binder_type);
             (value, type_) = (value_body.clone(), type_body.clone());
         }
         // The term printed next is the top of the line, as at the pin, where these variables are

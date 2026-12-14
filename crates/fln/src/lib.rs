@@ -3005,6 +3005,7 @@ impl Engine {
                     declaration,
                     auxiliary_declarations,
                     section_variables: Vec::new(),
+                    query_metavariables: 0,
                 })
             }
             SourceCommandKind::Check => {
@@ -3015,9 +3016,9 @@ impl Engine {
                     limits.kernel,
                     scope,
                 ) {
-                    // Lean's `#check` prints unresolved metavariables (`?m.1`) and
-                    // exits 0 rather than rejecting (e.g. `#check []`, `#check ⌜True⌝`).
-                    // Report a FL-INV-07 capability nonanswer instead of a false rejection.
+                    // Ordinary inference holes are closed over in the scratch candidate.
+                    // Holes outside that supported fragment still need a capability
+                    // nonanswer, rather than a false source rejection.
                     Err(fln_elab::NatDefinitionElabError::Inference(
                         fln_elab::source::SourceInferenceError::UnresolvedHoles { .. },
                     )) => {
@@ -3033,6 +3034,7 @@ impl Engine {
         let ElaboratedCheck {
             declaration,
             section_variables,
+            query_metavariables,
             auxiliary_declarations,
         } = match elaborated {
             Outcome::Complete(declaration) => declaration,
@@ -3086,6 +3088,7 @@ impl Engine {
                     checker: admission.checker,
                     scope,
                     section_variables,
+                    query_metavariables,
                     notations: Default::default(),
                     rendering_environment,
                 }),
@@ -10159,6 +10162,10 @@ pub struct SourceCheck {
     /// `variable` list, outermost first: `declaration`'s value and `checked_type` begin with
     /// one binder for each. The pin prints the term with these variables free.
     pub section_variables: Vec<usize>,
+    /// The query-only metavariables closed over immediately after section variables.
+    /// Both checker seats validate these parameters and their dependent types. The
+    /// printer reopens them as `?m.1`, `?m.2`, …; they never enter the queried environment.
+    pub query_metavariables: usize,
     /// The notations active at the command: the pin's delaborator prints an application of a
     /// notation's constant through the notation.
     pub notations: fln_parse::extensions::Notations,
@@ -19499,6 +19506,123 @@ mod tests {
                 .expect("the unchanged engine recovers after both refusals"),
             Outcome::Complete(_)
         ));
+    }
+
+    #[test]
+    fn source_check_inference_holes_are_dual_checked_parameters_without_publication() {
+        let engine = Engine::with_source_seed(EngineAdmissionLimits::new(test_budget()))
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let options = KVMap::new();
+        let before = engine.logical_root(&options);
+        for (source, expected_holes, expected_type) in [
+            ("#check _", 2, "?m.1"),
+            ("#check (_ : Nat)", 1, "Nat"),
+            ("#check []", 1, "List ?m.1"),
+            ("#check (fun x => x)", 1, "?m.1 → ?m.1"),
+            ("#check (fun (x : Nat) => (_ : Nat))", 1, "Nat → Nat"),
+        ] {
+            let checked = engine
+                .check_source_command(source.as_bytes(), &options, test_limits().admission())
+                .unwrap_or_else(|error| panic!("{source}: {error:?}"))
+                .into_complete()
+                .unwrap();
+            assert_eq!(checked.query_metavariables, expected_holes, "{source}");
+            assert_eq!(checked.environment_root, before, "{source}");
+            assert_eq!(
+                checked.checker.ground,
+                CheckerAdmissionGround::BodyCheckedAgainstDeclaredType,
+                "{source}"
+            );
+            let Declaration::Defn(candidate) = &checked.declaration else {
+                panic!("a query must produce a definition candidate")
+            };
+            for term in [&candidate.value, &candidate.base.type_] {
+                assert!(!term.has_expr_mvar(), "{source}: open expression hole");
+                assert!(!term.has_level_mvar(), "{source}: open universe hole");
+                assert!(!term.has_fvar(), "{source}: open local");
+            }
+            assert!(!engine.environment().contains(&candidate.base.name));
+            let mut printer = pretty::Printer::in_scope(engine.environment(), &checked.scope);
+            let (_, type_) = printer
+                .open_query_variables(
+                    checked.scope.variables.declared(),
+                    &checked.section_variables,
+                    checked.query_metavariables,
+                    &candidate.value,
+                    &checked.checked_type,
+                )
+                .unwrap();
+            assert_eq!(printer.expr(&type_, 0).unwrap(), expected_type, "{source}");
+            assert_eq!(engine.logical_root(&options), before, "{source}");
+        }
+
+        // The hole depends on a section variable and a lambda local. Its checked
+        // parameter must precede neither dependency, and printing must reopen both.
+        let checked = engine
+            .execute_source_commands_with_checks(
+                b"variable (A : Type)\n#check (fun (x : A) => (_ : A))",
+                &options,
+                test_limits(),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let check = &checked.checks[0];
+        assert_eq!(check.section_variables, vec![0]);
+        assert_eq!(check.query_metavariables, 1);
+        let Declaration::Defn(candidate) = &check.declaration else {
+            panic!("a scoped query must produce a definition candidate")
+        };
+        let mut printer = pretty::Printer::in_scope(engine.environment(), &check.scope);
+        let (_, type_) = printer
+            .open_query_variables(
+                check.scope.variables.declared(),
+                &check.section_variables,
+                check.query_metavariables,
+                &candidate.value,
+                &check.checked_type,
+            )
+            .unwrap();
+        assert_eq!(printer.expr(&type_, 0).unwrap(), "A → A");
+        assert_eq!(checked.batch.engine.logical_root(&options), before);
+        assert_eq!(engine.logical_root(&options), before);
+    }
+
+    #[test]
+    fn query_parameters_do_not_admit_holes_in_definitions_examples_or_evaluations() {
+        let engine = Engine::with_source_seed(EngineAdmissionLimits::new(test_budget()))
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let options = KVMap::new();
+        let before = engine.logical_root(&options);
+        for source in [
+            "def unresolved : Nat := _",
+            "example : Nat := _",
+            "#eval (_ : Nat)",
+            "#check ((0 : Nat) : Prop)",
+            "#check (by skip : False)",
+            "class Missing where\n  value : Nat\n#check (inferInstance : Missing)",
+        ] {
+            assert!(
+                engine
+                    .execute_source_commands_with_checks(
+                        source.as_bytes(),
+                        &options,
+                        test_limits(),
+                    )
+                    .is_err(),
+                "{source}: unresolved obligations and mismatches must still fail"
+            );
+            assert_eq!(engine.logical_root(&options), before, "{source}");
+            assert!(
+                !engine
+                    .environment()
+                    .contains(&Name::from_components(["unresolved"]))
+            );
+        }
     }
 
     #[test]

@@ -522,8 +522,8 @@ fn imported_scoped_syntax_activates_on_open_and_never_falsely_rejects() {
         assert_eq!(ours.status.code(), Some(1), "{name} ours: {ours:?}");
     }
 
-    // 3. Pin-accepted `#check` rows from `lr35` and unexpanded imported scoped syntax
-    //    must stop with FL-INV-07 exit 5 (`lean: capability:`), NEVER exit 1.
+    // 3. The native expansions also work in queries whose implicit parameters
+    //    remain unknown. The query is checked parametrically and prints its type.
     for (name, source) in [
         (
             "lr35_row1_check_pure",
@@ -537,20 +537,26 @@ fn imported_scoped_syntax_activates_on_open_and_never_falsely_rejects() {
             "lr35_row4_check_entails",
             "import Std.Do.SPred.Notation\nopen Std.Do\nvariable (P Q : SPred [])\n#check P ⊢ₛ Q\n",
         ),
-        (
-            "lr35_unexpanded_postcond_entails",
-            "import Std.Do.PostCond\nopen Std.Do\nvariable (P Q : PostCond Nat (.arg Nat .pure))\n#check P ⊢ₚ Q\n",
-        ),
     ] {
         let (pin, ours) = run_both(name, source);
         assert_eq!(pin.status.code(), Some(0), "{name} pin: {pin:?}");
-        assert_eq!(ours.status.code(), Some(5), "{name} ours: {ours:?}");
-        assert!(ours.stdout.is_empty(), "{name} stdout: {ours:?}");
-        assert!(
-            String::from_utf8_lossy(&ours.stderr).contains("lean: capability:"),
-            "{name} stderr: {ours:?}"
-        );
+        assert_eq!(ours.status.code(), Some(0), "{name} ours: {ours:?}");
+        assert!(ours.stderr.is_empty(), "{name} stderr: {ours:?}");
+        assert!(!ours.stdout.is_empty(), "{name} stdout: {ours:?}");
     }
+
+    // An imported macro without a native expansion is still a capability nonanswer.
+    let (pin, ours) = run_both(
+        "lr35_unexpanded_postcond_entails",
+        "import Std.Do.PostCond\nopen Std.Do\nvariable (P Q : PostCond Nat (.arg Nat .pure))\n#check P ⊢ₚ Q\n",
+    );
+    assert_eq!(pin.status.code(), Some(0), "pin: {pin:?}");
+    assert_eq!(ours.status.code(), Some(5), "ours: {ours:?}");
+    assert!(ours.stdout.is_empty(), "stdout: {ours:?}");
+    assert!(
+        String::from_utf8_lossy(&ours.stderr).contains("lean: capability:"),
+        "stderr: {ours:?}"
+    );
 
     // 4. Scoped syntax is NOT active without `open`, under `open (only)`, `open renaming`,
     //    or after `open ... in` expires.
