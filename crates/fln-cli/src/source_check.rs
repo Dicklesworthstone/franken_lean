@@ -513,6 +513,48 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
     })
 }
 
+/// A nonanswer's cause in the words of the structured projection the editor door
+/// shows (`ProjectionSnapshot`, rendered there as `inconclusive (<class>): <detail>`):
+/// the cause class, its detail (the stopped resource with its allowance and
+/// observation, a cancellation point, a missing dependency), any typed cause, then
+/// where the work had got to.
+fn inconclusive_detail(reason: fln::Inconclusive) -> String {
+    use fln_core::diag::{DiagnosticOrderPolicy, DiagnosticReport, ProjectionSnapshot};
+    let stopped: fln::Outcome<Vec<DiagnosticReport>> = fln::Outcome::Inconclusive(reason);
+    let cause =
+        match ProjectionSnapshot::from_outcome(&stopped, DiagnosticOrderPolicy::SourcePositionV1) {
+            ProjectionSnapshot::Inconclusive(cause) => cause,
+            // `from_outcome` maps an inconclusive outcome to an inconclusive snapshot.
+            other => return format!("{other:?}"),
+        };
+    let mut detail = format!("({}) {}", cause.cause_class, cause.detail.text());
+    if let Some(typed) = &cause.diagnostic {
+        detail.push_str(&format!(
+            "; typed cause {}: {}",
+            typed.class_name,
+            typed.body.text()
+        ));
+    }
+    if let Some(at) = &cause.progress {
+        detail.push_str(&format!(" (at {})", at.text()));
+    }
+    detail
+}
+
+/// An internal fault's broken invariant, detail and evidence, as the structured
+/// projection carries them.
+fn fault_detail(fault: fln::InternalFault) -> String {
+    match &fault.evidence {
+        Some(evidence) => format!(
+            "{}: {} (evidence: {})",
+            fault.invariant,
+            fault.detail.text(),
+            evidence.text()
+        ),
+        None => format!("{}: {}", fault.invariant, fault.detail.text()),
+    }
+}
+
 fn failed(class: &str, detail: &str, authority: bool, json: bool, exit: u8) -> MultiplexerOutput {
     let detail = BoundedText::new(detail.to_owned());
     let stderr = if json {
@@ -580,8 +622,8 @@ pub(super) fn run(
             let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES));
             let seed = || match fln::Engine::with_coercion_seed(admission) {
                 Ok(fln::Outcome::Complete(engine)) => Ok(engine),
-                Ok(fln::Outcome::Inconclusive(_)) => Err(imports::Failure::new("inconclusive", "source prelude could not complete", false, 3)),
-                Ok(fln::Outcome::InternalFault(_)) => Err(imports::Failure::new("internal-fault", "source prelude faulted", false, 4)),
+                Ok(fln::Outcome::Inconclusive(reason)) => Err(imports::Failure::new("inconclusive", &format!("source prelude could not complete: {}", inconclusive_detail(reason)), false, 3)),
+                Ok(fln::Outcome::InternalFault(fault)) => Err(imports::Failure::new("internal-fault", &format!("source prelude faulted: {}", fault_detail(fault)), false, 4)),
                 Err(error) => {
                     let (class, authority, exit) = admission_error_disposition(&error);
                     Err(imports::Failure::new(class, &error.to_string(), authority, exit))
@@ -617,8 +659,8 @@ pub(super) fn run(
             };
             let (result, macro_report) = match checked {
                 Ok(fln::Outcome::Complete(result)) => result,
-                Ok(fln::Outcome::Inconclusive(_)) => return failed("inconclusive", "source check exhausted its configured resources", false, json, 3),
-                Ok(fln::Outcome::InternalFault(_)) => return failed("internal-fault", "source check encountered an internal fault", false, json, 4),
+                Ok(fln::Outcome::Inconclusive(reason)) => return failed("inconclusive", &format!("source check did not finish: {}", inconclusive_detail(reason)), false, json, 3),
+                Ok(fln::Outcome::InternalFault(fault)) => return failed("internal-fault", &format!("source check encountered an internal fault: {}", fault_detail(fault)), false, json, 4),
                 Err(error) => return failed(error.class, &error.detail, error.authority, json, error.exit),
             };
             let result = crate::output::CliFastExit::new(result);
@@ -1007,5 +1049,51 @@ pub(super) fn run_goals(
             Ok(result) => result,
             Err(_) => failed_goals("internal-fault", "goals worker panicked", json, 4),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fault_detail, inconclusive_detail};
+    use fln_core::diag::{ErrorValue, ResourceReason};
+    use fln_core::outcome::ResourceUsage;
+
+    #[test]
+    fn a_stopped_check_names_its_cause_as_the_editor_door_does() {
+        assert_eq!(
+            inconclusive_detail(fln::Inconclusive::cancelled("elaborating `answer`")),
+            "(cancelled) elaborating `answer`"
+        );
+        let exhausted = fln::Inconclusive::resource(ResourceUsage {
+            reason: ResourceReason::ExecutionSteps,
+            allowed: 10,
+            observed: 11,
+        })
+        .with_progress("file 0, command 2");
+        assert_eq!(
+            inconclusive_detail(exhausted),
+            "(execution_steps) execution_steps exhausted: allowed 10, observed 11 (at file 0, command 2)"
+        );
+        let missing = fln::Inconclusive::dependency_unavailable("module `Foo` has no verdict")
+            .with_diagnostic(ErrorValue::ElaborationFailure {
+                message: "unknown import".to_owned(),
+            });
+        assert_eq!(
+            inconclusive_detail(missing),
+            "(dependency_unavailable) module `Foo` has no verdict; typed cause ElaborationFailure: unknown import"
+        );
+    }
+
+    #[test]
+    fn a_faulted_check_names_the_broken_invariant_and_its_evidence() {
+        let fault = fln::InternalFault::new("FL-INV-07", "verdict table disagrees");
+        assert_eq!(
+            fault_detail(fault.clone()),
+            "FL-INV-07: verdict table disagrees"
+        );
+        assert_eq!(
+            fault_detail(fault.with_evidence("run 7")),
+            "FL-INV-07: verdict table disagrees (evidence: run 7)"
+        );
     }
 }

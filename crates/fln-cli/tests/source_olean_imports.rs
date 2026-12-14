@@ -1155,6 +1155,14 @@ impl ImportedMacroProject {
 
     fn refused(output: std::process::Output) -> String {
         assert!(!output.status.success(), "{output:?}");
+        // The `lean` door prints an elaboration or parse error as the pin does: positioned on
+        // stdout, with an empty stderr and exit 1. Every other refusal goes to stderr alone.
+        if output.status.code() == Some(1)
+            && output.stderr.is_empty()
+            && positioned_entry_error(&output.stdout)
+        {
+            return String::from_utf8(output.stdout).unwrap();
+        }
         assert!(
             output.stdout.is_empty(),
             "partial success escaped: {output:?}"
@@ -1164,6 +1172,28 @@ impl ImportedMacroProject {
         assert!(!stderr.contains("\"outcome\":\"complete\""), "{stderr}");
         stderr
     }
+}
+
+/// Whether `stdout` starts with an error positioned in the client's entry module,
+/// `<root>/client/Main.lean:<line>:<column>: error`, the pin's form.
+fn positioned_entry_error(stdout: &[u8]) -> bool {
+    let Ok(stdout) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    let Some((path, position)) = stdout.split_once(".lean:") else {
+        return false;
+    };
+    let mut fields = position.splitn(3, ':');
+    let (Some(line), Some(column), Some(rest)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    let number = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
+    path.ends_with("/client/Main")
+        && !path.contains('\n')
+        && number(line)
+        && number(column)
+        && rest.starts_with(" error")
 }
 
 fn assert_imported_macro_execution(report: &str) -> &str {
@@ -1770,13 +1800,17 @@ fn installed_runtime_compiles_only_dispatched_imported_macros() {
     assert!(!stdout.contains("dormantMacro"), "{stdout}");
     assert!(!stdout.contains("absentMacroPrimitive"), "{stdout}");
 
-    // Earlier checks and evaluations stay unpublished if a later command
-    // actually dispatches the unsupported macro.
+    // A later command that actually dispatches the unsupported macro stops the
+    // program. The `lean` door prints the output of the commands before it, as
+    // the pin prints it (2b0a0e972), and the capability refusal on stderr; the
+    // JSON door publishes none of the earlier checks or evaluations.
     let demanded_lean = format!("{IMPORTED_MACRO_CLIENT}def demanded : Nat := _\n");
     let refused = project.native("lean", &demanded_lean, Some(&project.partition));
     assert_eq!(refused.status.code(), Some(5), "{refused:?}");
-    let error = ImportedMacroProject::refused(refused);
+    assert_eq!(refused.stdout, lean.stdout, "{refused:?}");
+    let error = String::from_utf8(refused.stderr).unwrap();
     assert!(error.contains("absentMacroPrimitive"), "{error}");
+    assert!(!error.contains("\"outcome\":\"complete\""), "{error}");
 
     let demanded_run = format!("{executable}#eval _\n");
     assert_macro_program_refusal(
@@ -1998,9 +2032,11 @@ fn default_door_imported_macro_choices_are_transactional() {
     );
 
     // A resource stop remains inconclusive even when another reading succeeds.
+    // `loopChoice%` expands to itself, so the pin stops at its default
+    // `maxRecDepth` too; lowering that option is refused here, since this engine
+    // does not read it.
     let exhausted = concat!(
         "prelude\nimport AdmittedSourceMacro\n",
-        "set_option maxRecDepth 64\n",
         "def exhausted : Nat := loopChoice% [41]\n",
     );
     let oracle = project.oracle(exhausted);
