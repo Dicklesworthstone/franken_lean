@@ -259,3 +259,59 @@ fn an_equation_the_pin_states_with_its_matcher_is_refused_typed() {
         assert!(refused.contains("MatchInStatement"), "{source}: {refused}");
     }
 }
+
+#[test]
+fn simp_lemma_realizes_equations_but_dsimp_reducible_and_projections_do_not() {
+    let base = check(
+        &engine(),
+        r#"
+def wrapped (n : Nat) : Nat := n + 1
+abbrev abbr (n : Nat) : Nat := n + 1
+structure Box where
+  val : Nat
+def copy (n : Nat) : Nat := match n with
+  | .zero => 0
+  | .succ k => Nat.succ (copy k)
+"#,
+    );
+    assert!(!base.environment().contains(&name("wrapped.eq_1")));
+    assert!(!base.environment().contains(&name("copy.eq_1")));
+
+    // `dsimp [wrapped]`, `simp [abbr]`, and `simp [Box.val]` must NOT realize equations
+    // (`Simp.lean:281-282`, `Simp.ignoreEquations`).
+    let ignored = check(
+        &base,
+        r#"
+theorem dsimp_only (n : Nat) : wrapped n = n + 1 := by dsimp [wrapped]
+theorem simp_abbrev (n : Nat) : abbr n = n + 1 := by simp [abbr]
+theorem simp_proj (n : Nat) : (Box.mk n).val = n := by simp [Box.val]
+"#,
+    );
+    assert!(!ignored.environment().contains(&name("wrapped.eq_1")));
+    assert!(!ignored.environment().contains(&name("abbr.eq_1")));
+    assert!(!ignored.environment().contains(&name("Box.val.eq_1")));
+
+    // Positive `simp` / `simp only` realizes equations for both simple and recursive defs.
+    let realized = check(
+        &base,
+        r#"
+theorem simp_wrapped (n : Nat) : wrapped n = n + 1 := by simp only [wrapped]
+theorem simp_copy (n : Nat) : copy n = n := by
+  induction n with
+  | zero => rfl
+  | succ k ih => simp only [copy, ih]
+"#,
+    );
+    assert!(matches!(
+        realized.environment().find(&name("wrapped.eq_1")),
+        Some(ConstantInfo::Thm(_))
+    ));
+    assert!(matches!(
+        realized.environment().find(&name("copy.eq_1")),
+        Some(ConstantInfo::Thm(_))
+    ));
+    assert!(matches!(
+        realized.environment().find(&name("copy.eq_2")),
+        Some(ConstantInfo::Thm(_))
+    ));
+}

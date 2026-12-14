@@ -430,3 +430,19 @@ def sharedMatch (f : Flag) : Nat :=
         "owner definition must not receive the matcher's @[inline] tag"
     );
 }
+
+#[test]
+fn single_arm_identifier_match_expands_simply_without_declaring_a_matcher() {
+    let after = check(
+        &with_unit(),
+        r#"
+def simpleVar : Nat -> Nat
+  | n => n + 1
+theorem simpleVar_ok : simpleVar 4 = 5 := rfl
+"#,
+    );
+    assert!(
+        !after.environment().contains(&name("simpleVar.match_1")),
+        "1-discriminant 1-arm variable match must not declare a matcher (Lean Match.lean:1290)"
+    );
+}

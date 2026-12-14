@@ -277,13 +277,17 @@ impl<'a> Checkpoint<'a> {
             recursion::RecursionError::GeneralizeParameter { owner, position },
         )) = problem
         {
-            if let Some(decreasing) = self
+            if let Some(candidate) = self
                 .next
                 .checked_sub(1)
                 .and_then(|index| self.candidates.get(index))
-                .and_then(|candidate| candidate.decreasing())
+                && let Some(decreasing) = candidate.decreasing()
                 && owner == &self.build.parameters[decreasing].id
-                && *position < decreasing
+                && (if matches!(candidate, Candidate::Course { .. }) {
+                    *position != decreasing && *position < self.build.parameters.len()
+                } else {
+                    *position < decreasing
+                })
                 && self.generalized_parameters.insert(*position)
             {
                 // Rebuild the same candidate with a strictly larger mask.

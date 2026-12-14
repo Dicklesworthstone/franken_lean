@@ -149,6 +149,7 @@ impl Context {
         };
         let closed = std::mem::take(&mut self.local_function_lifting.closed);
         let mut result = Vec::new();
+        let mut lifted_defs: Vec<DefinitionVal> = Vec::new();
         for Closed {
             name,
             term,
@@ -240,66 +241,86 @@ impl Context {
                         .reducibilities
                         .push((name.clone(), status));
                 }
-                result.push(Declaration::Defn(DefinitionVal {
+                let helper_def = DefinitionVal {
                     base,
                     value: term.value,
                     hints: ReducibilityHints::Regular(1),
                     safety,
                     all: vec![name],
-                }));
+                };
+                if helper_def.safety == DefinitionSafety::Safe {
+                    lifted_defs.push(helper_def.clone());
+                }
+                result.push(Declaration::Defn(helper_def));
             }
         }
         // Admit `<f>._sunfold` beside every non-Prop-typed safe structurally recursive
-        // definition (`Lean/Elab/PreDefinition/Structural/SmartUnfolding.lean:66-74`),
-        // after the owner itself has been admitted so self-calls resolve against `f`.
+        // definition and lifted `let rec` helper
+        // (`Lean/Elab/PreDefinition/Structural/SmartUnfolding.lean:66-74`),
+        // after the helper/owner itself has been admitted so self-calls resolve.
+        for helper_def in &lifted_defs {
+            if !self
+                .txn
+                .env
+                .contains(&Name::str(helper_def.base.name.clone(), "_sunfold"))
+                && !self.is_prop_typed_definition(helper_def)
+                && let Some(sunfold) =
+                    super::super::recursion::structural_smart_unfolding(&self.txn.env, helper_def)
+            {
+                result.push(Declaration::Defn(sunfold));
+            }
+        }
         if let Declaration::Defn(definition) = owner
             && definition.safety == DefinitionSafety::Safe
             && !self
                 .txn
                 .env
                 .contains(&Name::str(definition.base.name.clone(), "_sunfold"))
+            && !self.is_prop_typed_definition(definition)
+            && let Some(compiled) =
+                super::super::recursion::structural_smart_unfolding(&self.txn.env, definition)
         {
-            let is_prop_type = self
-                .known_type(&definition.base.type_)
-                .ok()
-                .flatten()
-                .and_then(|sort| self.whnf(&sort).ok())
-                .is_some_and(
-                    |sort| matches!(sort.node(), ExprNode::Sort { level } if level.is_always_zero()),
-                );
-            if !is_prop_type
-                && let Some(compiled) =
-                    super::super::recursion::structural_smart_unfolding(&self.txn.env, definition)
-            {
-                let sunfold = if let Some(state) = self.matcher_state.as_mut()
-                    && let Some((matcher_value, row)) = state.sunfold_matcher.take()
-                    && let Some(matched) =
-                        super::super::recursion::structural_smart_unfolding_from_matcher(
-                            &self.txn.env,
-                            definition,
-                            &matcher_value,
-                            &row,
-                        ) {
-                    state.compiled_sunfold = Some(compiled);
-                    matched
-                } else {
-                    compiled
-                };
-                result.push(Declaration::Defn(sunfold));
-            }
+            let sunfold = if let Some(state) = self.matcher_state.as_mut()
+                && let Some((matcher_value, row)) = state.sunfold_matcher.take()
+                && let Some(matched) =
+                    super::super::recursion::structural_smart_unfolding_from_matcher(
+                        &self.txn.env,
+                        definition,
+                        &matcher_value,
+                        &row,
+                    ) {
+                state.compiled_sunfold = Some(compiled);
+                matched
+            } else {
+                compiled
+            };
+            result.push(Declaration::Defn(sunfold));
         }
-        // A course-of-values definition's executable companion is admitted after every
-        // lifted helper its original body may call.
-        if let Declaration::Defn(definition) = owner
-            && definition.safety == DefinitionSafety::Safe
-            && self.course_definitions.contains(&definition.base.name)
-            && !self
-                .txn
-                .env
-                .contains(&Name::str(definition.base.name.clone(), "_unsafe_rec"))
-            && let Some(companion) = super::super::recursion::structural_companion(definition)
-        {
-            result.push(Declaration::Mutual(vec![companion]));
+        // Structural definitions' executable companions (`<f>._unsafe_rec`) are admitted
+        // after every lifted helper their original body may call (`Structural/Main.lean:198`,
+        // `shouldGenCodeFor`: every safe non-theorem, non-noncomputable structural `def`).
+        if !self.declaration_is_noncomputable {
+            for helper_def in &lifted_defs {
+                if !self
+                    .txn
+                    .env
+                    .contains(&Name::str(helper_def.base.name.clone(), "_unsafe_rec"))
+                    && let Some(companion) =
+                        super::super::recursion::structural_companion(helper_def)
+                {
+                    result.push(Declaration::Mutual(vec![companion]));
+                }
+            }
+            if let Declaration::Defn(definition) = owner
+                && definition.safety == DefinitionSafety::Safe
+                && !self
+                    .txn
+                    .env
+                    .contains(&Name::str(definition.base.name.clone(), "_unsafe_rec"))
+                && let Some(companion) = super::super::recursion::structural_companion(definition)
+            {
+                result.push(Declaration::Mutual(vec![companion]));
+            }
         }
         if let Declaration::Defn(definition) = owner
             && definition.safety == DefinitionSafety::Safe
@@ -308,6 +329,16 @@ impl Context {
             result.push(Declaration::Mutual(vec![companion]));
         }
         Ok(result)
+    }
+
+    fn is_prop_typed_definition(&mut self, definition: &DefinitionVal) -> bool {
+        self.known_type(&definition.base.type_)
+            .ok()
+            .flatten()
+            .and_then(|sort| self.whnf(&sort).ok())
+            .is_some_and(
+                |sort| matches!(sort.node(), ExprNode::Sort { level } if level.is_always_zero()),
+            )
     }
 
     pub(in crate::source) fn take_local_function_reducibilities(

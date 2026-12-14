@@ -1308,7 +1308,7 @@ impl Context {
         };
         let mut generalized = Vec::new();
         if recursive {
-            self.recursive_indices(name, &parameters, &indices)?;
+            self.recursive_indices(name, &parameters, &indices, false)?;
         } else {
             let mut dependencies: HashSet<_> =
                 indices.iter().map(|index| index.id.clone()).collect();

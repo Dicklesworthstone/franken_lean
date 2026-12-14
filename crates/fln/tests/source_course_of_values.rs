@@ -704,3 +704,97 @@ theorem check_all : Tree.size (.node .leaf .leaf) + fib 6 + outer 5 = 16 := rfl
         }
     }
 }
+
+#[test]
+fn course_structural_parity_trailing_fixed_higher_order_and_let_rec_companions() {
+    use fln::ConstantInfo;
+    use fln_core::expr::ExprNode;
+
+    let checked = check(
+        r#"
+def count (n : Nat) (b : Bool) : Nat := match n with
+  | .zero => 0
+  | .succ k => if b then count k b + 1 else count k b + 2
+
+def sumAcc (n acc : Nat) : Nat := match n with
+  | .zero => acc
+  | .succ k => sumAcc k (acc + k)
+
+inductive Branching where
+  | leaf (value : Nat)
+  | node (children : Nat -> Branching)
+
+def follow (tree : Branching) (route : Nat) : Nat := match tree with
+  | .leaf value => value
+  | .node children => follow (children route) (route + 1)
+
+inductive HTree : Nat -> Type where
+  | leaf (index : Nat) (value : Nat) : HTree index
+  | node (index : Nat) (child : (n : Nat) -> HTree n) : HTree index
+
+def hmap (delta : Nat) (index : Nat) (tree : HTree index) : HTree index := match tree with
+  | .leaf k value => HTree.leaf k (value + delta)
+  | .node k child => HTree.node k (fun n => hmap delta n (child n))
+
+def iterate (step : Nat -> Nat) (seed count : Nat) : Nat :=
+  let rec go (acc remaining : Nat) : Nat :=
+    match acc, remaining with
+    | _, .zero => acc
+    | _, .succ k => go (step acc) k
+  go seed count
+
+inductive PropTree : Prop where
+  | nil (n : Nat)
+  | fn (f : Nat -> PropTree)
+
+def inc : PropTree -> PropTree
+  | PropTree.nil n => PropTree.nil (n + 1)
+  | PropTree.fn f => PropTree.fn fun n => inc (f n)
+
+theorem check_results :
+    count 4 true = 4 ∧ count 4 false = 8 ∧ sumAcc 4 7 = 13 ∧ iterate (fun x => x + 2) 2 5 = 12 :=
+  ⟨rfl, rfl, rfl, rfl⟩
+"#,
+    );
+    let env = checked.engine.environment();
+
+    // Trailing invariant parameter `b : Bool` comes first as a fixed parameter in `count._f`,
+    // whereas changing `acc : Nat` stays in `varying` after `Nat.below` in `sumAcc._f`.
+    let Some(ConstantInfo::Defn(count_f)) = env.find(&Name::from_components(["count", "_f"]))
+    else {
+        panic!("missing count._f");
+    };
+    let ExprNode::ForallE { binder_type, .. } = count_f.base.type_.node() else {
+        panic!("expected ForallE for count._f");
+    };
+    assert!(
+        matches!(binder_type.node(), ExprNode::Const { name, .. } if *name == Name::from_components(["Bool"])),
+        "trailing fixed `b : Bool` must be first binder of count._f, got {:?}",
+        binder_type.node()
+    );
+
+    let Some(ConstantInfo::Defn(sum_f)) = env.find(&Name::from_components(["sumAcc", "_f"])) else {
+        panic!("missing sumAcc._f");
+    };
+    let ExprNode::ForallE { binder_type, .. } = sum_f.base.type_.node() else {
+        panic!("expected ForallE for sumAcc._f");
+    };
+    assert!(
+        matches!(binder_type.node(), ExprNode::Const { name, .. } if *name == Name::from_components(["Nat"])),
+        "changing `acc` must remain varying in sumAcc._f, got {:?}",
+        binder_type.node()
+    );
+
+    // Higher-order function children lower via `brecOn` + `<fn>._f`.
+    assert!(env.contains(&Name::from_components(["follow", "_f"])));
+    assert!(env.contains(&Name::from_components(["hmap", "_f"])));
+
+    // Lifted `let rec` helpers admit `_f`, `_sunfold`, and `_unsafe_rec`.
+    assert!(env.contains(&Name::from_components(["iterate", "go", "_f"])));
+    assert!(env.contains(&Name::from_components(["iterate", "go", "_sunfold"])));
+    assert!(env.contains(&Name::from_components(["iterate", "go", "_unsafe_rec"])));
+
+    // Prop-inductive structural `def` admits `_unsafe_rec` (matching `shouldGenCodeFor`).
+    assert!(env.contains(&Name::from_components(["inc", "_unsafe_rec"])));
+    assert!(!env.contains(&Name::from_components(["inc", "_sunfold"])));
+}

@@ -533,6 +533,20 @@ impl Context {
                 assigned: Vec::new(),
             });
         }
+        // `elabMatch` (`Lean/Elab/Match.lean:1288-1292`): a 1-discriminant, 1-arm
+        // match whose sole pattern is an explicit identifier variable expands via
+        // `expandSimpleMatch` (`let y := discr; rhs`) without declaring a matcher.
+        if discriminants.len() == 1
+            && rows.len() == 1
+            && let [Pattern::Variable(Some(var_id))] = rows[0].patterns.as_slice()
+            && arms[0].fields.iter().any(|field| {
+                field.id == *var_id
+                    && !field.user_name.is_anonymous()
+                    && !field.user_name.has_macro_scopes()
+            })
+        {
+            return Ok(None);
+        }
         // The matcher's own locals: motive, discriminants, alternatives.
         let mut motive_type = Expr::sort(motive_level.clone());
         for (type_, binder) in discriminant_types.iter().zip(motive_names).rev() {

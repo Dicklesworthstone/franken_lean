@@ -1112,7 +1112,8 @@ fn equation_like_leaf(name: &Name) -> bool {
 
 /// The equation theorems `syntax` refers to that are not generated yet, in source order: each
 /// identifier that resolves in `scope` to an equation-like name of a definition, and each
-/// `rw [f]`/`rewrite [f]` rule or `grind [f]` parameter naming a definition.
+/// `rw [f]`/`rewrite [f]` rule, `grind [f]` parameter, or non-`dsimp` forward `simp [f]`
+/// lemma naming a definition (skipping `Simp.ignoreEquations` targets for `simp`).
 /// The pin generates them when it resolves
 /// the name (its reserved-name action); a reference later elaborated as a local still asks
 /// here, so this may ask for more than the pin generates, never less.
@@ -1126,10 +1127,17 @@ pub fn requests(
     let declaration_id = parser_kind(&["Command", "declId"]);
     let rewrite_rule = parser_kind(&["Tactic", "rwRule"]);
     let grind_lemma = parser_kind(&["Tactic", "grindLemma"]);
+    let simp_lemma = parser_kind(&["Tactic", "simpLemma"]);
+    let dsimp_kinds = [
+        parser_kind(&["Tactic", "dsimp"]),
+        parser_kind(&["Tactic", "dsimpAutoUnfold"]),
+        parser_kind(&["Tactic", "dsimpTrace"]),
+        parser_kind(&["Tactic", "Conv", "dsimp"]),
+    ];
     let explicit = parser_kind(&["Term", "explicit"]);
     let mut found: Vec<Request> = Vec::new();
-    let mut pending: Vec<&Syntax> = syntaxes.iter().rev().copied().collect();
-    while let Some(syntax) = pending.pop() {
+    let mut pending: Vec<(&Syntax, bool)> = syntaxes.iter().rev().map(|s| (*s, false)).collect();
+    while let Some((syntax, in_dsimp)) = pending.pop() {
         context.tick()?;
         match syntax {
             Syntax::Ident { val, preresolved, .. }
@@ -1168,8 +1176,21 @@ pub fn requests(
                     {
                         found.push(Request::Equations(resolved));
                     }
+                } else if !in_dsimp
+                    && kind == &simp_lemma
+                    && let [_, arrow, term] = args.as_slice()
+                    && matches!(arrow, Syntax::Node { args, .. } if args.is_empty())
+                    && let Syntax::Ident { .. } = term
+                    && let (Some(resolved), _) = context.resolve_unambiguous_identifier_name(term)?
+                    && safe_definition(env, &resolved).is_some()
+                    && !is_matcher_name(&resolved)
+                    && !equations_generated(env, &resolved)
+                    && !super::scope::simp::equations::ignores_equations(env, &resolved)?
+                {
+                    found.push(Request::Equations(resolved));
                 }
-                pending.extend(args.iter().rev());
+                let child_in_dsimp = in_dsimp || dsimp_kinds.iter().any(|dsimp| dsimp == kind);
+                pending.extend(args.iter().rev().map(|arg| (arg, child_in_dsimp)));
             }
             _ => {}
         }

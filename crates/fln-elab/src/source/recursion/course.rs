@@ -188,7 +188,7 @@ impl Context {
         if definition.safety != DefinitionSafety::Safe {
             return Err(error(RecursionError::NotDecreasing));
         }
-        self.recursive_indices(name, parameters, &indices)?;
+        self.recursive_indices(name, parameters, &indices, true)?;
         let recursion = self
             .recursion
             .clone()
@@ -748,16 +748,15 @@ impl Context {
             .iter()
             .map(|argument| self.instantiate(argument))
             .collect::<Result<Vec<_>, _>>()?;
-        for (position, parameter) in recursion
-            .parameters
-            .iter()
-            .enumerate()
-            .take(recursion.decreasing)
-        {
+        for (position, parameter) in recursion.parameters.iter().enumerate() {
             self.tick()?;
-            if !recursion.varying.contains(&position)
+            if position != recursion.decreasing
+                && !recursion.varying.contains(&position)
                 && !recursion.indices.contains(&position)
-                && !self.fixed_recursive_argument(&arguments[position], parameter)?
+                && match arguments.get(position) {
+                    Some(arg) => !self.fixed_recursive_argument(arg, parameter)?,
+                    None => true,
+                }
             {
                 return Err(error(RecursionError::GeneralizeParameter {
                     owner: recursion.parameters[recursion.decreasing].id.clone(),
@@ -929,6 +928,62 @@ impl Context {
                 };
                 pending.push((args[1].clone(), Expr::proj(name.clone(), 1, value.clone())));
                 pending.push((args[0].clone(), Expr::proj(name.clone(), 0, value)));
+            } else if matches!(type_.node(), ExprNode::ForallE { .. })
+                && let Some(major) = requested.last()
+            {
+                // Reflexive / higher-order constructor field (`Structural/BRecOn.lean:44-55`):
+                // a `below` dictionary entry for `f : (x₁ : α₁) → … → (xₖ : αₖ) → I …` has type
+                // `∀ (x₁ : α₁) … (xₖ : αₖ), …`. Instantiate the telescope with the last `k`
+                // arguments of `major` and continue searching the resulting sub-dictionary.
+                let mut resolved_major = major.clone();
+                while let ExprNode::FVar { id } = resolved_major.node() {
+                    self.tick()?;
+                    if let Some(local) = self.txn.lctx.find(id)
+                        && let Some(let_value) = &local.value
+                    {
+                        resolved_major = let_value.clone();
+                    } else {
+                        break;
+                    }
+                }
+                let (_, major_args) = self.course_spine(&resolved_major)?;
+                let mut binder_count = 0usize;
+                let mut probe = type_.clone();
+                while let ExprNode::ForallE { body, .. } = probe.node() {
+                    self.tick()?;
+                    binder_count += 1;
+                    probe = body.clone();
+                }
+                if binder_count > 0 && major_args.len() >= binder_count {
+                    let tail = &major_args[major_args.len() - binder_count..];
+                    let mut instantiated_type = type_;
+                    let mut instantiated_value = value;
+                    let mut matched = true;
+                    for arg in tail {
+                        self.tick()?;
+                        instantiated_type = self.whnf(&instantiated_type)?;
+                        let ExprNode::ForallE {
+                            binder_type, body, ..
+                        } = instantiated_type.node()
+                        else {
+                            matched = false;
+                            break;
+                        };
+                        let Some(arg_type) = self.known_type(arg)? else {
+                            matched = false;
+                            break;
+                        };
+                        if !self.coercion_kernel_eq(arg_type, binder_type.clone())? {
+                            matched = false;
+                            break;
+                        }
+                        instantiated_type = self.substitute(body, arg)?;
+                        instantiated_value = Expr::app(instantiated_value, arg.clone());
+                    }
+                    if matched {
+                        pending.push((instantiated_type, instantiated_value));
+                    }
+                }
             }
         }
         Ok(None)

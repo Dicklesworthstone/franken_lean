@@ -1943,7 +1943,11 @@ impl Context {
                                 position,
                             }),
                         )) if owner == parameters[decreasing].id
-                            && position < decreasing
+                            && (if course {
+                                position != decreasing && position < parameters.len()
+                            } else {
+                                position < decreasing
+                            })
                             && generalized.insert(position) => {}
                         Err(
                             problem @ NatDefinitionElabError::Inference(
@@ -2032,7 +2036,8 @@ impl Context {
                                 position,
                             }),
                         )) if owner == parameters[decreasing].id
-                            && position < decreasing
+                            && position != decreasing
+                            && position < parameters.len()
                             && generalized.insert(position) => {}
                         Err(
                             problem @ NatDefinitionElabError::Inference(
@@ -2273,6 +2278,7 @@ impl Context {
         family: &Name,
         parameters: &[Expr],
         indices: &[LocalDecl],
+        allow_trailing_fixed: bool,
     ) -> Result<(), NatDefinitionElabError> {
         let recursion = self
             .recursion
@@ -2312,7 +2318,7 @@ impl Context {
             self.tick()?;
             if position != recursion.decreasing
                 && !positions.contains(&position)
-                && (position > recursion.decreasing
+                && ((!allow_trailing_fixed && position > recursion.decreasing)
                     || recursion.generalized_parameters.contains(&position)
                     || (recursion.matched_parameters.contains(&position)
                         && !uniform.contains(&local.id))

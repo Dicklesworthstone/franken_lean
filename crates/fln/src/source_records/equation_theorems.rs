@@ -19,6 +19,10 @@ pub(crate) fn may_name_equation_theorems(source: &[u8]) -> bool {
         || source.windows(2).any(|w| w == b"rw")
         || source.windows(7).any(|window| window == b"rewrite")
         || source.windows(5).any(|window| window == b"grind")
+        || source
+            .windows(4)
+            .position(|window| window == b"simp")
+            .is_some_and(|idx| source[idx + 4..].contains(&b'['))
 }
 
 impl Engine {

@@ -628,6 +628,22 @@ fn build(
     Ok(Some(theorem))
 }
 
+/// `Simp.ignoreEquations` (`Lean/Meta/Tactic/Simp/SimpTheorems.lean:534-535`):
+/// reducible definitions and structure/class projections are unfolded directly
+/// by `simp` rather than realizing equation theorems.
+pub(in crate::source) fn ignores_equations(
+    env: &Environment,
+    origin: &Name,
+) -> Result<bool, NatDefinitionElabError> {
+    let mut meter = super::export::Meter {
+        remaining: MAX_WORK,
+        bytes: 0,
+    };
+    let status = super::export::known_status(env, origin, &mut meter).map_err(failure_set)?;
+    Ok(status == Some(crate::reducibility::Reducibility::Reducible)
+        || super::export::registered_projection(env, origin, &mut meter).map_err(failure_set)?)
+}
+
 /// Prepare one real proof without changing the environment. Unsupported static
 /// shapes preserve ordinary source simp's existing fallback; errors never do.
 pub fn prepare(
