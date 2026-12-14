@@ -727,6 +727,7 @@ pub(in crate::source) fn capture_stopped(problem: &NatDefinitionElabError) -> bo
         NatDefinitionElabError::Inference(
             SourceInferenceError::ResourceLimit
             | SourceInferenceError::ArithmeticInconclusive(_)
+            | SourceInferenceError::Tactic(TacticError::ArithmeticInvalidCertificate)
             | SourceInferenceError::NativeEvaluationInconclusive(_)
             | SourceInferenceError::NativeEvaluation(crate::native::NativeEvaluationError::Fault(_))
             | SourceInferenceError::TacticMacro(

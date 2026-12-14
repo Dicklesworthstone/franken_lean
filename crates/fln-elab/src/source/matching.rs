@@ -47,6 +47,35 @@ pub enum MatchError {
     UnsupportedDefinitionPattern(&'static str),
     InaccessiblePatternVariable,
 }
+
+impl MatchError {
+    /// A missing elaboration path cannot refute a tactic alternative, even
+    /// when a later branch would also produce a well-typed term.
+    pub fn is_capability_gap(&self) -> bool {
+        match self {
+            Self::UnsupportedFamily
+            | Self::UnrefinedIndices
+            | Self::UnrefinedIndexPattern
+            | Self::UnsupportedGeneralization
+            | Self::UnsupportedExplicitMotive
+            | Self::UnsupportedDefinitionPattern(_) => true,
+            Self::ExpectedInductive
+            | Self::ExpectedCondition
+            | Self::InvalidPattern
+            | Self::DuplicateConstructor
+            | Self::MissingConstructor
+            | Self::WrongArity
+            | Self::InaccessibleParameter
+            | Self::DuplicateVariable
+            | Self::UnreachableRow
+            | Self::InvalidMotive
+            | Self::MotiveWithGeneralization
+            | Self::MotiveWithEquality
+            | Self::InaccessiblePatternVariable => false,
+        }
+    }
+}
+
 impl std::fmt::Display for MatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

@@ -89,6 +89,39 @@ pub enum RecursionError {
     /// A structurally recursive SCC outside the admitted shared-family construction.
     MutualStructuralUnsupported(&'static str),
 }
+
+impl RecursionError {
+    /// Whether the recursion backend lacks the machinery to judge this case.
+    /// The source driver and tactic checkpoints must agree on these stops.
+    pub fn is_capability_gap(&self) -> bool {
+        match self {
+            Self::MutualStructuralUnsupported(_)
+            | Self::MutualWellFoundedUnsupported(_)
+            | Self::WellFoundedMeasureRequired
+            | Self::WellFoundedMeasureSearchFailed
+            | Self::WellFoundedRelationUnsupported
+            | Self::WellFoundedMeasureOrderUnsupported
+            | Self::FixedArgumentConversionUnsupported => true,
+            Self::ResultTypeRequired
+            | Self::RootMatchRequired
+            | Self::ExplicitParameterRequired
+            | Self::NotDecreasing
+            | Self::ChangedParameter
+            | Self::GeneralizeParameter { .. }
+            | Self::ChangedIndex
+            | Self::PartialApplication
+            | Self::WellFoundedMeasureDependsOnVaryingParameter
+            | Self::WellFoundedArgumentRequired
+            | Self::RecursionInDecreasingProof
+            | Self::StructuralMeasureNotParameter
+            | Self::StructuralParameterNotInductive
+            | Self::TerminationBinderCount { .. }
+            | Self::MutualMeasureTypeMismatch { .. }
+            | Self::MutualMeasureProbe { .. } => false,
+        }
+    }
+}
+
 impl std::fmt::Display for RecursionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -1032,10 +1065,26 @@ impl Recursion {
 }
 
 impl Context {
+    /// Restore a reusable checkpoint before another candidate. Keep the
+    /// work spent by every earlier attempt. Cloning directly into the active
+    /// context avoids a full-size temporary in each recursive driver frame.
+    fn retry_recursion_from(&mut self, snapshot: &Self) {
+        let spent = self.txn.budget.heartbeats_consumed;
+        self.clone_from(snapshot);
+        self.txn.budget.heartbeats_consumed = spent;
+    }
+
+    /// Consume the checkpoint on the last rollback, without another clone.
+    fn restore_recursion_snapshot(&mut self, snapshot: &mut Self) {
+        let spent = self.txn.budget.heartbeats_consumed;
+        std::mem::swap(self, snapshot);
+        self.txn.budget.heartbeats_consumed = spent;
+    }
+
     /// Roll back a failed body without losing the editor's terminal observation.
     /// The observation owns its provisional terms and local context; it is not
     /// an elaboration success and never grants declaration admission.
-    fn restore_recursion_error(&mut self, snapshot: Self, problem: &NatDefinitionElabError) {
+    fn restore_recursion_error(&mut self, snapshot: &mut Self, problem: &NatDefinitionElabError) {
         let inspection = if matches!(
             problem,
             NatDefinitionElabError::Inference(SourceInferenceError::ObservationComplete)
@@ -1044,9 +1093,7 @@ impl Context {
         } else {
             None
         };
-        let spent = self.txn.budget.heartbeats_consumed;
-        *self = snapshot;
-        self.txn.budget.heartbeats_consumed = spent;
+        self.restore_recursion_snapshot(snapshot);
         if let Some(inspection) = inspection {
             self.inspection = Some(inspection);
         }
@@ -1071,7 +1118,7 @@ impl Context {
                 available: extra.len(),
             }));
         }
-        let snapshot = self.clone();
+        let mut snapshot = self.clone();
         let result = (|| {
             let mut extra_names = HashMap::new();
             for (index, parameter) in extra.iter().enumerate() {
@@ -1153,11 +1200,9 @@ impl Context {
             Err(error(RecursionError::StructuralMeasureNotParameter))
         })();
         if let Err(problem) = &result {
-            self.restore_recursion_error(snapshot, problem);
+            self.restore_recursion_error(&mut snapshot, problem);
         } else {
-            let spent = self.txn.budget.heartbeats_consumed;
-            *self = snapshot;
-            self.txn.budget.heartbeats_consumed = spent;
+            self.restore_recursion_snapshot(&mut snapshot);
         }
         result
     }
@@ -1625,7 +1670,7 @@ impl Context {
                 header_parameters,
             )?;
         }
-        let snapshot = self.clone();
+        let mut snapshot = self.clone();
         if self
             .partial
             .as_ref()
@@ -1637,7 +1682,7 @@ impl Context {
             // Mutual groups already register all peer headers before bodies.
             let result = self.partial_definition_body(name, parameters, syntax, expected);
             if let Err(problem) = &result {
-                self.restore_recursion_error(snapshot, problem);
+                self.restore_recursion_error(&mut snapshot, problem);
             }
             return result;
         }
@@ -1653,13 +1698,11 @@ impl Context {
             Ok(InitialBody::Complete(body)) => return Ok(body),
             Ok(InitialBody::Recursive) => {}
             Err(problem) => {
-                self.restore_recursion_error(snapshot, &problem);
+                self.restore_recursion_error(&mut snapshot, &problem);
                 return Err(problem);
             }
         }
-        let spent = self.txn.budget.heartbeats_consumed;
-        *self = snapshot.clone();
-        self.txn.budget.heartbeats_consumed = spent;
+        self.retry_recursion_from(&snapshot);
         // The body refers to the definition itself: whichever lowering follows,
         // this is a recursive definition.
         self.recursive_definition = true;
@@ -1705,7 +1748,7 @@ impl Context {
                     // hint was supplied. A rollback retains all consumed work;
                     // unrelated body errors and resource stops do not select
                     // the well-founded fallback.
-                    let structural = self.clone();
+                    let mut structural = self.clone();
                     match self.structural_definition_body(
                         name,
                         &parameters,
@@ -1726,9 +1769,7 @@ impl Context {
                                 ),
                             ),
                         ) => {
-                            let spent = self.txn.budget.heartbeats_consumed;
-                            *self = structural;
-                            self.txn.budget.heartbeats_consumed = spent;
+                            self.restore_recursion_snapshot(&mut structural);
                             // An environment without the imported fixpoint
                             // cannot attempt this lowering. Keep the original
                             // structural diagnostic in bounded source seeds.
@@ -1771,7 +1812,7 @@ impl Context {
             self.close_recursive_lambdas(&lambdas, body)
         })();
         if let Err(problem) = &result {
-            self.restore_recursion_error(snapshot, problem);
+            self.restore_recursion_error(&mut snapshot, problem);
         }
         result
     }
@@ -1787,7 +1828,7 @@ impl Context {
         expected: Option<Expr>,
         hinted_parameter: Option<usize>,
     ) -> Result<Typed, NatDefinitionElabError> {
-        let snapshot = self.clone();
+        let mut snapshot = self.clone();
         let matched_root = match self.contextual_recursive_match(parameters, syntax) {
             Ok(pair) => Some(pair),
             Err(NatDefinitionElabError::Inference(SourceInferenceError::Recursion(
@@ -1812,9 +1853,7 @@ impl Context {
                     if course {
                         tried_course.insert(decreasing);
                     }
-                    let spent = self.txn.budget.heartbeats_consumed;
-                    *self = snapshot.clone();
-                    self.txn.budget.heartbeats_consumed = spent;
+                    self.retry_recursion_from(&snapshot);
                     let result = self
                         .prepare_recursion(
                             name,
@@ -1921,7 +1960,7 @@ impl Context {
                             break;
                         }
                         Err(problem) => {
-                            self.restore_recursion_error(snapshot, &problem);
+                            self.restore_recursion_error(&mut snapshot, &problem);
                             return Err(problem);
                         }
                     }
@@ -1936,9 +1975,7 @@ impl Context {
         // explicitly hinted a structural parameter, so ordinary well-founded
         // definitions with a root match do not pay extra course attempts.
         if !tried_any || hinted_parameter.is_some() {
-            let spent = self.txn.budget.heartbeats_consumed;
-            *self = snapshot.clone();
-            self.txn.budget.heartbeats_consumed = spent;
+            self.retry_recursion_from(&snapshot);
             let candidates = self.course_candidate_parameters(parameters)?;
             for decreasing in candidates {
                 if tried_course.contains(&decreasing)
@@ -1948,9 +1985,7 @@ impl Context {
                 }
                 let mut generalized = HashSet::new();
                 loop {
-                    let spent = self.txn.budget.heartbeats_consumed;
-                    *self = snapshot.clone();
-                    self.txn.budget.heartbeats_consumed = spent;
+                    self.retry_recursion_from(&snapshot);
                     let result = expected
                         .as_ref()
                         .ok_or_else(|| error(RecursionError::ResultTypeRequired))
@@ -2009,16 +2044,14 @@ impl Context {
                             break;
                         }
                         Err(problem) => {
-                            self.restore_recursion_error(snapshot, &problem);
+                            self.restore_recursion_error(&mut snapshot, &problem);
                             return Err(problem);
                         }
                     }
                 }
             }
         }
-        let spent = self.txn.budget.heartbeats_consumed;
-        *self = snapshot;
-        self.txn.budget.heartbeats_consumed = spent;
+        self.restore_recursion_snapshot(&mut snapshot);
         Err(first_error.unwrap_or_else(|| error(RecursionError::RootMatchRequired)))
     }
 

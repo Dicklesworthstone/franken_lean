@@ -370,31 +370,35 @@ fn head_constant(e: &Expr) -> Option<Name> {
 /// `isDefEqGuarded`), which does not catch runtime exhaustion. A resource stop
 /// or an internal fault is therefore never turned into a `false` here.
 pub(super) fn probe_says_no(error: &NatDefinitionElabError) -> bool {
-    if nonmatch(error) {
-        return true;
+    // An overloaded application can reach a macro, arithmetic procedure or
+    // native evaluator inside a trial. Preserve the same terminal causes as
+    // the term driver before deciding whether a reading can be discarded.
+    if equation_theorems::macro_replay::capture_stopped(error) {
+        return false;
     }
     let NatDefinitionElabError::Inference(reason) = error else {
         return false;
     };
-    let complete = |outcome: &Outcome<Verdict>| matches!(outcome, Outcome::Complete(_));
     match reason {
-        SourceInferenceError::ResourceLimit
-        | SourceInferenceError::Scope
+        SourceInferenceError::Scope
         | SourceInferenceError::InstanceRegistry(_)
         | SourceInferenceError::ObservationComplete
-        | SourceInferenceError::ConversionRefused(_) => false,
-        SourceInferenceError::TypeObligation(outcome) => complete(outcome),
-        SourceInferenceError::Unification(error) => match error.as_ref() {
-            UnificationError::Cancelled
-            | UnificationError::StepLimit { .. }
-            | UnificationError::NodeLimit { .. }
-            | UnificationError::AssignmentLimit { .. }
-            | UnificationError::HeartbeatLimit
+        | SourceInferenceError::Universe(_)
+        | SourceInferenceError::OwnedMacroSuspension { .. } => false,
+        SourceInferenceError::ConversionRefused(_) => nonmatch(error),
+        SourceInferenceError::Unification(problem) => match problem.as_ref() {
+            // A missing metavariable or invalid local telescope is a context
+            // fault during a probe just as it is during tactic backtracking.
+            UnificationError::Deferred(_) => tactics::backtrack::recoverable(error),
+            UnificationError::LooseBoundVariable
+            | UnificationError::ExpressionScope
+            | UnificationError::Universe(_)
+            | UnificationError::Metavariable(
+                crate::mvar::MetavarError::NotDeclared { .. }
+                | crate::mvar::MetavarError::AlreadyAssigned { .. },
+            )
             | UnificationError::Reducibility(_)
             | UnificationError::InstanceRegistry(_) => false,
-            UnificationError::ConversionCheck { outcome }
-            | UnificationError::AssignmentCheck { outcome, .. }
-            | UnificationError::ConstraintCheck { outcome, .. } => complete(outcome),
             _ => true,
         },
         _ => true,
@@ -1232,6 +1236,41 @@ mod tests {
 
     fn kind(text: &str) -> Name {
         Name::str(Name::anonymous(), text)
+    }
+
+    #[test]
+    fn speculative_probes_preserve_evaluator_stops_and_invalid_contexts() {
+        use crate::constraint::unify::UnificationDeferred;
+        use crate::native::NativeEvaluationError;
+        use crate::tactic_macros::TacticMacroError;
+        use fln_core::outcome::{Inconclusive, InternalFault};
+
+        let stop = Inconclusive::cancelled("operator probe");
+        let fault = InternalFault::new("FL-INV-07", "operator probe");
+        for reason in [
+            SourceInferenceError::ArithmeticInconclusive(Box::new(stop.clone())),
+            SourceInferenceError::Tactic(TacticError::ArithmeticInvalidCertificate),
+            SourceInferenceError::NativeEvaluationInconclusive(Box::new(stop.clone())),
+            SourceInferenceError::NativeEvaluation(NativeEvaluationError::Fault(fault.clone())),
+            SourceInferenceError::TacticMacro(TacticMacroError::Inconclusive(Box::new(stop))),
+            SourceInferenceError::TacticMacro(TacticMacroError::InternalFault(fault)),
+            SourceInferenceError::Universe(
+                crate::universe::UniverseInstantiationError::VisitLimit { limit: 1 },
+            ),
+            SourceInferenceError::Unification(Box::new(UnificationError::Deferred(
+                UnificationDeferred::InvalidLocalContext,
+            ))),
+            SourceInferenceError::Unification(Box::new(UnificationError::ExpressionScope)),
+        ] {
+            let problem = failure(reason);
+            assert!(!probe_says_no(&problem), "{problem:?}");
+            assert!(!tactics::backtrack::recoverable(&problem), "{problem:?}");
+        }
+        let mismatch = failure(SourceInferenceError::TypeMismatch {
+            actual: "Bool".to_owned(),
+            expected: "Nat".to_owned(),
+        });
+        assert!(probe_says_no(&mismatch));
     }
 
     #[test]

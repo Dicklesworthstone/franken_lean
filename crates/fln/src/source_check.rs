@@ -233,6 +233,9 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
         )) => match reason {
             SourceInferenceError::ArithmeticInconclusive(_)
             | SourceInferenceError::NativeEvaluationInconclusive(_) => ("inconclusive", false, 3),
+            SourceInferenceError::Tactic(
+                fln_elab::source::TacticError::ArithmeticInvalidCertificate,
+            ) => ("internal-fault", false, 4),
             // An interpretation this elaborator could neither establish nor rule out: it declines
             // to choose, which says nothing about whether the pin can.
             SourceInferenceError::SyntaxChoiceUndetermined { .. }
@@ -281,24 +284,13 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
             SourceInferenceError::Deriving(
                 fln_elab::source::DerivingError::UnsupportedHandler(_)
                 | fln_elab::source::DerivingError::UnsupportedFamily(_),
-            )
-            | SourceInferenceError::Recursion(
-                fln_elab::source::RecursionError::MutualStructuralUnsupported(_)
-                | fln_elab::source::RecursionError::MutualWellFoundedUnsupported(_)
-                | fln_elab::source::RecursionError::WellFoundedMeasureRequired
-                | fln_elab::source::RecursionError::WellFoundedMeasureSearchFailed
-                | fln_elab::source::RecursionError::WellFoundedRelationUnsupported
-                | fln_elab::source::RecursionError::WellFoundedMeasureOrderUnsupported
-                | fln_elab::source::RecursionError::FixedArgumentConversionUnsupported,
-            )
-            | SourceInferenceError::Match(
-                fln_elab::source::MatchError::UnsupportedFamily
-                | fln_elab::source::MatchError::UnrefinedIndices
-                | fln_elab::source::MatchError::UnrefinedIndexPattern
-                | fln_elab::source::MatchError::UnsupportedGeneralization
-                | fln_elab::source::MatchError::UnsupportedExplicitMotive
-                | fln_elab::source::MatchError::UnsupportedDefinitionPattern(_),
             ) => ("capability", false, 5),
+            SourceInferenceError::Recursion(reason) if reason.is_capability_gap() => {
+                ("capability", false, 5)
+            }
+            SourceInferenceError::Match(reason) if reason.is_capability_gap() => {
+                ("capability", false, 5)
+            }
             // A native evaluation this engine could not run is not a verdict on the source.
             SourceInferenceError::NativeEvaluation(
                 fln_elab::native::NativeEvaluationError::Fault(_),
@@ -400,6 +392,7 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
                     | UniverseInstantiationError::LevelTooDeep(_),
                 ) => ("resource", false, 3),
                 UnificationError::AssignmentCheck { outcome, .. }
+                | UnificationError::ConstraintCheck { outcome, .. }
                 | UnificationError::ConversionCheck { outcome } => match outcome.as_ref() {
                     Outcome::Inconclusive(_) => ("inconclusive", false, 3),
                     Outcome::InternalFault(_) => ("internal-fault", false, 4),
@@ -2353,6 +2346,71 @@ mod classify_tests {
         EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
             NatDefinitionElabError::Inference(SourceInferenceError::Tactic(tactic)),
         ))
+    }
+
+    #[test]
+    fn queued_kernel_stops_keep_their_source_disposition() -> Result<(), String> {
+        use fln_elab::constraint::unify::{UnificationBudget, UnificationError};
+        use fln_elab::constraint::{ConstraintKind, ConstraintSolveError};
+        use fln_elab::txn::ElabTxn;
+
+        let kernel = Budget::for_stack_bytes(1024 * 1024);
+        let env = fln_elab::seed::bootstrap_nat_environment(kernel).unwrap();
+        let mut txn = ElabTxn::new(env, KVMap::new(), 0);
+        let row = txn.postpone(
+            ConstraintKind::HasType {
+                expr: Expr::lit(Literal::Nat(NatLit::from_u64(7))),
+                expected_type: Expr::const_(Name::from_components(["Nat"]), vec![]),
+            },
+            0,
+        );
+        let disposition = |reason| {
+            let error = EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                NatDefinitionElabError::Inference(SourceInferenceError::Unification(Box::new(
+                    reason,
+                ))),
+            ));
+            SourceCheckError::Command {
+                file: 0,
+                command: 0,
+                offset: 0,
+                error: Box::new(error),
+            }
+            .disposition()
+        };
+        let low = UnificationBudget::new(kernel.narrowed(0, kernel.depth));
+        let result = txn.solve_constraints_with(&[row], low, &|| false);
+        let Err(ConstraintSolveError::Unification(problem)) = result else {
+            return Err(format!("expected a stopped kernel check, got {result:?}"));
+        };
+        assert!(matches!(
+            &problem,
+            UnificationError::ConstraintCheck { id, outcome }
+                if *id == row && matches!(outcome.as_ref(), Outcome::Inconclusive(_))
+        ));
+        assert_eq!(disposition(problem), ("inconclusive", false, 3));
+        let fault = fln_core::outcome::InternalFault::new("FL-INV-07", "queued check");
+        assert_eq!(
+            disposition(UnificationError::ConstraintCheck {
+                id: row,
+                outcome: Box::new(Outcome::InternalFault(fault)),
+            }),
+            ("internal-fault", false, 4)
+        );
+        // Exhaustion did not consume the obligation or publish a verdict.
+        let report = txn
+            .solve_constraints_with(&[row], UnificationBudget::new(kernel), &|| false)
+            .unwrap();
+        assert_eq!(report.solved, [row]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_arithmetic_certificates_are_internal_faults() {
+        assert_eq!(
+            classify(&wrap(TacticError::ArithmeticInvalidCertificate)),
+            ("internal-fault", false, 4)
+        );
     }
 
     #[test]

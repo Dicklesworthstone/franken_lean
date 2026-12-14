@@ -182,17 +182,45 @@ pub(in crate::source) fn recoverable(problem: &NatDefinitionElabError) -> bool {
                 dotted_ident::DottedIdentError::Overloaded { .. }
             )
         }
+        NatDefinitionElabError::Inference(SourceInferenceError::Match(reason)) => {
+            !reason.is_capability_gap()
+        }
+        NatDefinitionElabError::Inference(SourceInferenceError::Recursion(reason)) => {
+            // The driver also unwinds through this gate to reach a local
+            // function's checkpoint for GeneralizeParameter.
+            !reason.is_capability_gap()
+        }
         NatDefinitionElabError::Inference(
             SourceInferenceError::UnknownConstant(_)
             | SourceInferenceError::UnknownConstantAt { .. }
             | SourceInferenceError::UnknownMemberConstant(_)
             | SourceInferenceError::UnknownMemberConstantAt { .. }
+            // The argument driver handles a blocked callee before it reaches
+            // a tactic checkpoint. A rejected label or receiver on a known
+            // telescope is an ordinary application failure.
+            | SourceInferenceError::InvalidNamedArgument(_)
+            | SourceInferenceError::DuplicateNamedArgument(_)
+            | SourceInferenceError::InvalidFieldReceiver(_)
+            | SourceInferenceError::UnusableFieldParameter(_)
             | SourceInferenceError::InvalidFieldType(_)
+            | SourceInferenceError::RecordTerm(
+                record_terms::RecordTermError::UnknownField(_)
+                | record_terms::RecordTermError::DuplicateField(_)
+                | record_terms::RecordTermError::MissingField(_)
+                | record_terms::RecordTermError::ProjectionIndex { .. }
+                | record_terms::RecordTermError::ProjectionNotStructure
+                | record_terms::RecordTermError::ProjectionNonPropFromProp,
+            )
+            // Multiple successes or a complete set of refuted readings
+            // establish an error. An undetermined reading must still escape.
+            | SourceInferenceError::AmbiguousTerm { .. }
+            | SourceInferenceError::AmbiguousSyntax { .. }
+            | SourceInferenceError::AmbiguousEmptyBraces
+            | SourceInferenceError::OverloadFailed { .. }
+            | SourceInferenceError::SyntaxChoiceFailed { .. }
             | SourceInferenceError::ExpectedFunction
             | SourceInferenceError::FunctionCoercionAbsent
             | SourceInferenceError::ExpectedType
-            | SourceInferenceError::Match(_)
-            | SourceInferenceError::Recursion(_)
             | SourceInferenceError::InstanceSynthesisRequired(_)
             | SourceInferenceError::UnresolvedHoles { .. }
             | SourceInferenceError::UnresolvedUniverses
@@ -211,6 +239,7 @@ pub(in crate::source) fn recoverable(problem: &NatDefinitionElabError) -> bool {
                 UnificationError::Deferred(reason) => !matches!(
                     reason,
                     crate::constraint::unify::UnificationDeferred::InvalidLocalContext
+                        | crate::constraint::unify::UnificationDeferred::InvalidTypingContext(_)
                         | crate::constraint::unify::UnificationDeferred::UnknownMetavariable(_)
                 ),
                 UnificationError::AssignmentCheck { outcome, .. } => matches!(
@@ -396,6 +425,12 @@ mod tests {
     fn choice_catches_user_failures_but_never_resource_or_scope_faults() {
         assert!(recoverable(&error(TacticError::ExplicitFailure)));
         assert!(recoverable(&error(TacticError::ApplyMismatch)));
+        assert!(recoverable(&failure(SourceInferenceError::Match(
+            MatchError::MissingConstructor
+        ))));
+        assert!(recoverable(&failure(SourceInferenceError::Recursion(
+            RecursionError::NotDecreasing
+        ))));
         assert!(recoverable(&failure(SourceInferenceError::TypeMismatch {
             actual: "String".to_owned(),
             expected: "Nat".to_owned(),
@@ -411,6 +446,11 @@ mod tests {
             UnificationError::Deferred(
                 crate::constraint::unify::UnificationDeferred::InvalidLocalContext,
             ),
+            UnificationError::Deferred(
+                crate::constraint::unify::UnificationDeferred::InvalidTypingContext(
+                    crate::constraint::ConstraintId(7),
+                ),
+            ),
         ] {
             assert!(!recoverable(&failure(SourceInferenceError::Unification(
                 Box::new(failure_kind)
@@ -419,6 +459,10 @@ mod tests {
         for failure_kind in [
             SourceInferenceError::ResourceLimit,
             SourceInferenceError::Scope,
+            SourceInferenceError::Recursion(RecursionError::WellFoundedMeasureSearchFailed),
+            SourceInferenceError::Match(MatchError::UnsupportedExplicitMotive),
+            SourceInferenceError::RecordTerm(record_terms::RecordTermError::ExpectedRecordType),
+            SourceInferenceError::SyntaxChoiceUndetermined { alternative: 1 },
         ] {
             assert!(!recoverable(&failure(failure_kind)));
         }

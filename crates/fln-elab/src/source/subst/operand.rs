@@ -11,6 +11,9 @@ impl Context {
         equality: &Equality,
         proof: &Expr,
     ) -> Result<Typed, NatDefinitionElabError> {
+        // Substitutions nest (hab ▸ habs ▸ rfl). Keep one trial context
+        // per operand and swap it into place on success, so neither the
+        // retry nor a move of the winning context needs another stack slot.
         let mut trial = self.clone();
         let direct = (|| {
             let term = trial.term(syntax, Some(expected.clone()))?;
@@ -19,13 +22,13 @@ impl Context {
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
         let original_error = match direct {
             Ok(term) => {
-                *self = trial;
+                std::mem::swap(self, &mut trial);
                 return Ok(term);
             }
             Err(error) if observation_complete(&error) => {
                 // This is a successful read-only observation, not a failed
                 // candidate. Preserve its payload and propagate the stop.
-                *self = trial;
+                std::mem::swap(self, &mut trial);
                 return Err(error);
             }
             Err(error) if definite_mismatch(&error) || attempt_deferral(&error) => error,
@@ -34,17 +37,18 @@ impl Context {
         if !self.independently_typed_operand(syntax)? {
             return Err(original_error);
         }
-        let mut retry = self.clone();
-        let recovered = retry.reverse_substitution_operand(syntax, expected, equality, proof);
-        self.txn.budget.heartbeats_consumed = retry.txn.budget.heartbeats_consumed;
+        // Reset failed assignments and equations, retaining the cost charged above.
+        trial.clone_from(self);
+        let recovered = trial.reverse_substitution_operand(syntax, expected, equality, proof);
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
         match recovered {
             Ok(Some(term)) => {
-                *self = retry;
+                std::mem::swap(self, &mut trial);
                 Ok(term)
             }
             Ok(None) => Err(original_error),
             Err(error) if observation_complete(&error) => {
-                *self = retry;
+                std::mem::swap(self, &mut trial);
                 Err(error)
             }
             Err(error) if instances::nonmatch(&error) => Err(original_error),
