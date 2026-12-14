@@ -3,7 +3,7 @@
 //! `for` loops through the installed drop-in `lean`, over `prelude` + `Init.Data.Range.Basic` +
 //! `Init.Data.Repr`. Each literal is the macros' `Range` instance: the omitted `start` and `step`
 //! at their defaults, `step_pos` by `Nat.zero_lt_one` or, with a written step, `by decide`.
-//! Every program is compared with the pinned `lean` v4.32.0 whenever it is present.
+//! Every program is compared with the pinned `lean` whenever it is present.
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
@@ -148,10 +148,21 @@ fn range_literals_run_their_for_loops_as_at_the_pin() {
     }
     for (name, program) in REFUSED {
         let (code, stdout, stderr) = ours(&lib, &root, name, program);
-        assert_ne!(code, Some(0), "{name}: accepted\n{stdout}");
-        assert!(!stderr.is_empty(), "{name}: refused without a reason");
-        if let Some((code, _)) = pinned(&lib, &root.join(format!("{name}.lean"))) {
+        assert_eq!(
+            code,
+            Some(1),
+            "{name}: unexpected exit {code:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.is_empty() && stdout.contains(": error:"),
+            "{name}: expected positioned lean error on stdout\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        if let Some((code, pin_stdout)) = pinned(&lib, &root.join(format!("{name}.lean"))) {
             assert_ne!(code, 0, "{name}: the pin accepts it");
+            assert!(
+                pin_stdout.contains(": error"),
+                "{name}: pin produced no positioned error on stdout:\n{pin_stdout}"
+            );
         }
     }
 }
