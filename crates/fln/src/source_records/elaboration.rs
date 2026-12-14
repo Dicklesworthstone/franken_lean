@@ -268,6 +268,24 @@ impl Engine {
             batch.engine.environment =
                 fln_elab::source::matcher::journal::push(batch.engine.environment(), &matcher.info)
                     .map_err(elaborate)?;
+            if matcher.compile {
+                batch.engine.environment = fln_elab::macro_inline::register_inline(
+                    batch.engine.environment(),
+                    &declaration.base.name,
+                )
+                .map_err(|error| {
+                    EngineExecutionError::Ingress(match error {
+                        fln_elab::macro_inline::MacroInlineError::Limit => {
+                            IngressError::MetadataResourceExhausted {
+                                kind: "native inline journal capacity",
+                            }
+                        }
+                        _ => IngressError::UnsupportedNode {
+                            kind: "invalid native inline journal",
+                        },
+                    })
+                })?;
+            }
         }
         batch.result_logical_root = batch.engine.logical_root(options);
         if let Some(last) = batch.admissions.last_mut() {

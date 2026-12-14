@@ -153,9 +153,55 @@ fn expr_alpha_eq(work: &mut Builder, left: &Expr, right: &Expr) -> Result<bool, 
 
 /// Bounded definitional equality sufficient to decide `Eq` vs `HEq` between
 /// abstract constructor field types in `mkNoConfusionCtorArg` and
-/// `withEqTelescope`.
+/// `withEqTelescope`, including proof irrelevance for proofs of `Prop` types.
 pub(super) fn is_def_eq_types<'a, F>(
     build: &mut Build,
+    locals: &[LocalDecl],
+    left: &Expr,
+    right: &Expr,
+    lookup_const: &F,
+) -> Result<bool, AuxiliaryError>
+where
+    F: Fn(&Name) -> Option<&'a ConstantInfo>,
+{
+    let mut locals_buf = locals.to_vec();
+    is_def_eq_types_inner(build, &mut locals_buf, left, right, lookup_const)
+}
+
+fn is_proof_irrel_eq<'a, F>(
+    build: &mut Build,
+    locals: &mut Vec<LocalDecl>,
+    left: &Expr,
+    right: &Expr,
+    lookup_const: &F,
+) -> Result<bool, AuxiliaryError>
+where
+    F: Fn(&Name) -> Option<&'a ConstantInfo>,
+{
+    let ty_left = match infer_type_bounded(build, locals, left, lookup_const) {
+        Ok(ty) => ty,
+        Err(AuxiliaryError::ResourceLimit) => return Err(AuxiliaryError::ResourceLimit),
+        Err(_) => return Ok(false),
+    };
+    let sort_left = match infer_sort_level(build, locals, &ty_left, lookup_const) {
+        Ok(lvl) => lvl,
+        Err(AuxiliaryError::ResourceLimit) => return Err(AuxiliaryError::ResourceLimit),
+        Err(_) => return Ok(false),
+    };
+    if !sort_left.normalize().is_zero() {
+        return Ok(false);
+    }
+    let ty_right = match infer_type_bounded(build, locals, right, lookup_const) {
+        Ok(ty) => ty,
+        Err(AuxiliaryError::ResourceLimit) => return Err(AuxiliaryError::ResourceLimit),
+        Err(_) => return Ok(false),
+    };
+    is_def_eq_types_inner(build, locals, &ty_left, &ty_right, lookup_const)
+}
+
+fn is_def_eq_types_inner<'a, F>(
+    build: &mut Build,
+    locals: &mut Vec<LocalDecl>,
     left: &Expr,
     right: &Expr,
     lookup_const: &F,
@@ -172,9 +218,9 @@ where
     if expr_alpha_eq(&mut build.work, &a, &b)? {
         return Ok(true);
     }
-    match (a.node(), b.node()) {
+    let structural = match (a.node(), b.node()) {
         (ExprNode::Sort { level: l1 }, ExprNode::Sort { level: l2 }) => {
-            Ok(l1.normalize() == l2.normalize())
+            l1.normalize() == l2.normalize()
         }
         (
             ExprNode::Const {
@@ -185,15 +231,17 @@ where
                 name: n2,
                 levels: ls2,
             },
-        ) => Ok(n1 == n2
-            && ls1.len() == ls2.len()
-            && ls1
-                .iter()
-                .zip(ls2)
-                .all(|(x, y)| x.normalize() == y.normalize())),
+        ) => {
+            n1 == n2
+                && ls1.len() == ls2.len()
+                && ls1
+                    .iter()
+                    .zip(ls2)
+                    .all(|(x, y)| x.normalize() == y.normalize())
+        }
         (ExprNode::App { f: af, a: aa }, ExprNode::App { f: bf, a: ba }) => {
-            Ok(is_def_eq_types(build, af, bf, lookup_const)?
-                && is_def_eq_types(build, aa, ba, lookup_const)?)
+            is_def_eq_types_inner(build, locals, af, bf, lookup_const)?
+                && is_def_eq_types_inner(build, locals, aa, ba, lookup_const)?
         }
         (
             ExprNode::ForallE {
@@ -221,18 +269,22 @@ where
                 ..
             },
         ) => {
-            if !is_def_eq_types(build, at, bt, lookup_const)? {
-                return Ok(false);
+            if !is_def_eq_types_inner(build, locals, at, bt, lookup_const)? {
+                false
+            } else {
+                let local = build.local(binder_name.clone(), at.clone(), *ai)?;
+                let var = fv(&local);
+                let ab_open = ab
+                    .subst_loose(0, std::slice::from_ref(&var))
+                    .map_err(|_| AuxiliaryError::InvalidTelescope)?;
+                let bb_open = bb
+                    .subst_loose(0, std::slice::from_ref(&var))
+                    .map_err(|_| AuxiliaryError::InvalidTelescope)?;
+                locals.push(local);
+                let result = is_def_eq_types_inner(build, locals, &ab_open, &bb_open, lookup_const);
+                locals.pop();
+                result?
             }
-            let local = build.local(binder_name.clone(), at.clone(), *ai)?;
-            let var = fv(&local);
-            let ab_open = ab
-                .subst_loose(0, std::slice::from_ref(&var))
-                .map_err(|_| AuxiliaryError::InvalidTelescope)?;
-            let bb_open = bb
-                .subst_loose(0, std::slice::from_ref(&var))
-                .map_err(|_| AuxiliaryError::InvalidTelescope)?;
-            is_def_eq_types(build, &ab_open, &bb_open, lookup_const)
         }
         (
             ExprNode::Proj {
@@ -245,9 +297,13 @@ where
                 idx: i2,
                 expr: e2,
             },
-        ) => Ok(s1 == s2 && i1 == i2 && is_def_eq_types(build, e1, e2, lookup_const)?),
-        _ => Ok(false),
+        ) => s1 == s2 && i1 == i2 && is_def_eq_types_inner(build, locals, e1, e2, lookup_const)?,
+        _ => false,
+    };
+    if structural {
+        return Ok(true);
     }
+    is_proof_irrel_eq(build, locals, &a, &b, lookup_const)
 }
 
 /// Open every leading `ForallE` (without delta-unfolding).
@@ -521,7 +577,7 @@ where
     F: Fn(&Name) -> Option<&'a ConstantInfo>,
 {
     let u1 = infer_sort_level(build, locals, &ty1, lookup_const)?;
-    if is_def_eq_types(build, &ty1, &ty2, lookup_const)? {
+    if is_def_eq_types(build, locals, &ty1, &ty2, lookup_const)? {
         let eq = app(
             Expr::const_(Name::from_components(["Eq"]), vec![u1]),
             [ty1, lhs.clone(), rhs.clone()],
@@ -747,7 +803,7 @@ where
         } else {
             mk_eq_heq(build, &locals, x, y, lookup)?
         };
-        let mut witness = if i < indices && !heq && is_def_eq_types(build, x, y, lookup)? {
+        let mut witness = if i < indices && !heq && is_def_eq_types(build, &locals, x, y, lookup)? {
             let (_, levels, args) =
                 decompose_eq_or_heq(&ty).ok_or(AuxiliaryError::InvalidTelescope)?;
             app(

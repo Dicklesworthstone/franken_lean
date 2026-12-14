@@ -25,6 +25,7 @@ pub mod export;
 
 const MAGIC: &[u8] = b"FLNMACROINL\x01";
 const ALWAYS_INLINE_MAGIC: &[u8] = b"FLNALWAYSINL\x01";
+const INLINE_MAGIC: &[u8] = b"FLNINLINE\x01";
 /// Native tag journal row capacity.
 pub const MAX_ROWS: usize = 65_536;
 const MAX_ENTRY_BYTES: usize = 65_536;
@@ -108,6 +109,25 @@ fn always_inline_descriptor() -> ExtensionDescriptor {
 /// Exact native journal written by [`register_always_inline`].
 pub fn supports_always_inline(candidate: &ExtensionDescriptor) -> bool {
     *candidate == always_inline_descriptor()
+}
+
+/// The native `@[inline]` journal's extension name.
+pub fn inline_journal_name() -> Name {
+    Name::from_components(["FrankenLean", "sourceInline", "v1"])
+}
+
+fn inline_descriptor() -> ExtensionDescriptor {
+    ExtensionDescriptor {
+        name: inline_journal_name(),
+        merge: MergeSemantics::AppendOrdered,
+        checkpoint: CheckpointSemantics::FullJournal,
+        provenance: PayloadProvenance::Understood,
+    }
+}
+
+/// Exact native journal written by [`register_inline`].
+pub fn supports_inline(candidate: &ExtensionDescriptor) -> bool {
+    *candidate == inline_descriptor()
 }
 
 fn eligible(env: &Environment, name: &Name) -> Result<(), MacroInlineError> {
@@ -215,6 +235,18 @@ pub fn register_always_inline(
     )
 }
 
+/// Tag one admitted definition or opaque `@[inline]`.
+pub fn register_inline(env: &Environment, name: &Name) -> Result<Environment, MacroInlineError> {
+    register_into(
+        env,
+        name,
+        INLINE_MAGIC,
+        &inline_journal_name(),
+        inline_descriptor(),
+        always_inline_eligible,
+    )
+}
+
 /// Every tagged definition. A name the environment does not hold as a non-mutual definition,
 /// or one tagged twice, is refused, never kept or dropped quietly.
 pub fn read(env: &Environment) -> Result<BTreeSet<Name>, MacroInlineError> {
@@ -228,6 +260,17 @@ pub fn read_always_inline(env: &Environment) -> Result<BTreeSet<Name>, MacroInli
         ALWAYS_INLINE_MAGIC,
         &always_inline_journal_name(),
         &always_inline_descriptor(),
+        always_inline_eligible,
+    )
+}
+
+/// Every `@[inline]` tagged definition or opaque.
+pub fn read_inline(env: &Environment) -> Result<BTreeSet<Name>, MacroInlineError> {
+    read_from(
+        env,
+        INLINE_MAGIC,
+        &inline_journal_name(),
+        &inline_descriptor(),
         always_inline_eligible,
     )
 }
@@ -333,6 +376,30 @@ mod tests {
         let twice = register_always_inline(&env, &n("d")).unwrap();
         assert_eq!(
             read_always_inline(&twice),
+            Err(MacroInlineError::Duplicate(n("d")))
+        );
+    }
+
+    #[test]
+    fn inline_tags_admitted_definitions_including_mutual_and_refuses_axioms_or_duplicates() {
+        let env = environment();
+        assert!(read_inline(&env).unwrap().is_empty());
+        let env = register_inline(&env, &n("d")).unwrap();
+        let env = register_inline(&env, &n("m")).unwrap();
+        assert_eq!(read_inline(&env).unwrap(), BTreeSet::from([n("d"), n("m")]));
+        assert!(read(&env).unwrap().is_empty());
+        assert!(read_always_inline(&env).unwrap().is_empty());
+        assert_eq!(
+            register_inline(&env, &n("T")),
+            Err(MacroInlineError::NotADefinition(n("T")))
+        );
+        assert_eq!(
+            register_inline(&env, &n("missing")),
+            Err(MacroInlineError::UnknownDeclaration(n("missing")))
+        );
+        let twice = register_inline(&env, &n("d")).unwrap();
+        assert_eq!(
+            read_inline(&twice),
             Err(MacroInlineError::Duplicate(n("d")))
         );
     }

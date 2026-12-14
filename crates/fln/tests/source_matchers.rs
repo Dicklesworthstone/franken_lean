@@ -398,3 +398,41 @@ theorem supplied : apply (fun | .on => 17 | .off => 19) Flag.on = 17 := by rfl
     );
     assert_eq!(after.logical_root(&KVMap::new()), base);
 }
+
+#[test]
+fn admitted_matchers_receive_inline_attribute_unless_gen_matcher_code_is_false() {
+    let after = check(
+        &with_unit(),
+        r#"
+inductive Flag where
+  | on
+  | off
+inductive Tri where
+  | a
+  | b
+  | c
+def compiledMatch (f : Flag) : Nat :=
+  match f with
+  | .on => 1
+  | .off => 0
+set_option bootstrap.genMatcherCode false in
+def uncompiledMatch (t : Tri) : Nat :=
+  match t with
+  | .a => 1
+  | .b => 2
+  | .c => 3
+"#,
+    );
+    let environment = after.environment();
+    assert!(environment.contains(&name("compiledMatch.match_1")));
+    assert!(environment.contains(&name("uncompiledMatch.match_1")));
+    let inline = fln_elab::macro_inline::read_inline(environment).unwrap();
+    assert!(
+        inline.contains(&name("compiledMatch.match_1")),
+        "compiled matchers must carry @[inline] matching Lean's mkMatcherAuxDefinition"
+    );
+    assert!(
+        !inline.contains(&name("uncompiledMatch.match_1")),
+        "bootstrap.genMatcherCode := false must suppress @[inline] on the matcher"
+    );
+}

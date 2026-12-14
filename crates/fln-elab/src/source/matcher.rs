@@ -70,6 +70,9 @@ pub struct Matcher {
     /// Its declaration; absent when an earlier matcher of the same shape is shared.
     pub declaration: Option<DefinitionVal>,
     pub info: journal::Row,
+    /// `bootstrap.genMatcherCode` at creation time (`Lean/Meta/Match/Match.lean:1096,1127`):
+    /// when `true` (default), `mkMatcherAuxDefinition` tags the matcher `@[inline]`.
+    pub compile: bool,
 }
 
 /// The matcher and the definition's value applying it.
@@ -764,7 +767,18 @@ impl Context {
             };
             application = Expr::app(application, alternative);
         }
-        Ok(Some((Matcher { declaration, info }, application)))
+        let compile = self.source_scope.options.get_bool(
+            &Name::from_components(["bootstrap", "genMatcherCode"]),
+            true,
+        );
+        Ok(Some((
+            Matcher {
+                declaration,
+                info,
+                compile,
+            },
+            application,
+        )))
     }
 
     fn instantiate_level(&mut self, level: &Level) -> Result<Level, NatDefinitionElabError> {

@@ -537,7 +537,7 @@ where
             continue;
         }
         let ty2_irrel = subst_fvars(&mut build.work, &args2[i].type_, &prop_fvar_map)?;
-        let same_ty = is_def_eq_types(&mut build, ty1, &ty2_irrel, &lookup_const)?;
+        let same_ty = is_def_eq_types(&mut build, &all_locals, ty1, &ty2_irrel, &lookup_const)?;
         if is_prop {
             if same_ty {
                 prop_fvar_map.insert(args2[i].id.clone(), fv(&args1[i]));

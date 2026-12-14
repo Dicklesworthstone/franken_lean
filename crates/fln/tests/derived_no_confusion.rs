@@ -980,3 +980,58 @@ theorem ne_false_of_eq_true : {b : Bool} → Eq b Bool.true → Not (Eq b Bool.f
         );
     }
 }
+
+#[test]
+fn no_confusion_uses_homogeneous_eq_across_proof_irrelevant_parameters() {
+    use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};
+
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = Engine::with_source_seed(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let checked = engine
+        .check_source_files(
+            &[b"structure O (c : False = False) where\n  m : Prop\n"],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+        .expect("proof-parameterized structure must check")
+        .into_complete()
+        .expect("complete");
+    let Some(ConstantInfo::Defn(nc)) = checked.engine.environment().find(&name("O.noConfusion"))
+    else {
+        panic!("O.noConfusion missing");
+    };
+    fn contains_const(expr: &Expr, target: &Name) -> bool {
+        match expr.node() {
+            ExprNode::Const { name, .. } => name == target,
+            ExprNode::App { f, a } => contains_const(f, target) || contains_const(a, target),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => contains_const(binder_type, target) || contains_const(body, target),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => {
+                contains_const(type_, target)
+                    || contains_const(value, target)
+                    || contains_const(body, target)
+            }
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                contains_const(expr, target)
+            }
+            _ => false,
+        }
+    }
+    assert!(
+        !contains_const(&nc.base.type_, &name("HEq")),
+        "O.noConfusion must use homogeneous Eq across proof-irrelevant parameter `c : False = False` (2188.lean)"
+    );
+    assert!(
+        !contains_const(&nc.value, &name("eq_of_heq")),
+        "O.noConfusion value must not wrap homogeneous eq_2 in eq_of_heq"
+    );
+}

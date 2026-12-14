@@ -679,6 +679,49 @@ impl ArtifactData {
                 });
         }
         let remaining = meter.limits.max_work.saturating_sub(meter.work);
+        let exported =
+            fln_elab::macro_inline::export::inline_registrations(base, checked, remaining)
+                .map_err(|error| match error {
+                    fln_elab::macro_inline::MacroInlineError::Limit => {
+                        SourceModuleCheckError::Limit {
+                            resource: "module work",
+                            limit: meter.limits.max_work,
+                        }
+                    }
+                    _ => SourceModuleCheckError::Extension {
+                        module: name.clone(),
+                        extension: fln_elab::macro_inline::inline_journal_name(),
+                        reason: "invalid inline metadata export",
+                    },
+                })?;
+        let inline_attr = exported.ok_or_else(|| SourceModuleCheckError::Extension {
+            module: name.clone(),
+            extension: fln_elab::macro_inline::inline_journal_name(),
+            reason: "inlining attributes must belong to declarations defined in this module",
+        })?;
+        meter.work(inline_attr.work)?;
+        meter.bytes(inline_attr.bytes_examined)?;
+        for declaration in inline_attr.declarations {
+            meter.work(1)?;
+            if metadata
+                .inline
+                .iter()
+                .any(|row| row.declaration == declaration)
+            {
+                return Err(SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::macro_inline::inline_journal_name(),
+                    reason: "conflicting inlining attributes on one declaration",
+                });
+            }
+            metadata
+                .inline
+                .push(fln_olean::source_extensions::InlineEntry {
+                    declaration,
+                    kind: fln_olean::source_extensions::InlineKind::Inline,
+                });
+        }
+        let remaining = meter.limits.max_work.saturating_sub(meter.work);
         let exported = fln_elab::reducibility::export::statuses(base, checked, remaining).map_err(
             |error| match error {
                 fln_elab::reducibility::ReducibilityError::Limit => SourceModuleCheckError::Limit {
@@ -2283,6 +2326,14 @@ pub fn extract_native_module_attributes(
     {
         for decl in inline.declarations {
             tag(decl, "inline:always_inline".to_owned());
+        }
+    }
+
+    if let Ok(Some(inline)) =
+        fln_elab::macro_inline::export::inline_registrations(base, checked, work)
+    {
+        for decl in inline.declarations {
+            tag(decl, "inline:inline".to_owned());
         }
     }
 

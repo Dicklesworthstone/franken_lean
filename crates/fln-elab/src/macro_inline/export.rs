@@ -49,6 +49,23 @@ pub fn always_inline_registrations(
     )
 }
 
+/// Read only the checked module's new `inline` journal suffix, charging before decoding.
+pub fn inline_registrations(
+    base: &Environment,
+    result: &Environment,
+    max_work: usize,
+) -> Result<Option<Registrations>, MacroInlineError> {
+    registrations_for(
+        base,
+        result,
+        max_work,
+        INLINE_MAGIC,
+        &inline_journal_name(),
+        &inline_descriptor(),
+        always_inline_eligible,
+    )
+}
+
 fn registrations_for(
     base: &Environment,
     result: &Environment,
