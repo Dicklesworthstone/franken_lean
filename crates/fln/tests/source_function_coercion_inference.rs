@@ -44,6 +44,64 @@ def application : Nat := use anonymous 39
 }
 
 #[test]
+fn a_callable_can_determine_the_universes_of_composition() {
+    let base = checked(
+        &seed(),
+        r#"
+structure MapPair (α : Sort _) (β : Sort _) where
+  toFun : α → β
+  invFun : β → α
+variable {α β γ : Sort _}
+instance mapPairCoe : CoeFun (MapPair α β) (fun _ => α → β) := CoeFun.mk MapPair.toFun
+def MapPair.symm (e : MapPair α β) : MapPair β α := ⟨e.invFun, e.toFun⟩
+def comp (g : β → γ) (f : α → β) : α → γ := fun x => g (f x)
+"#,
+    );
+    let root = base.logical_root(&KVMap::new());
+    let backwards = "def backwards {α β : Sort _} (p : MapPair α β) : β → α := p";
+    let error = base
+        .check_source_files(&[backwards.as_bytes()], &KVMap::new(), limits())
+        .unwrap_err();
+    assert_eq!(error.disposition(), ("elaboration", false, 1));
+    let fln::SourceCheckError::Command { error, .. } = error else {
+        panic!("expected a command error");
+    };
+    assert!(
+        matches!(
+            error.as_ref(),
+            fln::EngineExecutionError::Frontend(fln_elab::DefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::TypeMismatch { actual, expected }
+                )
+            )) if actual == "MapPair …" && expected == "… → …"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+    checked(
+        &base,
+        r#"
+def direct {α β : Sort _} (p : MapPair α β) (x : α) : β := p x
+def MapPair.trans {α β γ : Sort _} (p : MapPair α β) (q : MapPair β γ) : MapPair α γ :=
+  ⟨comp q p, comp p.symm q.symm⟩
+"#,
+    );
+}
+
+#[test]
+fn a_bundled_sort_allows_a_pending_carrier_universe() {
+    checked(
+        &seed(),
+        r#"
+structure IndexedBundle (α : Sort _) where
+  carrier : Type
+instance bundled {α : Sort _} : CoeSort (IndexedBundle α) Type := CoeSort.mk (fun b => b.carrier)
+def preserve {α : Sort _} (b : IndexedBundle α) (x : b) : b := x
+"#,
+    );
+}
+
+#[test]
 fn inferred_function_coercions_run_through_golem() {
     let source = format!(
         "{BUNDLE}{}",

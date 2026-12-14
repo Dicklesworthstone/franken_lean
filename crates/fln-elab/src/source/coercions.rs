@@ -540,7 +540,10 @@ impl Context {
         function: bool,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         let actual = self.instantiate(&term.type_)?;
-        if actual.has_expr_mvar() || actual.has_level_mvar() {
+        // The carrier must be known, but its universes need not be. The
+        // pin's coerceToFunction? and coerceToSort? let instance search
+        // solve level holes in the same trial as the output family.
+        if actual.has_expr_mvar() {
             return Ok(None);
         }
         let Some(u) = self.coercion_level(&actual)? else {
@@ -820,8 +823,10 @@ impl Context {
     }
 
     /// Whether `actual` and `expected` are certainly not definitionally equal, described for
-    /// the message. They are when, with no metavariables, their weak head normal forms (safe
-    /// definitions and local lets unfolded) have rigid heads that differ: two distinct
+    /// the message. With no expression holes, compare the rigid heads of the weak head
+    /// normal forms (safe definitions and local lets unfolded). A universe assignment
+    /// cannot turn an inductive carrier into a function or change its head name.
+    /// The heads must differ: two distinct
     /// constants that never reduce (inductive types and axioms), or two of a sort, a Π-type and
     /// such a constant. Once reduction reaches
     /// such a head the kernel's own reduction ends at the same head, and distinct rigid heads
@@ -835,18 +840,12 @@ impl Context {
     ) -> Result<Option<(String, String)>, NatDefinitionElabError> {
         let actual = self.instantiate(actual)?;
         let expected = self.instantiate(expected)?;
-        if [&actual, &expected]
-            .iter()
-            .any(|type_| type_.has_expr_mvar() || type_.has_level_mvar())
-        {
+        if actual.has_expr_mvar() || expected.has_expr_mvar() {
             return Ok(None);
         }
         let actual = self.whnf(&actual)?;
         let expected = self.whnf(&expected)?;
-        if [&actual, &expected]
-            .iter()
-            .any(|type_| type_.has_expr_mvar() || type_.has_level_mvar())
-        {
+        if actual.has_expr_mvar() || expected.has_expr_mvar() {
             return Ok(None);
         }
         Ok(self.distinct_rigid_shapes(&actual, &expected))
