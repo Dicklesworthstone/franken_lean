@@ -1623,7 +1623,7 @@ fn symbolic_nat_subtraction_uses_smart_delta_and_keeps_neutral_conversions() {
     // A symbolic subtraction cannot convert to its input. The ordinary
     // budget must yield a negative answer, rather than expand the compiled
     // course-of-values body until the equality probe exhausts its fuel.
-    for k in [3, 99] {
+    for k in [3, 99, 127] {
         let subtracted = nat_operation("sub", &[x.clone(), numeral(k)]);
         for (left, right) in [(&subtracted, &x), (&x, &subtracted)] {
             let mut txn = base.clone();
@@ -1635,6 +1635,44 @@ fn symbolic_nat_subtraction_uses_smart_delta_and_keeps_neutral_conversions() {
             assert_semantics_unchanged(&txn, &base);
         }
     }
+    let y = local(&mut base, "otherSubtractionBase", nat());
+    let expression = nat_operation("sub", &[x.clone(), numeral(99)]);
+    for (left, right) in [(&expression, &y), (&y, &expression)] {
+        let mut txn = base.clone();
+        assert!(matches!(
+            txn.unify(left, right, default_budget()),
+            Err(UnificationError::Deferred(_))
+        ));
+        assert_semantics_unchanged(&txn, &base);
+    }
+    // The model check and the predecessor chain both have resource limits.
+    let mut limited = default_budget();
+    limited.max_steps = 500;
+    assert!(matches!(
+        base.clone().unify(&expression, &x, limited),
+        Err(UnificationError::StepLimit { .. })
+    ));
+    for k in [128, 1000] {
+        let deep = nat_operation("sub", &[x.clone(), numeral(k)]);
+        assert!(matches!(
+            base.clone().unify(&deep, &x, default_budget()),
+            Err(UnificationError::StepLimit { .. })
+        ));
+    }
+    let mut nested = base.clone();
+    nested.budget.current_rec_depth = nested.budget.max_rec_depth - 398;
+    assert!(matches!(
+        nested.unify(&expression, &x, default_budget()),
+        Err(UnificationError::StepLimit { .. })
+    ));
+    assert_semantics_unchanged(&nested, &base);
+    // A let-bound zero is not a rigid parameter. Subtraction saturates.
+    let zero = FVarId(name("localZero"));
+    base.lctx
+        .add_let(zero.clone(), zero.0.clone(), nat(), numeral(0));
+    let zero = Expr::fvar(zero);
+    let saturated = nat_operation("sub", &[zero.clone(), numeral(99)]);
+    base.unify(&saturated, &zero, default_budget()).unwrap();
 }
 
 #[test]
@@ -1745,6 +1783,26 @@ fn symbolic_nat_subtraction_preserves_a_custom_definition_body() {
         ));
         assert_semantics_unchanged(&txn, &base);
     }
+
+    // Even a positive literal can reduce to the parameter itself with
+    // a different, kernel-accepted declaration of the same name and type.
+    let mut custom = ElabTxn::new(fln_env::environment::Environment::new(), KVMap::new(), 17);
+    for mut declaration in declarations {
+        if let fln_kernel::Declaration::Defn(definition) = &mut declaration
+            && definition.base.name == sub
+        {
+            definition.value = Expr::lam(
+                name("x"),
+                nat(),
+                Expr::lam(name("y"), nat(), bvar(1), BinderInfo::Default),
+                BinderInfo::Default,
+            );
+        }
+        publish_in(&mut custom, declaration);
+    }
+    validated.env = custom.env;
+    let projection = nat_operation("sub", &[x.clone(), numeral(99)]);
+    validated.unify(&projection, &x, default_budget()).unwrap();
 }
 
 /// Two applications headed by different inductive types are never definitionally equal: the

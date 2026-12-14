@@ -537,6 +537,74 @@ impl Engine<'_> {
         ))
     }
 
+    // For a rigid Nat parameter x, subtracting a positive literal produces
+    // a neutral predecessor elimination, never a bare parameter. This is a
+    // statement about conversion, not disequality (x could be zero). Don't
+    // use it on let values, metavariables, or a replacement subtraction.
+    fn rigid_nat_subtraction(
+        &mut self,
+        expression: &Expr,
+        other: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        let ExprNode::FVar { id: right } = other.node() else {
+            return Ok(false);
+        };
+        let ExprNode::App { f, a: amount } = expression.node() else {
+            return Ok(false);
+        };
+        let ExprNode::App { f: head, a: base } = f.node() else {
+            return Ok(false);
+        };
+        let ExprNode::FVar { id: left } = base.node() else {
+            return Ok(false);
+        };
+        if !matches!(head.node(), ExprNode::Const { name, levels }
+            if levels.is_empty() && matches!(NatOperation::from_name(name), Some(NatOperation::Sub)))
+        {
+            return Ok(false);
+        }
+        let ExprNode::Lit {
+            literal: Literal::Nat(k),
+        } = amount.node()
+        else {
+            return Ok(false);
+        };
+        // Bound this shortcut by the pin's recursion cost. Measuring
+        // isDefEq in both orientations with varying currRecDepth at
+        // v4.36.0 takes four levels per predecessor plus three to finish
+        // (99 needs 399, 127 needs 511, 128 needs 515). Leave longer
+        // chains to ordinary reduction and its resource checks.
+        let budget = &self.work.budget;
+        let depth = budget
+            .max_rec_depth
+            .saturating_sub(budget.current_rec_depth);
+        let max_predecessors = u64::from(depth.saturating_sub(3) / 4);
+        let Some(k) = k.to_u64().filter(|k| *k > 0 && *k <= max_predecessors) else {
+            return Ok(false);
+        };
+        if !self.budget.beta
+            || !self.budget.iota
+            || self.budget.transparency != UnificationTransparency::Default
+        {
+            return Ok(false);
+        }
+        let nat = Expr::const_(Name::from_components(["Nat"]), vec![]);
+        for id in [left, right] {
+            if !locals
+                .find(id)
+                .is_some_and(|local| local.value.is_none() && local.type_ == nat)
+            {
+                return Ok(false);
+            }
+        }
+        if !self.has_delta_candidate(expression)? || !self.has_nat_sub_smart_model()? {
+            return Ok(false);
+        }
+        self.charge_nat_work(u128::from(k))?;
+        Ok(true)
+    }
+
     pub(in crate::constraint::unify) fn nat_offset_equation(
         &mut self,
         left: &Expr,
@@ -544,6 +612,13 @@ impl Engine<'_> {
         locals: &LocalContext,
     ) -> Result<Option<(Expr, Expr)>, UnificationError> {
         if !has_offset_head(left) && !has_offset_head(right) {
+            if self.rigid_nat_subtraction(left, right, locals)?
+                || self.rigid_nat_subtraction(right, left, locals)?
+            {
+                return Err(UnificationError::Deferred(
+                    UnificationDeferred::UnsupportedEquation,
+                ));
+            }
             return Ok(None);
         }
         // The reconstructed compact form itself uses Nat.add. Require its
