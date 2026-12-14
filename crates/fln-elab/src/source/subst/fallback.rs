@@ -22,11 +22,7 @@ impl Context {
     ) -> Result<bool, NatDefinitionElabError> {
         let mut value = self.instantiate(motive)?;
         let mut expected = self.instantiate(motive_type)?;
-        if value.has_expr_mvar()
-            || value.has_level_mvar()
-            || expected.has_expr_mvar()
-            || expected.has_level_mvar()
-        {
+        if value.has_expr_mvar() || expected.has_expr_mvar() {
             return Ok(true);
         }
         let mut needed = self.elimination_reads(&value)?;
@@ -42,12 +38,7 @@ impl Context {
                 .as_ref()
                 .map(|v| self.instantiate(v))
                 .transpose()?;
-            if domain.has_expr_mvar()
-                || domain.has_level_mvar()
-                || def_value
-                    .as_ref()
-                    .is_some_and(|v| v.has_expr_mvar() || v.has_level_mvar())
-            {
+            if domain.has_expr_mvar() || def_value.as_ref().is_some_and(|v| v.has_expr_mvar()) {
                 return Ok(true);
             }
             needed.extend(self.elimination_reads(&domain)?);
@@ -96,7 +87,55 @@ impl Context {
         if !needed.is_empty() || value.has_fvar() || expected.has_fvar() {
             return Ok(false);
         }
-        let level_params = self.collect_level_params(&[&value, &expected])?;
+        let level_params = if value.has_level_mvar() || expected.has_level_mvar() {
+            // Generalize open universe metavariables (such as auto-bound `{α : Type ?u}`)
+            // into rigid parameters for K1 so `substitution_motive_is_type_correct`
+            // rejects ill-typed motives just as Lean 4's `Meta.isTypeCorrect` does.
+            let mut sources = Vec::new();
+            for root in [&value, &expected] {
+                for source in tactics::decision::level_sources_in_order(root, || self.tick())? {
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                }
+            }
+            let levels: Vec<_> = sources
+                .iter()
+                .enumerate()
+                .map(|(index, _)| Name::str(Name::anonymous(), format!("u_{}", index + 1)))
+                .collect();
+            let mut old_params = Vec::new();
+            let mut new_param_levels = Vec::new();
+            let mut uctx = crate::universe::UniverseStore::new();
+            for (source, level_name) in sources.iter().zip(levels.iter()) {
+                match source {
+                    tactics::decision::LevelSource::Param(name) => {
+                        old_params.push(name.clone());
+                        new_param_levels.push(Level::param(level_name.clone()));
+                    }
+                    tactics::decision::LevelSource::MVar(id) => {
+                        uctx.assign(id.clone(), Level::param(level_name.clone()));
+                    }
+                }
+            }
+            if !old_params.is_empty() {
+                value = self.instantiate_params(&value, &old_params, &new_param_levels)?;
+                expected = self.instantiate_params(&expected, &old_params, &new_param_levels)?;
+            }
+            if value.has_level_mvar() {
+                value = uctx
+                    .instantiate_expr(&value)
+                    .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+            }
+            if expected.has_level_mvar() {
+                expected = uctx
+                    .instantiate_expr(&expected)
+                    .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+            }
+            levels
+        } else {
+            self.collect_level_params(&[&value, &expected])?
+        };
         let remaining = if self.txn.budget.max_heartbeats == 0 {
             u64::MAX
         } else {

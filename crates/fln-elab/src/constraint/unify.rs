@@ -814,6 +814,10 @@ struct Engine<'a> {
     // refusing the congruence trial and unfolding a typeclass diamond. Always `None`
     // at congruence depth 0.
     postponed_levels: Option<Vec<Equation>>,
+    /// When true, `Engine::solve` defers per-group `check_assignment` K1 checks
+    /// to the enclosing `try_congruence_equations_inner` call so failing later
+    /// argument groups roll back without paying wasted K1 validation work.
+    defer_congruence_checks: bool,
 }
 
 pub(super) struct PatternCandidate {
@@ -1593,24 +1597,39 @@ impl Engine<'_> {
         ))
     }
 
-    /// The constant heading `expr`'s spine when it is an inductive type or a constructor,
-    /// which no reduction changes. Two applications headed by different such constants are
-    /// never definitionally equal: the pin's `isDefEqApp` compares arguments only under the
-    /// same function, and proof irrelevance and structure eta are earlier rungs here.
-    fn rigid_constructor_head(&mut self, expr: &Expr) -> Result<Option<Name>, UnificationError> {
+    /// The constant heading `expr`'s spine when it cannot unfold at the current
+    /// transparency (inductive, constructor, recursor, axiom, opaque, quotient,
+    /// theorem, or a safe/unsafe definition blocked by the current transparency).
+    /// Two applications headed by distinct such constants can never become equal
+    /// via argument decomposition (`isDefEqApp`), while deferring preserves them
+    /// intact if a later assignment enables reduction (iota or a class projection).
+    fn rigid_app_head(&mut self, expr: &Expr) -> Result<Option<Name>, UnificationError> {
         let mut head = expr;
-        while let ExprNode::App { f, .. } = head.node() {
+        while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
             self.meter.tick()?;
             head = f;
         }
         let ExprNode::Const { name, .. } = head.node() else {
             return Ok(None);
         };
-        Ok(matches!(
-            self.work.env.find(name),
-            Some(ConstantInfo::Induct(_) | ConstantInfo::Ctor(_))
-        )
-        .then(|| name.clone()))
+        let rigid = match self.work.env.find(name) {
+            Some(
+                ConstantInfo::Induct(_)
+                | ConstantInfo::Ctor(_)
+                | ConstantInfo::Rec(_)
+                | ConstantInfo::Axiom(_)
+                | ConstantInfo::Opaque(_)
+                | ConstantInfo::Quot(_)
+                | ConstantInfo::Thm(_),
+            ) => true,
+            Some(ConstantInfo::Defn(definition)) => !self
+                .budget
+                .transparency
+                .can_unfold(&self.work.env, name, definition.hints)
+                .map_err(UnificationError::Reducibility)?,
+            None => false,
+        };
+        Ok(rigid.then(|| name.clone()))
     }
 
     /// Whether `level` contains an unassigned, assignable universe metavariable
@@ -2140,15 +2159,22 @@ impl Engine<'_> {
             (false, true) if right_bare || constant_headed(left) => [Some((right, left)), None],
             _ => [None, None],
         };
+        let mut tried_fo_lr = false;
+        let mut tried_fo_rl = false;
         for (flex, rigid) in quick.into_iter().flatten() {
             // `isDefEqQuickOther` reaches `processAssignment` before either side is reduced;
             // a local of the hole's own context sends it to `useFOApprox` there, so
             // `?m σ =?= StateT δ (StateT σ Id) σ` assigns `?m := StateT δ (StateT σ Id)`
             // before `StateT` can unfold.
-            if self.eager_first_order(flex, locals)?
-                && self.first_order_approximation(flex, rigid, locals, pending)?
-            {
-                return Ok(());
+            if self.eager_first_order(flex, locals)? {
+                if std::ptr::eq(flex, left) {
+                    tried_fo_lr = true;
+                } else {
+                    tried_fo_rl = true;
+                }
+                if self.first_order_approximation(flex, rigid, locals, pending)? {
+                    return Ok(());
+                }
             }
             match self.pattern(flex, rigid, locals, pending) {
                 Ok(true) => return Ok(()),
@@ -2189,6 +2215,8 @@ impl Engine<'_> {
         // ground non-trivial instances (`ExceptT.instMonad`), unfolding first
         // blew up the full `Monad`/`Applicative`/`Functor` diamond before
         // comparing the instance's own arguments and universe levels.
+        let orig_left = left;
+        let orig_right = right;
         let (left, right) = if self.budget.transparency.projects_instances() {
             let lazy_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
             let lazy_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
@@ -2274,11 +2302,18 @@ impl Engine<'_> {
             }
             return Ok(());
         }
+        let whnf_unchanged = (tried_fo_lr || tried_fo_rl)
+            && same_terms(orig_left, &left, &mut self.meter)?
+            && same_terms(orig_right, &right, &mut self.meter)?;
         let mut reason = UnificationDeferred::UnsupportedEquation;
-        for (lhs, rhs) in [(&left, &right), (&right, &left)] {
+        for (is_lr, (lhs, rhs)) in [(true, (&left, &right)), (false, (&right, &left))] {
             // `processAssignment'` after reduction: the same immediate first-order attempt
             // before the pattern rule, which leaves such an application unassigned.
-            if self.eager_first_order(lhs, locals)?
+            // Skip if `whnf_for_comparison` changed neither side and the exact same
+            // first-order attempt already failed above.
+            let already_tried = whnf_unchanged && if is_lr { tried_fo_lr } else { tried_fo_rl };
+            if !already_tried
+                && self.eager_first_order(lhs, locals)?
                 && self.first_order_approximation(lhs, rhs, locals, pending)?
             {
                 return Ok(());
@@ -2442,10 +2477,9 @@ impl Engine<'_> {
                 // unfolded) is refused here. Decomposed, its argument equations went on to
                 // unfold `x + 1` against `⟨?a, ?c⟩`: some 28,000 steps for each failed
                 // `apply PSigma.Lex.right` of the default `decreasing_by`.
-                if let (Some(a), Some(b)) = (
-                    self.rigid_constructor_head(&left)?,
-                    self.rigid_constructor_head(&right)?,
-                ) && a != b
+                if let (Some(a), Some(b)) =
+                    (self.rigid_app_head(&left)?, self.rigid_app_head(&right)?)
+                    && a != b
                 {
                     return Err(UnificationError::Deferred(reason));
                 }
@@ -2775,23 +2809,22 @@ impl Engine<'_> {
                     self.reserve_id(local.clone());
                 }
             }
-            // Queue the pre-existing identities a fresh local could meet so
-            // `fresh()` reserves them on demand before opening any binder.
-            // Most first-order/failing unification batches never call `fresh()`
-            // and pay zero unused-context AST traversal.
+            // Queue the pre-existing mvar-bearing roots a fresh local could meet so
+            // `fresh()` reserves them on demand before opening any binder. Plain FVars
+            // in `equations`/`typings` were already reserved by `self.scan` above.
             for (left, right, _) in equations {
-                if left.has_fvar() || left.has_expr_mvar() {
+                if left.has_expr_mvar() {
                     self.pending_reserve_roots.push(left.clone());
                 }
-                if right.has_fvar() || right.has_expr_mvar() {
+                if right.has_expr_mvar() {
                     self.pending_reserve_roots.push(right.clone());
                 }
             }
             for typing in typings {
-                if typing.expr.has_fvar() || typing.expr.has_expr_mvar() {
+                if typing.expr.has_expr_mvar() {
                     self.pending_reserve_roots.push(typing.expr.clone());
                 }
-                if typing.expected_type.has_fvar() || typing.expected_type.has_expr_mvar() {
+                if typing.expected_type.has_expr_mvar() {
                     self.pending_reserve_roots
                         .push(typing.expected_type.clone());
                 }
@@ -2828,8 +2861,10 @@ impl Engine<'_> {
         loop {
             let generation = self.generation();
             let mut postponed = VecDeque::new();
+            let mut min_postponed_generation: Option<usize> = None;
             let mut first_reason = None;
             while let Some(equation) = pending.pop_front() {
+                let eq_generation = self.generation();
                 match self.compare(&equation, &mut pending) {
                     Ok(()) => {}
                     Err(UnificationError::Deferred(reason)) if self.fail_fast => {
@@ -2837,6 +2872,10 @@ impl Engine<'_> {
                     }
                     Err(UnificationError::Deferred(reason)) => {
                         first_reason.get_or_insert(reason);
+                        min_postponed_generation = Some(match min_postponed_generation {
+                            Some(min_gen) => min_gen.min(eq_generation),
+                            None => eq_generation,
+                        });
                         postponed.push_back(equation);
                     }
                     Err(error) => return Err(error),
@@ -2894,7 +2933,13 @@ impl Engine<'_> {
             if postponed.is_empty() && delayed_reason.is_none() {
                 break;
             }
-            if self.generation() == generation {
+            // Every postponed equation was already attempted at the exact
+            // current assignment generation (and `delayed`/`typing` already ran
+            // at `current_generation` without advancing state), so replaying
+            // `compare` once more would only repeat identical work.
+            if self.generation() == generation
+                || min_postponed_generation == Some(self.generation())
+            {
                 // Ordinary assignments get first choice. Only at their fixed
                 // point may a pattern intersection introduce a typed residual.
                 // Replay every original equation after that progress; creating
@@ -3028,11 +3073,12 @@ impl Engine<'_> {
         // enclosing batch solves them. Leave those assignments unmarked in
         // `checked_assignments` so `congruence_depth == 0` still K1-checks
         // every assignment before publication.
-        let defer_assignment_checks = self.congruence_depth > 0
-            && self
-                .postponed_levels
-                .as_ref()
-                .is_some_and(|levels| !levels.is_empty());
+        let defer_assignment_checks = self.defer_congruence_checks
+            || (self.congruence_depth > 0
+                && self
+                    .postponed_levels
+                    .as_ref()
+                    .is_some_and(|levels| !levels.is_empty()));
         if !defer_assignment_checks {
             let to_check: Vec<MVarId> = self.assigned[assigned_start..].to_vec();
             for id in to_check {
@@ -3322,6 +3368,7 @@ impl ElabTxn {
             pending_reserve_roots: Vec::new(),
             work_lctx_validated: false,
             postponed_levels: None,
+            defer_congruence_checks: false,
         }
     }
 

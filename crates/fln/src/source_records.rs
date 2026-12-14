@@ -925,7 +925,7 @@ impl Engine {
             };
             admitted.declaration.clone()
         };
-        let private_implementation =
+        let mut private_implementation =
             match auxiliaries
                 .private
                 .engine
@@ -947,10 +947,23 @@ impl Engine {
                 feature: "a public proof must preserve its checked theorem declaration",
             });
         };
+        let theorem_name = theorem.base.name.clone();
         let interface = Declaration::Axiom(AxiomVal {
             base: theorem.base.clone(),
             is_unsafe: false,
         });
+        if fln_elab::source::scope::simp::defeq::direct_rfl(parsed.syntax()) {
+            private_implementation.engine.environment =
+                fln_elab::source::scope::simp::defeq::infer(
+                    private_implementation.engine.environment(),
+                    &theorem_name,
+                    limits.kernel,
+                )
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?;
+            private_implementation.result_logical_root =
+                private_implementation.engine.logical_root(options);
+        }
         let private_implementation = match self.finish_local_function_batch(
             private_implementation,
             &candidate.local_functions,

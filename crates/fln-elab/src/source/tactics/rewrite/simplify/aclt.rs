@@ -363,6 +363,7 @@ impl Context {
         &mut self,
         rules: &[SimpRule<'_>],
         permute: bool,
+        prefix_target: Option<&Expr>,
         mut admitted: impl FnMut(&mut Self, &SimpRule<'_>) -> Result<bool, NatDefinitionElabError>,
         mut try_rule: impl FnMut(
             &mut Self,
@@ -373,6 +374,7 @@ impl Context {
         // candidate contexts off the recursive stack, and move the winner
         // into place only after the search succeeds.
         let mut chosen: Option<(Box<Self>, usize, T, SimpPlace)> = None;
+        let mut prefix_index: Option<(usize, Option<SimpTargetIndex>)> = None;
         let mut group = 0;
         let mut chosen_group = 0;
         // A conditional may recursively simplify its condition. Find theorem
@@ -417,6 +419,24 @@ impl Context {
             if !admitted(self, rule)? {
                 continue;
             }
+            if strict_earlier_node
+                && let Some(target) = prefix_target
+                && let Some(SimpReach::Node(pos)) =
+                    chosen.as_ref().map(|(_, _, _, place)| place.reach)
+            {
+                let limit = pos.saturating_sub(1);
+                if prefix_index
+                    .as_ref()
+                    .is_none_or(|(cached_limit, _)| *cached_limit != limit)
+                {
+                    prefix_index = Some((limit, self.simp_post_order_prefix_index(target, limit)?));
+                }
+                if let Some((_, Some(pidx))) = &prefix_index
+                    && !self.simp_rule_admitted(rule, Some(pidx), SimpKeySide::Rewrite)
+                {
+                    continue;
+                }
+            }
             self.tick()?;
             let mut trial = Box::new(self.rewrite_trial());
             // Only an occurrence no later than the chosen one can still be chosen.
@@ -444,9 +464,7 @@ impl Context {
             };
             if !permute && !trial.simp_single_pass {
                 match (&chosen, place.reach) {
-                    (None, SimpReach::Node(pos))
-                        if pos > 1 && !matches!(rule, SimpRule::Global(_)) =>
-                    {
+                    (None, SimpReach::Node(pos)) if pos > 1 => {
                         chosen_group = group;
                         chosen = Some((trial, index, found, place));
                         continue;

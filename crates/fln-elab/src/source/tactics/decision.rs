@@ -123,6 +123,78 @@ pub(super) fn level_params_in_order(
     Ok(found)
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(in crate::source) enum LevelSource {
+    Param(Name),
+    MVar(LMVarId),
+}
+
+/// Collect both universe parameters and unassigned universe metavariables in
+/// `expr` in deterministic first-occurrence order (`level_params_in_order`).
+pub(in crate::source) fn level_sources_in_order(
+    expr: &Expr,
+    mut tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
+) -> Result<Vec<LevelSource>, NatDefinitionElabError> {
+    use fln_core::level::LevelView;
+    use std::collections::HashSet;
+
+    let mut found = Vec::new();
+    let mut seen_sources = HashSet::new();
+    let mut seen_expressions = HashSet::new();
+    let mut expressions = vec![expr];
+    while let Some(expression) = expressions.pop() {
+        tick()?;
+        if (!expression.has_level_param() && !expression.has_level_mvar())
+            || !seen_expressions.insert(expression.allocation_identity())
+        {
+            continue;
+        }
+        let mut levels: Vec<&Level> = Vec::new();
+        match expression.node() {
+            ExprNode::Sort { level } => levels.push(level),
+            ExprNode::Const {
+                levels: arguments, ..
+            } => levels.extend(arguments.iter().rev()),
+            // Pushed in reverse, so the first child is visited first.
+            ExprNode::App { f, a } => expressions.extend([a, f]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => expressions.extend([body, binder_type]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => expressions.extend([body, value, type_]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => expressions.push(expr),
+            _ => {}
+        }
+        while let Some(level) = levels.pop() {
+            tick()?;
+            match level.view() {
+                LevelView::Param(name) => {
+                    let source = LevelSource::Param(name.clone());
+                    if seen_sources.insert(source.clone()) {
+                        found.push(source);
+                    }
+                }
+                LevelView::MVar(id) => {
+                    let source = LevelSource::MVar(id.clone());
+                    if seen_sources.insert(source.clone()) {
+                        found.push(source);
+                    }
+                }
+                LevelView::Succ(inner) => levels.push(inner),
+                LevelView::Max(left, right) | LevelView::IMax(left, right) => {
+                    levels.extend([right, left]);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
 impl Context {
     pub(super) fn decide_proof_goal(
         &mut self,

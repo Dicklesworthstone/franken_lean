@@ -7,7 +7,7 @@
 
 use super::*;
 mod ac;
-mod auxiliary;
+pub(in crate::source) mod auxiliary;
 pub(in crate::source) mod backtrack;
 mod change;
 mod congruence;
@@ -18,7 +18,7 @@ mod context;
 mod control;
 mod conv;
 mod custom_elim;
-mod decision;
+pub(in crate::source) mod decision;
 pub(in crate::source) mod eliminate;
 mod empty;
 mod equality;
@@ -1255,10 +1255,14 @@ impl Context {
     ) -> Result<bool, NatDefinitionElabError> {
         let stripped = if let Some(config) = self.simp_reductions {
             config.configure(&mut budget);
-            Some((
-                self.without_source_ascriptions(left)?,
-                self.without_source_ascriptions(right)?,
-            ))
+            if !config.zeta {
+                Some((
+                    self.without_source_ascriptions(left)?,
+                    self.without_source_ascriptions(right)?,
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };

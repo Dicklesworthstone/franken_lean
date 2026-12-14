@@ -46,7 +46,7 @@ fn remember(cache: &mut Cache, original: Expr, scope: usize, value: Expr) {
 }
 
 impl Context {
-    pub(super) fn dsimp_expression(
+    pub(in crate::source::tactics::rewrite::simplify) fn dsimp_expression(
         &mut self,
         expression: &Expr,
         set: &DsimpSet<'_>,
@@ -87,19 +87,26 @@ impl Context {
                         continue;
                     }
                     self.txn.lctx = scopes[scope].clone();
-                    let instantiated = self.instantiate(&term)?;
-                    if !self.rewrite_same(&term, &instantiated)? {
-                        work.push(Task::Link(term, scope, instantiated.clone()));
-                        work.push(Task::Visit(instantiated, scope));
-                        continue;
+                    if term.has_expr_mvar() || term.has_level_mvar() {
+                        let instantiated = self.instantiate(&term)?;
+                        if !self.rewrite_same(&term, &instantiated)? {
+                            work.push(Task::Link(term, scope, instantiated.clone()));
+                            work.push(Task::Visit(instantiated, scope));
+                            continue;
+                        }
                     }
-                    if let Some(type_) = self.known_type(&term)?
+                    if self.dsimp_may_be_proof(&term)
+                        && let Some(type_) = self.known_type(&term)?
                         && self.dsimp_is_proposition(&type_)?
                     {
                         remember(&mut done, term.clone(), scope, term);
                         continue;
                     }
-                    if set.rewrites.iter().any(|(rule, _)| !rule.post()) {
+                    if if set.indexed {
+                        set.has_pre_rewrites
+                    } else {
+                        set.rewrites.iter().any(|(rule, _)| !rule.post())
+                    } {
                         let next = self.dsimp_rewrite(&term, set, false)?;
                         if !self.rewrite_same(&term, &next)? {
                             self.dsimp_resume(&mut work, &mut done, term, scope, next)?;
@@ -161,20 +168,23 @@ impl Context {
                                     Some(ref type_) => Some(self.whnf(type_)?),
                                     None => None,
                                 };
-                                let instance = matches!(
-                                    signature.as_ref().map(Expr::node),
+                                let skip = match signature.as_ref().map(Expr::node) {
                                     Some(ExprNode::ForallE {
                                         binder_info: BinderInfo::InstImplicit,
                                         ..
-                                    })
-                                );
+                                    }) => true,
+                                    Some(ExprNode::ForallE { binder_type, .. }) => {
+                                        self.dsimp_is_proposition(binder_type)?
+                                    }
+                                    _ => false,
+                                };
                                 type_ = match signature.as_ref().map(Expr::node) {
                                     Some(ExprNode::ForallE { body, .. }) => {
                                         Some(self.substitute(body, &argument)?)
                                     }
                                     _ => None,
                                 };
-                                children.push(if instance {
+                                children.push(if skip {
                                     Child::Keep(argument)
                                 } else {
                                     Child::Visit(argument, scope)
@@ -332,6 +342,85 @@ impl Context {
             }
         }
         Ok(cached(&done, expression, 0))
+    }
+
+    /// Fast conservative filter: returns `false` only when `term` is
+    /// guaranteed not to inhabit a proposition (so `dsimp_walk` need not run
+    /// full `known_type` inference to check proof-skipping).
+    fn dsimp_may_be_proof(&self, term: &Expr) -> bool {
+        match term.node() {
+            ExprNode::Sort { .. } | ExprNode::ForallE { .. } | ExprNode::Lit { .. } => false,
+            ExprNode::Const { .. } | ExprNode::App { .. } => {
+                let mut head = term;
+                let mut arity = 0usize;
+                while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                    if matches!(head.node(), ExprNode::App { .. }) {
+                        arity += 1;
+                    }
+                    head = f;
+                }
+                let ExprNode::Const { name, .. } = head.node() else {
+                    return true;
+                };
+                let Some(info) = self.txn.env.find(name) else {
+                    return true;
+                };
+                match info {
+                    ConstantInfo::Induct(_) => false,
+                    ConstantInfo::Ctor(ctor) => !self.dsimp_induct_is_non_prop(&ctor.induct),
+                    ConstantInfo::Defn(_) | ConstantInfo::Axiom(_) | ConstantInfo::Opaque(_) => {
+                        let mut result = &info.constant_val().type_;
+                        let mut binders = 0usize;
+                        loop {
+                            match result.node() {
+                                ExprNode::ForallE { body, .. } => {
+                                    binders += 1;
+                                    result = body;
+                                }
+                                ExprNode::MData { expr, .. } => result = expr,
+                                _ => break,
+                            }
+                        }
+                        if arity > binders {
+                            return true;
+                        }
+                        match result.node() {
+                            ExprNode::Sort { .. } => false,
+                            _ => {
+                                let mut rhead = result;
+                                while let ExprNode::App { f, .. }
+                                | ExprNode::MData { expr: f, .. } = rhead.node()
+                                {
+                                    rhead = f;
+                                }
+                                !matches!(
+                                    rhead.node(),
+                                    ExprNode::Const { name: rname, .. }
+                                        if self.dsimp_induct_is_non_prop(rname)
+                                )
+                            }
+                        }
+                    }
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
+
+    fn dsimp_induct_is_non_prop(&self, name: &Name) -> bool {
+        let Some(ConstantInfo::Induct(ind)) = self.txn.env.find(name) else {
+            return false;
+        };
+        let mut sort = &ind.base.type_;
+        loop {
+            match sort.node() {
+                ExprNode::ForallE { body, .. } => sort = body,
+                ExprNode::MData { expr, .. } => sort = expr,
+                ExprNode::Sort { level } => return level.is_never_zero(),
+                _ => return false,
+            }
+        }
     }
 
     fn dsimp_schedule_children(

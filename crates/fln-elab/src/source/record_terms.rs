@@ -331,9 +331,13 @@ impl Context {
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         if !matches!(
             problem,
-            NatDefinitionElabError::Inference(SourceInferenceError::DottedIdent(
-                dotted_ident::DottedIdentError::ExpectedTypeUnknown { .. }
-            ))
+            NatDefinitionElabError::Inference(
+                SourceInferenceError::DottedIdent(
+                    dotted_ident::DottedIdentError::ExpectedTypeUnknown { .. }
+                ) | SourceInferenceError::AnonymousCtor(
+                    anonymous_ctor::AnonymousCtorError::ExpectedTypeUnknown
+                )
+            )
         ) || (expected.is_some() && self.notation_type_unavailable(problem, expected)?.is_none())
         {
             return Ok(None);
@@ -714,6 +718,57 @@ impl Context {
         }
         self.postponed_fields.extend(waiting);
         Ok(progressed)
+    }
+
+    /// Return the outer carrier hole blocking any `PostponedField` referenced
+    /// by `exprs`, if one is still unresolved. Used so tactics such as `simpa`
+    /// running inside an unannotated argument lambda can suspend that argument
+    /// until a later argument determines the receiver's type.
+    pub(super) fn postponed_field_blocker_in(
+        &mut self,
+        exprs: &[&Expr],
+    ) -> Result<Option<MVarId>, NatDefinitionElabError> {
+        if self.postponed_fields.is_empty() {
+            return Ok(None);
+        }
+        let mut referenced = HashSet::new();
+        for expr in exprs {
+            self.tick()?;
+            let inst = self.instantiate(expr)?;
+            if inst.has_expr_mvar() {
+                referenced.extend(self.txn.mvars.collect_mvars(&inst));
+            }
+        }
+        if referenced.is_empty() {
+            return Ok(None);
+        }
+        let records: Vec<_> = self
+            .postponed_fields
+            .iter()
+            .filter(|record| {
+                record.replayed.is_none()
+                    && referenced.contains(&record.id)
+                    && !self.txn.mvars.is_assigned(&record.id)
+            })
+            .cloned()
+            .collect();
+        for record in records {
+            self.tick()?;
+            let saved = std::mem::replace(&mut self.txn.lctx, record.lctx.clone());
+            let blocked = match &record.kind {
+                PostponedFieldKind::Receiver { receiver, .. } => {
+                    self.application_type_unavailable(&receiver.type_)
+                }
+                PostponedFieldKind::ExpectedNotation { problem, .. } => {
+                    self.notation_type_unavailable(problem, Some(&record.expected))
+                }
+            };
+            self.txn.lctx = saved;
+            if let Some(blocker) = blocked? {
+                return Ok(Some(blocker));
+            }
+        }
+        Ok(None)
     }
 
     /// A postponed field may cross its structural self binder only after its

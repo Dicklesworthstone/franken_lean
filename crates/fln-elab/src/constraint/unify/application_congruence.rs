@@ -23,6 +23,13 @@ pub(super) struct ArgumentGroup {
 }
 
 impl ArgumentGroup {
+    pub(super) fn single(equation: Equation) -> Self {
+        Self {
+            bump: false,
+            equations: vec![equation],
+        }
+    }
+
     fn push(groups: &mut Vec<Self>, bump: bool, equation: Equation) {
         if let Some(group) = groups.last_mut()
             && group.bump == bump
@@ -146,12 +153,28 @@ impl Engine<'_> {
         let Some(ConstantInfo::Defn(definition)) = self.work.env.find(name) else {
             return Ok(false);
         };
-        if definition.safety != DefinitionSafety::Safe
-            || definition.base.level_params.len() != levels.len()
-            || crate::reducibility::table(&self.work.env)
+        // At `Abbreviations` transparency (`simp`/`rw`), `whnf_for_comparison`
+        // only unfolds `can_unfold` (reducible) definitions; non-reducible
+        // heads proceed directly to `try_implicit_arg_congruence` without
+        // paying a redundant speculative pass here. At `Instances`/`Implicit`/
+        // `Default`, semireducible class projections (`Applicative.toPure`,
+        // `Monad.toApplicative`, `Monad.toBind`) can still unfold via
+        // `projects_instances`, so every non-`Irreducible` definition must try
+        // shared-head congruence before `whnf_for_comparison` destroys it.
+        let eligible = if self.budget.transparency == UnificationTransparency::Abbreviations {
+            self.budget
+                .transparency
+                .can_unfold(&self.work.env, name, definition.hints)
+                .map_err(UnificationError::Reducibility)?
+        } else {
+            crate::reducibility::table(&self.work.env)
                 .map_err(UnificationError::Reducibility)?
                 .status(name)
-                == crate::reducibility::Reducibility::Irreducible
+                != crate::reducibility::Reducibility::Irreducible
+        };
+        if definition.safety != DefinitionSafety::Safe
+            || definition.base.level_params.len() != levels.len()
+            || !eligible
         {
             return Ok(false);
         }
@@ -449,6 +472,7 @@ impl Engine<'_> {
         let saved_nat_literals_valid = self.nat_literals_valid;
         let saved_nat_sub_model_valid = self.nat_sub_model_valid;
         let saved_fail_fast = self.fail_fast;
+        let saved_defer_checks = self.defer_congruence_checks;
         // Same-head definition congruence mirrors the pin's `checkpointDefEq`
         // around `isDefEqArgs` (`Lean/Meta/ExprDefEq.lean:1510-1512`), where
         // `synthPending` can discharge an instance hole whose carrier an earlier
@@ -467,6 +491,7 @@ impl Engine<'_> {
         );
         self.congruence_depth += 1;
         self.fail_fast = saved_fail_fast || fail_fast;
+        self.defer_congruence_checks = true;
 
         // A speculative same-definition comparison must roll back *both*
         // phases if an implicit argument refuses. Restore the caller's budget
@@ -487,6 +512,24 @@ impl Engine<'_> {
             }
             result = self.solve(&group.equations, &[], &[]);
             self.budget = saved_budget;
+        }
+        self.defer_congruence_checks = saved_defer_checks;
+        let has_deferred_levels = self
+            .postponed_levels
+            .as_ref()
+            .is_some_and(|levels| !levels.is_empty());
+        if result.is_ok() && !has_deferred_levels {
+            let to_check: Vec<MVarId> = self.assigned[saved_assigned..].to_vec();
+            for id in to_check {
+                if self.checked_assignments.contains(&id) {
+                    continue;
+                }
+                if let Err(err) = self.check_assignment(&id) {
+                    result = Err(err);
+                    break;
+                }
+                self.mark_checked_assignment(id);
+            }
         }
 
         self.congruence_depth -= 1;

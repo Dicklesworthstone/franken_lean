@@ -1193,6 +1193,12 @@ struct Context {
     /// they nor their subterms are re-simplified in the same pass.
     simp_single_pass: bool,
     simp_single_pass_frozen: Vec<Expr>,
+    /// Active when `simp +contextual` is set: propositional antecedents of
+    /// implications are added as local simp rules when simplifying their body.
+    simp_contextual: bool,
+    /// Active when `simp` has `dsimp := true` (default): definitional
+    /// simplification (including `rfl` lemmas on fixed/dependent arguments).
+    simp_dsimp: bool,
     /// Only the definition body's root match is watched. Its borrowed syntax
     /// stays alive through equation capture, and the watch is cleared before
     /// definition elaboration returns. No owned macro allocation is registered.
@@ -1357,6 +1363,8 @@ impl Context {
             source_bvar_types: Vec::new(),
             simp_single_pass: false,
             simp_single_pass_frozen: Vec::new(),
+            simp_contextual: false,
+            simp_dsimp: true,
             equation_pattern_source: None,
             equation_patterns: None,
             equation_macros: None,
@@ -2365,7 +2373,7 @@ impl Context {
         // Source annotations are erased at the pin. Keep them as kernel typing
         // obligations, but do not mistake their synthetic lets for user lets
         // when a simplification match has disabled zeta reduction.
-        let stripped = if rewrite && self.simp_reductions.is_some() {
+        let stripped = if rewrite && self.simp_reductions.is_some_and(|config| !config.zeta) {
             let mut stripped = Vec::with_capacity(pairs.len());
             for (left, right) in pairs {
                 stripped.push((
@@ -2503,6 +2511,50 @@ impl Context {
                 } else {
                     Ok(())
                 };
+            }
+            // A stuck pure-universe equation (e.g. `Sort (max 1 ?u) =?= Sort (succ ?v)`
+            // awaiting a later binder or result type) must not force unrelated
+            // interdependent expression equations into isolated 1-by-1 solving,
+            // where an early hole can be restricted against a local before its
+            // sibling constraint fixes it. Solve non-Sort equations jointly first.
+            let is_sort_pair = |(left, right): &(Expr, Expr)| {
+                let mut l = left;
+                while let ExprNode::MData { expr, .. } = l.node() {
+                    l = expr;
+                }
+                let mut r = right;
+                while let ExprNode::MData { expr, .. } = r.node() {
+                    r = expr;
+                }
+                matches!(
+                    (l.node(), r.node()),
+                    (ExprNode::Sort { .. }, ExprNode::Sort { .. })
+                )
+            };
+            let has_sort = self.equations.iter().any(|eq| is_sort_pair(&eq.sides));
+            let has_non_sort = self.equations.iter().any(|eq| !is_sort_pair(&eq.sides));
+            if has_sort && has_non_sort {
+                let non_sort_pairs: Vec<(Expr, Expr)> = self
+                    .equations
+                    .iter()
+                    .filter(|eq| !is_sort_pair(&eq.sides))
+                    .map(|eq| eq.sides.clone())
+                    .collect();
+                match self.unify_pending_batch_inner(
+                    &non_sort_pairs,
+                    allow_delta,
+                    rewrite,
+                    final_pass,
+                )? {
+                    Ok(()) => {
+                        self.equations.retain(|eq| is_sort_pair(&eq.sides));
+                        continue;
+                    }
+                    Err(UnificationError::Deferred(_)) => {}
+                    Err(error) => {
+                        return Err(failure(SourceInferenceError::Unification(Box::new(error))));
+                    }
+                }
             }
             // An explicit opaque proof hole can postpone an entire batch, even
             // when an independent equation determines its argument type. Keep
@@ -3510,6 +3562,7 @@ impl Context {
             LetBody(LocalContext, FVarId, Name, Typed, LetKind),
             MatrixAbstraction(Box<MatrixAbstraction>),
             PrivateDecl(Box<tactics::PrivateDeclState>),
+            AbstractProof(Box<LocalContext>),
             RewriteTerm(
                 tactics::ProofState<'a>,
                 tactics::ProofGoal,
@@ -3700,6 +3753,7 @@ impl Context {
                                         | Task::LetBody(..)
                                         | Task::MatrixAbstraction(..)
                                         | Task::PrivateDecl(..)
+                                        | Task::AbstractProof(..)
                                         | Task::LocalFunctionValue(..)
                                         | Task::LocalInferenceFinish(..)
                                         | Task::LocalCourseOriginal(..)
@@ -3809,6 +3863,7 @@ impl Context {
                                     | Task::LetBody(..)
                                     | Task::MatrixAbstraction(..)
                                     | Task::PrivateDecl(..)
+                                    | Task::AbstractProof(..)
                                     | Task::LocalFunctionValue(..)
                                     | Task::LocalInferenceFinish(..)
                                     | Task::LocalCourseOriginal(..)
@@ -4856,6 +4911,43 @@ impl Context {
                                     if kind == &parser_kind(&["Term", "byTactic"])
                                         || kind == &parser_kind(&["Term", "byTactic'"])
                                     {
+                                        let expected_is_prop =
+                                            if let Some(expected) = expected.as_ref() {
+                                                let inst = self.instantiate(expected)?;
+                                                match self.known_type(&inst)? {
+                                                    Some(sort) => matches!(
+                                                        self.whnf(&sort)?.node(),
+                                                        ExprNode::Sort { level }
+                                                            if level.normalize().is_zero()
+                                                    ),
+                                                    None => false,
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                        let private_proof = !self.private_auxiliary_declarations
+                                            && self.private_decl_world.is_some()
+                                            && self.allow_auxiliary_declarations
+                                            && (self.aux_names.is_some()
+                                                || self.diagnostic_declaration.is_some())
+                                            && !self.backward_proofs_in_public()
+                                            && expected_is_prop;
+                                        let abstract_header_proof = !private_proof
+                                            && !self.private_auxiliary_declarations
+                                            && self.private_decl_world.is_none()
+                                            && self.allow_auxiliary_declarations
+                                            && self.aux_names.is_none()
+                                            && self.diagnostic_declaration.is_some()
+                                            && self.tactic_macro_terms == 0
+                                            && expected_is_prop;
+                                        if private_proof {
+                                            let state = self.enter_private_proof_tactic()?;
+                                            tasks.push(Task::PrivateDecl(Box::new(state)));
+                                        } else if abstract_header_proof {
+                                            tasks.push(Task::AbstractProof(Box::new(
+                                                self.txn.lctx.clone(),
+                                            )));
+                                        }
                                         tasks
                                             .push(Task::RestoreMacroTerms(self.tactic_macro_terms));
                                         self.tactic_macro_terms += 1;
@@ -5045,10 +5137,28 @@ impl Context {
                                         }
                                         Ok(function) => function,
                                         Err(problem) => {
-                                            blocked_application = self.notation_type_unavailable(
+                                            let blocker = self.notation_type_unavailable(
                                                 &problem,
                                                 expected.as_ref(),
                                             )?;
+                                            let owned = match blocker.as_ref() {
+                                                Some(id) => {
+                                                    match_receiver_is_owned(self, &attempts, id)?
+                                                }
+                                                None => false,
+                                            };
+                                            if !owned
+                                                && let Some(term) = self.postpone_expected_notation(
+                                                    syntax,
+                                                    expected.as_ref(),
+                                                    finish,
+                                                    &problem,
+                                                )?
+                                            {
+                                                values.push(term);
+                                                continue;
+                                            }
+                                            blocked_application = blocker;
                                             return Err(problem);
                                         }
                                     };
@@ -5825,8 +5935,32 @@ impl Context {
                                 }
                                 tactics::ProofAction::Simpa { goal, args, using } => {
                                     self.txn.lctx = goal.lctx.clone();
+                                    // Mirror `Lean/Elab/Tactic/Simpa.lean:97` (`elabTerm stx none
+                                    // (mayPostpone := true)`): give expected-type notation such as
+                                    // `⟨_, h'⟩` a fresh type hole so it postpones until `simpa`
+                                    // simplifies the goal and unifies it with the evidence type.
+                                    let mut cursor = using;
+                                    while let Syntax::Node { kind, args, .. } = cursor
+                                        && kind == &parser_kind(&["Term", "paren"])
+                                        && args.len() == 3
+                                    {
+                                        cursor = &args[1];
+                                    }
+                                    let needs_expected = matches!(
+                                        cursor.kind(),
+                                        Some(k) if k == &parser_kind(&["Term", "anonymousCtor"])
+                                            || k == &parser_kind(&["Term", "structInst"])
+                                            || k == &parser_kind(&["Term", "hole"])
+                                            || k == &parser_kind(&["Term", "dotIdent"])
+                                    );
+                                    let expected = if needs_expected {
+                                        let u = self.level()?;
+                                        Some(self.hole(Expr::sort(u))?)
+                                    } else {
+                                        None
+                                    };
                                     tasks.push(Task::SimpaTerm(proof, goal, args));
-                                    tasks.push(Task::Visit(using, None, true));
+                                    tasks.push(Task::Visit(using, expected, true));
                                 }
                                 tactics::ProofAction::Eliminate {
                                     goal,
@@ -6102,6 +6236,17 @@ impl Context {
                             }
                             Task::SimpaTerm(mut proof, goal, args) => {
                                 let term = values.pop().expect("simpa evidence visit");
+                                if let Some(blocker) = self.postponed_field_blocker_in(&[
+                                    &term.value,
+                                    &term.type_,
+                                    &goal.target,
+                                ])? && match_receiver_is_owned(self, &attempts, &blocker)?
+                                {
+                                    blocked_application = Some(blocker);
+                                    return Err(failure(SourceInferenceError::UnresolvedHoles {
+                                        count: 1,
+                                    }));
+                                }
                                 self.simpa_proof_term(&mut proof, goal, args, Some(term))?;
                                 tasks.push(Task::Proof(proof));
                             }
@@ -7566,6 +7711,12 @@ impl Context {
                                 let bridged = self.finish_private_decl(*state, term)?;
                                 values.push(bridged);
                             }
+                            Task::AbstractProof(saved_lctx) => {
+                                let term = values.pop().expect("abstract header proof visit");
+                                let abstracted =
+                                    self.try_abstract_header_proof(*saved_lctx, term)?;
+                                values.push(abstracted);
+                            }
                             Task::LetBody(saved, id, name, value, binding_kind) => {
                                 if binding_kind.opaque() {
                                     // Do not postpone equations over the assertion past the
@@ -8859,13 +9010,33 @@ impl Context {
         self.eliminator_tag_cache = crate::eliminator_tags::ElabAsElimCache::default();
     }
 
+    fn backward_proofs_in_public(&self) -> bool {
+        self.txn.options.get_bool(
+            &Name::from_components(["backward", "proofsInPublic"]),
+            false,
+        )
+    }
+
     fn enter_private_proof(&mut self) -> Result<(), NatDefinitionElabError> {
-        let (environment, scope) =
+        let (mut environment, scope) =
             self.private_proof_body
                 .take()
                 .ok_or(NatDefinitionElabError::UnexpectedSyntax {
                     expected: "separate public and private predecessors for a hidden proof body",
                 })?;
+        // Carry forward any private-world auxiliaries already admitted during the
+        // public signature (e.g. `by ...` proofs or `private_decl%` in headers).
+        if let Some((priv_env, _)) = &self.private_decl_world {
+            environment = priv_env.clone();
+        }
+        let existing: Vec<_> = self.auxiliary_declarations.clone();
+        for decl in existing {
+            if tactics::auxiliary::declaration_name(&decl)
+                .is_some_and(|name| !environment.contains(name))
+            {
+                environment = self.admit_auxiliary_into_env(&environment, decl)?;
+            }
+        }
         self.txn.env = scope
             .local_reducibility
             .environment(&environment)

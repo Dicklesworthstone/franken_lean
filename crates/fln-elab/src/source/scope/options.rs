@@ -194,6 +194,12 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "backward.proofsInPublic",
+        Bool(false),
+        "Lean/Elab/SyntheticMVars.lean:458",
+        Honored,
+    ),
+    row(
         "bootstrap.genMatcherCode",
         Bool(true),
         "Lean/Meta/Match/Match.lean:1076",
@@ -1209,6 +1215,7 @@ mod tests {
                 "backward.match.rowMajor",
                 "backward.inferInstanceAs.wrap",
                 "backward.split",
+                "backward.proofsInPublic",
                 "checkBinderAnnotations",
                 "allowUnsafeReducibility",
                 "simprocs",

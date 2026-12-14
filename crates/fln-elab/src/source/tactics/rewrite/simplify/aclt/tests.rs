@@ -77,6 +77,7 @@ fn interrupted_simp_rule_charges_work_without_leaking_the_trial() -> Result<(), 
     let result = ctx.simp_first_rewrite::<()>(
         &[SimpRule::Ac],
         true,
+        None,
         |_, _| Ok(true),
         |trial, _| {
             local(trial, "discard", Expr::sort(Level::one()));
@@ -104,6 +105,7 @@ fn simp_rule_selection_keeps_only_the_winning_state_and_all_costs() -> Result<()
         .simp_first_rewrite(
             &[SimpRule::Ac, SimpRule::Ac, SimpRule::Ac],
             true,
+            None,
             |_, _| Ok(true),
             |trial, _| {
                 let pos = positions.next().unwrap();

@@ -783,9 +783,27 @@ impl Context {
 
     pub(super) fn finish_telescope(
         &mut self,
-        state: Telescope<'_>,
+        mut state: Telescope<'_>,
         mut body: Typed,
     ) -> Result<Typed, NatDefinitionElabError> {
+        for index in 0..state.locals.len() {
+            self.tick()?;
+            let domain = self.instantiate(&state.locals[index].type_)?;
+            if index > 0 && domain.has_expr_mvar() {
+                let mut domain_typed = Typed {
+                    value: domain,
+                    type_: Expr::sort(state.levels[index].clone()),
+                };
+                self.capture_bound_metavars(
+                    &state.locals[..index],
+                    &state.saved,
+                    &mut domain_typed,
+                )?;
+                state.locals[index].type_ = domain_typed.value;
+            } else {
+                state.locals[index].type_ = domain;
+            }
+        }
         body.value = self.instantiate(&body.value)?;
         body.type_ = self.instantiate(&body.type_)?;
         self.capture_bound_metavars(&state.locals, &state.saved, &mut body)?;

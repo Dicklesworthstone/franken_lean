@@ -6,44 +6,124 @@ impl Context {
         &mut self,
         args: &'a [Syntax],
     ) -> Result<DsimpSet<'a>, NatDefinitionElabError> {
-        let environment = self.txn.env.clone();
-        let tagged = scope::simp::defeq::read(&environment, || self.tick())?;
         let (rules, config) = self.simp_selection(args)?;
+        self.dsimp_set_from_rules(rules, config, true)
+    }
+
+    pub(in crate::source::tactics::rewrite::simplify) fn dsimp_set_from_rules<'a>(
+        &mut self,
+        rules: Vec<SimpRule<'a>>,
+        config: super::config::SimpConfig,
+        strict_dsimp: bool,
+    ) -> Result<DsimpSet<'a>, NatDefinitionElabError> {
+        let environment = self.txn.env.clone();
+        let tagged = self.cached_defeq_tags()?;
+        let table = crate::reducibility::table(&environment).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
         let mut set = DsimpSet {
             definitions: Vec::new(),
             automatic: None,
             rewrites: Vec::new(),
+            rewrites_by_head: HashMap::new(),
+            unkeyed_rewrites: Vec::new(),
+            indexed: true,
+            has_pre_rewrites: false,
             tagged,
             procedures: NatSimprocs::default(),
             fail_if_unchanged: config.fail_if_unchanged,
             unfold_partial_app: config.unfold_partial_app,
             reductions: config.reductions,
         };
-        for rule in rules {
+        let mut global_heads: Vec<Option<Name>> = Vec::new();
+        if rules.iter().any(|rule| matches!(rule, SimpRule::Global(_))) {
+            let cache = Arc::clone(&self.simp_key_cache.0);
+            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if memo
+                .environment
+                .as_ref()
+                .is_none_or(|cached| !cached.has_same_snapshot(&environment))
+            {
+                *memo = SimpKeyMemo {
+                    environment: Some(environment.clone()),
+                    ..SimpKeyMemo::default()
+                };
+            }
+            global_heads.reserve(rules.len());
+            for rule in &rules {
+                let head = if let SimpRule::Global(entry) = rule {
+                    let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
+                    let needs_head = match self.txn.env.find(name) {
+                        Some(ConstantInfo::Thm(_) | ConstantInfo::Axiom(_)) => {
+                            set.tagged.contains(name)
+                        }
+                        _ => !self.simp_rule_may_unfold(rule),
+                    };
+                    if needs_head {
+                        let identity = (
+                            entry.declaration.clone(),
+                            entry.proof.clone(),
+                            entry.reverse,
+                        );
+                        let keys = memo
+                            .rules
+                            .entry(identity)
+                            .or_insert_with(|| simp_rule_keys(&self.txn.env, &table, entry));
+                        keys[SimpKeySide::Rewrite as usize]
+                            .as_ref()
+                            .map(|key| key.head.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                global_heads.push(head);
+            }
+        }
+        for (rule_idx, rule) in rules.into_iter().enumerate() {
             // Dsimp retains the sets' sequence while classifying their rules;
-            // the boundary itself carries no theorem or unfolding evidence.
-            if matches!(rule, SimpRule::SetBoundary(_)) {
+            // boundaries and simp-only procedures carry no dsimp theorem or unfolding evidence.
+            if matches!(
+                rule,
+                SimpRule::SetBoundary(_)
+                    | SimpRule::Discharger(_)
+                    | SimpRule::Ac
+                    | SimpRule::Arith
+                    | SimpRule::Decide
+                    | SimpRule::Conditional { .. }
+            ) {
                 continue;
             }
             if let SimpRule::AutoUnfold(policy) = rule {
-                set.automatic = Some(policy);
+                if strict_dsimp {
+                    set.automatic = Some(policy);
+                }
                 continue;
             }
             if let SimpRule::Simprocs(procedures) = rule {
-                set.procedures = procedures;
+                if strict_dsimp {
+                    set.procedures = procedures;
+                }
                 continue;
             }
-            // A named, admitted theorem already has a proposition telescope.
-            // The pin's isRflProof classifies a constant by its defeq tag,
-            // without instantiating universes or re-inferring that telescope.
-            // Test the actual proof, not its attribute origin: imported rules
-            // may store a distinct, already-oriented proof declaration.
+            // A named, admitted theorem (or its public Axiom interface under
+            // `module`) already has a proposition telescope. The pin's
+            // isRflProof classifies a constant by its defeq tag, without
+            // instantiating universes or re-inferring that telescope. Test the
+            // actual proof, not its attribute origin: imported rules may store
+            // a distinct, already-oriented proof declaration.
             if let SimpRule::Global(entry) = &rule {
-                self.tick()?;
                 let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
-                if matches!(self.txn.env.find(name), Some(ConstantInfo::Thm(_))) {
+                if matches!(
+                    self.txn.env.find(name),
+                    Some(ConstantInfo::Thm(_) | ConstantInfo::Axiom(_))
+                ) {
                     if set.tagged.contains(name) {
-                        set.rewrites.push((rule, std::cell::Cell::new(Some(true))));
+                        let head = global_heads.get_mut(rule_idx).and_then(Option::take);
+                        set.push_rewrite(rule, Some(true), head);
                     }
                     continue;
                 }
@@ -52,7 +132,8 @@ impl Context {
             // Missing declarations, axioms and definition-backed proofs must
             // not gain theorem authority from their journal entry alone.
             if matches!(rule, SimpRule::Global(_)) && !self.simp_rule_may_unfold(&rule) {
-                set.rewrites.push((rule, std::cell::Cell::new(None)));
+                let head = global_heads.get_mut(rule_idx).and_then(Option::take);
+                set.push_rewrite(rule, None, head);
                 continue;
             }
             // A registered definition selects itself by name: no elaboration, so no
@@ -72,7 +153,13 @@ impl Context {
                 if let Some(selection) = trial.simp_unfold_selection_for_rule(&rule)? {
                     return Ok((Some(selection), false));
                 }
-                Ok((None, trial.dsimp_reflexive_rule(&rule, &set.tagged)?))
+                match trial.dsimp_reflexive_rule(&rule, &set.tagged) {
+                    Ok(reflexive) => Ok((None, reflexive)),
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::InvalidSimpTheorem | TacticError::ExpectedEquality,
+                    ))) if !strict_dsimp => Ok((None, false)),
+                    Err(err) => Err(err),
+                }
             })();
             self.charge_rewrite_trial(&trial);
             let (selection, reflexive) = classified?;
@@ -80,7 +167,7 @@ impl Context {
                 set.definitions.push(selection);
             }
             if reflexive {
-                set.rewrites.push((rule, std::cell::Cell::new(Some(true))));
+                set.push_rewrite(rule, Some(true), None);
             }
         }
         Ok(set)
@@ -241,8 +328,35 @@ impl Context {
         set: &DsimpSet<'_>,
         post: bool,
     ) -> Result<Expr, NatDefinitionElabError> {
+        if set.rewrites.is_empty() {
+            return Ok(target.clone());
+        }
         let index = self.simp_root_index(target)?;
-        for (rule, reflexive) in &set.rewrites {
+        let candidate_indices: Option<Vec<usize>> = if set.indexed
+            && let Some(idx) = index.as_ref()
+        {
+            let mut candidates = Vec::new();
+            for head in idx.applications.keys() {
+                if let Some(bucket) = set.rewrites_by_head.get(head) {
+                    candidates.extend_from_slice(bucket);
+                }
+            }
+            candidates.extend_from_slice(&set.unkeyed_rewrites);
+            if candidates.is_empty() {
+                return Ok(target.clone());
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            Some(candidates)
+        } else {
+            None
+        };
+        let count = candidate_indices
+            .as_ref()
+            .map_or(set.rewrites.len(), Vec::len);
+        for slot in 0..count {
+            let rule_index = candidate_indices.as_ref().map_or(slot, |list| list[slot]);
+            let (rule, reflexive) = &set.rewrites[rule_index];
             if rule.post() != post
                 || !self.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
             {

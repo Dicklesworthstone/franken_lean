@@ -195,6 +195,13 @@ impl Context {
         mut evidence: Typed,
         reverse: bool,
     ) -> Result<(Expr, Typed), NatDefinitionElabError> {
+        // Matching a rule can assign open universe/expression metavariables
+        // shared with `root` (for example in a declaration header before
+        // universe generalization). Instantiate all inputs before comparing.
+        let root = self.instantiate(root)?;
+        let occurrence = self.instantiate(occurrence)?;
+        evidence.type_ = self.instantiate(&evidence.type_)?;
+        evidence.value = self.instantiate(&evidence.value)?;
         let (level, domain, left, right) =
             equality_target(&evidence.type_).ok_or_else(|| error(TacticError::ExpectedEquality))?;
         let replacement = if reverse { left.clone() } else { right.clone() };
@@ -203,11 +210,11 @@ impl Context {
                 self.symmetric_equality(&level, &domain, &left, &right, evidence.value)?;
             evidence.type_ = equality::equation(level, domain.clone(), right, left);
         }
-        if self.rewrite_same(root, occurrence)? {
+        if self.rewrite_same(&root, &occurrence)? {
             return Ok((replacement, evidence));
         }
         let result_type = self
-            .known_type(root)?
+            .known_type(&root)?
             .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
         let result_sort = self
             .known_type(&result_type)?
@@ -218,7 +225,7 @@ impl Context {
         })?;
         let marker = self.equality_local(domain.clone())?;
         let (template, matched) =
-            self.rewrite_template(root, occurrence, &Expr::fvar(marker.id.clone()))?;
+            self.rewrite_template(&root, &occurrence, &Expr::fvar(marker.id.clone()))?;
         if !matched {
             return Err(error(TacticError::RewriteNoMatch));
         }
@@ -235,13 +242,13 @@ impl Context {
         if !self.proof_types_match(&selector_type, &expected)? {
             return Err(error(TacticError::ApplyMismatch));
         }
-        let next = self.rewrite_template(root, occurrence, &replacement)?.0;
+        let next = self.rewrite_template(&root, &occurrence, &replacement)?.0;
         let result = self.selector_congruence(&evidence, &result_type, &universe, &selector)?;
         Ok((
             next.clone(),
             Typed {
                 value: result.value,
-                type_: equality::equation(universe, result_type, root.clone(), next.clone()),
+                type_: equality::equation(universe, result_type, root, next),
             },
         ))
     }
@@ -737,6 +744,179 @@ impl Context {
                 });
             }
         }
+        Ok(None)
+    }
+
+    /// Under `simp +contextual`, open non-dependent propositional implications
+    /// `P → Q` inside `goal.target` and try rewriting `Q` using the antecedent
+    /// `h : P` as a local simp rule, lifting `Q = Q'` via `forall_congr`.
+    pub(super) fn simp_contextual_arrow_step(
+        &mut self,
+        goal: &ProofGoal,
+        rules: &[SimpRule<'_>],
+    ) -> Result<Option<(ProofGoal, Expr)>, NatDefinitionElabError> {
+        let target = self.instantiate(&goal.target)?;
+        let outer = goal.lctx.clone();
+        let mut frames = Vec::<BinderFrame>::new();
+        let mut antecedents = Vec::<Vec<FVarId>>::new();
+        let mut pending = vec![Scan {
+            root: target.clone(),
+            term: target.clone(),
+            parent: None,
+            known_prop: true,
+        }];
+        let mut visited = HashSet::new();
+        let mut retained = Vec::new();
+        while let Some(scan) = pending.pop() {
+            self.tick()?;
+            if !visited.insert((scan.parent, scan.term.allocation_identity())) {
+                continue;
+            }
+            retained.push(scan.term.clone());
+            if scan.term.has_loose_bvars() {
+                continue;
+            }
+            if let ExprNode::ForallE {
+                binder_type,
+                body,
+                binder_info,
+                ..
+            } = scan.term.node()
+            {
+                self.txn.lctx = match scan.parent {
+                    Some(index) => frames[index].inner.clone(),
+                    None => outer.clone(),
+                };
+                if !scan.known_prop && !self.simp_known_proposition(&scan.term)? {
+                    continue;
+                }
+                let is_prop_antecedent =
+                    !body.has_loose_bvars() && self.simp_known_proposition(binder_type)?;
+                let enclosing = self.txn.lctx.clone();
+                let mut local = self.equality_local(binder_type.clone())?;
+                local.binder_info = *binder_info;
+                let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
+                eliminate::add_local(&mut self.txn.lctx, &local);
+                let mut local_antecedents = match scan.parent {
+                    Some(index) => antecedents[index].clone(),
+                    None => Vec::new(),
+                };
+                if is_prop_antecedent {
+                    local_antecedents.push(local.id.clone());
+                }
+                let index = frames.len();
+                frames.push(BinderFrame {
+                    parent: scan.parent,
+                    root: scan.root.clone(),
+                    binder: scan.term.clone(),
+                    local: Some(local.clone()),
+                    outer: enclosing,
+                    inner: self.txn.lctx.clone(),
+                });
+                antecedents.push(local_antecedents.clone());
+                if !local_antecedents.is_empty() {
+                    let mut contextual_premises: Vec<SimpRule<'_>> = local_antecedents
+                        .iter()
+                        .map(|id| SimpRule::Local(id.clone()))
+                        .collect();
+                    contextual_premises.extend(rules.iter().cloned());
+                    let mut candidate_rules: Vec<SimpRule<'_>> = local_antecedents
+                        .iter()
+                        .rev()
+                        .map(|id| SimpRule::Local(id.clone()))
+                        .collect();
+                    let opened_index = self.simp_visited_target_index(&opened)?;
+                    for rule in rules {
+                        if !rule.post()
+                            || matches!(
+                                rule,
+                                SimpRule::SetBoundary(_)
+                                    | SimpRule::Discharger(_)
+                                    | SimpRule::AutoUnfold(_)
+                                    | SimpRule::Simprocs(_)
+                                    | SimpRule::Conditional { .. }
+                                    | SimpRule::Arith
+                                    | SimpRule::Ac
+                                    | SimpRule::Decide
+                            )
+                        {
+                            continue;
+                        }
+                        if self.simp_rule_admitted(
+                            rule,
+                            opened_index.as_ref(),
+                            SimpKeySide::Rewrite,
+                        ) && !self.simp_definition_absent(rule, opened_index.as_ref())
+                        {
+                            candidate_rules.push(rule.clone());
+                        }
+                    }
+                    for rule in &candidate_rules {
+                        let key = self.simp_rule_node_key(rule)?;
+                        if self.simp_open_body_cannot_match(&opened, true, rule, key.as_ref())? {
+                            continue;
+                        }
+                        let before = self.rewrite_trial();
+                        match self.simp_open_body_rule(
+                            &opened,
+                            rule,
+                            &contextual_premises,
+                            key.as_ref(),
+                        ) {
+                            Ok(Some((mut next, mut evidence))) => {
+                                let mut current = Some(index);
+                                while let Some(at) = current {
+                                    self.tick()?;
+                                    let frame = &frames[at];
+                                    let lifted =
+                                        self.simp_close_binder_equality(frame, next, evidence)?;
+                                    (next, evidence) = self.simp_occurrence_equality(
+                                        &frame.root,
+                                        &frame.binder,
+                                        lifted,
+                                        false,
+                                    )?;
+                                    current = frame.parent;
+                                }
+                                self.txn.lctx = outer.clone();
+                                return match self
+                                    .rewrite_transport(goal, evidence, &target, false, false)
+                                {
+                                    Ok(step) => Ok(Some(step)),
+                                    Err(NatDefinitionElabError::Inference(
+                                        SourceInferenceError::Tactic(TacticError::RewriteNoMatch),
+                                    )) => {
+                                        self.restore_simp_trial(before);
+                                        self.txn.lctx = outer.clone();
+                                        return Ok(None);
+                                    }
+                                    Err(err) => Err(err),
+                                };
+                            }
+                            Ok(None) => self.restore_simp_trial(before),
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                pending.push(Scan {
+                    root: opened.clone(),
+                    term: opened,
+                    parent: Some(index),
+                    known_prop: true,
+                });
+                continue;
+            }
+            for child in self.simp_visited_children(&scan.term).into_iter().rev() {
+                self.tick()?;
+                pending.push(Scan {
+                    root: scan.root.clone(),
+                    term: child.clone(),
+                    parent: scan.parent,
+                    known_prop: false,
+                });
+            }
+        }
+        self.txn.lctx = outer;
         Ok(None)
     }
 

@@ -13,19 +13,27 @@ mod rules;
 #[cfg(test)]
 mod tests;
 
-struct DsimpSet<'a> {
-    definitions: Vec<Selection>,
-    automatic: Option<Arc<AutoUnfold>>,
+pub(super) struct DsimpSet<'a> {
+    pub(super) definitions: Vec<Selection>,
+    pub(super) automatic: Option<Arc<AutoUnfold>>,
     /// Theorem rules in the set's order, each with whether it is structurally reflexive.
     /// A registered rule is classified the first time a node admits its key
     /// (`dsimp_rewrite`), as the pin retrieves candidates per node; classifying all of
     /// `Init`'s ~10,000 rules on every call exhausted the budget. The answer is kept for
     /// the rest of this call.
-    rewrites: Vec<(SimpRule<'a>, std::cell::Cell<Option<bool>>)>,
+    pub(super) rewrites: Vec<(SimpRule<'a>, std::cell::Cell<Option<bool>>)>,
+    /// Rewrite indices bucketed by rigid head constant for O(1) lookup per AST node.
+    pub(super) rewrites_by_head: HashMap<Name, Vec<usize>>,
+    /// Rewrite indices without a rigid head key (locals, explicit terms, unkeyed globals).
+    pub(super) unkeyed_rewrites: Vec<usize>,
+    /// True when `rewrites_by_head`/`unkeyed_rewrites`/`has_pre_rewrites` are populated.
+    pub(super) indexed: bool,
+    /// True when any rewrite in `rewrites` is a pre-order rule (`!rule.post()`).
+    pub(super) has_pre_rewrites: bool,
     /// The `rfl`-tagged declarations a classification reads.
-    tagged: std::collections::BTreeSet<Name>,
+    tagged: Arc<std::collections::BTreeSet<Name>>,
     /// The call's procedures, of which `dsimp` runs the `dsimproc`s (`dpostDefault`).
-    procedures: super::NatSimprocs,
+    pub(super) procedures: super::NatSimprocs,
     /// `failIfUnchanged`: a call that changes nothing fails, rather than leaving its goal.
     fail_if_unchanged: bool,
     unfold_partial_app: bool,
@@ -38,7 +46,11 @@ impl Default for DsimpSet<'_> {
             definitions: Vec::new(),
             automatic: None,
             rewrites: Vec::new(),
-            tagged: std::collections::BTreeSet::new(),
+            rewrites_by_head: HashMap::new(),
+            unkeyed_rewrites: Vec::new(),
+            indexed: false,
+            has_pre_rewrites: false,
+            tagged: Arc::new(std::collections::BTreeSet::new()),
             procedures: super::NatSimprocs::default(),
             fail_if_unchanged: true,
             unfold_partial_app: false,
@@ -47,7 +59,24 @@ impl Default for DsimpSet<'_> {
     }
 }
 
-impl DsimpSet<'_> {
+impl<'a> DsimpSet<'a> {
+    pub(super) fn push_rewrite(
+        &mut self,
+        rule: SimpRule<'a>,
+        reflexive: Option<bool>,
+        head_key: Option<Name>,
+    ) {
+        let index = self.rewrites.len();
+        if !rule.post() {
+            self.has_pre_rewrites = true;
+        }
+        self.rewrites.push((rule, std::cell::Cell::new(reflexive)));
+        match head_key {
+            Some(head) => self.rewrites_by_head.entry(head).or_default().push(index),
+            None => self.unkeyed_rewrites.push(index),
+        }
+    }
+
     fn unfolds(&self, name: &Name) -> bool {
         self.definitions.iter().any(|selection| {
             matches!(selection, Selection::Global(definition) if &definition.base.name == name)

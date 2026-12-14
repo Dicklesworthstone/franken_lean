@@ -125,6 +125,16 @@ instance [Monad m] [LawfulMonad m] : LawfulMonad (ReaderT ρ m) where
   bind_map       := by intros; apply ext; intros; simp [bind_map]
   pure_bind      := by intros; apply ext; intros; simp
   bind_assoc     := by intros; apply ext; intros; simp
+
+@[simp] theorem run_restoreM [Monad m] (x : stM m (ReaderT ρ m) α) (ctx : ρ) :
+    ReaderT.run (restoreM x) ctx = pure x := rfl
+
+@[simp] theorem run_liftWith [Monad m] (f : ({β : Type u} → ReaderT ρ m β → m (stM m (ReaderT ρ m) β)) → m α) (ctx : ρ) :
+    ReaderT.run (liftWith f) ctx = (f fun x => x.run ctx) := rfl
+
+@[simp] theorem run_controlAt [Monad m] [LawfulMonad m] (f : ({β : Type u} → ReaderT ρ m β → m (stM m (ReaderT ρ m) β)) → m (stM m (ReaderT ρ m) α)) (ctx : ρ) :
+    ReaderT.run (controlAt m f) ctx = f fun x => x.run ctx := by
+  simp [controlAt]
 end ReaderT
 "#;
 
@@ -187,6 +197,7 @@ fn reader_t_lawful_instances_elaborate_within_default_budget() {
                     "Init.Control.Lawful.Basic",
                     "Init.Control.Except",
                     "Init.Control.Option",
+                    "Init.Control.Reader",
                     "Init.Control.State",
                     "Init.Data.Nat.Basic",
                     "Init.Ext",

@@ -128,8 +128,31 @@ impl Engine<'_> {
         if checked && let Some(equation) = closed_type_equation {
             // K1 validates both original proofs but has broader delta rules.
             // Publication also requires their types to compare at the caller's
-            // transparency, through the same transactional worklist.
-            pending.push_front(equation);
+            // transparency, except that under `.reducible` / `.instances` /
+            // `.implicit` transparency we mirror Lean 4's `isDefEqProofIrrel` /
+            // `withProofIrrelTransparency` (`Lean/Meta/ExprDefEq.lean:1925-1944`),
+            // checking the closed type equation at `.default` transparency so
+            // semireducible and `implicit_reducible` definitions (`Option.bind`,
+            // `Option.unattach`, `List.length`) unfold while `@[irreducible]`
+            // definitions remain opaque.
+            if matches!(
+                self.budget.transparency,
+                UnificationTransparency::Abbreviations
+                    | UnificationTransparency::Instances
+                    | UnificationTransparency::Implicit
+            ) {
+                let (left_ty, right_ty, eq_locals) = equation;
+                if !self.try_frozen_query(
+                    left_ty,
+                    right_ty,
+                    eq_locals,
+                    UnificationTransparency::Default,
+                )? {
+                    return Ok(ProofIrrelevance::Unresolved);
+                }
+            } else {
+                pending.push_front(equation);
+            }
         }
         Ok(if checked {
             ProofIrrelevance::Solved

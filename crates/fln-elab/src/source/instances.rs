@@ -1322,7 +1322,7 @@ impl Context {
         } = target.node()
         {
             self.tick()?;
-            if binder_type.has_expr_mvar() || binder_type.has_level_mvar() {
+            if binder_type.has_expr_mvar() {
                 return Ok(None);
             }
             let id = FVarId(self.fresh_name()?);

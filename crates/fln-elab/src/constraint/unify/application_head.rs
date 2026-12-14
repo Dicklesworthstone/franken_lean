@@ -88,20 +88,47 @@ impl Engine<'_> {
                 candidate = expr;
             }
             if let ExprNode::App { f, a } = candidate.node() {
-                let equations = [
-                    (last.clone(), a.clone(), locals.clone()),
-                    (function.clone(), f.clone(), locals.clone()),
-                ];
+                let last_inst = self.instantiate(last)?;
                 let outer = std::mem::replace(&mut self.first_order_trial, true);
                 let defer_levels = self.budget.max_assignments > 0;
                 let mut deferred_levels = Vec::new();
-                let trial = self.try_congruence_equations_inner(
-                    &equations,
-                    &[],
-                    false,
-                    true,
-                    defer_levels.then_some(&mut deferred_levels),
-                );
+                // Mirror Lean 4's `processAssignmentFOApprox` (`Lean/Meta/ExprDefEq.lean:1192-1208`):
+                // when the matched argument pair carries no expression metavariables,
+                // `function =?= f` cannot unblock it, so check `last =?= a` first and
+                // abort before recursing into `function =?= f`.
+                let trial = if !last_inst.has_expr_mvar() && !a.has_expr_mvar() {
+                    let groups = [
+                        super::application_congruence::ArgumentGroup::single((
+                            last_inst,
+                            a.clone(),
+                            locals.clone(),
+                        )),
+                        super::application_congruence::ArgumentGroup::single((
+                            function.clone(),
+                            f.clone(),
+                            locals.clone(),
+                        )),
+                    ];
+                    self.try_congruence_equations_inner(
+                        &[],
+                        &groups,
+                        false,
+                        true,
+                        defer_levels.then_some(&mut deferred_levels),
+                    )
+                } else {
+                    let equations = [
+                        (last_inst, a.clone(), locals.clone()),
+                        (function.clone(), f.clone(), locals.clone()),
+                    ];
+                    self.try_congruence_equations_inner(
+                        &equations,
+                        &[],
+                        false,
+                        true,
+                        defer_levels.then_some(&mut deferred_levels),
+                    )
+                };
                 self.first_order_trial = outer;
                 if matches!(trial?, CongruenceResult::Solved) {
                     for level_eq in deferred_levels {

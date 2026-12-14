@@ -674,9 +674,127 @@ impl Context {
         key: &SimpKey,
         node: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
-        Ok(self
-            .simp_root_index(node)?
-            .is_none_or(|index| index.admits(key)))
+        self.tick()?;
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        self.simp_node_admits_with_table(key, node, &table)
+    }
+
+    /// Zero-allocation node admission against a pre-fetched reducibility table,
+    /// mathematically identical to `simp_root_index(node)?.is_none_or(|idx| idx.admits(key))`.
+    pub(in crate::source::tactics::rewrite) fn simp_node_admits_with_table(
+        &mut self,
+        key: &SimpKey,
+        node: &Expr,
+        table: &crate::reducibility::ReducibilityTable,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let env = &self.txn.env;
+        let (head, args) = simp_key_spine(node);
+        if let ExprNode::FVar { id } = head.node()
+            && let Some(value) = self.txn.lctx.find(id).and_then(|local| local.value.clone())
+        {
+            self.tick()?;
+            let unfolded = args.iter().fold(value, |function, argument| {
+                Expr::app(function, (*argument).clone())
+            });
+            let unfolded = self.head_beta(unfolded)?;
+            return self.simp_node_admits_with_table(key, &unfolded, table);
+        }
+        let rigid = match head.node() {
+            ExprNode::Lit { .. } | ExprNode::Sort { .. } => args.is_empty(),
+            ExprNode::FVar { id } => self
+                .txn
+                .lctx
+                .find(id)
+                .is_some_and(|local| local.value.is_none()),
+            _ => false,
+        };
+        if rigid {
+            return Ok(false);
+        }
+        match head.node() {
+            ExprNode::ForallE {
+                binder_type, body, ..
+            } if args.is_empty() => {
+                if key.head != simp_arrow_key() || key.arity > 2 {
+                    return Ok(false);
+                }
+                let domain_ok = key.args.first().is_none_or(|rule| {
+                    rule.admits(&simp_target_arg_key(
+                        env,
+                        table,
+                        &self.txn.lctx,
+                        binder_type,
+                        0,
+                    ))
+                });
+                let body_ok = domain_ok
+                    && key.args.get(1).is_none_or(|rule| {
+                        rule.admits(&simp_target_arg_key(env, table, &self.txn.lctx, body, 0))
+                    });
+                return Ok(body_ok);
+            }
+            ExprNode::Lam { .. } if args.is_empty() => {
+                return Ok(key.head == simp_other_key() && key.arity == 0);
+            }
+            ExprNode::LetE { .. } if args.is_empty() => {
+                return Ok((key.head == simp_arrow_key() && key.arity <= 2)
+                    || (key.head == simp_other_key() && key.arity == 0));
+            }
+            ExprNode::MVar { id } if !self.txn.mvars.is_assigned(id) => {
+                return Ok(key.head == simp_other_key() && key.arity == 0);
+            }
+            _ => {}
+        }
+        if let ExprNode::Proj {
+            struct_name, idx, ..
+        } = head.node()
+            && let Ok(idx) = usize::try_from(*idx)
+            && let Some(projection) = self.simp_projection_function(struct_name, idx)
+            && let Some(ConstantInfo::Induct(structure)) = env.find(struct_name)
+        {
+            let prefix = structure.num_params as usize + 1;
+            if projection != key.head || prefix + args.len() < key.arity {
+                return Ok(false);
+            }
+            return Ok(key
+                .args
+                .iter()
+                .skip(prefix)
+                .zip(args.iter())
+                .all(|(rule, arg)| {
+                    rule.admits(&simp_target_arg_key(env, table, &self.txn.lctx, arg, 0))
+                }));
+        }
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(true);
+        };
+        let reduced;
+        let (name, args) = if simp_key_unfolds(env, table, name) {
+            let Some(unfolded) = simp_key_unfold_reducible(env, table, node) else {
+                return Ok(true);
+            };
+            reduced = unfolded;
+            let (head, args) = simp_key_spine(&reduced);
+            match head.node() {
+                ExprNode::Const { name, .. } if simp_key_unfolds(env, table, name) => (name, args),
+                _ => {
+                    self.tick()?;
+                    return self.simp_node_admits_with_table(key, &reduced, table);
+                }
+            }
+        } else {
+            (name, args)
+        };
+        if name != &key.head || args.len() < key.arity {
+            return Ok(false);
+        }
+        Ok(key.args.iter().zip(args.iter()).all(|(rule, arg)| {
+            rule.admits(&simp_target_arg_key(env, table, &self.txn.lctx, arg, 0))
+        }))
     }
 
     /// Whether `rule` is a registered definition that occurs nowhere in the target `index`
@@ -694,7 +812,7 @@ impl Context {
                 self.txn.env.find(&entry.declaration),
                 Some(ConstantInfo::Defn(_))
             )
-            && !index.applications.contains_key(&entry.declaration)
+            && !index.contains_definition(&entry.declaration)
     }
 
     /// Whether `rule` cannot unfold anything in `index` during `simp_premise_target`
@@ -735,6 +853,25 @@ impl Context {
         &mut self,
         target: &Expr,
     ) -> Result<Option<SimpTargetIndex>, NatDefinitionElabError> {
+        self.simp_target_index_core(target, false)
+    }
+
+    /// Target index restricted to subterms reachable by post-order `simp`
+    /// (skipping fixed, instance, and proof arguments and binder domains that
+    /// theorem matching and binder simplification never visit), while tracking
+    /// all reachable constant names for `simp_definition_absent`.
+    fn simp_visited_target_index(
+        &mut self,
+        target: &Expr,
+    ) -> Result<Option<SimpTargetIndex>, NatDefinitionElabError> {
+        self.simp_target_index_core(target, true)
+    }
+
+    fn simp_target_index_core(
+        &mut self,
+        target: &Expr,
+        only_visited: bool,
+    ) -> Result<Option<SimpTargetIndex>, NatDefinitionElabError> {
         const MAX_KEY_NODES: usize = 1 << 16;
         self.tick()?;
         let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
@@ -757,6 +894,7 @@ impl Context {
                 return Ok(None);
             }
             let (head, args) = simp_key_spine(&term);
+            let mut reducible_unfolded_conservatively = false;
             match head.node() {
                 ExprNode::Const { name, .. } => {
                     let keys = args
@@ -767,10 +905,13 @@ impl Context {
                     if simp_key_unfolds(env, &table, name) {
                         if let Some(reduced) = simp_key_unfold_reducible(env, &table, &term) {
                             pending.push(reduced);
-                        } else if unfolded.insert(name.clone())
-                            && let Some(ConstantInfo::Defn(definition)) = env.find(name)
-                        {
-                            pending.push(definition.value.clone());
+                        } else {
+                            reducible_unfolded_conservatively = true;
+                            if unfolded.insert(name.clone())
+                                && let Some(ConstantInfo::Defn(definition)) = env.find(name)
+                            {
+                                pending.push(definition.value.clone());
+                            }
                         }
                     }
                 }
@@ -828,16 +969,259 @@ impl Context {
                 }
                 _ => {}
             }
-            pending.extend(args.into_iter().cloned());
-            if !matches!(head.node(), ExprNode::Const { .. }) {
-                pending.extend(children(head).into_iter().flatten().cloned());
+            if only_visited {
+                if !args.is_empty() {
+                    if !reducible_unfolded_conservatively
+                        && let Some(visit) = self.simp_application_argument_kinds(head, &args)
+                    {
+                        for (arg, vis) in args.into_iter().zip(visit) {
+                            if vis {
+                                pending.push(arg.clone());
+                            }
+                        }
+                    } else {
+                        pending.extend(args.into_iter().cloned());
+                    }
+                    if !matches!(head.node(), ExprNode::Const { .. } | ExprNode::FVar { .. }) {
+                        pending.push(head.clone());
+                    }
+                } else {
+                    pending.extend(self.simp_visited_children(&term).into_iter().cloned());
+                }
+            } else {
+                pending.extend(args.into_iter().cloned());
+                if !matches!(head.node(), ExprNode::Const { .. }) {
+                    pending.extend(children(head).into_iter().flatten().cloned());
+                }
+            }
+        }
+        let all_consts = if only_visited {
+            let mut consts = HashSet::new();
+            let mut seen = HashSet::new();
+            let mut unfolded_consts = HashSet::new();
+            let mut scan = vec![target.clone()];
+            while let Some(term) = scan.pop() {
+                if !seen.insert(term.allocation_identity()) {
+                    continue;
+                }
+                if seen.len() > MAX_KEY_NODES {
+                    return Ok(None);
+                }
+                match term.node() {
+                    ExprNode::Const { name, .. } => {
+                        consts.insert(name.clone());
+                        if simp_key_unfolds(env, &table, name)
+                            && unfolded_consts.insert(name.clone())
+                            && let Some(ConstantInfo::Defn(definition)) = env.find(name)
+                        {
+                            scan.push(definition.value.clone());
+                        }
+                    }
+                    _ => {
+                        scan.extend(children(&term).into_iter().flatten().cloned());
+                    }
+                }
+            }
+            Some(consts)
+        } else {
+            None
+        };
+        Ok(Some(SimpTargetIndex {
+            applications,
+            all_consts,
+            environment: simp_key_environment(env),
+            table,
+        }))
+    }
+
+    /// Exact index of closed nodes visited at post-order positions `1..=limit`
+    /// under `matching.rs`'s inside-out traversal. Used by `simp_first_rewrite`
+    /// once a candidate at `SimpReach::Node(pos)` is chosen so remaining rules
+    /// whose keys only exist at positions `>= pos` are skipped in O(1) before
+    /// cloning a trial context or opening their telescope.
+    pub(super) fn simp_post_order_prefix_index(
+        &mut self,
+        target: &Expr,
+        limit: usize,
+    ) -> Result<Option<SimpTargetIndex>, NatDefinitionElabError> {
+        const MAX_KEY_NODES: usize = 1 << 16;
+        self.tick()?;
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        let mut applications: HashMap<Name, Vec<Vec<SimpArgKey>>> = HashMap::new();
+        let mut pending = vec![(target, false, false)];
+        let mut visited = HashSet::new();
+        let mut position = 0usize;
+        while let Some((term, exit, prefix_only)) = pending.pop() {
+            if exit {
+                position += 1;
+                if position > limit {
+                    break;
+                }
+                if !term.has_loose_bvars()
+                    && !self.simp_root_index_into(term, &table, &mut applications)?
+                {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if !visited.insert((term.allocation_identity(), prefix_only)) {
+                continue;
+            }
+            if visited.len() > MAX_KEY_NODES {
+                return Ok(None);
+            }
+            pending.push((term, true, prefix_only));
+            if !prefix_only {
+                if matches!(term.node(), ExprNode::App { .. }) {
+                    let mut head = term;
+                    let mut spine = Vec::new();
+                    while let ExprNode::App { f, a } = head.node() {
+                        spine.push((head, a));
+                        head = f;
+                    }
+                    let forward_args: Vec<&Expr> = spine.iter().rev().map(|(_, a)| *a).collect();
+                    let visit = self
+                        .simp_application_argument_kinds(head, &forward_args)
+                        .unwrap_or_else(|| vec![true; spine.len()]);
+                    for (index, (prefix, argument)) in spine.iter().enumerate() {
+                        if index != 0 {
+                            pending.push((prefix, false, true));
+                        }
+                        if visit[spine.len() - 1 - index] {
+                            pending.push((argument, false, false));
+                        }
+                    }
+                    pending.push((head, false, false));
+                } else {
+                    pending.extend(
+                        self.simp_visited_children(term)
+                            .into_iter()
+                            .rev()
+                            .map(|child| (child, false, false)),
+                    );
+                }
             }
         }
         Ok(Some(SimpTargetIndex {
             applications,
-            environment: simp_key_environment(env),
+            all_consts: None,
+            environment: simp_key_environment(&self.txn.env),
             table,
         }))
+    }
+
+    fn simp_root_index_into(
+        &mut self,
+        node: &Expr,
+        table: &crate::reducibility::ReducibilityTable,
+        applications: &mut HashMap<Name, Vec<Vec<SimpArgKey>>>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let env = &self.txn.env;
+        let (head, args) = simp_key_spine(node);
+        if let ExprNode::FVar { id } = head.node()
+            && let Some(value) = self.txn.lctx.find(id).and_then(|local| local.value.clone())
+        {
+            self.tick()?;
+            let unfolded = args.iter().fold(value, |function, argument| {
+                Expr::app(function, (*argument).clone())
+            });
+            let unfolded = self.head_beta(unfolded)?;
+            return self.simp_root_index_into(&unfolded, table, applications);
+        }
+        let rigid = match head.node() {
+            ExprNode::Lit { .. } | ExprNode::Sort { .. } => args.is_empty(),
+            ExprNode::FVar { id } => self
+                .txn
+                .lctx
+                .find(id)
+                .is_some_and(|local| local.value.is_none()),
+            _ => false,
+        };
+        if rigid {
+            return Ok(true);
+        }
+        match head.node() {
+            ExprNode::ForallE {
+                binder_type, body, ..
+            } if args.is_empty() => {
+                applications.entry(simp_arrow_key()).or_default().push(vec![
+                    simp_target_arg_key(env, table, &self.txn.lctx, binder_type, 0),
+                    simp_target_arg_key(env, table, &self.txn.lctx, body, 0),
+                ]);
+                return Ok(true);
+            }
+            ExprNode::Lam { .. } if args.is_empty() => {
+                applications
+                    .entry(simp_other_key())
+                    .or_default()
+                    .push(Vec::new());
+                return Ok(true);
+            }
+            ExprNode::LetE { .. } if args.is_empty() => {
+                applications
+                    .entry(simp_arrow_key())
+                    .or_default()
+                    .push(vec![SimpArgKey::Any, SimpArgKey::Any]);
+                applications
+                    .entry(simp_other_key())
+                    .or_default()
+                    .push(Vec::new());
+                return Ok(true);
+            }
+            ExprNode::MVar { id } if !self.txn.mvars.is_assigned(id) => {
+                applications
+                    .entry(simp_other_key())
+                    .or_default()
+                    .push(Vec::new());
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if let ExprNode::Proj {
+            struct_name, idx, ..
+        } = head.node()
+            && let Ok(idx) = usize::try_from(*idx)
+            && let Some(projection) = self.simp_projection_function(struct_name, idx)
+            && let Some(ConstantInfo::Induct(structure)) = env.find(struct_name)
+        {
+            let mut keys = vec![SimpArgKey::Any; structure.num_params as usize + 1];
+            keys.extend(
+                args.iter()
+                    .map(|arg| simp_target_arg_key(env, table, &self.txn.lctx, arg, 0)),
+            );
+            applications.entry(projection).or_default().push(keys);
+            return Ok(true);
+        }
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(false);
+        };
+        let reduced;
+        let (name, args) = if simp_key_unfolds(env, table, name) {
+            let Some(unfolded) = simp_key_unfold_reducible(env, table, node) else {
+                return Ok(false);
+            };
+            reduced = unfolded;
+            let (head, args) = simp_key_spine(&reduced);
+            match head.node() {
+                ExprNode::Const { name, .. } if simp_key_unfolds(env, table, name) => (name, args),
+                _ => {
+                    self.tick()?;
+                    return self.simp_root_index_into(&reduced, table, applications);
+                }
+            }
+        } else {
+            (name, args)
+        };
+        let keys = args
+            .iter()
+            .map(|arg| simp_target_arg_key(env, table, &self.txn.lctx, arg, 0))
+            .collect();
+        applications.entry(name.clone()).or_default().push(keys);
+        Ok(true)
     }
 
     /// The index of `node`'s own application, for a rule that must match at `node` itself
@@ -853,136 +1237,17 @@ impl Context {
                 UnificationError::Reducibility(error),
             )))
         })?;
-        let env = &self.txn.env;
-        let (head, args) = simp_key_spine(node);
-        // A let variable is the pin's `.fvar` key, or, where `whnfCore` reduces it (zeta-delta,
-        // or the call's zeta-delta set), its value's key (`DiscrTree.reduce`). Only global
-        // declarations are keyed here and none names a local, so the value's index admits every
-        // rule either key retrieves. Unindexed, every pre-order rule counted as admitted at a
-        // named let variable, which refused `simp_all? [x]` at `x`.
-        if let ExprNode::FVar { id } = head.node()
-            && let Some(value) = self.txn.lctx.find(id).and_then(|local| local.value.clone())
-        {
-            let unfolded = args.iter().fold(value, |function, argument| {
-                Expr::app(function, (*argument).clone())
-            });
-            let unfolded = self.head_beta(unfolded)?;
-            return self.simp_root_index(&unfolded);
-        }
-        // A raw numeral (the `2` inside `OfNat.ofNat Nat 2 _`) is a literal key at the pin,
-        // which no constant-rooted rule retrieves. Matching `Nat.succ ?n` there rewrote it
-        // to `1 + 1`, building `OfNat.ofNat Nat (1 + 1) _`, which the pin never does.
-        // A local without a value is the pin's `.fvar` key and a sort its `.other` key, so
-        // there too only a rule the pin keys as a star (unkeyed here) is retrieved. Every
-        // registered rule was tried at every local and sort: under `Init`'s default set,
-        // `dsimp` on `P (eval x f)` classified and unified thousands of rules at `P`, `x`,
-        // `f` and at `eval x f` itself, whose key is its unfolding `f x`.
-        let rigid = match head.node() {
-            ExprNode::Lit { .. } | ExprNode::Sort { .. } => args.is_empty(),
-            ExprNode::FVar { id } => self
-                .txn
-                .lctx
-                .find(id)
-                .is_some_and(|local| local.value.is_none()),
-            _ => false,
-        };
-        if rigid {
-            return Ok(Some(SimpTargetIndex {
-                applications: HashMap::new(),
-                environment: simp_key_environment(env),
-                table,
-            }));
-        }
-        // A `∀` is the pin's `.arrow` key and a `fun` its `.other` key: only a rule rooted at
-        // the same binder. An application headed by a metavariable is `.other` too: there
-        // every rule was tried, at a pending decreasing proof `?h x y …` some 8,000 to 14,000
-        // heartbeats each, which stopped `ackermann`'s default `decreasing_by` at the limit.
-        let applications: HashMap<Name, Vec<Vec<SimpArgKey>>> = match head.node() {
-            ExprNode::ForallE {
-                binder_type, body, ..
-            } if args.is_empty() => HashMap::from([(
-                simp_arrow_key(),
-                vec![vec![
-                    simp_target_arg_key(env, &table, &self.txn.lctx, binder_type, 0),
-                    simp_target_arg_key(env, &table, &self.txn.lctx, body, 0),
-                ]],
-            )]),
-            ExprNode::Lam { .. } if args.is_empty() => {
-                HashMap::from([(simp_other_key(), vec![Vec::new()])])
-            }
-            ExprNode::LetE { .. } if args.is_empty() => HashMap::from([
-                (
-                    simp_arrow_key(),
-                    vec![vec![SimpArgKey::Any, SimpArgKey::Any]],
-                ),
-                (simp_other_key(), vec![Vec::new()]),
-            ]),
-            ExprNode::MVar { id } if !self.txn.mvars.is_assigned(id) => {
-                HashMap::from([(simp_other_key(), vec![Vec::new()])])
-            }
-            _ => HashMap::new(),
-        };
-        if !applications.is_empty() {
-            return Ok(Some(SimpTargetIndex {
+        let mut applications = HashMap::new();
+        if self.simp_root_index_into(node, &table, &mut applications)? {
+            Ok(Some(SimpTargetIndex {
                 applications,
-                environment: simp_key_environment(env),
+                all_consts: None,
+                environment: simp_key_environment(&self.txn.env),
                 table,
-            }));
-        }
-        // A primitive projection `s.i a…` is keyed as its projection function applied to the
-        // structure's parameters and the structure, all open, then to its own arguments. The
-        // pin keys it `.proj`, so this admits a superset of what it retrieves. Unindexed, every
-        // `*.sizeOf_spec` rule was tried at `hiddenSize.1 a` inside a `termination_by` measure,
-        // some 14,000 heartbeats each.
-        if let ExprNode::Proj {
-            struct_name, idx, ..
-        } = head.node()
-            && let Ok(idx) = usize::try_from(*idx)
-            && let Some(projection) = self.simp_projection_function(struct_name, idx)
-            && let Some(ConstantInfo::Induct(structure)) = env.find(struct_name)
-        {
-            let mut keys = vec![SimpArgKey::Any; structure.num_params as usize + 1];
-            keys.extend(
-                args.iter()
-                    .map(|arg| simp_target_arg_key(env, &table, &self.txn.lctx, arg, 0)),
-            );
-            return Ok(Some(SimpTargetIndex {
-                applications: HashMap::from([(projection, vec![keys])]),
-                environment: simp_key_environment(env),
-                table,
-            }));
-        }
-        let ExprNode::Const { name, .. } = head.node() else {
-            return Ok(None);
-        };
-        let reduced;
-        let (name, args) = if simp_key_unfolds(env, &table, name) {
-            // Keyed as the pin's `whnfR` keys it, by the unfolding at the node's own
-            // arguments: `Ne Nat x y` is the arrow `x = y → False`, not every `Eq`.
-            let Some(unfolded) = simp_key_unfold_reducible(env, &table, node) else {
-                return Ok(None);
-            };
-            reduced = unfolded;
-            let (head, args) = simp_key_spine(&reduced);
-            match head.node() {
-                // An application too short to unfold keeps its own reducible head, as the
-                // pin's key does. `dsimp` on the bare `eval` of `P (eval x f)` admitted, and
-                // classified, every registered rule there.
-                ExprNode::Const { name, .. } if simp_key_unfolds(env, &table, name) => (name, args),
-                _ => return self.simp_root_index(&reduced),
-            }
+            }))
         } else {
-            (name, args)
-        };
-        let keys = args
-            .iter()
-            .map(|arg| simp_target_arg_key(env, &table, &self.txn.lctx, arg, 0))
-            .collect();
-        Ok(Some(SimpTargetIndex {
-            applications: HashMap::from([(name.clone(), vec![keys])]),
-            environment: simp_key_environment(env),
-            table,
-        }))
+            Ok(None)
+        }
     }
 
     /// The projection function behind a primitive projection: the structure's
@@ -1131,11 +1396,15 @@ impl Context {
         let previous_single_pass =
             std::mem::replace(&mut self.simp_single_pass, config.single_pass);
         let previous_frozen = std::mem::take(&mut self.simp_single_pass_frozen);
+        let previous_contextual = std::mem::replace(&mut self.simp_contextual, config.contextual);
+        let previous_dsimp = std::mem::replace(&mut self.simp_dsimp, config.dsimp);
         let result = run(self);
         self.simp_unfold_partial_app = previous;
         self.simp_reductions = previous_reductions;
         self.simp_single_pass = previous_single_pass;
         self.simp_single_pass_frozen = previous_frozen;
+        self.simp_contextual = previous_contextual;
+        self.simp_dsimp = previous_dsimp;
         result
     }
 
@@ -1853,6 +2122,42 @@ impl Context {
         Ok(decoded)
     }
 
+    /// Read the strict reflexivity tag set (`Lean.defeqAttr`) for the current
+    /// environment, reusing the decoded set from `SimpKeyCache` when the
+    /// environment snapshot is unchanged. Malformed journals are never cached.
+    pub(super) fn cached_defeq_tags(
+        &mut self,
+    ) -> Result<Arc<std::collections::BTreeSet<Name>>, NatDefinitionElabError> {
+        self.tick()?;
+        let environment = simp_key_environment(&self.txn.env);
+        let cache = Arc::clone(&self.simp_key_cache.0);
+        {
+            let memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if memo
+                .environment
+                .as_ref()
+                .is_some_and(|cached| cached.has_same_snapshot(&environment))
+                && let Some(tagged) = &memo.defeq_tagged
+            {
+                return Ok(Arc::clone(tagged));
+            }
+        }
+        let decoded = Arc::new(scope::simp::defeq::read(&environment, || Ok(()))?);
+        let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if memo
+            .environment
+            .as_ref()
+            .is_none_or(|cached| !cached.has_same_snapshot(&environment))
+        {
+            *memo = SimpKeyMemo {
+                environment: Some(environment),
+                ..SimpKeyMemo::default()
+            };
+        }
+        memo.defeq_tagged = Some(Arc::clone(&decoded));
+        Ok(decoded)
+    }
+
     pub(super) fn cached_original_const_kinds(
         &self,
     ) -> Arc<crate::original_const_kinds::OriginalConstKinds> {
@@ -2161,10 +2466,11 @@ impl Context {
             let transition = if pre.is_some() {
                 pre
             } else {
-                let index = self.simp_target_index(&target)?;
+                let index = self.simp_visited_target_index(&target)?;
                 self.simp_first_rewrite(
                     rules,
                     permute,
+                    Some(&target),
                     |this, rule| {
                         Ok(rule.post()
                             && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
@@ -2357,10 +2663,11 @@ impl Context {
             } else if let Some(normalized) = self.simp_normalize(&current)? {
                 Some((normalized, None))
             } else {
-                let index = self.simp_target_index(&current)?;
+                let index = self.simp_visited_target_index(&current)?;
                 self.simp_first_rewrite(
                     rules,
                     permute,
+                    Some(&current),
                     |this, rule| {
                         Ok(rule.post()
                             && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
@@ -2471,6 +2778,7 @@ impl Context {
     ) -> Result<(), NatDefinitionElabError> {
         let mut history = vec![self.instantiate(&goal.target)?];
         let permute = self.simp_rules_permute(rules)?;
+        let mut dsimp_cache = None;
         loop {
             self.tick()?;
             self.txn.lctx = goal.lctx.clone();
@@ -2513,10 +2821,11 @@ impl Context {
                 steps += 1;
                 continue;
             }
-            let index = self.simp_target_index(&target)?;
+            let index = self.simp_visited_target_index(&target)?;
             let transition = self.simp_first_rewrite(
                 rules,
                 permute,
+                Some(&target),
                 |this, rule| {
                     Ok(rule.post()
                         && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
@@ -2544,6 +2853,66 @@ impl Context {
             if advanced {
                 continue;
             }
+            if self.simp_contextual
+                && let Some((next_goal, value)) = self.simp_contextual_arrow_step(&goal, rules)?
+            {
+                if steps >= MAX_SIMPLIFICATION_STEPS {
+                    return Err(failure(SourceInferenceError::ResourceLimit));
+                }
+                let next_target = self.instantiate(&next_goal.target)?;
+                let mut seen = false;
+                for previous in &history {
+                    self.tick()?;
+                    if self.rewrite_same(previous, &next_target)? {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    history.push(next_target);
+                    proof.work.push(Work::Close(goal, value));
+                    goal = next_goal;
+                    steps += 1;
+                    continue;
+                }
+            }
+            if self.simp_dsimp && !self.simp_single_pass {
+                if dsimp_cache.is_none() {
+                    let cfg = config::SimpConfig {
+                        reductions: self.simp_reductions.unwrap_or_default(),
+                        unfold_partial_app: self.simp_unfold_partial_app,
+                        ..Default::default()
+                    };
+                    let set = self.dsimp_set_from_rules(rules.to_vec(), cfg, false)?;
+                    dsimp_cache = Some(set);
+                }
+                if let Some(dsimp_set) = dsimp_cache.as_ref()
+                    && (!dsimp_set.rewrites.is_empty() || !dsimp_set.definitions.is_empty())
+                {
+                    let next_target = self.dsimp_expression(&target, dsimp_set)?;
+                    if !self.rewrite_same(&target, &next_target)? {
+                        let mut seen = false;
+                        for previous in &history {
+                            self.tick()?;
+                            if self.rewrite_same(previous, &next_target)? {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if !seen {
+                            if steps >= MAX_SIMPLIFICATION_STEPS {
+                                return Err(failure(SourceInferenceError::ResourceLimit));
+                            }
+                            history.push(next_target.clone());
+                            let (value, next_goal) = self.proof_goal(next_target)?;
+                            proof.work.push(Work::Close(goal, value));
+                            goal = next_goal;
+                            steps += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(completion) = completion {
                 // Re-elaborate the simplified `using` local against the
                 // simplified goal (`Lean/Elab/Tactic/Simpa.lean:116-127`),
@@ -2560,6 +2929,24 @@ impl Context {
                 }
                 self.resolve_instances_with_defaults()?;
                 self.flush(false)?;
+                loop {
+                    let mut progressed = false;
+                    if self.resume_postponed_substs()? {
+                        progressed = true;
+                    }
+                    if self.resume_postponed_fields()? {
+                        progressed = true;
+                    }
+                    if !progressed {
+                        break;
+                    }
+                    self.resolve_instances(false)?;
+                    self.flush(false)?;
+                }
+                if self.finish_postponed_substs_for(&completion.holes)? {
+                    self.resolve_instances_with_defaults()?;
+                    self.flush(false)?;
+                }
                 let mut unresolved = std::collections::HashSet::new();
                 for hole in completion.holes.iter().chain(&inserted_holes) {
                     let expanded = self.instantiate(&Expr::mvar(hole.clone()))?;
@@ -2739,11 +3126,21 @@ pub(super) struct SimpKey {
 /// A target's applications by rigid head, with the environment they were read in.
 pub(super) struct SimpTargetIndex {
     applications: HashMap<Name, Vec<Vec<SimpArgKey>>>,
+    /// When `applications` was restricted to simp-visited subterms, every
+    /// constant name occurring anywhere in the target (for `simp_definition_absent`).
+    all_consts: Option<HashSet<Name>>,
     environment: SimpKeyEnvironment,
     table: Arc<crate::reducibility::ReducibilityTable>,
 }
 
 impl SimpTargetIndex {
+    fn contains_definition(&self, name: &Name) -> bool {
+        self.all_consts.as_ref().map_or_else(
+            || self.applications.contains_key(name),
+            |set| set.contains(name),
+        )
+    }
+
     /// Some application has enough arguments for the rule and agrees with its keys.
     /// The pin's `.const name nargs` distinguishes arities exactly. Allowing extra
     /// target arguments conservatively retains rewrites of application prefixes.
@@ -2782,6 +3179,8 @@ struct SimpKeyMemo {
     defaults: Option<scope::simp::SimpSelection>,
     /// Decoded `Lean.privateConstKindsExt` table for `environment`.
     original_kinds: Option<Arc<crate::original_const_kinds::OriginalConstKinds>>,
+    /// Decoded `FrankenLean.sourceDefEq.v1` strict reflexivity tags for `environment`.
+    defeq_tagged: Option<Arc<std::collections::BTreeSet<Name>>>,
     rules: HashMap<(Name, Option<Name>, bool), [Option<SimpKey>; 2]>,
     /// Whether a registered theorem's statement is a permutation (`aclt.rs`).
     perms: HashMap<Name, bool>,
@@ -3475,6 +3874,7 @@ fn simp_key_lambda_arg(
     }
     let (head, args) = simp_key_spine(&body);
     match head.node() {
+        ExprNode::ForallE { .. } if args.is_empty() => SimpArgKey::LamHead(simp_arrow_key()),
         ExprNode::Const { name, .. } => {
             if simp_key_is_numeral_or_offset(name, &args)
                 || simp_key_unfolds(env, table, name)

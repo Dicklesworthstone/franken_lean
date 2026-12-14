@@ -490,10 +490,9 @@ impl Context {
         if self.rewrite_types_have_distinct_heads(&type_, alpha)? {
             return Ok(false);
         }
-        let Some((left_sort, right_sort)) = self.rewrite_type_sorts_compatible(&type_, alpha)?
-        else {
+        if self.rewrite_type_sorts_compatible(&type_, alpha)?.is_none() {
             return Ok(false);
-        };
+        }
         if self.is_unwrapped_lambda(pattern)? && !self.is_unwrapped_lambda(occurrence)? {
             // `isDefEqEta` (vendored `Lean/Meta/ExprDefEq.lean:176-184`) only
             // eta-expands a non-lambda occurrence when `whnfD (inferType b)` is
@@ -508,71 +507,36 @@ impl Context {
                 return Ok(false);
             }
         }
-        let head_is_unassigned_mvar = |expr: &Expr| -> bool {
-            let mut head = expr;
-            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
-                head = f;
-            }
-            matches!(head.node(), ExprNode::MVar { id } if !self.txn.mvars.is_assigned(id))
-        };
-        let head_is_nonreducible_defn = |expr: &Expr| -> bool {
-            let mut head = expr;
-            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
-                head = f;
-            }
-            matches!(
-                head.node(),
-                ExprNode::Const { name, .. }
-                    if matches!(
-                        self.txn.env.find(name),
-                        Some(ConstantInfo::Defn(def))
-                            if def.hints != fln_env::constants::ReducibilityHints::Abbrev
-                    )
-            )
-        };
-        let may_alias_carrier = !head_is_unassigned_mvar(alpha)
-            && (head_is_nonreducible_defn(&type_) || head_is_nonreducible_defn(alpha))
-            && !self.rewrite_same(&type_, alpha)?;
-        if may_alias_carrier {
-            // The pin's `MVarId.rewrite` (`Lean/Meta/Tactic/Rewrite.lean:47,59`)
-            // matches `occurrence =?= pattern` at `kabstract` transparency and
-            // checks motive carrier typing (`type_ =?= alpha`, e.g.
-            // `ExceptT ε m α =?= m (Except ε α)`) at default transparency.
-            let before = self.rewrite_trial();
-            self.queue_rewrite_selection_with_types(
-                occurrence,
-                pattern,
-                Some(Some(type_.clone())),
-                None,
-                rewrite,
-            )?;
-            let matched = self.flush(true).and_then(|()| {
-                self.constrain(&type_, alpha)?;
-                self.flush(true)
-            });
-            if let Err(error) = matched {
-                let mut restored = before;
-                restored.txn.budget.heartbeats_consumed = self.txn.budget.heartbeats_consumed;
-                *self = restored;
-                return Err(error);
-            }
-            return Ok(true);
-        }
-        self.queue_rewrite_selection_with_types(
-            &type_,
-            alpha,
-            Some(left_sort),
-            Some(right_sort),
-            rewrite,
-        )?;
+        // Mirror the pin's `MVarId.rewrite` (`Lean/Meta/Tactic/Rewrite.lean:47,59`)
+        // and `Simp/Rewrite.lean:119` (`withSimpMetaConfig <| isDefEq lhs e`):
+        // match `occurrence =?= pattern` first at selection transparency, and check
+        // the motive carrier type (`type_ =?= alpha`, e.g. `ExceptT ε m α =?= m (Except ε α)`
+        // or `m α =?= m (stM m (ReaderT ρ m) α)`) at default transparency only after
+        // the occurrence matches, rolling back atomically on failure.
+        let before = self.rewrite_trial();
         self.queue_rewrite_selection_with_types(
             occurrence,
             pattern,
-            Some(Some(type_)),
+            Some(Some(type_.clone())),
             None,
             rewrite,
         )?;
-        self.flush(true)?;
+        let matched = self.flush(true).and_then(|()| {
+            let actual = self.instantiate(&type_)?;
+            let expected = self.instantiate(alpha)?;
+            if self.rewrite_same(&actual, &expected)? {
+                Ok(())
+            } else {
+                self.constrain(&actual, &expected)?;
+                self.flush(true)
+            }
+        });
+        if let Err(error) = matched {
+            let mut restored = before;
+            restored.txn.budget.heartbeats_consumed = self.txn.budget.heartbeats_consumed;
+            *self = restored;
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -596,9 +560,26 @@ impl Context {
                     .type_
                     .clone();
                 let target = self.instantiate(&raw)?;
-                // Simp may discharge a proposition fixed by the match, but may
-                // not guess a remaining data parameter from a selected proof.
+                // Simp may discharge a proposition fixed by the match, or a
+                // quantified equality premise whose open RHS metavariable is
+                // determined directly by reflexivity (e.g. `map_subtype`'s
+                // `∀ x h, f ⟨x, h⟩ = ?g x` solving `?g := fun x => x`).
                 if target.has_expr_mvar() || target.has_level_mvar() {
+                    if let Some(value) = self.discharge_open_rfl_premise(&target)? {
+                        self.txn
+                            .assign_mvar(
+                                id.clone(),
+                                value,
+                                AssignmentJustification::Tactic {
+                                    tactic_name: Name::from_components(["rewrite", "discharge"]),
+                                },
+                            )
+                            .map_err(|e| {
+                                failure(SourceInferenceError::Unification(Box::new(
+                                    UnificationError::Metavariable(e),
+                                )))
+                            })?;
+                    }
                     continue;
                 }
                 let Some(universe) = self.known_type(&target)? else {
@@ -635,6 +616,118 @@ impl Context {
             if self.txn.mvars.assignments().len() == before {
                 return Ok(false);
             }
+        }
+    }
+
+    /// Discharge a quantified equality premise whose RHS contains an open
+    /// metavariable determined by reflexivity at reducible transparency
+    /// (e.g. `map_subtype`'s `∀ x h, Subtype.val ⟨x, h⟩ = ?g x` solving
+    /// `?g := fun x => x`). Commits only if unification solves cleanly and
+    /// yields a closed reflexivity proof; otherwise rolls back completely.
+    fn discharge_open_rfl_premise(
+        &mut self,
+        target: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut trial = self.rewrite_trial();
+        let saved_lctx = trial.txn.lctx.clone();
+        let attempt = (|| {
+            let mut body = trial.instantiate(target)?;
+            let mut locals = Vec::new();
+            while let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body: inner,
+                binder_info,
+            } = body.node()
+            {
+                trial.tick()?;
+                let domain = trial.instantiate(binder_type)?;
+                let id = FVarId(trial.fresh_name()?);
+                let decl = trial
+                    .txn
+                    .lctx
+                    .add_param(id.clone(), binder_name.clone(), domain, *binder_info)
+                    .clone();
+                locals.push(decl);
+                body = trial.substitute(inner, &Expr::fvar(id))?;
+            }
+            let Some((u, alpha, lhs, rhs)) = equality_target(&body) else {
+                return Ok(None);
+            };
+            // Require one side to be expression-mvar-free and the other to carry
+            // an open metavariable so unconstrained `?a = ?b` is never guessed.
+            if lhs.has_expr_mvar() == rhs.has_expr_mvar() {
+                return Ok(None);
+            }
+            let lhs = trial.whnf_with_transparency(
+                &lhs,
+                UnificationTransparency::Abbreviations,
+                false,
+            )?;
+            let rhs = trial.whnf_with_transparency(
+                &rhs,
+                UnificationTransparency::Abbreviations,
+                false,
+            )?;
+            let mut budget = UnificationBudget::new(trial.kernel);
+            budget.transparency = UnificationTransparency::Abbreviations;
+            budget.zeta_delta = false;
+            match trial.txn.unify(&lhs, &rhs, budget) {
+                Ok(report) => {
+                    assert!(report.awakened.is_empty(), "private source queue");
+                }
+                Err(UnificationError::Deferred(_))
+                | Err(UnificationError::Metavariable(MetavarError::OccursCheckFailed { .. })) => {
+                    return Ok(None);
+                }
+                Err(UnificationError::AssignmentCheck { outcome, .. })
+                    if matches!(*outcome, Outcome::Complete(Verdict::Rejected { .. })) =>
+                {
+                    return Ok(None);
+                }
+                Err(err) => {
+                    return Err(failure(SourceInferenceError::Unification(Box::new(err))));
+                }
+            }
+            let u = trial.txn.universes.instantiate(&u).map_err(|err| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Universe(err),
+                )))
+            })?;
+            let alpha = trial.instantiate(&alpha)?;
+            let lhs = trial.instantiate(&lhs)?;
+            let rhs = trial.instantiate(&rhs)?;
+            if alpha.has_expr_mvar() || lhs.has_expr_mvar() || rhs.has_expr_mvar() {
+                return Ok(None);
+            }
+            let mut proof = Expr::app(
+                Expr::app(
+                    Expr::const_(Name::from_components(["Eq", "refl"]), vec![u]),
+                    alpha,
+                ),
+                lhs,
+            );
+            for local in locals.iter().rev() {
+                trial.tick()?;
+                let domain = trial.instantiate(&local.type_)?;
+                if domain.has_expr_mvar() {
+                    return Ok(None);
+                }
+                proof = proof
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                proof = Expr::lam(local.user_name.clone(), domain, proof, local.binder_info);
+            }
+            Ok(Some(proof))
+        })();
+        trial.txn.lctx = saved_lctx;
+        self.charge_rewrite_trial(&trial);
+        match attempt? {
+            Some(proof) => {
+                *self = trial;
+                Ok(Some(proof))
+            }
+            None => Ok(None),
         }
     }
 
@@ -1226,6 +1319,18 @@ impl Context {
         } else {
             HashSet::new()
         };
+        let node_admits_table = if matches!(
+            occurrences,
+            Occurrences::Admitted(_) | Occurrences::Pre(Some(_))
+        ) {
+            Some(crate::reducibility::table(&self.txn.env).map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Reducibility(error),
+                )))
+            })?)
+        } else {
+            None
+        };
         let mut pending = vec![(target, false, false)];
         let mut visited = HashSet::new();
         // The phase's ordinal is shared by every rule and its conditional pre-step.
@@ -1336,7 +1441,13 @@ impl Context {
                 _ => {}
             }
             if let Occurrences::Admitted(key) | Occurrences::Pre(Some(key)) = occurrences
-                && !self.simp_node_admits(key, term)?
+                && !self.simp_node_admits_with_table(
+                    key,
+                    term,
+                    node_admits_table
+                        .as_deref()
+                        .expect("table pre-fetched for admitted occurrences"),
+                )?
             {
                 continue;
             }

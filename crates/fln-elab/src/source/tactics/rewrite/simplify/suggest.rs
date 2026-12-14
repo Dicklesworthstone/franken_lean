@@ -2459,6 +2459,7 @@ impl Context {
                 })?;
                 Some(SimpTargetIndex {
                     applications: HashMap::new(),
+                    all_consts: None,
                     environment: simp_key_environment(&self.txn.env),
                     table,
                 })

@@ -113,7 +113,11 @@ impl Engine {
         let mut public_engine = public.clone();
         let base_logical_root = public_engine.logical_root(options);
         let mut public_admissions = Vec::new();
-        if !declarations.is_empty() && (!hidden || !visibility.header_quotations.is_empty()) {
+        if !declarations.is_empty()
+            && (!hidden
+                || !visibility.header_quotations.is_empty()
+                || !visibility.private_bridge.is_empty())
+        {
             if private.admissions.len() != declarations.len() {
                 return Err(EngineExecutionError::UnexpectedPublication {
                     detail: "private auxiliary prefix admission count must match candidate count",
@@ -141,7 +145,9 @@ impl Engine {
                         detail: "a public header quotation cannot be a private body auxiliary",
                     });
                 }
-                if (hidden && !header_quotation)
+                let is_private_bridge =
+                    name.is_some_and(|name| visibility.private_bridge.contains(name));
+                if (hidden && !header_quotation && !is_private_bridge)
                     || name.is_some_and(|name| visibility.private_only.contains(name))
                 {
                     continue;
@@ -694,12 +700,13 @@ impl Engine {
         // Lean.AddDecl.addDeclCore uses precisely the checked constant's base
         // and safety. Never invent a value, weaken safety, or use an unchecked
         // alternative type to make a private implementation exportable.
-        let (base, is_unsafe) = match &admitted.declaration {
+        let (base, is_unsafe, safe_defn_name) = match &admitted.declaration {
             Declaration::Defn(definition) if definition.safety != DefinitionSafety::Partial => (
                 &definition.base,
                 definition.safety == DefinitionSafety::Unsafe,
+                (definition.safety == DefinitionSafety::Safe).then(|| definition.base.name.clone()),
             ),
-            Declaration::Opaque(opaque) => (&opaque.base, opaque.is_unsafe),
+            Declaration::Opaque(opaque) => (&opaque.base, opaque.is_unsafe, None),
             _ => {
                 return Err(EngineExecutionError::NotImplemented {
                     feature: "hidden public partial or mutual implementation companions",
@@ -710,8 +717,22 @@ impl Engine {
             base: base.clone(),
             is_unsafe,
         });
-        let private_implementation =
+        let mut private_implementation =
             prepend_auxiliaries(private_implementation, auxiliaries.private);
+        if let Some(defn_name) = safe_defn_name
+            && fln_elab::source::scope::simp::defeq::direct_rfl(syntax)
+        {
+            private_implementation.engine.environment =
+                fln_elab::source::scope::simp::defeq::infer(
+                    private_implementation.engine.environment(),
+                    &defn_name,
+                    limits.kernel,
+                )
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?;
+            private_implementation.result_logical_root =
+                private_implementation.engine.logical_root(options);
+        }
         Ok(
             match auxiliaries
                 .public

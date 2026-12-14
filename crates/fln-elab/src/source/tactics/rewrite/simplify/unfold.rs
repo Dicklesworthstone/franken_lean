@@ -259,48 +259,88 @@ impl Context {
                 {
                     child(value)
                 }
-                ExprNode::App { f, a } => Expr::app(child(f), child(a)),
+                ExprNode::App { f, a } => {
+                    let nf = child(f);
+                    let na = child(a);
+                    if nf.allocation_identity() == f.allocation_identity()
+                        && na.allocation_identity() == a.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::app(nf, na)
+                    }
+                }
                 ExprNode::Lam {
                     binder_name,
                     binder_type,
                     body,
                     binder_info,
-                } => Expr::lam(
-                    binder_name.clone(),
-                    child(binder_type),
-                    child(body),
-                    *binder_info,
-                ),
+                } => {
+                    let nd = child(binder_type);
+                    let nb = child(body);
+                    if nd.allocation_identity() == binder_type.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::lam(binder_name.clone(), nd, nb, *binder_info)
+                    }
+                }
                 ExprNode::ForallE {
                     binder_name,
                     binder_type,
                     body,
                     binder_info,
-                } => Expr::forall_e(
-                    binder_name.clone(),
-                    child(binder_type),
-                    child(body),
-                    *binder_info,
-                ),
+                } => {
+                    let nd = child(binder_type);
+                    let nb = child(body);
+                    if nd.allocation_identity() == binder_type.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::forall_e(binder_name.clone(), nd, nb, *binder_info)
+                    }
+                }
                 ExprNode::LetE {
                     decl_name,
                     type_,
                     value,
                     body,
                     non_dep,
-                } => Expr::let_e(
-                    decl_name.clone(),
-                    child(type_),
-                    child(value),
-                    child(body),
-                    *non_dep,
-                ),
-                ExprNode::MData { data, expr } => Expr::mdata(data.clone(), child(expr)),
+                } => {
+                    let nt = child(type_);
+                    let nv = child(value);
+                    let nb = child(body);
+                    if nt.allocation_identity() == type_.allocation_identity()
+                        && nv.allocation_identity() == value.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::let_e(decl_name.clone(), nt, nv, nb, *non_dep)
+                    }
+                }
+                ExprNode::MData { data, expr } => {
+                    let ne = child(expr);
+                    if ne.allocation_identity() == expr.allocation_identity() {
+                        term.clone()
+                    } else {
+                        Expr::mdata(data.clone(), ne)
+                    }
+                }
                 ExprNode::Proj {
                     struct_name,
                     idx,
                     expr,
-                } => Expr::proj(struct_name.clone(), *idx, child(expr)),
+                } => {
+                    let ne = child(expr);
+                    if ne.allocation_identity() == expr.allocation_identity() {
+                        term.clone()
+                    } else {
+                        Expr::proj(struct_name.clone(), *idx, ne)
+                    }
+                }
                 _ => term.clone(),
             };
             done.insert(key, rebuilt);

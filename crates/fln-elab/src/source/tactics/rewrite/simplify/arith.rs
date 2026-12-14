@@ -1057,7 +1057,7 @@ impl Context {
     /// Argument policy for the complete application, shared with theorem
     /// matching. Computing it again at a function prefix would mistake later
     /// proof/instance dependencies for dependencies in the final result.
-    pub(in crate::source::tactics::rewrite) fn simp_application_argument_kinds(
+    pub(in crate::source::tactics) fn simp_application_argument_kinds(
         &self,
         head: &Expr,
         args: &[&Expr],

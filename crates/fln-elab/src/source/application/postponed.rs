@@ -85,15 +85,58 @@ impl<'a> Queue<'a> {
         Ok(blockers)
     }
 
+    fn handoff_expected_notation(
+        context: &mut Context,
+        argument: &Argument<'a>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let ExprNode::MVar { id: hole_id } = argument.hole.node() else {
+            return Ok(false);
+        };
+        let saved_lctx = std::mem::replace(&mut context.txn.lctx, argument.lctx.clone());
+        let saved_options = std::mem::replace(&mut context.txn.options, argument.options.clone());
+        let saved_scope =
+            std::mem::replace(&mut *context.source_scope, (*argument.source_scope).clone());
+        let result = (|| {
+            let Some(postponed) = context.postpone_expected_notation(
+                argument.syntax,
+                Some(&argument.expected),
+                true,
+                &argument.blocker.problem,
+            )?
+            else {
+                return Ok(false);
+            };
+            context
+                .txn
+                .assign_mvar(
+                    hole_id.clone(),
+                    postponed.value,
+                    AssignmentJustification::SyntheticHole,
+                )
+                .map_err(|error| {
+                    failure(SourceInferenceError::Unification(Box::new(
+                        UnificationError::Metavariable(error),
+                    )))
+                })?;
+            Ok(true)
+        })();
+        context.txn.lctx = saved_lctx;
+        context.txn.options = saved_options;
+        *context.source_scope = saved_scope;
+        result
+    }
+
     pub fn close_scope(&mut self, context: &mut Context) -> Result<(), NatDefinitionElabError> {
         let mut index = 0;
         while index < self.arguments.len() {
             context.tick()?;
             if self.arguments[index].lctx == context.txn.lctx {
                 let argument = self.arguments.remove(index);
-                context
-                    .postponed_application_errors
-                    .push(argument.blocker.problem);
+                if !Self::handoff_expected_notation(context, &argument)? {
+                    context
+                        .postponed_application_errors
+                        .push(argument.blocker.problem);
+                }
             } else {
                 index += 1;
             }
@@ -104,9 +147,11 @@ impl<'a> Queue<'a> {
     pub fn finish(&mut self, context: &mut Context) -> Result<(), NatDefinitionElabError> {
         while let Some(argument) = self.arguments.pop() {
             context.tick()?;
-            context
-                .postponed_application_errors
-                .push(argument.blocker.problem);
+            if !Self::handoff_expected_notation(context, &argument)? {
+                context
+                    .postponed_application_errors
+                    .push(argument.blocker.problem);
+            }
         }
         Ok(())
     }

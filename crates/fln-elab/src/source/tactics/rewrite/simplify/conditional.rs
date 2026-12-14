@@ -123,6 +123,7 @@ impl Context {
         self.simp_first_rewrite(
             rules,
             ordered,
+            None,
             |this, rule| {
                 Ok(!rule.post()
                     && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite))

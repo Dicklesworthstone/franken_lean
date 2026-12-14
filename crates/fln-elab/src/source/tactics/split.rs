@@ -1151,7 +1151,200 @@ impl Context {
             )?);
             current = reduced;
         }
+        if matches!(subject, Subject::Target) {
+            while let Some((reduced, transport)) =
+                self.split_decided_cast_step(&current, &mut discharged)?
+            {
+                if transports.len() >= MAX_REDUCTIONS {
+                    return Err(failure(SourceInferenceError::ResourceLimit));
+                }
+                transports.push(transport);
+                current = reduced;
+            }
+        }
         Ok((current, transports))
+    }
+
+    /// Reduce a remaining decided `ite`/`dite` inside a `SimpArgKind::Eq`
+    /// argument whose sibling is a dependent `SimpArgKind::Cast` proof (such
+    /// as `Option.attachWith (if q a then some a else none) P H`), using
+    /// `if_pos`/`if_neg`/`dif_pos`/`dif_neg` and `rewrite_transport`'s `Eq.rec`
+    /// cast transport.
+    fn split_decided_cast_step(
+        &mut self,
+        root: &Expr,
+        discharged: &mut Vec<(Expr, Option<(bool, Expr)>)>,
+    ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+        struct DecidedCastCandidate {
+            cond_expr: Expr,
+            thm_name: Name,
+            levels: Vec<Level>,
+            alpha: Expr,
+            c: Expr,
+            d: Expr,
+            proof: Expr,
+            t: Expr,
+            e: Expr,
+            rhs: Expr,
+        }
+        let mut visited = HashSet::new();
+        let mut pending = vec![root.clone()];
+        let mut candidates: Vec<DecidedCastCandidate> = Vec::new();
+        while let Some(expr) = pending.pop() {
+            self.tick()?;
+            if !visited.insert(expr.allocation_identity()) {
+                continue;
+            }
+            if let Some(found) = conditional(&expr, false)
+                && matches!(found.form, Form::Ite | Form::Dite)
+            {
+                let (head, args) = spine(&expr);
+                if let ExprNode::Const { levels, .. } = head.node()
+                    && levels.len() == 1
+                    && args.len() == 5
+                    && !found.condition.has_loose_bvars()
+                    && !found.condition.has_expr_mvar()
+                    && let Some((side, proof)) =
+                        self.split_discharge(&found.condition, discharged)?
+                {
+                    let (thm_name, rhs) = match (found.form, side) {
+                        (Form::Ite, true) => (name(&["if_pos"]), args[3].clone()),
+                        (Form::Ite, false) => (name(&["if_neg"]), args[4].clone()),
+                        (Form::Dite, true) => (
+                            name(&["dif_pos"]),
+                            self.head_beta(Expr::app(args[3].clone(), proof.clone()))?,
+                        ),
+                        (Form::Dite, false) => (
+                            name(&["dif_neg"]),
+                            self.head_beta(Expr::app(args[4].clone(), proof.clone()))?,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    if self.txn.env.contains(&thm_name) {
+                        candidates.push(DecidedCastCandidate {
+                            cond_expr: expr.clone(),
+                            thm_name,
+                            levels: levels.clone(),
+                            alpha: args[0].clone(),
+                            c: args[1].clone(),
+                            d: args[2].clone(),
+                            proof,
+                            t: args[3].clone(),
+                            e: args[4].clone(),
+                            rhs,
+                        });
+                    }
+                }
+                if self.backward_split_enabled() {
+                    pending.extend(conditional_parts(&expr, found.form));
+                } else {
+                    pending.push(found.condition);
+                }
+                continue;
+            }
+            match expr.node() {
+                ExprNode::Lam { body, .. } => pending.push(body.clone()),
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    if !body.has_loose_bvar(0) {
+                        pending.push(binder_type.clone());
+                    }
+                    pending.push(body.clone());
+                }
+                ExprNode::LetE { value, body, .. } => {
+                    pending.extend([value.clone(), body.clone()]);
+                }
+                ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => {
+                    pending.push(expr.clone());
+                }
+                ExprNode::App { .. } => {
+                    let (head, args) = spine(&expr);
+                    let arg_refs: Vec<&Expr> = args.iter().collect();
+                    let visit = self
+                        .simp_application_argument_kinds(&head, &arg_refs)
+                        .unwrap_or_else(|| vec![true; args.len()]);
+                    for (arg, vis) in args.into_iter().zip(visit) {
+                        if vis {
+                            pending.push(arg);
+                        }
+                    }
+                    if !matches!(
+                        head.node(),
+                        ExprNode::Const { .. } | ExprNode::FVar { .. } | ExprNode::MVar { .. }
+                    ) {
+                        pending.push(head);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for DecidedCastCandidate {
+            cond_expr,
+            thm_name,
+            levels,
+            alpha,
+            c,
+            d,
+            proof,
+            t,
+            e,
+            rhs,
+        } in candidates
+        {
+            let rule_value = apps(
+                Expr::const_(thm_name, levels.clone()),
+                [c, d, proof, alpha.clone(), t, e],
+            );
+            let rule_type = apps(
+                Expr::const_(name(&["Eq"]), levels),
+                [alpha, cond_expr.clone(), rhs],
+            );
+            let mut trial = self.rewrite_trial();
+            let attempt = (|| {
+                let (_, temp_goal) = trial.proof_goal(root.clone())?;
+                let (next_goal, value) = match trial.rewrite_transport(
+                    &temp_goal,
+                    Typed {
+                        value: rule_value,
+                        type_: rule_type,
+                    },
+                    &cond_expr,
+                    false,
+                    false,
+                ) {
+                    Ok(step) => step,
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch,
+                    ))) => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                let next_target = trial.instantiate(&next_goal.target)?;
+                let value = trial.instantiate(&value)?;
+                if trial.rewrite_same(&next_target, root)? {
+                    return Ok(None);
+                }
+                let transport = match value.node() {
+                    ExprNode::App { f, a } if a == &Expr::mvar(next_goal.id.clone()) => f.clone(),
+                    ExprNode::MVar { id } if id == &next_goal.id => Expr::lam(
+                        name(&["h"]),
+                        next_target.clone(),
+                        Expr::bvar(0).map_err(|_| failure(SourceInferenceError::Scope))?,
+                        BinderInfo::Default,
+                    ),
+                    _ => return Ok(None),
+                };
+                if transport.has_expr_mvar() || next_target.has_expr_mvar() {
+                    return Ok(None);
+                }
+                Ok(Some((next_target, transport)))
+            })();
+            self.charge_rewrite_trial(&trial);
+            if let Some(step) = attempt? {
+                return Ok(Some(step));
+            }
+        }
+        Ok(None)
     }
 
     /// `root` with every conditional of `site`'s decision that `simp` reaches reduced to its

@@ -711,7 +711,7 @@ impl Context {
     /// continuation and must close introduced binders only after its child.
     /// `kabstract` abstracts every instance of the occurrence as `rw` does
     /// ([`Self::rewrite_kabstract`]); otherwise only its exact copies.
-    fn rewrite_transport(
+    pub(in crate::source::tactics) fn rewrite_transport(
         &mut self,
         goal: &ProofGoal,
         rule: Typed,
@@ -783,6 +783,18 @@ impl Context {
             }
         };
         if !matched {
+            if !kabstract && self.proof_types_match_default(pattern, replacement)? {
+                let (next_target, replaced) =
+                    self.rewrite_template(&target, pattern, replacement)?;
+                if replaced
+                    && !self.rewrite_same(&target, &next_target)?
+                    && self.known_type(&next_target)?.is_some()
+                    && self.proof_types_match_default(&next_target, &target)?
+                {
+                    let (child, next_goal) = self.proof_goal(next_target)?;
+                    return Ok((next_goal, child));
+                }
+            }
             return Err(error(TacticError::RewriteNoMatch));
         }
         let next_target = if used_witness {

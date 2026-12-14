@@ -270,9 +270,10 @@ impl Context {
             (from, to)
         };
         let original = self.instantiate(&local.type_)?;
+        let occurrence = self.instantiate(occurrence)?;
         if occurrence.has_expr_mvar()
             || occurrence.has_loose_bvars()
-            || !self.rewrite_levels_known(occurrence, &original)?
+            || !self.rewrite_levels_known(&occurrence, &original)?
         {
             return Err(error(TacticError::ExpectedEquality));
         }
@@ -296,7 +297,7 @@ impl Context {
                 if kabstract {
                     let (template, matched) = self.rewrite_kabstract(
                         &original,
-                        occurrence,
+                        &occurrence,
                         &Expr::fvar(marker.id.clone()),
                     )?;
                     (marker, None, template, matched, false)
@@ -317,13 +318,31 @@ impl Context {
                         witness: &witness.id,
                     });
                     let (template, matched, used_witness) = self.select_simp_template_with_cast(
-                        &original, occurrence, &marker.id, &alpha, &orig_sort, cast_ctx,
+                        &original,
+                        &occurrence,
+                        &marker.id,
+                        &alpha,
+                        &orig_sort,
+                        cast_ctx,
                     )?;
                     (marker, Some(witness), template, matched, used_witness)
                 }
             }
         };
         if !matched {
+            if !kabstract && self.proof_types_match_default(&occurrence, &end)? {
+                let (next_type, replaced) = self.rewrite_template(&original, &occurrence, &end)?;
+                if replaced
+                    && !self.rewrite_same(&original, &next_type)?
+                    && self.known_type(&next_type)?.is_some()
+                    && self.proof_types_match_default(&next_type, &original)?
+                {
+                    return Ok(Typed {
+                        value: Expr::fvar(local.id.clone()),
+                        type_: next_type,
+                    });
+                }
+            }
             return Err(error(TacticError::RewriteNoMatch));
         }
         let witness = match witness {

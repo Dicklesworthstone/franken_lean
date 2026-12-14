@@ -27,6 +27,7 @@ mod operand;
 pub(in crate::source) struct PostponedSubst {
     hole: Expr,
     expected: Expr,
+    wait_heq_type: Option<Expr>,
     args: Vec<Syntax>,
     lctx: LocalContext,
     options: KVMap,
@@ -62,6 +63,13 @@ impl std::fmt::Display for SubstError {
 
 fn refuse(error: SubstError) -> NatDefinitionElabError {
     failure(SourceInferenceError::Subst(error))
+}
+
+fn expr_head_is_mvar(mut expr: &Expr) -> bool {
+    while let ExprNode::App { f, .. } = expr.node() {
+        expr = f;
+    }
+    matches!(expr.node(), ExprNode::MVar { .. })
 }
 
 fn is_subst_non_recoverable(error: &NatDefinitionElabError) -> bool {
@@ -158,6 +166,7 @@ impl Context {
                     self.postponed_substs.push(PostponedSubst {
                         hole: hole.clone(),
                         expected: expected.clone(),
+                        wait_heq_type: None,
                         args: args.to_vec(),
                         lctx: self.txn.lctx.clone(),
                         options: self.txn.options.clone(),
@@ -171,7 +180,7 @@ impl Context {
             }
             None => None,
         };
-        self.substitution_now(args, expected)
+        self.substitution_now(args, expected, true)
     }
 
     pub(super) fn resume_postponed_substs(&mut self) -> Result<bool, NatDefinitionElabError> {
@@ -184,6 +193,20 @@ impl Context {
         for record in pending {
             self.tick()?;
             let expected = self.instantiate(&record.expected)?;
+            if let Some(wait_heq_type) = &record.wait_heq_type {
+                let heq_inst = self.instantiate(wait_heq_type)?;
+                let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx.clone());
+                let saved_options =
+                    std::mem::replace(&mut self.txn.options, record.options.clone());
+                let heq_reduced = self.whnf(&heq_inst);
+                self.txn.lctx = saved_lctx;
+                self.txn.options = saved_options;
+                let heq_reduced = heq_reduced?;
+                if expr_head_is_mvar(&heq_reduced) {
+                    waiting.push(record);
+                    continue;
+                }
+            }
             if expected.has_expr_mvar() {
                 waiting.push(record);
                 continue;
@@ -191,7 +214,7 @@ impl Context {
             let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
             let saved_options = std::mem::replace(&mut self.txn.options, record.options);
             let result = (|| {
-                let term = self.substitution_now(&record.args, Some(expected.clone()))?;
+                let term = self.substitution_now(&record.args, Some(expected.clone()), false)?;
                 self.constrain(&record.hole, &term.value)?;
                 self.constrain_type(&term.type_, &expected)?;
                 Ok(())
@@ -224,7 +247,46 @@ impl Context {
             let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
             let saved_options = std::mem::replace(&mut self.txn.options, record.options);
             let result = (|| {
-                let term = self.substitution_now(&record.args, chosen_expected)?;
+                let term = self.substitution_now(&record.args, chosen_expected, false)?;
+                self.constrain(&record.hole, &term.value)?;
+                self.constrain_type(&term.type_, &expected)?;
+                Ok(())
+            })();
+            self.txn.lctx = saved_lctx;
+            self.txn.options = saved_options;
+            result?;
+            progressed = true;
+            self.flush(false)?;
+        }
+    }
+
+    /// Force-finish only postponed `h ▸ e` records whose hole is in `holes`
+    /// (used by `simpa using ...` without prematurely forcing outer substitutions).
+    pub(super) fn finish_postponed_substs_for(
+        &mut self,
+        holes: &[MVarId],
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut progressed = false;
+        loop {
+            self.tick()?;
+            if self.resume_postponed_substs()? {
+                progressed = true;
+                self.flush(false)?;
+                continue;
+            }
+            let position = self.postponed_substs.iter().position(
+                |record| matches!(record.hole.node(), ExprNode::MVar { id } if holes.contains(id)),
+            );
+            let Some(index) = position else {
+                return Ok(progressed);
+            };
+            let record = self.postponed_substs.remove(index);
+            let expected = self.instantiate(&record.expected)?;
+            let chosen_expected = (!expected.has_expr_mvar()).then_some(expected.clone());
+            let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
+            let saved_options = std::mem::replace(&mut self.txn.options, record.options);
+            let result = (|| {
+                let term = self.substitution_now(&record.args, chosen_expected, false)?;
                 self.constrain(&record.hole, &term.value)?;
                 self.constrain_type(&term.type_, &expected)?;
                 Ok(())
@@ -241,6 +303,7 @@ impl Context {
         &mut self,
         args: &[Syntax],
         expected: Option<Expr>,
+        allow_postpone: bool,
     ) -> Result<Typed, NatDefinitionElabError> {
         let [heq_syntax, arrow, operand] = args else {
             return Err(failure(SourceInferenceError::Scope));
@@ -266,7 +329,35 @@ impl Context {
             Some(parts) => parts,
             None => {
                 let reduced = self.whnf(&heq_type)?;
-                equality(&reduced).ok_or_else(|| refuse(SubstError::NotEquality))?
+                match equality(&reduced) {
+                    Some(parts) => parts,
+                    None if allow_postpone && expr_head_is_mvar(&reduced) => {
+                        // `Lean/Elab/BuiltinNotation.lean:472`: postpone `h ▸ e`
+                        // when `h`'s type is still a metavariable (e.g.
+                        // `simpa using fun h' => h' ▸ h`).
+                        let expected_type = match expected {
+                            Some(expected) => expected,
+                            None => {
+                                let sort = self.type_expected()?;
+                                self.hole(sort)?
+                            }
+                        };
+                        let hole = self.hole(expected_type.clone())?;
+                        self.postponed_substs.push(PostponedSubst {
+                            hole: hole.clone(),
+                            expected: expected_type.clone(),
+                            wait_heq_type: Some(reduced),
+                            args: args.to_vec(),
+                            lctx: self.txn.lctx.clone(),
+                            options: self.txn.options.clone(),
+                        });
+                        return Ok(Typed {
+                            value: hole,
+                            type_: expected_type,
+                        });
+                    }
+                    None => return Err(refuse(SubstError::NotEquality)),
+                }
             }
         };
         let Equality {
@@ -324,8 +415,16 @@ impl Context {
                             Err(NatDefinitionElabError::Inference(
                                 SourceInferenceError::Subst(SubstError::BadMotive),
                             )) => {
-                                if op_trial.is_subst_candidate(&orig_lhs, &orig_rhs)?
-                                    || op_trial.is_subst_candidate(&orig_rhs, &orig_lhs)?
+                                // Elaborating `operand` against the ill-typed `operand_expected`
+                                // may have deferred impossible equations into `op_trial.equations`
+                                // when open universe metavariables kept `flush(false)` from
+                                // rejecting them immediately. Only reuse `op_trial` if it left no
+                                // new deferred equations; otherwise discard it and run `subst` on
+                                // clean `self`.
+                                let trial_clean = op_trial.equations.len() == self.equations.len();
+                                if trial_clean
+                                    && (op_trial.is_subst_candidate(&orig_lhs, &orig_rhs)?
+                                        || op_trial.is_subst_candidate(&orig_rhs, &orig_lhs)?)
                                 {
                                     let fallback = op_trial.substitution_via_subst(
                                         orig_proof,
@@ -340,6 +439,19 @@ impl Context {
                                     let result = fallback?;
                                     *self = op_trial;
                                     return Ok(result);
+                                }
+                                if !trial_clean
+                                    && (self.is_subst_candidate(&orig_lhs, &orig_rhs)?
+                                        || self.is_subst_candidate(&orig_rhs, &orig_lhs)?)
+                                {
+                                    return self.substitution_via_subst(
+                                        orig_proof,
+                                        heq_type,
+                                        &expected,
+                                        None,
+                                        operand,
+                                        prefer_right,
+                                    );
                                 }
                                 self.txn.budget.heartbeats_consumed =
                                     op_trial.txn.budget.heartbeats_consumed;

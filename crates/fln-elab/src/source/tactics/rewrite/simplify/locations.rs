@@ -124,7 +124,7 @@ impl Context {
         ];
         self.txn.lctx = initial.lctx.clone();
         let (mut rules, config) = self.simp_selection(&selection)?;
-        let mut hypotheses = Vec::new();
+        let mut hypothesis_ids = Vec::new();
         let mut selected = HashSet::new();
         for rule in &rules {
             self.tick()?;
@@ -157,17 +157,9 @@ impl Context {
                 rules.insert(local_position, SimpRule::Local(local.id.clone()));
                 local_position += 1;
             }
-            // Shadowed and inaccessible locals may provide evidence by ID,
-            // but must never redirect a source-visible simplification location.
-            if !local.user_name.is_anonymous()
-                && scope::components(&local.user_name).is_ok()
-                && initial
-                    .lctx
-                    .find_by_user_name(&local.user_name)
-                    .is_some_and(|visible| visible.id == local.id)
-            {
-                hypotheses.push(local.user_name.clone());
-            }
+            // `SimpAll` simplifies every propositional local by `FVarId`,
+            // including inaccessible hypotheses introduced by `split`/`cases`.
+            hypothesis_ids.push(local.id.clone());
         }
         // The procedures and then `+arith`'s normalization stay after every rule, the context's
         // facts included.
@@ -186,13 +178,20 @@ impl Context {
             rules.push(arith);
         }
         let locations = super::super::locations::RewriteLocations {
-            hypotheses,
+            hypotheses: Vec::new(),
             target: true,
             all: true,
         };
         let start = proof.work.len();
         let result = self.with_simp_config(config, |ctx| {
-            ctx.simplify_location_rules(proof, &initial, locations, rules, true)
+            ctx.simplify_location_rules(
+                proof,
+                &initial,
+                locations,
+                Some(hypothesis_ids),
+                rules,
+                true,
+            )
         });
         if config.fail_if_unchanged {
             result
@@ -217,7 +216,7 @@ impl Context {
         let (rules, config) = self.simp_selection(args)?;
         let start = proof.work.len();
         let result = self.with_simp_config(config, |ctx| {
-            ctx.simplify_location_rules(proof, initial, locations, rules, false)
+            ctx.simplify_location_rules(proof, initial, locations, None, rules, false)
         });
         if config.fail_if_unchanged {
             result?;
@@ -232,6 +231,7 @@ impl Context {
         proof: &mut ProofState<'_>,
         initial: &ProofGoal,
         locations: super::super::locations::RewriteLocations,
+        explicit_ids: Option<Vec<FVarId>>,
         rules: Vec<SimpRule<'_>>,
         saturate: bool,
     ) -> Result<(), NatDefinitionElabError> {
@@ -254,12 +254,27 @@ impl Context {
                 protected.extend(inspected?);
             }
         }
-        let mut histories = Vec::new();
-        for name in &locations.hypotheses {
+        let mut hyp_ids = match explicit_ids {
+            Some(ids) => ids,
+            None => {
+                let mut ids = Vec::with_capacity(locations.hypotheses.len());
+                for name in &locations.hypotheses {
+                    self.tick()?;
+                    let local = initial
+                        .lctx
+                        .find_by_user_name(name)
+                        .ok_or_else(|| error(TacticError::RewriteLocation))?;
+                    ids.push(local.id.clone());
+                }
+                ids
+            }
+        };
+        let mut histories = Vec::with_capacity(hyp_ids.len());
+        for id in &hyp_ids {
             self.tick()?;
             let local = initial
                 .lctx
-                .find_by_user_name(name)
+                .find(id)
                 .ok_or_else(|| error(TacticError::RewriteLocation))?;
             histories.push(vec![self.instantiate(&local.type_)?]);
         }
@@ -272,14 +287,15 @@ impl Context {
         let mut cleared = HashSet::new();
         loop {
             let previous_steps = steps;
-            for (name, history) in locations.hypotheses.iter().zip(&mut histories) {
-                if cleared.contains(name) {
+            for (hyp_slot, (hyp_id, history)) in hyp_ids.iter_mut().zip(&mut histories).enumerate()
+            {
+                if cleared.contains(&hyp_slot) {
                     continue;
                 }
                 self.txn.lctx = goal.lctx.clone();
                 let local = goal
                     .lctx
-                    .find_by_user_name(name)
+                    .find(hyp_id)
                     .cloned()
                     .ok_or_else(|| error(TacticError::RewriteLocation))?;
                 if protected.contains(&local.id) {
@@ -290,7 +306,7 @@ impl Context {
                     self.txn.lctx = goal.lctx.clone();
                     let local = goal
                         .lctx
-                        .find_by_user_name(name)
+                        .find(hyp_id)
                         .cloned()
                         .ok_or_else(|| error(TacticError::RewriteLocation))?;
                     let mut advanced = false;
@@ -319,10 +335,11 @@ impl Context {
                                 ),
                             ))
                         } else {
-                            let index = self.simp_target_index(&target)?;
+                            let index = self.simp_visited_target_index(&target)?;
                             self.simp_first_rewrite(
                                 &active,
                                 permute,
+                                Some(&target),
                                 |this, rule| {
                                     Ok(rule.post()
                                         && this.simp_rule_admitted(
@@ -378,7 +395,7 @@ impl Context {
                                 |rule| !matches!(rule, SimpRule::Local(id) if id == &local.id),
                             );
                             goal = self.cleared_proof_goal(proof, goal, &removed)?;
-                            cleared.insert(name.clone());
+                            cleared.insert(hyp_slot);
                             steps += 1;
                             break;
                         }
@@ -395,12 +412,13 @@ impl Context {
                             };
                         let (next, parent, value) =
                             self.replace_rewritten_hypothesis(goal, &local, replacement, at_end)?;
-                        let replacement_id = next
-                            .lctx
-                            .find_by_user_name(name)
+                        let replacement_id = parent
+                            .introduced
+                            .last()
                             .ok_or_else(|| failure(SourceInferenceError::Scope))?
                             .id
                             .clone();
+                        *hyp_id = replacement_id.clone();
                         if saturate {
                             for rule in &mut rules {
                                 self.tick()?;
@@ -441,12 +459,12 @@ impl Context {
             // `simp_all` keeps no hypothesis left as `True` (`SimpAll.main`'s `tryClearMany`),
             // one it was given as `True` included, while `simp at h` does.
             let mut trivial = Vec::new();
-            for name in &locations.hypotheses {
+            for (hyp_slot, hyp_id) in hyp_ids.iter().enumerate() {
                 self.tick()?;
-                if cleared.contains(name) {
+                if cleared.contains(&hyp_slot) {
                     continue;
                 }
-                let Some(local) = goal.lctx.find_by_user_name(name) else {
+                let Some(local) = goal.lctx.find(hyp_id) else {
                     continue;
                 };
                 if is_true(&self.instantiate(&local.type_)?) {
@@ -478,12 +496,12 @@ impl Context {
             // `True` is not asserted, and one that other locals or the target read is not one
             // of its entries.
             let mut moving = false;
-            for (name, history) in locations.hypotheses.iter().zip(&histories) {
+            for (hyp_slot, (hyp_id, history)) in hyp_ids.iter_mut().zip(&histories).enumerate() {
                 self.tick()?;
-                if cleared.contains(name) {
+                if cleared.contains(&hyp_slot) {
                     continue;
                 }
-                let Some(local) = goal.lctx.find_by_user_name(name).cloned() else {
+                let Some(local) = goal.lctx.find(hyp_id).cloned() else {
                     continue;
                 };
                 if is_true(&self.instantiate(&local.type_)?) {
@@ -504,12 +522,13 @@ impl Context {
                 };
                 let (next, parent, value) =
                     self.replace_rewritten_hypothesis(goal, &local, moved, true)?;
-                let moved_id = next
-                    .lctx
-                    .find_by_user_name(name)
+                let moved_id = parent
+                    .introduced
+                    .last()
                     .ok_or_else(|| failure(SourceInferenceError::Scope))?
                     .id
                     .clone();
+                *hyp_id = moved_id.clone();
                 for rule in &mut rules {
                     self.tick()?;
                     if let SimpRule::Local(id) = rule

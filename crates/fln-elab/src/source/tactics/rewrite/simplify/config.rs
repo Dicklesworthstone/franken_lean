@@ -31,6 +31,10 @@ pub(in crate::source) struct SimpConfig {
     pub(super) fail_if_unchanged: bool,
     /// `singlePass`: do not re-simplify the replacement produced by a rule step.
     pub(super) single_pass: bool,
+    /// `contextual`: add propositional antecedents of implications as local simp rules.
+    pub(super) contextual: bool,
+    /// `dsimp`: run definitional simplification (including `rfl` rules on fixed args).
+    pub(super) dsimp: bool,
 }
 
 impl Default for SimpConfig {
@@ -43,6 +47,8 @@ impl Default for SimpConfig {
             unfold_partial_app: false,
             fail_if_unchanged: true,
             single_pass: false,
+            contextual: false,
+            dsimp: true,
         }
     }
 }
@@ -208,6 +214,8 @@ fn set_field(
         "unfoldPartialApp" => config.unfold_partial_app = value,
         "failIfUnchanged" => config.fail_if_unchanged = value,
         "singlePass" => config.single_pass = value,
+        "contextual" => config.contextual = value,
+        "dsimp" => config.dsimp = value,
         _ if value == default => {}
         _ => return Err(unsupported()),
     }
@@ -352,7 +360,10 @@ mod tests {
                 && !config.reductions.iota
                 && !config.reductions.zeta_unused
         );
-        assert!(set_field(&mut config, SIMP_FIELDS, &field("contextual"), true).is_err());
+        set_field(&mut config, SIMP_FIELDS, &field("contextual"), true).unwrap();
+        set_field(&mut config, SIMP_FIELDS, &field("dsimp"), false).unwrap();
+        assert!(config.contextual && !config.dsimp);
+        assert!(set_field(&mut config, SIMP_FIELDS, &field("ground"), true).is_err());
         assert!(set_field(&mut config, SIMP_FIELDS, &field("unknownField"), false).is_err());
         assert!(set_field(&mut config, DSIMP_FIELDS, &field("arith"), true).is_err());
         set_field(&mut config, SIMP_FIELDS, &field("decide"), true).unwrap();
