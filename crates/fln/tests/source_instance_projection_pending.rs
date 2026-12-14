@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 use fln::{
-    Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, KVMap, Name, SourceCheckLimits,
+    Budget, DefinitionFrontendError, Engine, EngineAdmissionLimits, EngineExecutionError,
+    EngineExecutionLimits, KVMap, Name, SourceCheckLimits,
 };
+use fln_elab::{NatDefinitionElabError, source::SourceInferenceError};
 
 fn limits() -> SourceCheckLimits {
     SourceCheckLimits::new(EngineAdmissionLimits::new(Budget::for_stack_bytes(
@@ -13,7 +15,7 @@ fn limits() -> SourceCheckLimits {
 
 fn checked(base: &Engine, source: &str) -> Engine {
     base.check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
-        .unwrap_or_else(|error| panic!("{source}\n{error:?}"))
+        .expect(source)
         .into_complete()
         .expect("source admission must complete")
         .engine
@@ -44,12 +46,45 @@ fn with_receiver(registered: bool) -> Engine {
         let source = source.replacen("instance chosen", "def chosen", 1);
         checked(
             &seed,
-            &format!("{source}\nattribute [implicit_reducible] chosen"),
+            &format!("{source}\nattribute [instance_reducible] chosen"),
         )
     }
 }
 
-const INFERRED: &str = "def inferred (f : Nat -> Nat) : PendingMark f (f 1) := inferInstance";
+// At v4.36.0 trace.Meta.synthInstance reports #[] for the global query:
+// the projection key on marked does not match the free-variable head f.
+// A local candidate enters tryResolve without global discrimination. Its
+// receiver still has to be synthesized before the result types agree.
+const GLOBAL: &str = "def inferred (f : Nat -> Nat) : PendingMark f (f 1) := inferInstance";
+const LOCAL: &str = "def fromLocal (f : Nat -> Nat)
+  [candidate : [c : PendingCarrier f] -> PendingMark f (@PendingCarrier.value f c)] :
+  PendingMark f (f 1) := inferInstance";
+const INFERRED: &str =
+    "def inferred (f : Nat -> Nat) : PendingMark f (f 1) := @fromLocal f (@marked f)";
+
+fn synthesis_refused(base: &Engine, source: &str, at: usize) {
+    let root = base.logical_root(&KVMap::new());
+    let error = base
+        .check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
+        .expect_err("expected instance synthesis to fail");
+    assert_synthesis_error(&error, at);
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+}
+
+fn assert_synthesis_error(error: &fln::SourceCheckError, at: usize) {
+    assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            fln::SourceCheckError::Command { command, error, .. }
+                if *command == at && matches!(error.as_ref(),
+                    EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                        NatDefinitionElabError::Inference(SourceInferenceError::InstanceSynthesisRequired(_))
+                    )))
+        ),
+        "{error:?}"
+    );
+}
 
 #[test]
 fn a_candidate_projection_synthesizes_its_receiver_before_application_congruence() {
@@ -60,10 +95,12 @@ fn a_candidate_projection_synthesizes_its_receiver_before_application_congruence
         &base,
         "def explicit (f : Nat -> Nat) : PendingMark f (f 1) := @marked f (chosen f)",
     );
+    synthesis_refused(&base, GLOBAL, 0);
     let result = checked(
         &base,
         &format!(
-            "{INFERRED}
+            "{LOCAL}
+             {INFERRED}
              theorem same (f : Nat -> Nat) : inferred f = explicit f := by rfl"
         ),
     );
@@ -92,30 +129,39 @@ fn a_candidate_projection_synthesizes_its_receiver_before_application_congruence
 #[test]
 fn failed_projection_search_keeps_the_environment_atomic_and_preserves_resource_stops() {
     let base = with_receiver(false);
-    let root = base.logical_root(&KVMap::new());
-    let source = "def provisional (f : Nat -> Nat) : PendingMark f (f 1) := @marked f (chosen f)\ndef rejected (f : Nat -> Nat) : PendingMark f (f 1) := inferInstance";
-    let error = base
-        .check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
-        .expect_err("the missing receiver instance must remain a synthesis failure");
-    assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
-    assert!(
-        matches!(error, fln::SourceCheckError::Command { command: 1, .. }),
-        "the valid preceding definition must complete: {error:?}"
-    );
-    assert_eq!(base.logical_root(&KVMap::new()), root);
-    for name in ["provisional", "rejected"] {
+    let provisional =
+        "def provisional (f : Nat -> Nat) : PendingMark f (f 1) := @marked f (chosen f)";
+    let rejected = "def rejected (f : Nat -> Nat) : PendingMark f (f 1) := inferInstance";
+    synthesis_refused(&base, &format!("{provisional}\n{rejected}"), 1);
+    synthesis_refused(&base, &format!("{provisional}\n{LOCAL}"), 1);
+    for name in ["provisional", "rejected", "fromLocal"] {
         assert!(!base.environment().contains(&Name::from_components([name])));
     }
-    // Installing the already admitted receiver dictionary makes this same
-    // inference succeed after the failed batch, with no provisional declaration.
+    // Registration restores the local search. The global key still mismatches.
     let base = checked(&base, "attribute [instance] chosen");
-    checked(&base, INFERRED);
+    synthesis_refused(&base, GLOBAL, 0);
+    let selected = checked(&base, LOCAL);
+    checked(&selected, INFERRED);
     let root = base.logical_root(&KVMap::new());
     let mut stopped = 0;
     for steps in [100, 1_000] {
         let mut low = limits();
         low.admission.kernel = low.admission.kernel.narrowed(steps, 256);
-        match base.check_source_files(&[INFERRED.as_bytes()], &KVMap::new(), low) {
+        // With enough fuel the global lookup finishes with a definitive
+        // synthesis failure. The local lookup can actually solve the goal.
+        let global = base.check_source_files(&[GLOBAL.as_bytes()], &KVMap::new(), low);
+        if steps == 1_000 {
+            assert_synthesis_error(&global.expect_err("the global key cannot match"), 0);
+        } else {
+            assert!(match global {
+                Ok(fln::Outcome::Inconclusive(_)) => true,
+                Err(error) => {
+                    matches!(error.disposition(), ("resource" | "inconclusive", false, 3))
+                }
+                _ => false,
+            });
+        }
+        match base.check_source_files(&[LOCAL.as_bytes()], &KVMap::new(), low) {
             Ok(fln::Outcome::Inconclusive(_)) => stopped += 1,
             Err(error) => {
                 assert!(
@@ -154,9 +200,17 @@ fn a_function_valued_candidate_dictionary_is_synthesized_before_its_projected_fi
         "def explicit (f : Nat -> Nat) : IndexedMark f (f 1) :=
            @indexedMarked f (indexedChosen f)",
     );
+    synthesis_refused(
+        &base,
+        "def inferred (f : Nat -> Nat) : IndexedMark f (f 1) := inferInstance",
+        0,
+    );
     checked(
         &base,
-        "def inferred (f : Nat -> Nat) : IndexedMark f (f 1) := inferInstance
+        "def fromLocal (f : Nat -> Nat)
+           [candidate : [c : (n : Nat) -> IndexedCarrier f n] -> IndexedMark f (@IndexedCarrier.value f 0 (c 0))] :
+           IndexedMark f (f 1) := inferInstance
+         def inferred (f : Nat -> Nat) : IndexedMark f (f 1) := @fromLocal f (@indexedMarked f)
          theorem same (f : Nat -> Nat) : inferred f = explicit f := by rfl
          theorem computes :
            @IndexedMark.value (fun n : Nat => n + 1) 2 (inferred (fun n : Nat => n + 1)) = 42 := by rfl",
