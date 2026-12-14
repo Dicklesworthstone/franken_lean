@@ -156,6 +156,7 @@ impl Context {
         // The definition is not admitted yet, and nothing here may admit it: its own name
         // is bound to a local while the alternatives elaborate (see `capture`).
         let mut scope = self.source_scope.clone();
+        scope.options = self.txn.options.clone();
         scope.variables = Default::default();
         scope.tactic_macros = None;
         let mut cx = Context::scoped(&self.txn.env, self.kernel, &scope)?;

@@ -628,3 +628,79 @@ example : deferred 2 (.cons 1 17 (.cons 0 23 .nil)) 2 = 42 := rfl
 "#
     ));
 }
+
+#[test]
+fn structural_brecon_extracts_reducible_abbrev_functional_with_beta_reduced_codomain() {
+    use fln::ConstantInfo;
+    use fln_core::expr::ExprNode;
+    use fln_env::constants::ReducibilityHints;
+
+    let checked = check(
+        r#"
+inductive Tree where
+  | leaf : Tree
+  | node : Tree -> Tree -> Tree
+def Tree.size : Tree -> Nat
+  | .leaf => 1
+  | .node l r => Tree.size l + Tree.size r + 1
+def fib : Nat -> Nat
+  | 0 => 0
+  | 1 => 1
+  | n + 2 => fib n + fib (n + 1)
+inductive MyList (A : Type u) where
+  | nil : MyList A
+  | cons : A -> MyList A -> MyList A
+def copy {A : Type u} : MyList A -> MyList A
+  | .nil => .nil
+  | .cons x xs => .cons x (copy xs)
+def outer (n : Nat) : Nat :=
+  let rec go : Nat -> Nat
+    | 0 => 0
+    | k + 1 => go k + 1
+  go n
+theorem check_all : Tree.size (.node .leaf .leaf) + fib 6 + outer 5 = 16 := rfl
+"#,
+    );
+    let env = checked.engine.environment();
+    let reducibility = fln_elab::reducibility::ReducibilityTable::read(env).unwrap();
+    for (func_name, expected_codomain_is_const) in [
+        ("Tree.size._f", true),
+        ("fib._f", true),
+        ("copy._f", false),
+        ("outer.go._f", true),
+    ] {
+        let f_name = Name::from_components(func_name.split('.'));
+        let Some(ConstantInfo::Defn(def)) = env.find(&f_name) else {
+            panic!("missing extracted brecOn functional `{func_name}`");
+        };
+        assert_eq!(
+            def.hints,
+            ReducibilityHints::Abbrev,
+            "`{func_name}` must have Abbrev hints"
+        );
+        assert_eq!(
+            reducibility.get(&f_name),
+            Some(fln_elab::reducibility::Reducibility::Reducible),
+            "`{func_name}` must be registered @[reducible]"
+        );
+        // Strip leading ForallE binders and verify the codomain is beta-reduced
+        // (not an unreduced `(fun _ => R) major` application).
+        let mut cod = &def.base.type_;
+        while let ExprNode::ForallE { body, .. } = cod.node() {
+            cod = body;
+        }
+        if expected_codomain_is_const {
+            assert!(
+                matches!(cod.node(), ExprNode::Const { .. }),
+                "`{func_name}` codomain must be beta-reduced to a constant, got {:?}",
+                cod.node()
+            );
+        } else {
+            assert!(
+                matches!(cod.node(), ExprNode::App { f, .. } if matches!(f.node(), ExprNode::Const { .. })),
+                "`{func_name}` codomain must be beta-reduced `List A`, got {:?}",
+                cod.node()
+            );
+        }
+    }
+}

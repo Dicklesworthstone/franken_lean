@@ -404,13 +404,9 @@ impl Context {
         }
         self.txn.lctx = saved;
         self.recursion = Some(recursion.clone());
-        let mut result = self.match_apply(
-            recursor,
-            Typed {
-                value,
-                type_: functional_type.clone(),
-            },
-        )?;
+        let functional =
+            self.extract_course_functional(&recursion, indices.len() + 2, value, functional_type)?;
+        let mut result = self.match_apply(recursor, functional)?;
         for _ in 0..num_nested {
             self.tick()?;
             let type_ = self.whnf(&result.type_)?;
@@ -436,10 +432,301 @@ impl Context {
         let result = self.finish_term(result, Some(&expected))?;
         // A failed candidate restores the whole context, so only the selected lowering's
         // definition is recorded here.
-        if !self.course_definitions.contains(&recursion.name) {
-            self.course_definitions.push(recursion.name.clone());
+        let owner = self
+            .local_function_lifting
+            .parent
+            .clone()
+            .unwrap_or_else(|| recursion.name.clone());
+        if !self.course_definitions.contains(&owner) {
+            self.course_definitions.push(owner);
         }
         Ok(result)
+    }
+
+    /// Beta-reduce the codomain `(motive indices major)` under the `prefix_binders`
+    /// (`indices`, `major`, `below`) of a `brecOn` functional type so `<fn>._f`'s
+    /// declared type matches Lean's `inferType fValue` (`Structural/Main.lean:97`)
+    /// rather than retaining an unreduced `(fun _ => R) major` application.
+    fn beta_reduce_functional_codomain(
+        &mut self,
+        type_: &Expr,
+        prefix_binders: usize,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut binders = Vec::with_capacity(prefix_binders);
+        let mut cursor = type_.clone();
+        for _ in 0..prefix_binders {
+            self.tick()?;
+            let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = cursor.node()
+            else {
+                return Ok(type_.clone());
+            };
+            binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
+            cursor = body.clone();
+        }
+        let mut head = cursor;
+        let mut args = Vec::new();
+        loop {
+            self.tick()?;
+            match head.node() {
+                ExprNode::App { f, a } => {
+                    args.push(a.clone());
+                    head = f.clone();
+                }
+                ExprNode::MData { expr, .. } => head = expr.clone(),
+                _ => break,
+            }
+        }
+        args.reverse();
+        let mut idx = 0;
+        while idx < args.len() {
+            self.tick()?;
+            match head.node() {
+                ExprNode::Lam { body, .. } => {
+                    head = body
+                        .subst_loose(0, std::slice::from_ref(&args[idx]))
+                        .map_err(|_| failure(SourceInferenceError::Scope))?;
+                    idx += 1;
+                }
+                ExprNode::MData { expr, .. } => head = expr.clone(),
+                _ => break,
+            }
+        }
+        let mut reduced = args[idx..].iter().cloned().fold(head, Expr::app);
+        for (binder_name, binder_type, binder_info) in binders.into_iter().rev() {
+            reduced = Expr::forall_e(binder_name, binder_type, reduced, binder_info);
+        }
+        Ok(reduced)
+    }
+
+    /// Extract the non-IndPred `brecOn` functional into an `@[reducible]` `Abbrev`
+    /// auxiliary definition `<fn>._f`, matching `Lean/Elab/PreDefinition/Structural/Main.lean:84-108`.
+    fn extract_course_functional(
+        &mut self,
+        recursion: &Recursion,
+        prefix_binders: usize,
+        value: Expr,
+        functional_type: Expr,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        let fallback = || Typed {
+            value: value.clone(),
+            type_: functional_type.clone(),
+        };
+        if !self.allow_auxiliary_declarations {
+            return Ok(fallback());
+        }
+        let Some(owner_name) = self.local_function_lifting.parent.clone() else {
+            return Ok(fallback());
+        };
+        if owner_name.is_anonymous() || owner_name.to_display_string().starts_with("_fln") {
+            return Ok(fallback());
+        }
+        let f_name = Name::str(owner_name, "_f");
+        if self.txn.env.contains(&f_name)
+            || self
+                .generated_name_environment
+                .as_ref()
+                .is_some_and(|env| env.contains(&f_name))
+        {
+            return Ok(fallback());
+        }
+        let value_inst = self.instantiate(&value)?;
+        let type_inst = self.instantiate(&functional_type)?;
+        let type_inst = self.beta_reduce_functional_codomain(&type_inst, prefix_binders)?;
+        if value_inst.has_expr_mvar() || type_inst.has_expr_mvar() {
+            return Ok(fallback());
+        }
+        let mut required: HashSet<FVarId> = HashSet::new();
+        for (position, local) in recursion.parameters.iter().enumerate() {
+            if position != recursion.decreasing
+                && !recursion.varying.contains(&position)
+                && !recursion.indices.contains(&position)
+            {
+                required.insert(local.id.clone());
+            }
+        }
+        required.extend(self.elimination_reads(&value_inst)?);
+        required.extend(self.elimination_reads(&type_inst)?);
+        let locals = self.txn.lctx.decls().to_vec();
+        let mut xs: Vec<(LocalDecl, Expr)> = Vec::new();
+        for local in locals.into_iter().rev() {
+            self.tick()?;
+            if !required.contains(&local.id) {
+                continue;
+            }
+            if local.value.is_some() {
+                return Ok(fallback());
+            }
+            let domain = self.instantiate(&local.type_)?;
+            if domain.has_expr_mvar() {
+                return Ok(fallback());
+            }
+            required.extend(self.elimination_reads(&domain)?);
+            xs.push((local, domain));
+        }
+        xs.reverse();
+
+        let mut f_value = value_inst;
+        let mut f_type = type_inst;
+        for (local, domain) in xs.iter().rev() {
+            self.tick()?;
+            f_value = Expr::lam(
+                local.user_name.clone(),
+                domain.clone(),
+                f_value
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                local.binder_info,
+            );
+            f_type = Expr::forall_e(
+                local.user_name.clone(),
+                domain.clone(),
+                f_type
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                local.binder_info,
+            );
+        }
+        if f_value.has_fvar()
+            || f_type.has_fvar()
+            || f_value.has_loose_bvars()
+            || f_type.has_loose_bvars()
+        {
+            return Ok(fallback());
+        }
+
+        let mut used_atoms = Vec::new();
+        matcher::expr_level_atoms(&f_type, &mut used_atoms);
+        matcher::expr_level_atoms(&f_value, &mut used_atoms);
+
+        let mut ordered_atoms = Vec::with_capacity(used_atoms.len());
+        for param in &self.level_params {
+            let atom = matcher::LevelAtom::Param(param.clone());
+            if used_atoms.contains(&atom) && !ordered_atoms.contains(&atom) {
+                ordered_atoms.push(atom);
+            }
+        }
+        for atom in &used_atoms {
+            if matches!(atom, matcher::LevelAtom::Param(_)) && !ordered_atoms.contains(atom) {
+                ordered_atoms.push(atom.clone());
+            }
+        }
+        for atom in &used_atoms {
+            if matches!(atom, matcher::LevelAtom::MVar(_)) && !ordered_atoms.contains(atom) {
+                ordered_atoms.push(atom.clone());
+            }
+        }
+
+        let mut reserved: HashSet<Name> = self.level_params.iter().cloned().collect();
+        reserved.extend(self.source_scope.universes.iter().cloned());
+        for atom in &ordered_atoms {
+            if let matcher::LevelAtom::Param(name) = atom {
+                reserved.insert(name.clone());
+            }
+        }
+
+        let mut f_level_params = Vec::with_capacity(ordered_atoms.len());
+        let mut renamed = Vec::with_capacity(ordered_atoms.len());
+        let mut call_levels = Vec::with_capacity(ordered_atoms.len());
+        let mut next = 1_u64;
+        for atom in &ordered_atoms {
+            self.tick()?;
+            match atom {
+                matcher::LevelAtom::Param(name) => {
+                    f_level_params.push(name.clone());
+                    renamed.push(Level::param(name.clone()));
+                    call_levels.push(Level::param(name.clone()));
+                }
+                matcher::LevelAtom::MVar(id) => {
+                    let name = loop {
+                        self.tick()?;
+                        let spelling = format!("u_{next}");
+                        next = next
+                            .checked_add(1)
+                            .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+                        let candidate = Name::from_components([spelling.as_str()]);
+                        if reserved.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                    };
+                    f_level_params.push(name.clone());
+                    renamed.push(Level::param(name));
+                    call_levels.push(Level::mvar(id.clone()));
+                }
+            }
+        }
+
+        let f_type_closed = matcher::replace_expr_level_atoms(&f_type, &ordered_atoms, &renamed)?;
+        let f_value_closed = matcher::replace_expr_level_atoms(&f_value, &ordered_atoms, &renamed)?;
+        if f_type_closed.has_level_mvar() || f_value_closed.has_level_mvar() {
+            return Ok(fallback());
+        }
+
+        let declaration = Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: f_name.clone(),
+                level_params: f_level_params,
+                type_: f_type_closed,
+            },
+            value: f_value_closed,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![f_name.clone()],
+        });
+
+        let base = self.txn.env.clone();
+        let checked = self.admit_auxiliary_into_env(&base, declaration.clone())?;
+        let checked = crate::reducibility::register(
+            &checked,
+            &f_name,
+            crate::reducibility::Reducibility::Reducible,
+        )
+        .map_err(|error| {
+            NatDefinitionElabError::Inference(SourceInferenceError::Unification(Box::new(
+                crate::constraint::unify::UnificationError::Reducibility(error),
+            )))
+        })?;
+        self.txn.env = checked;
+
+        if let Some(environment) = self
+            .private_decl_world
+            .as_ref()
+            .map(|(environment, _)| environment.clone())
+        {
+            let checked = self.admit_auxiliary_into_env(&environment, declaration.clone())?;
+            let checked = crate::reducibility::register(
+                &checked,
+                &f_name,
+                crate::reducibility::Reducibility::Reducible,
+            )
+            .map_err(|error| {
+                NatDefinitionElabError::Inference(SourceInferenceError::Unification(Box::new(
+                    crate::constraint::unify::UnificationError::Reducibility(error),
+                )))
+            })?;
+            if let Some((environment, _)) = &mut self.private_decl_world {
+                *environment = checked;
+            }
+        }
+
+        self.auxiliary_declarations.push(declaration);
+        self.local_function_lifting
+            .reducibilities
+            .push((f_name.clone(), crate::reducibility::Reducibility::Reducible));
+
+        let call_value = xs
+            .iter()
+            .fold(Expr::const_(f_name, call_levels), |acc, (local, _)| {
+                Expr::app(acc, Expr::fvar(local.id.clone()))
+            });
+        Ok(Typed {
+            value: call_value,
+            type_: functional_type,
+        })
     }
 
     pub(super) fn lower_course_call(

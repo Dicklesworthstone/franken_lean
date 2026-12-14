@@ -27,7 +27,7 @@ pub(in crate::source) struct Lifting {
     matrix_rows: HashSet<Name>,
     pub active_matrix_row: Option<Name>,
     pub(super) closed: Vec<Closed>,
-    pub(super) reducibilities: Vec<(Name, crate::reducibility::Reducibility)>,
+    pub(in crate::source) reducibilities: Vec<(Name, crate::reducibility::Reducibility)>,
 }
 
 #[derive(Clone)]

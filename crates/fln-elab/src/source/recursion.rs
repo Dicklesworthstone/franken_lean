@@ -1848,7 +1848,11 @@ impl Context {
                 }
                 tried_any = true;
                 let mut generalized = HashSet::new();
-                let mut course = false;
+                // Try course-of-values (`brecOn` + `<fn>._f`) first when available, matching
+                // Lean's structural recursion lowering (`Structural/Main.lean`); fall back to
+                // primitive `.rec` when `brecOn` is absent (prelude bootstrap, IndPred) or
+                // when a contextual/fixed-index pattern requires primitive recursion.
+                let mut course = true;
                 loop {
                     if course {
                         tried_course.insert(decreasing);
@@ -1934,9 +1938,6 @@ impl Context {
                     match result {
                         Ok(value) => return Ok(value),
                         Err(NatDefinitionElabError::Inference(
-                            SourceInferenceError::Recursion(RecursionError::NotDecreasing),
-                        )) if !course => course = true,
-                        Err(NatDefinitionElabError::Inference(
                             SourceInferenceError::Recursion(RecursionError::GeneralizeParameter {
                                 owner,
                                 position,
@@ -1956,8 +1957,13 @@ impl Context {
                                 ),
                             ),
                         ) => {
-                            first_error.get_or_insert(problem);
-                            break;
+                            if course {
+                                course = false;
+                                generalized.clear();
+                            } else {
+                                first_error.get_or_insert(problem);
+                                break;
+                            }
                         }
                         Err(problem) => {
                             self.restore_recursion_error(&mut snapshot, &problem);

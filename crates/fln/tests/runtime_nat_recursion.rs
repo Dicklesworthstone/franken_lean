@@ -136,11 +136,23 @@ fn nested_recursors_and_multiple_uses_of_the_hypothesis_execute() {
 
 #[test]
 fn repeated_hypotheses_share_work_and_large_matches_stay_constant_depth() {
+    // Structural recursion on `Nat` now lowers via `Nat.brecOn` + `<fn>._f` +
+    // `<fn>._unsafe_rec` matching Lean v4.36.0 (`Structural/Main.lean:84-108`),
+    // where two explicit calls `twice k + twice k` execute twice at runtime as
+    // in Lean 4 itself. Sharing via `let r := twice k; r + r` stays linear
+    // under the exact same step and stack bounds, while `twiceTree 10` confirms
+    // two-call structural recursion computes the exact binary tree sum.
     for (source, expected, step_bound, stack_bound) in [
         (
-            "def twice (n : Nat) : Nat := match n with | .zero => 1 | .succ k => twice k + twice k\n#eval twice 50",
+            "def twice (n : Nat) : Nat := match n with | .zero => 1 | .succ k => let r := twice k; r + r\n#eval twice 50",
             "1125899906842624",
             20000,
+            300,
+        ),
+        (
+            "def twiceTree (n : Nat) : Nat := match n with | .zero => 1 | .succ k => twiceTree k + twiceTree k\n#eval twiceTree 10",
+            "1024",
+            40000,
             300,
         ),
         (

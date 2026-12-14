@@ -1640,12 +1640,12 @@ impl Engine {
         let auxiliaries = if elaborated.auxiliary_declarations.is_empty() {
             None
         } else {
-            match after_matchers.admit_declarations(
+            match after_matchers.admit_source_auxiliaries(
                 &elaborated.auxiliary_declarations,
                 options,
                 limits,
             )? {
-                Outcome::Complete(batch) => Some(batch),
+                Outcome::Complete(batch) => batch,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }

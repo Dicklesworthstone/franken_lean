@@ -173,7 +173,7 @@ fn universe_name(index: usize) -> Name {
 /// order so a matcher is always closed over fresh `u_1, u_2, ...` while call sites pass back
 /// the original param or level metavariable.
 #[derive(Clone, PartialEq, Eq)]
-enum LevelAtom {
+pub(in crate::source) enum LevelAtom {
     Param(Name),
     MVar(LMVarId),
 }
@@ -202,7 +202,7 @@ fn level_atoms(level: &Level, order: &mut Vec<LevelAtom>) {
     }
 }
 
-fn expr_level_atoms(expr: &Expr, order: &mut Vec<LevelAtom>) {
+pub(in crate::source) fn expr_level_atoms(expr: &Expr, order: &mut Vec<LevelAtom>) {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
         match expr.node() {
@@ -261,7 +261,7 @@ fn replace_level_atoms(
     }
 }
 
-fn replace_expr_level_atoms(
+pub(in crate::source) fn replace_expr_level_atoms(
     expr: &Expr,
     order: &[LevelAtom],
     renamed: &[Level],
@@ -767,7 +767,7 @@ impl Context {
             };
             application = Expr::app(application, alternative);
         }
-        let compile = self.source_scope.options.get_bool(
+        let compile = self.txn.options.get_bool(
             &Name::from_components(["bootstrap", "genMatcherCode"]),
             true,
         );

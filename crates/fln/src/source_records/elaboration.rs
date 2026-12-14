@@ -294,4 +294,48 @@ impl Engine {
         }
         Ok(Outcome::Complete(Some(batch)))
     }
+
+    /// Admit elaborated auxiliary predecessor declarations (`_proof_*`, `_decide`,
+    /// `<fn>._f` `brecOn` functionals, quotation helpers) through both checkers,
+    /// recording `@[reducible]` on any admitted `ReducibilityHints::Abbrev` definition
+    /// (matching `Lean/Elab/PreDefinition/Structural/Main.lean:106`).
+    pub(crate) fn admit_source_auxiliaries(
+        &self,
+        declarations: &[Declaration],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
+        if declarations.is_empty() {
+            return Ok(Outcome::Complete(None));
+        }
+        let mut batch = match self
+            .admit_declarations(declarations, options, limits)
+            .map_err(EngineExecutionError::from)?
+        {
+            Outcome::Complete(batch) => batch,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let mut updated = false;
+        for declaration in declarations {
+            if let Declaration::Defn(definition) = declaration
+                && definition.hints == fln_env::constants::ReducibilityHints::Abbrev
+            {
+                batch.engine.environment = set_reducibility(
+                    &batch.engine,
+                    &definition.base.name,
+                    fln_elab::reducibility::Reducibility::Reducible,
+                )?;
+                updated = true;
+            }
+        }
+        if updated {
+            batch.result_logical_root = batch.engine.logical_root(options);
+            if let Some(last) = batch.admissions.last_mut() {
+                last.engine = batch.engine.clone();
+                last.result_logical_root = batch.result_logical_root;
+            }
+        }
+        Ok(Outcome::Complete(Some(batch)))
+    }
 }

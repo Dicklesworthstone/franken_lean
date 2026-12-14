@@ -2606,12 +2606,12 @@ impl Engine {
         let auxiliaries = if elaborated.auxiliary_declarations.is_empty() {
             None
         } else {
-            match after_matchers.admit_declarations(
+            match after_matchers.admit_source_auxiliaries(
                 &elaborated.auxiliary_declarations,
                 options,
                 limits,
             )? {
-                Outcome::Complete(admitted) => Some(admitted),
+                Outcome::Complete(admitted) => admitted,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
@@ -5942,7 +5942,7 @@ impl Engine {
                     let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty()
                     {
                         match after_matchers
-                            .admit_declarations(
+                            .admit_source_auxiliaries(
                                 &auxiliary_declarations,
                                 options,
                                 limits.admission(),
@@ -5952,12 +5952,12 @@ impl Engine {
                                     &mut pending_continuation_error,
                                     EngineExecutionError::BatchCommand {
                                         index: command_index,
-                                        error: Box::new(error.into()),
+                                        error: Box::new(error),
                                         at: Some(original_offset),
                                     },
                                 )
                             })? {
-                            Outcome::Complete(admission) => Some(admission),
+                            Outcome::Complete(admission) => admission,
                             Outcome::Inconclusive(reason) => {
                                 return Ok(Outcome::Inconclusive(reason));
                             }
@@ -6130,17 +6130,17 @@ impl Engine {
                                 source_auxiliaries
                             } else {
                                 match after_matchers
-                                    .admit_declarations(
+                                    .admit_source_auxiliaries(
                                         &auxiliary_declarations,
                                         options,
                                         limits.admission(),
                                     )
                                     .map_err(|error| EngineExecutionError::BatchCommand {
                                         index: command_index,
-                                        error: Box::new(error.into()),
+                                        error: Box::new(error),
                                         at: Some(original_offset),
                                     })? {
-                                    Outcome::Complete(admission) => Some(admission),
+                                    Outcome::Complete(admission) => admission,
                                     Outcome::Inconclusive(reason) => {
                                         return Ok(Outcome::Inconclusive(reason));
                                     }
@@ -7930,14 +7930,25 @@ impl Engine {
                     };
                 (admitted, elaborated)
             };
-        if !elaborated.auxiliary_declarations.is_empty() {
-            return Err(EngineExecutionError::NotImplemented {
-                feature: "auxiliary declarations in a direct executable source definition",
-            });
-        }
-        let execution_engine = scratch_matchers
+        let after_matchers = scratch_matchers
             .as_ref()
             .map_or(self, |batch| &batch.engine);
+        let scratch_auxiliaries = if elaborated.auxiliary_declarations.is_empty() {
+            None
+        } else {
+            match after_matchers.admit_source_auxiliaries(
+                &elaborated.auxiliary_declarations,
+                options,
+                limits.admission(),
+            )? {
+                Outcome::Complete(batch) => batch,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let execution_engine = scratch_auxiliaries
+            .as_ref()
+            .map_or(after_matchers, |batch| &batch.engine);
         Ok(
             match execution_engine.execute_definition_entry_with_helpers(
                 elaborated.declaration,
@@ -11095,9 +11106,34 @@ fn sorry_warnings_for_declarations(
             site.map(|(offset, _, _)| offset)
         };
 
+        let mut sorry_owners: BTreeSet<Name> = BTreeSet::new();
+        for decl in &decls {
+            if !source_execution::uses_sorry(decl)? {
+                continue;
+            }
+            match decl {
+                Declaration::Defn(value) => {
+                    sorry_owners.insert(value.base.name.clone());
+                }
+                Declaration::Thm(value) => {
+                    sorry_owners.insert(value.base.name.clone());
+                }
+                _ => {}
+            }
+        }
         let mut pending_wf_eq_def: Vec<fln_parse::BytePos> = Vec::new();
         for decl in &decls {
             if !source_execution::uses_sorry(decl)? {
+                continue;
+            }
+            // In Lean, `foo` applies `brecOn x foo._f` without an inline obligation `let`, so
+            // `foo._f` (not `foo`) emits the `sorry` warning. Here `foo` carries its original-body
+            // obligation `let` and already warns; skip `<foo>._f` when `<foo>` already warns so
+            // the warning count matches Lean (`_f`/`_sunfold`/`_unsafe_rec` = 3).
+            if let Declaration::Defn(value) = decl
+                && matches!(value.base.name.leaf_view(), LeafView::Str("_f"))
+                && sorry_owners.contains(&value.base.name.parent())
+            {
                 continue;
             }
             sorry_commands.insert(command);

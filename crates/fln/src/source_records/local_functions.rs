@@ -63,6 +63,24 @@ impl Engine {
         owner_noncomputable: bool,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         if helpers.is_empty() {
+            let mut updated = false;
+            for (helper_name, status) in helper_reducibilities {
+                if matches!(
+                    batch.engine.environment().find(helper_name),
+                    Some(ConstantInfo::Defn(_))
+                ) {
+                    batch.engine.environment =
+                        set_reducibility(&batch.engine, helper_name, *status)?;
+                    updated = true;
+                }
+            }
+            if updated {
+                batch.result_logical_root = batch.engine.logical_root(options);
+                if let Some(last) = batch.admissions.last_mut() {
+                    last.engine = batch.engine.clone();
+                    last.result_logical_root = batch.result_logical_root;
+                }
+            }
             return Ok(Outcome::Complete(batch));
         }
         let owner =

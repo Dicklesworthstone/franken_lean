@@ -415,6 +415,82 @@ fn logical_inductive_auxiliary(
         && replacements.get(&definition.base.name).is_none())
 }
 
+/// Lean's `Structural/Main.lean:99-107` adds each `<fn>._f` `brecOn` functional
+/// with `addDecl` and never calls `compileDecl` on it: the owner `<fn>` compiles
+/// via `<fn>._unsafe_rec`. Verify structurally that `constant` is actually an
+/// `Abbrev` safe definition applied as an argument to `<I>.brecOn` in its local
+/// parent's body, never trusting the `_f` suffix alone.
+fn is_checked_brecon_functional(
+    environment: &Environment,
+    local_names: &BTreeSet<&Name>,
+    constant: &ConstantInfo,
+    externs: &fln_elab::externs::ExternTable,
+    replacements: &fln_elab::implemented_by::ImplementedByTable,
+) -> bool {
+    use fln_core::expr::ExprNode;
+    use fln_core::name::LeafView;
+    use fln_env::constants::{DefinitionSafety, ReducibilityHints};
+
+    let ConstantInfo::Defn(definition) = constant else {
+        return false;
+    };
+    if definition.safety != DefinitionSafety::Safe
+        || definition.hints != ReducibilityHints::Abbrev
+        || definition.base.name.leaf_view() != LeafView::Str("_f")
+        || externs.get(&definition.base.name).is_some()
+        || replacements.get(&definition.base.name).is_some()
+    {
+        return false;
+    }
+    let parent = definition.base.name.parent();
+    if !local_names.contains(&parent) {
+        return false;
+    }
+    let owner_value = match environment.find(&parent) {
+        Some(ConstantInfo::Defn(owner)) => &owner.value,
+        Some(ConstantInfo::Thm(owner)) => &owner.value,
+        _ => return false,
+    };
+    let mut cursor = owner_value;
+    loop {
+        match cursor.node() {
+            ExprNode::Lam { body, .. } | ExprNode::LetE { body, .. } => cursor = body,
+            ExprNode::MData { expr, .. } => cursor = expr,
+            _ => break,
+        }
+    }
+    let mut head = cursor;
+    let mut args = Vec::new();
+    while let ExprNode::App { f, a } = head.node() {
+        args.push(a);
+        head = f;
+    }
+    let ExprNode::Const {
+        name: head_name, ..
+    } = head.node()
+    else {
+        return false;
+    };
+    if head_name.leaf_view() != LeafView::Str("brecOn")
+        || !matches!(
+            environment.find(&head_name.parent()),
+            Some(ConstantInfo::Induct(_))
+        )
+    {
+        return false;
+    }
+    args.into_iter().any(|mut arg| {
+        loop {
+            match arg.node() {
+                ExprNode::App { f, .. } => arg = f,
+                ExprNode::MData { expr, .. } => arg = expr,
+                ExprNode::Const { name, .. } => return name == &definition.base.name,
+                _ => return false,
+            }
+        }
+    })
+}
+
 /// Follow actual computational identities before generic lowering can inline
 /// away a compile-time reference. Checked type/proof erasure omits static slots;
 /// replacement selection and extern precedence match executable scheduling.
@@ -856,6 +932,17 @@ impl SourceModuleArtifact {
                         error: Box::new(DefinitionCompileError::Ir(error)),
                     },
                 )?
+            {
+                continue;
+            }
+            if !is_extern
+                && is_checked_brecon_functional(
+                    input.engine.environment(),
+                    &local_names,
+                    constant,
+                    &externs,
+                    &replacements,
+                )
             {
                 continue;
             }

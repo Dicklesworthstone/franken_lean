@@ -168,6 +168,23 @@ impl<'a> Checkpoint<'a> {
         }
         let body = original(context, build.value_syntax)?;
         let prepared = prepared(context, build.value_syntax)?;
+        let mut primitive_candidates = Vec::new();
+        let mut course_candidates = Vec::new();
+        let mut seen_course = HashSet::new();
+        let has_course =
+            |context: &mut Context, decreasing: usize| -> Result<bool, NatDefinitionElabError> {
+                let type_ = context.whnf(&build.parameters[decreasing].type_)?;
+                let (head, _) = context.course_spine(&type_)?;
+                let ExprNode::Const { name, .. } = head.node() else {
+                    return Ok(false);
+                };
+                let single_family = matches!(
+                    context.txn.env.find(name),
+                    Some(fln_env::constants::ConstantInfo::Induct(family)) if family.all.len() == 1
+                );
+                Ok(single_family
+                    && context.is_auxiliary_recursor(&Name::str(name.clone(), "brecOn"))?)
+            };
         match context.recursion_columns(&build.parameters, body) {
             Ok(columns) => {
                 for (column, decreasing) in columns {
@@ -185,7 +202,10 @@ impl<'a> Checkpoint<'a> {
                         // with the absent candidate's RootMatchRequired.
                         continue;
                     }
-                    candidates.push(Candidate::Primitive { column, decreasing });
+                    if seen_course.insert(decreasing) && has_course(context, decreasing)? {
+                        course_candidates.push(Candidate::Course { decreasing });
+                    }
+                    primitive_candidates.push(Candidate::Primitive { column, decreasing });
                 }
             }
             Err(NatDefinitionElabError::Inference(SourceInferenceError::Recursion(
@@ -193,24 +213,17 @@ impl<'a> Checkpoint<'a> {
             ))) => {}
             Err(problem) => return Err(problem),
         }
-        // A local body may match its decreasing argument inside an application
-        // or lambda. The checked below dictionary lowers that entire body, so
-        // these candidates need an actual inductive parameter, not a root match.
-        for (decreasing, parameter) in build.parameters.iter().enumerate() {
+        // Try course-of-values (`brecOn` + `<fn>._f`) ahead of primitive `.rec` so local
+        // recursive definitions match Lean's `Structural/Main.lean` lowering when `brecOn`
+        // exists, while keeping primitive `.rec` as fallback when `brecOn` is absent or fails.
+        for decreasing in 0..build.parameters.len() {
             context.tick()?;
-            let type_ = context.whnf(&parameter.type_)?;
-            let (head, _) = context.course_spine(&type_)?;
-            let ExprNode::Const { name, .. } = head.node() else {
-                continue;
-            };
-            let single_family = matches!(
-                context.txn.env.find(name),
-                Some(fln_env::constants::ConstantInfo::Induct(family)) if family.all.len() == 1
-            );
-            if single_family && context.is_auxiliary_recursor(&Name::str(name.clone(), "brecOn"))? {
-                candidates.push(Candidate::Course { decreasing });
+            if seen_course.insert(decreasing) && has_course(context, decreasing)? {
+                course_candidates.push(Candidate::Course { decreasing });
             }
         }
+        candidates.extend(course_candidates);
+        candidates.extend(primitive_candidates);
         Ok(Self {
             context: Box::new(context.clone()),
             build,

@@ -983,23 +983,56 @@ theorem ne_false_of_eq_true : {b : Bool} → Eq b Bool.true → Not (Eq b Bool.f
 
 #[test]
 fn no_confusion_uses_homogeneous_eq_across_proof_irrelevant_parameters() {
-    use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};
+    use fln::source_check::modules::SourceModuleCheckLimits;
+    use fln::source_check::modules::imported::SourceOleanImport;
+    use fln::{Budget, EngineAdmissionLimits, KVMap, SourceCheckLimits, SourceModuleInput};
 
-    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
-    let engine = Engine::with_source_seed(limits)
-        .unwrap()
-        .into_complete()
-        .unwrap();
-    let checked = engine
-        .check_source_files(
-            &[b"structure O (c : False = False) where\n  m : Prop\n"],
+    let source = r#"prelude
+universe u
+
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort u where
+  | unit : PUnit
+
+inductive Eq : α → α → Prop where
+  | refl (a : α) : Eq a a
+
+abbrev Eq.ndrec.{u1, u2} {α : Sort u2} {a : α} {motive : α → Sort u1} (m : motive a) {b : α} (h : Eq a b) : motive b :=
+  h.rec m
+
+inductive HEq : {α : Sort u} → α → {β : Sort u} → β → Prop where
+  | refl (a : α) : HEq a a
+
+def id {α : Sort u} (a : α) : α := a
+
+inductive False : Prop
+
+structure O (c : Eq False False) where
+  m : Prop
+"#;
+    let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(EngineAdmissionLimits::new(
+        Budget::for_stack_bytes(2 * 1024 * 1024),
+    )));
+    let entry = name("ProofIrrel");
+    let checked = SourceOleanImport::empty(&KVMap::new())
+        .check_source_modules(
+            &[SourceModuleInput {
+                name: &entry,
+                source: source.as_bytes(),
+            }],
+            &entry,
             &KVMap::new(),
-            SourceCheckLimits::new(limits),
+            limits,
+            None,
         )
         .expect("proof-parameterized structure must check")
         .into_complete()
         .expect("complete");
-    let Some(ConstantInfo::Defn(nc)) = checked.engine.environment().find(&name("O.noConfusion"))
+    let Some(ConstantInfo::Defn(nc)) = checked
+        .checked
+        .engine
+        .environment()
+        .find(&name("O.noConfusion"))
     else {
         panic!("O.noConfusion missing");
     };
