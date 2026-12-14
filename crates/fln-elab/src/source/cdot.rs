@@ -122,9 +122,12 @@ impl Context {
             args[1] = function(&names, scope);
             return Ok(Syntax::Node { info, kind, args });
         }
-        // `(e, f)`: the function's body is the tuple.
+        // `(e, f)`: the function's body is the tuple. Lower collection notation
+        // here because wrapping `Term.tuple` in `Term.fun` hides it from the
+        // caller's bottom-up `expand_collection_node` step.
         args[1] = scope;
-        Ok(function(&names, Syntax::Node { info, kind, args }))
+        let body = self.expand_collection_node(Syntax::Node { info, kind, args }, pattern)?;
+        Ok(function(&names, body))
     }
 
     /// The `·` in `root`'s own scope: nested scopes are not entered. Iterative: a source tree is

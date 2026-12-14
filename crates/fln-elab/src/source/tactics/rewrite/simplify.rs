@@ -2092,7 +2092,8 @@ impl Context {
                     permute,
                     |this, rule| {
                         Ok(rule.post()
-                            && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite))
+                            && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
+                            && !this.simp_definition_absent(rule, index.as_ref()))
                     },
                     |this, rule| this.simp_step(&goal, rule, &[]),
                 )?
@@ -2112,6 +2113,9 @@ impl Context {
                 parents.push((goal, value));
                 goal = next_goal;
                 continue;
+            }
+            if parents.is_empty() {
+                return Ok(None);
             }
             let value = match self.simp_selected_proof(&goal.target, rules)? {
                 Some(value) => Some(value),
@@ -2598,6 +2602,16 @@ enum SimpArgKey {
     /// `DiscrTree`: matches another lambda (e.g. `id_map'` on `(fun _ => PUnit.unit) <$> a`),
     /// never a rigid non-reducible constant application (`const Unit Unit.unit <$> x`).
     Lam,
+    /// A single-binder lambda whose body has a rigid, non-reducible, non-nullary-ctor
+    /// constant head (e.g. `fun _ => Pure.pure ...` in `LawfulApplicative.seq_pure` and
+    /// `LawfulMonad.bind_pure_comp`). Matches `Lam` conservatively and rejects only a
+    /// lambda whose body has a distinct rigid head (`LamHead`) or rigid non-unit/non-Prop
+    /// local/sort head (`LamOther`).
+    LamHead(Name),
+    /// A target lambda whose body is headed by a rigid non-let local variable of
+    /// non-Prop, non-unit-like type (e.g. `fun _ => y` in `g <*> y`) or a `Sort`.
+    /// Matches wildcard `Lam`, never `LamHead(c)`.
+    LamOther,
     /// A `∀` / arrow binder (`α → β`), disjoint from rigid constants, lambdas, literals,
     /// parameters, and sorts.
     Arrow,
@@ -2622,7 +2636,9 @@ impl SimpArgKey {
                         .all(|(rule, target)| rule.admits(target))
             }
             (Self::Lit(rule), Self::Lit(target)) => rule == target,
-            (Self::Lam, Self::Lam) => true,
+            (Self::Lam, Self::Lam | Self::LamHead(_) | Self::LamOther)
+            | (Self::LamHead(_), Self::Lam) => true,
+            (Self::LamHead(rule), Self::LamHead(target)) => rule == target,
             (Self::Arrow, Self::Arrow) => true,
             _ => false,
         }
@@ -3188,13 +3204,28 @@ fn simp_rule_arg_key(
         return SimpArgKey::Any;
     }
     let arg = simp_key_eta_reduce(&simp_key_head_beta(arg), 0);
+    let arg = match simp_key_spine(&arg).0.node() {
+        ExprNode::Const { name, .. } if simp_key_unfolds(env, table, name) => {
+            simp_key_unfold_reducible(env, table, &arg)
+                .map(|unfolded| simp_key_eta_reduce(&unfolded, 0))
+                .unwrap_or(arg)
+        }
+        _ => arg,
+    };
     if let Some(value) = simp_key_numeral(&arg) {
         return SimpArgKey::Lit(value);
     }
     let (head, args) = simp_key_spine(&arg);
     match head.node() {
-        ExprNode::Lam { .. } if args.is_empty() => SimpArgKey::Lam,
+        ExprNode::Lam { body, .. } if args.is_empty() => {
+            simp_key_lambda_arg(env, table, None, body)
+        }
         ExprNode::ForallE { .. } if args.is_empty() => SimpArgKey::Arrow,
+        ExprNode::Const { name, .. }
+            if simp_key_is_partial_projection(env, table, name, args.len()) =>
+        {
+            SimpArgKey::Lam
+        }
         ExprNode::Const { name, .. }
             if !simp_key_is_numeral_or_offset(name, &args)
                 && !simp_key_unfolds(env, table, name) =>
@@ -3277,14 +3308,24 @@ fn simp_target_arg_key(
     level: usize,
 ) -> SimpArgKey {
     let arg = simp_key_eta_reduce(arg, 0);
+    let arg = match simp_key_spine(&arg).0.node() {
+        ExprNode::Const { name, .. } if simp_key_unfolds(env, table, name) => {
+            simp_key_unfold_reducible(env, table, &arg)
+                .map(|unfolded| simp_key_eta_reduce(&unfolded, 0))
+                .unwrap_or(arg)
+        }
+        _ => arg,
+    };
     if let Some(value) = simp_key_numeral(&arg) {
         return SimpArgKey::Lit(value);
     }
     let (head, args) = simp_key_spine(&arg);
     match head.node() {
         ExprNode::Const { name, .. } => {
-            // A `Nat.succ` whose value is not read here may still be a numeral.
-            if *name == Name::from_components(["OfNat", "ofNat"])
+            if simp_key_is_partial_projection(env, table, name, args.len()) {
+                SimpArgKey::Lam
+            } else if *name == Name::from_components(["OfNat", "ofNat"])
+                // A `Nat.succ` whose value is not read here may still be a numeral.
                 || *name == Name::from_components(["Nat", "succ"])
                 || simp_key_unfolds(env, table, name)
             {
@@ -3301,7 +3342,9 @@ fn simp_target_arg_key(
                 )
             }
         }
-        ExprNode::Lam { .. } if args.is_empty() => SimpArgKey::Lam,
+        ExprNode::Lam { body, .. } if args.is_empty() => {
+            simp_key_lambda_arg(env, table, Some(lctx), body)
+        }
         ExprNode::ForallE { .. } if args.is_empty() => SimpArgKey::Arrow,
         ExprNode::FVar { id } => match lctx.find(id) {
             Some(local) if local.value.is_none() => SimpArgKey::Other,
@@ -3309,6 +3352,168 @@ fn simp_target_arg_key(
         },
         ExprNode::Sort { .. } => SimpArgKey::Other,
         _ => SimpArgKey::Any,
+    }
+}
+
+/// Key a single-binder lambda argument by its rigid non-reducible body head when
+/// one is fixed (e.g. `fun _ => Pure.pure ...` -> `LamHead(Pure.pure)`), or on the
+/// target side `LamOther` when the body is headed by a rigid non-let local of
+/// non-Prop, non-unit-like type (e.g. `fun _ => y` in `g <*> y`) or a `Sort`.
+/// Falls back to wildcard `SimpArgKey::Lam` for variables, nested lambdas,
+/// reducible defs, numerals/offsets, partial projections, or 0-field constructors.
+fn simp_key_lambda_arg(
+    env: &Environment,
+    table: &crate::reducibility::ReducibilityTable,
+    lctx: Option<&LocalContext>,
+    body: &Expr,
+) -> SimpArgKey {
+    let body = simp_key_head_beta(body);
+    if simp_key_noindex(&body) || simp_key_numeral(&body).is_some() {
+        return SimpArgKey::Lam;
+    }
+    let (head, args) = simp_key_spine(&body);
+    match head.node() {
+        ExprNode::Const { name, .. } => {
+            if simp_key_is_numeral_or_offset(name, &args)
+                || simp_key_unfolds(env, table, name)
+                || simp_key_is_partial_projection(env, table, name, args.len())
+                || matches!(
+                    env.find(name),
+                    Some(ConstantInfo::Ctor(ctor)) if ctor.num_fields == 0
+                )
+            {
+                return SimpArgKey::Lam;
+            }
+            SimpArgKey::LamHead(name.clone())
+        }
+        ExprNode::FVar { id } => {
+            let Some(lctx) = lctx else {
+                return SimpArgKey::Lam;
+            };
+            match lctx.find(id) {
+                Some(local)
+                    if local.value.is_none()
+                        && !simp_key_type_may_be_prop_or_unit(
+                            env,
+                            table,
+                            lctx,
+                            &local.type_,
+                            0,
+                        ) =>
+                {
+                    SimpArgKey::LamOther
+                }
+                _ => SimpArgKey::Lam,
+            }
+        }
+        ExprNode::Sort { .. } if lctx.is_some() => SimpArgKey::LamOther,
+        _ => SimpArgKey::Lam,
+    }
+}
+
+/// Conservatively checks whether `type_` might reduce to `Prop` or a 0-field
+/// unit-like structure (where proof irrelevance or unit-eta could equate a rigid
+/// local `FVar` with a constant-headed expression).
+fn simp_key_type_may_be_prop_or_unit(
+    env: &Environment,
+    table: &crate::reducibility::ReducibilityTable,
+    lctx: &LocalContext,
+    type_: &Expr,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        return true;
+    }
+    let stripped = simp_key_strip_mdata(type_);
+    let (head, _) = simp_key_spine(stripped);
+    match head.node() {
+        ExprNode::Sort { level } => !level.is_never_zero(),
+        ExprNode::ForallE { body, .. } => {
+            simp_key_type_may_be_prop_or_unit(env, table, lctx, body, depth + 1)
+        }
+        ExprNode::FVar { id } => {
+            let Some(local) = lctx.find(id) else {
+                return true;
+            };
+            if local.value.is_some() {
+                return true;
+            }
+            // A local type/constructor variable (`m : Type u → Type v`, `α : Type u`)
+            // cannot be a 0-field struct; it can inhabit `Prop` only if its own sort
+            // could be `Sort 0`.
+            let mut sort = simp_key_strip_mdata(&local.type_);
+            while let ExprNode::ForallE { body, .. } = sort.node() {
+                sort = simp_key_strip_mdata(body);
+            }
+            !matches!(sort.node(), ExprNode::Sort { level } if level.is_never_zero())
+        }
+        ExprNode::Const { name, .. } => {
+            if simp_key_unfolds(env, table, name) {
+                if let Some(reduced) = simp_key_unfold_reducible(env, table, stripped) {
+                    return simp_key_type_may_be_prop_or_unit(
+                        env,
+                        table,
+                        lctx,
+                        &reduced,
+                        depth + 1,
+                    );
+                }
+                return true;
+            }
+            let Some(info) = env.find(name) else {
+                return true;
+            };
+            if let ConstantInfo::Induct(ind) = info
+                && ind.ctors.len() == 1
+                && let Some(ConstantInfo::Ctor(ctor)) = env.find(&ind.ctors[0])
+                && ctor.num_fields == 0
+            {
+                return true;
+            }
+            let mut sort = simp_key_strip_mdata(&info.constant_val().type_);
+            while let ExprNode::ForallE { body, .. } = sort.node() {
+                sort = simp_key_strip_mdata(body);
+            }
+            !matches!(sort.node(), ExprNode::Sort { level } if level.is_never_zero())
+        }
+        _ => true,
+    }
+}
+
+/// Whether `name` applied to `arity` arguments is a partially applied reducible
+/// structure projection (e.g. `@Subtype.val α p`, which has 3 lambda parameters
+/// in `fun α p s => s.1` but only 2 arguments). In the pin's `DiscrTree.reduce`
+/// (`root := false`), `unfoldDefinition?` unfolds such a partial application to
+/// `fun s => s.1`, which `pushArgs` keys as `Key.other` (`SimpArgKey::Lam`),
+/// matching eta-expanded lambdas like `fun a => a.1` produced by `Functor.map_map`.
+/// Saturated projections (`s.val`, `a + b`) stay rigid under their constant name.
+fn simp_key_is_partial_projection(
+    env: &Environment,
+    table: &crate::reducibility::ReducibilityTable,
+    name: &Name,
+    arity: usize,
+) -> bool {
+    let Some(ConstantInfo::Defn(definition)) = env.find(name) else {
+        return false;
+    };
+    let mut value = &definition.value;
+    let mut params = 0usize;
+    loop {
+        match value.node() {
+            ExprNode::Lam { body, .. } => {
+                value = body;
+                params += 1;
+            }
+            ExprNode::MData { expr, .. } => value = expr,
+            _ => break,
+        }
+    }
+    if !matches!(value.node(), ExprNode::Proj { .. }) || arity >= params {
+        return false;
+    }
+    match table.get(name) {
+        Some(status) => status == crate::reducibility::Reducibility::Reducible,
+        None => definition.hints == ReducibilityHints::Abbrev,
     }
 }
 
@@ -5009,5 +5214,204 @@ mod tests {
             .unwrap();
         assert!(idx_abbrev.admits(&false_imp));
         assert!(idx_abbrev.admits(&imp_true));
+    }
+
+    #[test]
+    fn partial_reducible_projection_keys_as_lambda_while_saturated_stays_rigid() {
+        use fln_env::constants::{DefinitionSafety, DefinitionVal};
+
+        let type0 = Expr::sort(Level::one());
+        let prop = Expr::sort(Level::zero());
+        let nat = c("Nat");
+        let lam = |binder: Expr, body: Expr| {
+            Expr::lam(Name::anonymous(), binder, body, BinderInfo::Default)
+        };
+        let env = environment()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("Box"),
+                    level_params: Vec::new(),
+                    type_: pi(type0.clone(), type0.clone(), BinderInfo::Default),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: n("Box.val"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        type0.clone(),
+                        pi(Expr::app(c("Box"), bvar(0)), bvar(1), BinderInfo::Default),
+                        BinderInfo::Implicit,
+                    ),
+                },
+                value: lam(
+                    type0.clone(),
+                    lam(
+                        Expr::app(c("Box"), bvar(0)),
+                        Expr::proj(n("Box"), 0, bvar(0)),
+                    ),
+                ),
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: vec![n("Box.val")],
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: n("Box.semiVal"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        type0.clone(),
+                        pi(Expr::app(c("Box"), bvar(0)), bvar(1), BinderInfo::Default),
+                        BinderInfo::Implicit,
+                    ),
+                },
+                value: lam(
+                    type0.clone(),
+                    lam(
+                        Expr::app(c("Box"), bvar(0)),
+                        Expr::proj(n("Box"), 0, bvar(0)),
+                    ),
+                ),
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: vec![n("Box.semiVal")],
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("map"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        type0.clone(),
+                        pi(
+                            type0.clone(),
+                            pi(
+                                pi(bvar(1), bvar(1), BinderInfo::Default),
+                                pi(bvar(2), bvar(2), BinderInfo::Default),
+                                BinderInfo::Default,
+                            ),
+                            BinderInfo::Implicit,
+                        ),
+                        BinderInfo::Implicit,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("box"),
+                    level_params: Vec::new(),
+                    type_: Expr::app(c("Box"), nat.clone()),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("map_val"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        Expr::app(c("Box"), nat.clone()),
+                        eq(
+                            nat.clone(),
+                            apps(
+                                c("map"),
+                                &[
+                                    Expr::app(c("Box"), nat.clone()),
+                                    nat.clone(),
+                                    Expr::app(c("Box.val"), nat.clone()),
+                                    bvar(0),
+                                ],
+                            ),
+                            apps(c("Box.val"), &[nat.clone(), bvar(0)]),
+                        ),
+                        BinderInfo::Default,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap();
+        let _ = prop;
+        let table = crate::reducibility::table(&env).unwrap();
+        // Partially applied reducible projection `@Box.val Nat` (1 arg < 2 params) keys as Lam.
+        let rule_key = simp_type_keys(
+            &env,
+            &table,
+            &env.find(&n("map_val")).unwrap().constant_val().type_,
+            false,
+            false,
+        )[0]
+        .clone()
+        .unwrap();
+        assert_eq!(
+            rule_key.args,
+            vec![
+                SimpArgKey::App(n("Box"), vec![SimpArgKey::Const(n("Nat"))]),
+                SimpArgKey::Const(n("Nat")),
+                SimpArgKey::Lam,
+            ]
+        );
+        // Saturated `@Box.val Nat box` (2 args == 2 params) stays rigid.
+        assert_eq!(
+            simp_rule_arg_key(
+                &env,
+                &table,
+                &apps(c("Box.val"), &[nat.clone(), c("box")]),
+                0
+            ),
+            SimpArgKey::App(
+                n("Box.val"),
+                vec![SimpArgKey::Const(n("Nat")), SimpArgKey::Const(n("box"))]
+            )
+        );
+        // Partially applied semireducible projection `@Box.semiVal Nat` stays rigid.
+        assert_eq!(
+            simp_rule_arg_key(&env, &table, &Expr::app(c("Box.semiVal"), nat.clone()), 0),
+            SimpArgKey::App(n("Box.semiVal"), vec![SimpArgKey::Const(n("Nat"))])
+        );
+        // Target `(fun b => b.0)` under `map` matches the `Box.val` rule!
+        let mut ctx = Context::new(&env, Budget::DEFAULT);
+        let lam_target = apps(
+            c("map"),
+            &[
+                Expr::app(c("Box"), nat.clone()),
+                nat.clone(),
+                lam(
+                    Expr::app(c("Box"), nat.clone()),
+                    Expr::proj(n("Box"), 0, bvar(0)),
+                ),
+                c("box"),
+            ],
+        );
+        let idx = ctx.simp_target_index(&lam_target).unwrap().unwrap();
+        assert!(idx.admits(&rule_key));
+        // Target with `@Box.val Nat` directly ALSO matches!
+        let proj_target = apps(
+            c("map"),
+            &[
+                Expr::app(c("Box"), nat.clone()),
+                nat.clone(),
+                Expr::app(c("Box.val"), nat.clone()),
+                c("box"),
+            ],
+        );
+        let idx_proj = ctx.simp_target_index(&proj_target).unwrap().unwrap();
+        assert!(idx_proj.admits(&rule_key));
+        // Target with unrelated rigid function `f` is NOT admitted.
+        let other_target = apps(
+            c("map"),
+            &[
+                Expr::app(c("Box"), nat.clone()),
+                nat.clone(),
+                c("f"),
+                c("box"),
+            ],
+        );
+        let idx_other = ctx.simp_target_index(&other_target).unwrap().unwrap();
+        assert!(!idx_other.admits(&rule_key));
     }
 }

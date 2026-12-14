@@ -1074,7 +1074,7 @@ impl Context {
                             }
                             args.reverse();
                             let visit = self
-                                .simp_application_argument_kinds(head, args.len())
+                                .simp_application_argument_kinds(head, &args)
                                 .unwrap_or_else(|| vec![true; args.len()]);
                             let mut enter_nodes = vec![head];
                             for (arg, &vis) in args.iter().zip(&visit) {

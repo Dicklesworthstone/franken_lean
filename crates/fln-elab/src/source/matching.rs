@@ -220,7 +220,7 @@ impl<'a> MatchParts<'a> {
 pub(super) struct MatchPatterns<'a> {
     pub(super) constructors: HashMap<Name, (Vec<Option<Name>>, BranchBody<'a>)>,
     pub(super) fallback: Option<(Option<Name>, &'a Syntax)>,
-    order: Vec<Name>,
+    pub(super) order: Vec<Name>,
     /// Written constructor order and field names, which recursor argument order loses.
     split_info: Option<KVMap>,
 }

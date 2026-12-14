@@ -2620,6 +2620,8 @@ impl Context {
             expect_atom(keyword, "intro", "intro keyword")?;
             let names = expect_null_args(names, "intro names")?;
             self.intro_proof_patterns(proof, goal, names)?;
+        } else if kind == &parser_kind(&["Tactic", "introMatch"]) {
+            self.intro_match_proof_goal(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "intros"]) {
             let [keyword, names] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));

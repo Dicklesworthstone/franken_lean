@@ -89,6 +89,8 @@ impl Context {
         // bounded evaluator and exhausting small nested reflexivity proofs.
         let mut budget = UnificationBudget::new(self.kernel);
         budget.transparency = UnificationTransparency::Default;
+        budget.solve_self_max = true;
+        budget.univ_approx = true;
         // The pin's `isDefEq` here synthesizes an instance its unification has
         // determined (`change 5 = 5` meets `(2 : Int) + 3 = 5` with `?α := Int`).
         match self.unify_pending(&[(actual.clone(), expected.clone())], budget)? {

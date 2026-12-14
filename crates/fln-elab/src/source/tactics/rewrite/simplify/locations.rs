@@ -324,7 +324,8 @@ impl Context {
                                             rule,
                                             index.as_ref(),
                                             SimpKeySide::Rewrite,
-                                        ))
+                                        )
+                                        && !this.simp_definition_absent(rule, index.as_ref()))
                                 },
                                 |this, rule| this.simp_hypothesis_step(&local, rule, &active),
                             )?

@@ -472,6 +472,107 @@ impl Context {
     /// group, then `case rhs => tac` for each alternative whose right side is a tactic block, in
     /// order, each closing its goal. A `_` right side is a goal tagged `match_i` under the main
     /// goal's tag when there are several alternatives; a `?x` stays as written.
+    /// `intro | p₁, … => t₁ | …` (`evalIntroMatch`, vendored
+    /// `Lean/Elab/Tactic/BuiltinTactic.lean:393-396`,
+    /// `Lean/Elab/Binders.lean:519-525, 560-561`): introduces one fresh
+    /// inaccessible binder per pattern column of the first alternative, then
+    /// dispatches to `match @x₁, … with | …`.
+    pub(super) fn intro_match_proof_goal<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        mut goal: ProofGoal,
+        args: &'a [Syntax],
+    ) -> Result<(), NatDefinitionElabError> {
+        let [keyword, alternatives] = args else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        expect_atom(keyword, "intro", "intro keyword")?;
+        let [rows] = expect_node(
+            alternatives,
+            &parser_kind(&["Term", "matchAlts"]),
+            1,
+            "match alternatives",
+        )?
+        else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        let rows = expect_null_args(rows, "match alternatives")?;
+        let Some(first_row) = rows.first() else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        let [pipe, groups, arrow, _] = expect_node(
+            first_row,
+            &parser_kind(&["Term", "matchAlt"]),
+            4,
+            "match alternative",
+        )?
+        else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        expect_atom(pipe, "|", "match alternative pipe")?;
+        if !matches!(arrow, Syntax::Atom { val, .. } if val == "=>" || val == "↦") {
+            return Err(error(TacticError::MalformedScript));
+        }
+        let groups = expect_null_args(groups, "match patterns")?;
+        let Some(first_group) = groups.first() else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        let patterns = expect_null_args(first_group, "match pattern columns")?;
+        if patterns.is_empty() || patterns.len() % 2 == 0 {
+            return Err(error(TacticError::MalformedScript));
+        }
+        for comma in patterns.iter().skip(1).step_by(2) {
+            self.tick()?;
+            expect_atom(comma, ",", "match pattern separator")?;
+        }
+        let arity = patterns.len().div_ceil(2);
+        let atom = |text: &str| Syntax::atom(fln_syntax::source::SourceInfo::None, text);
+        let null = |children: Vec<Syntax>| Syntax::node(Name::from_components(["null"]), children);
+        self.txn.lctx = goal.lctx.clone();
+        let mut discr_args = Vec::with_capacity(arity * 2 - 1);
+        for index in 0..arity {
+            self.tick()?;
+            let name = self.matrix_name()?;
+            self.introduce_proof_binder(&mut goal, name.clone())?;
+            if index != 0 {
+                discr_args.push(atom(","));
+            }
+            discr_args.push(Syntax::node(
+                parser_kind(&["Term", "matchDiscr"]),
+                vec![
+                    null(Vec::new()),
+                    Syntax::node(
+                        parser_kind(&["Term", "explicit"]),
+                        vec![
+                            atom("@"),
+                            Syntax::Ident {
+                                info: fln_syntax::source::SourceInfo::None,
+                                raw_val: fln_syntax::source::ByteSpan::default().into(),
+                                val: name,
+                                preresolved: Vec::new(),
+                            },
+                        ],
+                    ),
+                ],
+            ));
+        }
+        goal.lctx = self.txn.lctx.clone();
+        let match_kw = atom("match");
+        let empty = null(Vec::new());
+        let discriminants = null(discr_args);
+        let with_kw = atom("with");
+        self.match_proof_goal_parts(
+            proof,
+            goal,
+            &match_kw,
+            &empty,
+            &empty,
+            &discriminants,
+            &with_kw,
+            alternatives,
+        )
+    }
+
     pub(super) fn match_proof_goal<'a>(
         &mut self,
         proof: &mut ProofState<'a>,
@@ -489,6 +590,30 @@ impl Context {
         else {
             return Err(error(TacticError::MalformedScript));
         };
+        self.match_proof_goal_parts(
+            proof,
+            goal,
+            keyword,
+            generalizing,
+            motive,
+            discriminants,
+            with,
+            alternatives,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_proof_goal_parts<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        keyword: &Syntax,
+        generalizing: &Syntax,
+        motive: &Syntax,
+        discriminants: &Syntax,
+        with: &Syntax,
+        alternatives: &'a Syntax,
+    ) -> Result<(), NatDefinitionElabError> {
         expect_atom(keyword, "match", "match keyword")?;
         expect_atom(with, "with", "match with")?;
         let [rows] = expect_node(

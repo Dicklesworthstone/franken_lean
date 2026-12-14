@@ -1107,8 +1107,10 @@ impl Context {
                                 spine.push((head, a));
                                 head = f;
                             }
+                            let forward_args: Vec<&Expr> =
+                                spine.iter().rev().map(|(_, a)| *a).collect();
                             let visit = self
-                                .simp_application_argument_kinds(head, spine.len())
+                                .simp_application_argument_kinds(head, &forward_args)
                                 .unwrap_or_else(|| vec![true; spine.len()]);
                             // Preserve head/argument/prefix post-order while
                             // never entering fixed, instance or proof arguments.

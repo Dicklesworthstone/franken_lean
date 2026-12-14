@@ -236,6 +236,138 @@ impl Context {
         Ok(self.conditional_head(term, selections)?.1)
     }
 
+    /// Soundly checks whether `target` (including under binders, reducible
+    /// abbreviations, local lets, or selected unfoldable definitions) can
+    /// possibly expose an `ite`, `dite`, `Decidable.rec`, or
+    /// `Decidable.falseTrueCases` head. Skipping `simp_conditional_evidence`
+    /// and its binder walk when none is reachable avoids rebuilding
+    /// `Selections` and unfolding unrelated definitions on every simp step.
+    pub(super) fn simp_target_may_contain_conditional(
+        &mut self,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        ite: bool,
+        dite: bool,
+    ) -> Result<bool, NatDefinitionElabError> {
+        const MAX_SCAN_NODES: usize = 4_096;
+        let allow_ite = ite
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["ite_cond_eq_true"]));
+        let allow_dite = dite
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["dite_cond_eq_true"]));
+        if !allow_ite && !allow_dite {
+            return Ok(false);
+        }
+        if rules
+            .iter()
+            .any(|rule| matches!(rule, SimpRule::AutoUnfold(_)))
+        {
+            return Ok(true);
+        }
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        // Collect only the names of selected unfoldable definitions in O(|rules|)
+        // without allocating `DefinitionVal` clones or running type inference.
+        let mut selected_defs: HashSet<Name> = HashSet::new();
+        for rule in rules {
+            match rule {
+                SimpRule::Global(entry) if entry.proof.is_none() && !entry.reverse => {
+                    if let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&entry.declaration)
+                        && def.safety == DefinitionSafety::Safe
+                    {
+                        selected_defs.insert(entry.declaration.clone());
+                    }
+                }
+                SimpRule::Explicit(explicit) if !explicit.reverse => {
+                    if let Some(name) = &explicit.global
+                        && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(name)
+                        && def.safety == DefinitionSafety::Safe
+                    {
+                        selected_defs.insert(name.clone());
+                    } else if let Syntax::Ident { val, .. } = explicit.syntax
+                        && self.txn.lctx.find_by_user_name(val).is_none()
+                        && let Some(resolved) = self.resolve_source_name(val)?
+                        && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&resolved)
+                        && def.safety == DefinitionSafety::Safe
+                    {
+                        selected_defs.insert(resolved);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ite_name = Name::from_components(["ite"]);
+        let dite_name = Name::from_components(["dite"]);
+        let dec_rec = Name::from_components(["Decidable", "rec"]);
+        let dec_ftc = Name::from_components(["Decidable", "falseTrueCases"]);
+        let mut visited_exprs: HashSet<usize> = HashSet::new();
+        let mut expanded_defs: HashSet<Name> = HashSet::new();
+        let mut expanded_locals: HashSet<FVarId> = HashSet::new();
+        let mut retained: Vec<Expr> = Vec::new();
+        let mut work: Vec<Expr> = vec![target.clone()];
+        while let Some(term) = work.pop() {
+            self.tick()?;
+            if !visited_exprs.insert(term.allocation_identity()) {
+                continue;
+            }
+            if visited_exprs.len() > MAX_SCAN_NODES {
+                return Ok(true);
+            }
+            match term.node() {
+                ExprNode::Const { name, .. } => {
+                    if (allow_ite && *name == ite_name)
+                        || (allow_dite
+                            && (*name == dite_name || *name == dec_rec || *name == dec_ftc))
+                    {
+                        return Ok(true);
+                    }
+                    let may_unfold = selected_defs.contains(name)
+                        || simp_key_unfolds(&self.txn.env, &table, name)
+                        || matches!(
+                            table.get(name),
+                            Some(
+                                crate::reducibility::Reducibility::Reducible
+                                    | crate::reducibility::Reducibility::ImplicitReducible
+                            )
+                        );
+                    if may_unfold
+                        && expanded_defs.insert(name.clone())
+                        && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(name)
+                        && def.safety == DefinitionSafety::Safe
+                    {
+                        work.push(def.value.clone());
+                    }
+                }
+                ExprNode::FVar { id } => {
+                    if expanded_locals.insert(id.clone())
+                        && let Some(local) = self.txn.lctx.find(id)
+                        && let Some(value) = &local.value
+                    {
+                        work.push(value.clone());
+                    }
+                }
+                ExprNode::MVar { id } => {
+                    if let Some(assigned) = self.txn.mvars.get_assigned_expr(id) {
+                        work.push(assigned.clone());
+                    }
+                }
+                _ => {
+                    work.extend(children(&term).into_iter().rev().flatten().cloned());
+                }
+            }
+            retained.push(term);
+        }
+        Ok(false)
+    }
+
     pub(super) fn simp_conditional_evidence(
         &mut self,
         target: &Expr,

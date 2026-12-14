@@ -626,10 +626,73 @@ impl Context {
     /// No head delta: selected definitions remain under the simp set's control.
     /// Constructor demands use full reducible WHNF, as in the pin's simp meta
     /// configuration, without broadening local-let or reduction controls.
+    /// Mirrors `Simp.reduceProjFn?` (`Lean/Meta/Tactic/Simp/Rewrite.lean`) when
+    /// `proj` reduction is enabled: non-class structure projection functions
+    /// (such as `Prod.fst (Prod.mk a b)` / `Prod.snd (Prod.mk a b)`) reduce
+    /// when applied to their constructor, matching `dsimp_post`.
     pub(super) fn simp_beta_zeta(&mut self, root: &Expr) -> Result<Expr, NatDefinitionElabError> {
         self.with_simp_reduction_config(|this| {
-            this.reduce_source_core(root, UnificationTransparency::Abbreviations, false)
+            let mut current =
+                this.reduce_source_core(root, UnificationTransparency::Abbreviations, false)?;
+            if this.simp_reductions.is_some_and(|config| !config.proj) {
+                return Ok(current);
+            }
+            loop {
+                this.tick()?;
+                let Some(next) = this.simp_reduce_proj_fn(&current)? else {
+                    return Ok(current);
+                };
+                current =
+                    this.reduce_source_core(&next, UnificationTransparency::Abbreviations, false)?;
+            }
         })
+    }
+
+    fn simp_reduce_proj_fn(&mut self, term: &Expr) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let (head, arguments) = self.dsimp_spine(term)?;
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned() else {
+            return Ok(None);
+        };
+        let environment = self.txn.env.clone();
+        let Some(projection) =
+            crate::records::projection::generated_projection(&environment, &definition, || {
+                self.tick()
+            })?
+        else {
+            return Ok(None);
+        };
+        let Some(receiver) = arguments.get(projection.parameters) else {
+            return Ok(None);
+        };
+        if self.instance_registry()?.is_class(&projection.structure) {
+            return Ok(None);
+        }
+        let receiver = if receiver.has_loose_bvars() {
+            self.reduce_source_core(receiver, UnificationTransparency::Abbreviations, false)?
+        } else {
+            self.whnf_with_transparency(receiver, UnificationTransparency::Instances, false)?
+        };
+        let (receiver_head, mut receiver_args) = self.dsimp_spine(&receiver)?;
+        receiver_args.reverse();
+        let Some(field) = crate::records::constructor_field(
+            &environment,
+            &projection.structure,
+            projection.index,
+            &receiver_head,
+            &receiver_args,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            arguments
+                .iter()
+                .skip(projection.parameters + 1)
+                .cloned()
+                .fold(field, Expr::app),
+        ))
     }
 }
 

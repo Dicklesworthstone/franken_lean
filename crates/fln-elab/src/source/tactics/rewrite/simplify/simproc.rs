@@ -616,7 +616,7 @@ impl Context {
                     all.extend(args.into_iter().map(|arg| (arg, visit)));
                     return all;
                 };
-                let rewritten = self.simp_arith_argument_kinds(&type_, args.len());
+                let rewritten = self.simp_arith_argument_kinds_with_args(&type_, &args);
                 let mut binders: Vec<(&Expr, BinderInfo)> = Vec::new();
                 let mut rest = &type_;
                 let mut children = Vec::new();

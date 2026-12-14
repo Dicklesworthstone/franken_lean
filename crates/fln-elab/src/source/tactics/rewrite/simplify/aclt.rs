@@ -387,14 +387,40 @@ impl Context {
                 group += 1;
                 continue;
             }
+            let strict_earlier_node = !permute
+                && !self.simp_single_pass
+                && matches!(
+                    chosen.as_ref().map(|(_, _, _, place)| place.reach),
+                    Some(SimpReach::Node(_))
+                );
+            if strict_earlier_node
+                && ((!matches!(rule, SimpRule::Explicit(_)) && self.simp_rule_may_unfold(rule))
+                    || matches!(
+                        rule,
+                        SimpRule::Arith
+                            | SimpRule::Ac
+                            | SimpRule::Decide
+                            | SimpRule::Conditional { .. }
+                            | SimpRule::Simprocs(_)
+                            | SimpRule::AutoUnfold(_)
+                    ))
+            {
+                continue;
+            }
             if !admitted(self, rule)? {
                 continue;
             }
             self.tick()?;
             let original = self.rewrite_trial();
             // Only an occurrence no later than the chosen one can still be chosen.
+            // Without permutation rules, still honor post-order traversal across
+            // explicit and default rules so an outer rewrite (e.g. `OptionT.run_bind`)
+            // cannot pre-empt an inner subterm rewrite (e.g. `bind_map_left`).
             self.simp_reach_limit = match chosen.as_ref().map(|(_, _, _, place)| place.reach) {
                 Some(SimpReach::Unfold) => Some(0),
+                Some(SimpReach::Node(position)) if strict_earlier_node => {
+                    Some(position.saturating_sub(1))
+                }
                 Some(SimpReach::PreNode(position))
                     if matches!(rule, SimpRule::Conditional { .. }) =>
                 {
@@ -410,7 +436,31 @@ impl Context {
                 continue;
             };
             if !permute && !self.simp_single_pass {
-                return Ok(Some((index, found)));
+                match (&chosen, place.reach) {
+                    (None, SimpReach::Node(pos))
+                        if pos > 1 && !matches!(rule, SimpRule::Global(_)) =>
+                    {
+                        chosen_group = group;
+                        chosen = Some((self.rewrite_trial(), index, found, place));
+                        self.restore_simp_trial(original);
+                        continue;
+                    }
+                    (None, _) => return Ok(Some((index, found))),
+                    (Some((_, _, _, other)), SimpReach::Node(pos)) if matches!(other.reach, SimpReach::Node(other_pos) if pos < other_pos) =>
+                    {
+                        chosen_group = group;
+                        chosen = Some((self.rewrite_trial(), index, found, place));
+                        self.restore_simp_trial(original);
+                        if pos <= 1 {
+                            break;
+                        }
+                        continue;
+                    }
+                    (Some(_), _) => {
+                        self.restore_simp_trial(original);
+                        continue;
+                    }
+                }
             }
             let earlier = match &chosen {
                 None => true,

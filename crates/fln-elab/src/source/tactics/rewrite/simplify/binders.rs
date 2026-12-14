@@ -53,6 +53,10 @@ impl Context {
             return Ok(evidence.map(|evidence| (evidence, target.clone(), false, place)));
         }
         if let SimpRule::Conditional { depth, ite, dite } = rule {
+            if !self.simp_target_may_contain_conditional(target, premises, *ite, *dite)? {
+                self.simp_reach_limit = None;
+                return Ok(None);
+            }
             if let Some((evidence, occurrence, position)) =
                 self.simp_conditional_evidence(target, premises, *depth, *ite, *dite)?
             {
@@ -628,66 +632,89 @@ impl Context {
                 // Generated names cannot capture a selected source lemma.
                 let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
                 eliminate::add_local(&mut self.txn.lctx, &local);
-                let frame = BinderFrame {
-                    parent: scan.parent,
-                    root: scan.root.clone(),
-                    binder: scan.term.clone(),
-                    local: Some(local.clone()),
-                    outer: enclosing.clone(),
-                    inner: self.txn.lctx.clone(),
+                // `simp_target_index(&opened)` indexes every subterm of `opened`,
+                // including nested binders. If `key` is absent from `opened`,
+                // neither `opened` nor any binder inside it can match `rule`,
+                // avoiding cloning a `rewrite_trial` and re-opening `rule`'s
+                // telescope inside unrelated lambdas (e.g. matcher alternatives).
+                let body_admits = match key {
+                    Some(key) => self
+                        .simp_target_index(&opened)?
+                        .is_none_or(|index| index.admits(key)),
+                    None => true,
                 };
-                let index = frames.len();
-                frames.push(frame);
-                if !self.simp_open_body_cannot_match(&opened, is_forall, rule, key)? {
-                    let before = self.rewrite_trial();
-                    match self.simp_open_body_rule(&opened, rule, premises, key) {
-                        Ok(Some((mut next, mut evidence))) => {
-                            let mut current = Some(index);
-                            while let Some(at) = current {
-                                self.tick()?;
-                                let frame = &frames[at];
-                                let lifted =
-                                    self.simp_close_binder_equality(frame, next, evidence)?;
-                                (next, evidence) = self.simp_occurrence_equality(
-                                    &frame.root,
-                                    &frame.binder,
-                                    lifted,
-                                    false,
-                                )?;
-                                current = frame.parent;
+                if body_admits {
+                    let frame = BinderFrame {
+                        parent: scan.parent,
+                        root: scan.root.clone(),
+                        binder: scan.term.clone(),
+                        local: Some(local.clone()),
+                        outer: enclosing.clone(),
+                        inner: self.txn.lctx.clone(),
+                    };
+                    let index = frames.len();
+                    frames.push(frame);
+                    if !self.simp_open_body_cannot_match(&opened, is_forall, rule, key)? {
+                        let before = self.rewrite_trial();
+                        match self.simp_open_body_rule(&opened, rule, premises, key) {
+                            Ok(Some((mut next, mut evidence))) => {
+                                let mut current = Some(index);
+                                while let Some(at) = current {
+                                    self.tick()?;
+                                    let frame = &frames[at];
+                                    let lifted =
+                                        self.simp_close_binder_equality(frame, next, evidence)?;
+                                    (next, evidence) = self.simp_occurrence_equality(
+                                        &frame.root,
+                                        &frame.binder,
+                                        lifted,
+                                        false,
+                                    )?;
+                                    current = frame.parent;
+                                }
+                                return Ok(Some(evidence));
                             }
-                            return Ok(Some(evidence));
+                            Ok(None) => self.restore_simp_trial(before),
+                            Err(problem) => return Err(problem),
                         }
-                        Ok(None) => self.restore_simp_trial(before),
-                        Err(problem) => return Err(problem),
                     }
+                    pending.push(Scan {
+                        root: opened.clone(),
+                        term: opened,
+                        parent: Some(index),
+                        // `∀ x, B` inhabits `Prop` iff `B` inhabits `Prop`.
+                        known_prop: is_forall,
+                    });
                 }
-                pending.push(Scan {
-                    root: opened.clone(),
-                    term: opened,
-                    parent: Some(index),
-                    // `∀ x, B` inhabits `Prop` iff `B` inhabits `Prop`.
-                    known_prop: is_forall,
-                });
                 // A non-dependent propositional arrow `P → Q` also simplifies
                 // binders inside `P` (`simpArrow` at the pin), lifting `P = P'`
                 // via `congrArg (fun X => X → Q)` without disturbing `Q`.
                 if is_forall && !body.has_loose_bvars() {
-                    let domain_index = frames.len();
-                    frames.push(BinderFrame {
-                        parent: scan.parent,
-                        root: scan.root.clone(),
-                        binder: scan.term.clone(),
-                        local: None,
-                        outer: enclosing.clone(),
-                        inner: enclosing,
-                    });
-                    pending.push(Scan {
-                        root: binder_type.clone(),
-                        term: binder_type.clone(),
-                        parent: Some(domain_index),
-                        known_prop: false,
-                    });
+                    let domain_admits = match key {
+                        Some(key) => {
+                            self.txn.lctx = enclosing.clone();
+                            self.simp_target_index(binder_type)?
+                                .is_none_or(|index| index.admits(key))
+                        }
+                        None => true,
+                    };
+                    if domain_admits {
+                        let domain_index = frames.len();
+                        frames.push(BinderFrame {
+                            parent: scan.parent,
+                            root: scan.root.clone(),
+                            binder: scan.term.clone(),
+                            local: None,
+                            outer: enclosing.clone(),
+                            inner: enclosing,
+                        });
+                        pending.push(Scan {
+                            root: binder_type.clone(),
+                            term: binder_type.clone(),
+                            parent: Some(domain_index),
+                            known_prop: false,
+                        });
+                    }
                 }
                 continue;
             }

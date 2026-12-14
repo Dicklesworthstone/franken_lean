@@ -1607,9 +1607,18 @@ impl Context {
 
         let mut scripts = HashMap::new();
         let mut fallback = None;
+        let mut match_positions: Option<(HashMap<Name, usize>, usize)> = None;
         if let EliminationSyntax::Match(parts, _) | EliminationSyntax::RecursiveMatch(parts) = input
         {
             let patterns = self.match_patterns(*parts, name, &family.ctors, &family_type)?;
+            let fallback_position = patterns.order.len();
+            let positions = patterns
+                .order
+                .into_iter()
+                .enumerate()
+                .map(|(index, ctor)| (ctor, index))
+                .collect();
+            match_positions = Some((positions, fallback_position));
             for (ctor, (fields, body)) in patterns.constructors {
                 scripts.insert(
                     ctor,
@@ -1956,7 +1965,16 @@ impl Context {
                             &induction_hypotheses,
                             &excluded_names,
                         )? {
-                            branches.push(proof.work.split_off(work_start));
+                            let position = match_positions
+                                .as_ref()
+                                .map(|(positions, fallback_position)| {
+                                    positions
+                                        .get(&rule.ctor)
+                                        .copied()
+                                        .unwrap_or(*fallback_position)
+                                })
+                                .unwrap_or(branches.len());
+                            branches.push((position, proof.work.split_off(work_start)));
                             self.txn.lctx = retained.clone();
                             recursor = self.match_apply(
                                 recursor,
@@ -2029,7 +2047,16 @@ impl Context {
                 // its otherwise unobserved annotations or invalid references.
                 return Err(error(TacticError::EliminationCoverage));
             }
-            branches.push(proof.work.split_off(work_start));
+            let position = match_positions
+                .as_ref()
+                .map(|(positions, fallback_position)| {
+                    positions
+                        .get(&rule.ctor)
+                        .copied()
+                        .unwrap_or(*fallback_position)
+                })
+                .unwrap_or(branches.len());
+            branches.push((position, proof.work.split_off(work_start)));
             self.txn.lctx = retained.clone();
             recursor = self.match_apply(
                 recursor,
@@ -2082,14 +2109,14 @@ impl Context {
             }
         }
         proof.work.push(Work::Close(goal, recursor.value));
-        if matches!(input, EliminationSyntax::Match(parts, _) if parts.is_conditional()) {
-            // The recursor's minor order is false/true, but source conditionals
-            // elaborate then/else. In particular explicit refine holes must be
-            // presented in source order with the corresponding branch evidence.
+        if match_positions.is_some() {
+            // Elaborate match branches (including conditionals, where `order` is
+            // `[yes, no]`, and pattern-function matrices) in written source order,
+            // matching `start_regular_match` and the pin's `Lean/Elab/Match.lean`.
             // Holes above already occupy the recursor's correct minor positions.
-            branches.reverse();
+            branches.sort_by_key(|(position, _)| *position);
         }
-        for branch in branches.into_iter().rev() {
+        for (_, branch) in branches.into_iter().rev() {
             proof.work.extend(branch);
         }
         Ok(tracked_branches)

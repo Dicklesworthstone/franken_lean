@@ -60,6 +60,7 @@ impl Engine<'_> {
         flexible: &Expr,
         value: &Expr,
         locals: &LocalContext,
+        outer_pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         // Each attempt nests a trial, and its function equation may approximate again.
         if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
@@ -92,9 +93,20 @@ impl Engine<'_> {
                     (function.clone(), f.clone(), locals.clone()),
                 ];
                 let outer = std::mem::replace(&mut self.first_order_trial, true);
-                let trial = self.try_congruence_equations(&equations, true, false);
+                let defer_levels = self.budget.max_assignments > 0;
+                let mut deferred_levels = Vec::new();
+                let trial = self.try_congruence_equations_inner(
+                    &equations,
+                    &[],
+                    false,
+                    true,
+                    defer_levels.then_some(&mut deferred_levels),
+                );
                 self.first_order_trial = outer;
                 if matches!(trial?, CongruenceResult::Solved) {
+                    for level_eq in deferred_levels {
+                        outer_pending.push_back(level_eq);
+                    }
                     return Ok(true);
                 }
             }

@@ -367,7 +367,7 @@ impl Engine<'_> {
         self.try_congruence_equations_inner(equations, &[], fail_fast, allow_pending, None)
     }
 
-    fn try_congruence_equations_inner(
+    pub(super) fn try_congruence_equations_inner(
         &mut self,
         equations: &[Equation],
         implicit: &[Equation],
@@ -601,5 +601,45 @@ impl Engine<'_> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Solve a non-instance metavariable's assignment-type equation
+    /// (`mvarType =?= vType`) under the pin's `checkTypesAndAssign` with
+    /// default `backward.isDefEq.respectTransparency.types := true`
+    /// (`withImplicitConfig`, `withAtLeastTransparency .implicit`, vendored
+    /// `Lean/Meta/ExprDefEq.lean:666-675`). Commits only on a complete
+    /// solution, forwarding any deferred level equations to `outer_pending`;
+    /// otherwise rolls back cleanly so the caller can retain the equation.
+    pub(super) fn try_assignment_type_equation(
+        &mut self,
+        equation: &Equation,
+        outer_pending: &mut VecDeque<Equation>,
+    ) -> Result<bool, UnificationError> {
+        if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
+            return Ok(false);
+        }
+        let saved_budget = self.budget;
+        self.budget.transparency = self
+            .budget
+            .transparency
+            .max(UnificationTransparency::Implicit);
+        enable_implicit_reductions(&mut self.budget);
+        let defer_levels = self.budget.max_assignments > 0;
+        let mut deferred_levels = Vec::new();
+        let result = self.try_congruence_equations_inner(
+            std::slice::from_ref(equation),
+            &[],
+            self.fail_fast,
+            true,
+            defer_levels.then_some(&mut deferred_levels),
+        );
+        self.budget = saved_budget;
+        let solved = matches!(result?, CongruenceResult::Solved);
+        if solved {
+            for level_eq in deferred_levels {
+                outer_pending.push_back(level_eq);
+            }
+        }
+        Ok(solved)
     }
 }

@@ -127,6 +127,21 @@ impl Engine<'_> {
                 }
             }
         }
+        let bare_mvar = matches!(value.node(), ExprNode::MVar { .. });
+        if !needs_synthesis && value.has_expr_mvar() {
+            for id in self.work.mvars.collect_mvars(&value) {
+                self.meter.node()?;
+                if let Some(decl) = self.work.mvars.get_decl(&id)
+                    && (decl.type_.has_level_mvar() || (!bare_mvar && decl.type_.has_expr_mvar()))
+                {
+                    let ty = self.instantiate(&decl.type_.clone())?;
+                    if ty.has_level_mvar() || (!bare_mvar && ty.has_expr_mvar()) {
+                        needs_synthesis = true;
+                        break;
+                    }
+                }
+            }
+        }
         if !needs_synthesis {
             // Preserve the existing K1 verdict for a closed ill-typed value.
             // Do not make every ordinary assignment pay for type synthesis.

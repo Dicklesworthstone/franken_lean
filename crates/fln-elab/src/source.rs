@@ -845,6 +845,21 @@ struct MatrixOwnership {
     input_columns: std::collections::HashSet<Name>,
 }
 
+/// A declaration binder whose type failed only because an auto-bound local
+/// head (such as `m` in `(x : m (Except ε α))`) still had an unassigned
+/// metavariable type before later binders or the return type constrained it.
+/// Resumed inside `with_auto_bound_implicits` once the header completes.
+#[derive(Clone)]
+struct PostponedBinderType {
+    hole: Expr,
+    syntax: Syntax,
+    lctx: LocalContext,
+    options: KVMap,
+    source_scope: SourceScope,
+    blocker: MVarId,
+    problem: NatDefinitionElabError,
+}
+
 #[derive(Clone)]
 struct Context {
     inspection: Option<inspect::Probe>,
@@ -1098,6 +1113,12 @@ struct Context {
     // Coercions whose value was still open (`mkCoe`'s `.undef`), resumed by
     // instance synthesis and refused, as they were found, on its final pass.
     postponed_coercions: Vec<coercions::PostponedCoercion>,
+    // Declaration binder types awaiting a later constraint on an auto-bound
+    // head's type (e.g. `(x : m (Except ε α)) : ... ExceptT ε m α`).
+    postponed_binder_types: Vec<PostponedBinderType>,
+    in_auto_bound_header: bool,
+    allow_binder_postpone: bool,
+    binder_suspension: Option<MVarId>,
     // Set only after an unnamed WF conditional retained evidence while source
     // inference was incomplete. Its private marker is reconsidered after
     // ordinary metavariable instantiation; other declarations skip that walk.
@@ -1305,6 +1326,10 @@ impl Context {
             postponed_eliminators: Vec::new(),
             postponed_fields: Vec::new(),
             postponed_coercions: Vec::new(),
+            postponed_binder_types: Vec::new(),
+            in_auto_bound_header: false,
+            allow_binder_postpone: false,
+            binder_suspension: None,
             deferred_conditional_forms: false,
             deferred_conditional_cache: Default::default(),
             postponed_application_errors: Vec::new(),
@@ -2274,6 +2299,7 @@ impl Context {
     ) -> UnificationBudget {
         let mut budget = UnificationBudget::new(self.kernel);
         budget.transparency = self.ambient_transparency(requested);
+        budget.solve_self_max = true;
         if self.tactic_transparency.is_some() {
             budget.offset_constraints = true;
         }
@@ -2288,7 +2314,18 @@ impl Context {
         allow_delta: bool,
         rewrite: bool,
     ) -> Result<Result<(), UnificationError>, NatDefinitionElabError> {
+        self.unify_pending_batch_inner(pairs, allow_delta, rewrite, false)
+    }
+
+    fn unify_pending_batch_inner(
+        &mut self,
+        pairs: &[(Expr, Expr)],
+        allow_delta: bool,
+        rewrite: bool,
+        allow_univ_approx: bool,
+    ) -> Result<Result<(), UnificationError>, NatDefinitionElabError> {
         let mut budget = UnificationBudget::new(self.kernel);
+        budget.solve_self_max = true;
         if rewrite {
             // A `rw` occurrence query is the pin's `kabstract` `isDefEq` under
             // `Rewrite.Config`: reducible transparency, offset constraints on.
@@ -2308,6 +2345,7 @@ impl Context {
             budget.transparency = UnificationTransparency::Instances;
         } else {
             budget = self.ambient_budget(UnificationTransparency::Abbreviations);
+            budget.univ_approx = allow_univ_approx;
         }
         // Source annotations are erased at the pin. Keep them as kernel typing
         // obligations, but do not mistake their synthetic lets for user lets
@@ -2328,6 +2366,9 @@ impl Context {
         let first = budget.transparency;
         let mut result = self.unify_pending(pairs, budget)?;
         let mut retry = self.ambient_budget(UnificationTransparency::Default);
+        if allow_delta && !rewrite {
+            retry.univ_approx = allow_univ_approx;
+        }
         if rewrite && let Some(config) = self.simp_reductions {
             config.configure(&mut retry);
         }
@@ -2421,16 +2462,17 @@ impl Context {
                 .equations
                 .iter()
                 .any(|equation| equation.policy == EquationPolicy::RewriteSelection);
-            let deferred = match self.unify_pending_batch(&pairs, allow_delta, rewrite)? {
-                Ok(()) => {
-                    self.equations.clear();
-                    return Ok(());
-                }
-                Err(error @ UnificationError::Deferred(_)) => error,
-                Err(error) => {
-                    return Err(failure(SourceInferenceError::Unification(Box::new(error))));
-                }
-            };
+            let deferred =
+                match self.unify_pending_batch_inner(&pairs, allow_delta, rewrite, final_pass)? {
+                    Ok(()) => {
+                        self.equations.clear();
+                        return Ok(());
+                    }
+                    Err(error @ UnificationError::Deferred(_)) => error,
+                    Err(error) => {
+                        return Err(failure(SourceInferenceError::Unification(Box::new(error))));
+                    }
+                };
             // A failed selection query is a nonmatch, not a reason to replay
             // all of its rigid subequations. Keep the original atomic matcher
             // and its work cost; only ordinary source inference is resumed.
@@ -2470,10 +2512,11 @@ impl Context {
                     // are obligations of the final ordinary K1 declaration.
                     continue;
                 }
-                match self.unify_pending_batch(
+                match self.unify_pending_batch_inner(
                     &[(left.clone(), right.clone())],
                     !equation.policy.selects(),
                     equation.policy == EquationPolicy::RewriteSelection,
+                    final_pass,
                 )? {
                     Ok(()) => {}
                     Err(UnificationError::Deferred(_)) => {
@@ -7721,6 +7764,9 @@ impl Context {
                                     ),
                                 )));
                                 }
+                                if self.allow_binder_postpone {
+                                    self.binder_suspension = blocked_application;
+                                }
                                 return Err(problem);
                             }
                         }
@@ -8295,7 +8341,40 @@ impl Context {
                 let domain_of = |context: &mut Self| match type_parts {
                     [colon, type_syntax] => {
                         expect_atom(colon, ":", "binder type ascription")?;
-                        context.type_term(type_syntax)
+                        if context.in_auto_bound_header {
+                            let pre_binder = context.clone();
+                            let saved_allow = context.allow_binder_postpone;
+                            context.allow_binder_postpone = true;
+                            context.binder_suspension = None;
+                            let result = context.type_term(type_syntax);
+                            context.allow_binder_postpone = saved_allow;
+                            match result {
+                                Ok(ty) => Ok(ty),
+                                Err(problem) => {
+                                    if let Some(blocker) = context.binder_suspension.take() {
+                                        let spent = context.txn.budget.heartbeats_consumed;
+                                        *context = pre_binder;
+                                        context.txn.budget.heartbeats_consumed = spent;
+                                        let sort = context.type_expected()?;
+                                        let hole = context.hole(sort)?;
+                                        context.postponed_binder_types.push(PostponedBinderType {
+                                            hole: hole.clone(),
+                                            syntax: type_syntax.clone(),
+                                            lctx: context.txn.lctx.clone(),
+                                            options: context.txn.options.clone(),
+                                            source_scope: (*context.source_scope).clone(),
+                                            blocker,
+                                            problem,
+                                        });
+                                        Ok(hole)
+                                    } else {
+                                        Err(problem)
+                                    }
+                                }
+                            }
+                        } else {
+                            context.type_term(type_syntax)
+                        }
                     }
                     // `{α}`: the pin elaborates an omitted binder type as a hole
                     // (`Lean/Elab/Binders.lean`, `mkHole`), which unification must fill.
@@ -9162,6 +9241,76 @@ impl Context {
         }
     }
 
+    fn resume_postponed_binder_types(&mut self) -> Result<(), NatDefinitionElabError> {
+        while !self.postponed_binder_types.is_empty() {
+            self.tick()?;
+            self.resolve_instances(false)?;
+            self.flush(false)?;
+            let records = std::mem::take(&mut self.postponed_binder_types);
+            let mut still_pending = Vec::new();
+            let mut progressed = false;
+            for record in records {
+                self.tick()?;
+                let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx.clone());
+                let saved_options =
+                    std::mem::replace(&mut self.txn.options, record.options.clone());
+                let saved_scope =
+                    std::mem::replace(self.source_scope.as_mut(), record.source_scope.clone());
+                let saved_allow = self.allow_binder_postpone;
+                self.allow_binder_postpone = true;
+                self.binder_suspension = None;
+                let pre = self.clone();
+                let result = self.type_term(&record.syntax);
+                self.allow_binder_postpone = saved_allow;
+                match result {
+                    Ok(ty) => {
+                        self.txn.lctx = saved_lctx;
+                        self.txn.options = saved_options;
+                        *self.source_scope = saved_scope;
+                        self.constrain(&record.hole, &ty)?;
+                        progressed = true;
+                    }
+                    Err(err) => {
+                        let suspended = self.binder_suspension.take();
+                        if let Some(new_blocker) = suspended {
+                            let spent = self.txn.budget.heartbeats_consumed;
+                            *self = pre;
+                            self.txn.budget.heartbeats_consumed = spent;
+                            self.txn.lctx = saved_lctx;
+                            self.txn.options = saved_options;
+                            *self.source_scope = saved_scope;
+                            still_pending.push(PostponedBinderType {
+                                blocker: new_blocker,
+                                problem: err,
+                                ..record
+                            });
+                        } else {
+                            self.txn.lctx = saved_lctx;
+                            self.txn.options = saved_options;
+                            *self.source_scope = saved_scope;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            if still_pending.is_empty() {
+                break;
+            }
+            if !progressed {
+                self.resolve_instances(false)?;
+                self.flush(false)?;
+                let any_unblocked = still_pending
+                    .iter()
+                    .any(|r| self.txn.mvars.is_assigned(&r.blocker));
+                if !any_unblocked {
+                    return Err(still_pending.remove(0).problem);
+                }
+            }
+            self.postponed_binder_types = still_pending;
+        }
+        Ok(())
+    }
+
     /// The pin's `withAutoBoundImplicit` (Lean/Elab/Term/TermElabM.lean:1932-1955) around a header's
     /// binders and type: an unknown name `auto_bound_name` admits, other than `own_names`, restores
     /// the state from before the attempt, becomes an implicit local of a fresh type, and `elaborate`
@@ -9173,64 +9322,78 @@ impl Context {
         own_names: &[Name],
         mut elaborate: impl FnMut(&mut Self) -> Result<T, NatDefinitionElabError>,
     ) -> Result<(Vec<LocalDecl>, T), NatDefinitionElabError> {
-        let mut state = self.clone();
-        let mut autos: Vec<LocalDecl> = Vec::new();
-        loop {
-            match elaborate(self) {
-                Err(NatDefinitionElabError::Inference(
-                    error @ (SourceInferenceError::UnknownConstant(_)
-                    | SourceInferenceError::UnknownConstantAt { .. }),
-                )) => {
-                    let (found, offset, existing_note) = match error {
-                        SourceInferenceError::UnknownConstant(name) => (name, None, None),
-                        SourceInferenceError::UnknownConstantAt { name, offset, note } => {
-                            (name, offset, note)
-                        }
-                        _ => unreachable!(),
-                    };
-                    let is_private = existing_note
-                        == Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
-                        || self.auto_bound_name_is_private(&found)?;
-                    if own_names.contains(&found)
-                        || autos.iter().any(|auto| auto.user_name == found)
-                        || is_private
-                        || !auto_bound_name(&found, &self.txn.options)
-                    {
-                        let note = if is_private {
-                            Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
-                        } else if own_names.contains(&found)
-                            || autos.iter().any(|auto| auto.user_name == found)
-                        {
-                            existing_note
-                        } else {
-                            existing_note
-                                .or_else(|| auto_bound_refusal_note(&found, &self.txn.options))
-                        };
-                        return Err(failure(match (offset, note) {
-                            (None, None) => SourceInferenceError::UnknownConstant(found),
-                            (offset, note) => SourceInferenceError::UnknownConstantAt {
-                                name: found,
-                                offset,
-                                note,
-                            },
-                        }));
+        let saved_in_header = self.in_auto_bound_header;
+        let saved_postponed = std::mem::take(&mut self.postponed_binder_types);
+        self.in_auto_bound_header = true;
+        let result = (|| {
+            let mut state = self.clone();
+            let mut autos: Vec<LocalDecl> = Vec::new();
+            loop {
+                let attempt = elaborate(self).and_then(|value| {
+                    if !self.postponed_binder_types.is_empty() {
+                        self.resume_postponed_binder_types()?;
                     }
-                    let spent = self.txn.budget.heartbeats_consumed;
-                    *self = state;
-                    self.txn.budget.heartbeats_consumed = spent;
-                    self.tick()?;
-                    let sort = self.type_expected()?;
-                    let type_ = self.hole(sort)?;
-                    let id = FVarId(self.fresh_name()?);
-                    self.txn
-                        .lctx
-                        .add_param(id.clone(), found, type_, BinderInfo::Implicit);
-                    autos.push(self.txn.lctx.find(&id).expect("auto-bound local").clone());
-                    state = self.clone();
+                    Ok(value)
+                });
+                match attempt {
+                    Err(NatDefinitionElabError::Inference(
+                        error @ (SourceInferenceError::UnknownConstant(_)
+                        | SourceInferenceError::UnknownConstantAt { .. }),
+                    )) => {
+                        let (found, offset, existing_note) = match error {
+                            SourceInferenceError::UnknownConstant(name) => (name, None, None),
+                            SourceInferenceError::UnknownConstantAt { name, offset, note } => {
+                                (name, offset, note)
+                            }
+                            _ => unreachable!(),
+                        };
+                        let is_private = existing_note
+                            == Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
+                            || self.auto_bound_name_is_private(&found)?;
+                        if own_names.contains(&found)
+                            || autos.iter().any(|auto| auto.user_name == found)
+                            || is_private
+                            || !auto_bound_name(&found, &self.txn.options)
+                        {
+                            let note = if is_private {
+                                Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
+                            } else if own_names.contains(&found)
+                                || autos.iter().any(|auto| auto.user_name == found)
+                            {
+                                existing_note
+                            } else {
+                                existing_note
+                                    .or_else(|| auto_bound_refusal_note(&found, &self.txn.options))
+                            };
+                            return Err(failure(match (offset, note) {
+                                (None, None) => SourceInferenceError::UnknownConstant(found),
+                                (offset, note) => SourceInferenceError::UnknownConstantAt {
+                                    name: found,
+                                    offset,
+                                    note,
+                                },
+                            }));
+                        }
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        *self = state;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        self.tick()?;
+                        let sort = self.type_expected()?;
+                        let type_ = self.hole(sort)?;
+                        let id = FVarId(self.fresh_name()?);
+                        self.txn
+                            .lctx
+                            .add_param(id.clone(), found, type_, BinderInfo::Implicit);
+                        autos.push(self.txn.lctx.find(&id).expect("auto-bound local").clone());
+                        state = self.clone();
+                    }
+                    other => return other.map(|value| (autos, value)),
                 }
-                other => return other.map(|value| (autos, value)),
             }
-        }
+        })();
+        self.in_auto_bound_header = saved_in_header;
+        self.postponed_binder_types = saved_postponed;
+        result
     }
 
     /// `addAutoBoundImplicits` (Lean/Elab/Term/TermElabM.lean:2044-2058): an auto-bound implicit

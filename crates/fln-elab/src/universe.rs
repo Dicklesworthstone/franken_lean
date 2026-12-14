@@ -349,6 +349,15 @@ impl UniverseStore {
         }
     }
 
+    /// Register a fresh universe metavariable created during unification
+    /// (`solveSelfMax`), which may run inside a speculative trial. If the
+    /// enclosing trial rolls back, the unreferenced fresh hole is unreachable.
+    pub(crate) fn register_fresh_unify(&mut self, id: LMVarId) {
+        if let Some(fresh) = &mut self.assignment_scope {
+            fresh.insert(id);
+        }
+    }
+
     pub(crate) fn assignment_permitted(&self, id: &LMVarId) -> bool {
         self.assignment_scope
             .as_ref()

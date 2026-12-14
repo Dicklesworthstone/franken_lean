@@ -61,7 +61,7 @@ pub(super) enum SearchResult {
 /// returns to the solver, which validates it as any other assignment.
 pub(super) struct PendingInstances<'c> {
     context: &'c Context,
-    registry: Option<InstanceRegistry>,
+    registry: Option<std::sync::Arc<InstanceRegistry>>,
     fault: Option<NatDefinitionElabError>,
 }
 
@@ -87,14 +87,13 @@ impl<'c> PendingInstances<'c> {
     ) -> Result<Option<(Expr, Name)>, NatDefinitionElabError> {
         if self.registry.is_none() {
             self.registry = Some(
-                InstanceRegistry::read_with_scopes(
-                    &trial.txn.env,
-                    &trial.source_scope.instance_scopes,
-                )
-                .map_err(registry_error)?,
+                self.context
+                    .registry_cache
+                    .read_with_scopes(&trial.txn.env, &trial.source_scope.instance_scopes)
+                    .map_err(registry_error)?,
             );
         }
-        let registry = self.registry.as_ref().expect("registry read above");
+        let registry = self.registry.as_deref().expect("registry read above");
         if trial.search_instance(goal.clone(), registry)? != SearchResult::Solved {
             return Ok(None);
         }
@@ -1473,7 +1472,18 @@ impl Context {
                 positions.push(position);
                 arg
             } else {
-                self.hole(binder_type.clone())?
+                let arg = self.hole(binder_type.clone())?;
+                if let ExprNode::MVar { id } = arg.node()
+                    && result_head(binder_type).is_some_and(|class| registry.is_class(&class))
+                {
+                    // Mirror `synthPendingImp` (`Lean/Meta/SynthInstance.lean:1382`):
+                    // a non-opaque implicit class binder (such as `{inst : Applicative f}`
+                    // in `LawfulApplicative.toLawfulFunctor`) can be synthesized on demand
+                    // when a parent projection like `Applicative.toFunctor ?inst` blocks
+                    // candidate-conclusion unification.
+                    self.pending_synth_holes.insert(id.clone());
+                }
+                arg
             };
             term.type_ = self.substitute(&body, &arg)?;
             term.value = Expr::app(term.value, arg);
@@ -1825,15 +1835,33 @@ impl Context {
                     self.assign_instance_answer(&frames[0], value)?;
                     return Ok(SearchResult::Solved);
                 }
-                if value.has_expr_mvar()
-                    || actual.has_expr_mvar()
-                    || ((value.has_level_mvar() || actual.has_level_mvar())
-                        && !self
-                            .level_holes(&[value.clone(), actual.clone()])?
-                            .is_subset(&self.level_holes(&scope)?))
-                {
+                if value.has_expr_mvar() || actual.has_expr_mvar() {
                     self.retry_instance_choice(&mut frames, &mut history)?;
                     continue;
+                }
+                // Before reconciling erased outParam outputs with `expected`,
+                // allow universe holes that appear in `actual` (at the root) or
+                // in this prerequisite's `expected` type (which the parent's
+                // reconciliation will unify with the outer goal's outParam
+                // level, e.g. `OptionT.instMonadExceptOfPUnit.{u, v, w}`).
+                // Reject any internal universe hole that neither `scope` nor
+                // the frame's own type mentions.
+                if value.has_level_mvar() || actual.has_level_mvar() {
+                    let mut pre_allowed = self.level_holes(&scope)?;
+                    if index == 0 {
+                        pre_allowed.extend(self.level_holes(std::slice::from_ref(&actual))?);
+                    } else {
+                        pre_allowed.extend(
+                            self.level_holes(std::slice::from_ref(&frames[index].expected))?,
+                        );
+                    }
+                    if !self
+                        .level_holes(&[value.clone(), actual.clone()])?
+                        .is_subset(&pre_allowed)
+                    {
+                        self.retry_instance_choice(&mut frames, &mut history)?;
+                        continue;
+                    }
                 }
                 // Only the outer selection hides existing output values;
                 // prerequisites preserve their original output constraints.
@@ -1846,7 +1874,7 @@ impl Context {
                 // after selection (including ordinary aliases such as Id or
                 // OrderDual). Keep this equation mandatory even when ground;
                 // candidate matching above remains abbreviation-only.
-                match self.reconcile_instance_outputs(&frames[index], actual, expected) {
+                match self.reconcile_instance_outputs(&frames[index], actual.clone(), expected) {
                     Ok(()) => {}
                     Err(error) if nonmatch(&error) => {
                         let failed = frames.pop().expect("current instance frame");
@@ -1860,6 +1888,16 @@ impl Context {
                     Err(error) => return Err(error),
                 }
                 value = self.instantiate(&value)?;
+                if index == 0 && (value.has_level_mvar() || actual.has_level_mvar()) {
+                    let actual = self.instantiate(&actual)?;
+                    if !self
+                        .level_holes(&[value.clone(), actual])?
+                        .is_subset(&self.level_holes(&scope)?)
+                    {
+                        self.retry_instance_choice(&mut frames, &mut history)?;
+                        continue;
+                    }
+                }
                 value = self.close_instance_answer(&frames[index], value)?;
                 if frames[index].replay_first {
                     frames[index].replay_first = false;

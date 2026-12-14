@@ -301,16 +301,19 @@ impl Context {
                     self.do_operation_result_hint(&state.function, &codomain, expected)?;
                     self.constrain_result_hint(&codomain, expected)?;
                 } else if propagates_early
-                    && !state.positional.is_empty()
-                    && state.named.is_empty()
                     && !state.ellipsis
                     && state.eta.is_empty()
                     && let Some(expected) = &state.result_expected
                     && self
                         .application_result_out_param(&state.function, state.explicit)?
                         .is_none()
-                    && let Some(result) =
-                        self.independent_result(&codomain, state.positional.len(), state.explicit)?
+                    && let Some(result) = self.independent_result_named(
+                        &codomain,
+                        state.positional.len(),
+                        &state.named,
+                        state.explicit,
+                        state.ellipsis,
+                    )?
                     && self.instantiate(expected)? != Expr::sort(Level::zero())
                 {
                     self.constrain_result_hint(&result, expected)?;
@@ -546,6 +549,104 @@ impl Context {
     /// de Bruijn variables. Dependence is transitive through intervening types.
     /// Fresh local names cannot become source-visible, and every exit restores
     /// the caller context. The query performs no speculative assignments.
+    /// The pin's `getResultingTypeCore?` (vendored `Lean/Elab/App.lean:449-502`)
+    /// with remaining named arguments and optional/auto parameters: returns the
+    /// application's resulting type once it depends on none of the unelaborated
+    /// positional, named, implicit, or optional/auto arguments.
+    fn independent_result_named(
+        &mut self,
+        type_: &Expr,
+        count: usize,
+        named: &[Named<'_>],
+        explicit: bool,
+        ellipsis: bool,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut remaining = count;
+        let mut remaining_named: Vec<&Named<'_>> = named.iter().collect();
+        let mut current = type_.clone();
+        loop {
+            self.tick()?;
+            let reduced = if matches!(current.node(), ExprNode::ForallE { .. })
+                || current.has_loose_bvars()
+            {
+                current.clone()
+            } else {
+                self.whnf(&current)?
+            };
+            if let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = reduced.node()
+            {
+                if let Some(position) = remaining_named
+                    .iter()
+                    .position(|arg| &arg.name == binder_name)
+                {
+                    remaining_named.remove(position);
+                    current = body.clone();
+                    continue;
+                }
+                if !explicit
+                    && *binder_info == BinderInfo::StrictImplicit
+                    && remaining == 0
+                    && remaining_named.is_empty()
+                {
+                    break;
+                }
+                if !explicit && *binder_info != BinderInfo::Default {
+                    current = body.clone();
+                    continue;
+                }
+                if remaining > 0 {
+                    remaining -= 1;
+                    current = body.clone();
+                    continue;
+                }
+                if ellipsis
+                    || (!explicit
+                        && (optional::default_value(binder_type).is_some()
+                            || optional::is_auto_param(binder_type)))
+                {
+                    current = body.clone();
+                    continue;
+                }
+                if reduced.has_loose_bvars() {
+                    return Ok(None);
+                }
+                if !remaining_named.is_empty() {
+                    let tail: Vec<Named<'_>> = remaining_named
+                        .iter()
+                        .map(|arg| Named {
+                            name: arg.name.clone(),
+                            value: match &arg.value {
+                                ApplicationValue::Syntax(s) => ApplicationValue::Syntax(s),
+                                ApplicationValue::Elaborated(t) => {
+                                    ApplicationValue::Elaborated(t.clone())
+                                }
+                            },
+                        })
+                        .collect();
+                    if self.named_argument_depends_on_current(&reduced, &tail)? {
+                        current = body.clone();
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                if !explicit && self.has_optional_or_auto_parameter(&reduced)? {
+                    return Ok(None);
+                }
+                break;
+            }
+            if remaining > 0 || !remaining_named.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        Ok((!current.has_loose_bvars()).then_some(current))
+    }
+
     fn named_argument_depends_on_current(
         &mut self,
         type_: &Expr,

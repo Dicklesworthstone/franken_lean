@@ -77,6 +77,12 @@ impl<'a> PendingState<'a> {
     pub(super) fn spent(&self) -> u64 {
         self.spent
     }
+
+    pub(super) fn owns_pending(&self, goal: &MVarId) -> bool {
+        self.owner
+            .as_deref()
+            .is_some_and(|owner| owner.owns_pending(goal))
+    }
 }
 
 impl Engine<'_> {
@@ -262,6 +268,35 @@ impl Engine<'_> {
         let Some(blocker) = self.reduction_blocker(neutral, locals)? else {
             return Ok(false);
         };
+        // Fast path: when `blocker` is already owned by `synthPending`, not yet
+        // declined in this generation, has a ground type (no expr mvars), and
+        // is the sole expression metavariable in `children`, defer directly to
+        // `synthPending` before running `try_congruence_equations(children)`.
+        // Otherwise record-eta on multi-field class dictionaries (e.g.
+        // `@Monad.toApplicative (ReaderT ρ m) ?inst =?= Applicative.mk ...`)
+        // recursively trials all 5 fields and nested lambdas (~33k heartbeats)
+        // only to fail with `made_assignments: false` and defer the exact same
+        // parent equation. If `synthPending` declines `blocker`, the next pass
+        // falls through to `try_congruence_equations`.
+        let blocker_ready = self
+            .pending
+            .owner
+            .as_deref()
+            .is_some_and(|owner| owner.owns_pending(&blocker))
+            && !(self.pending.generation == Some(self.generation())
+                && self.pending.declined.contains(&blocker))
+            && match self.work.mvars.get_decl(&blocker) {
+                Some(decl) if decl.depth <= self.budget.max_metavar_depth => {
+                    let ty = decl.type_.clone();
+                    !self.instantiate(&ty)?.has_expr_mvar()
+                }
+                _ => false,
+            };
+        if blocker_ready && self.eta_has_only_receiver_hole(children, &blocker)? {
+            return Err(UnificationError::Deferred(
+                UnificationDeferred::UnsupportedEquation,
+            ));
+        }
         match self.try_congruence_equations(children, false, false)? {
             super::application_congruence::CongruenceResult::Solved => Ok(true),
             super::application_congruence::CongruenceResult::Refused {
@@ -612,12 +647,52 @@ impl Engine<'_> {
             return Err(UnificationError::LooseBoundVariable);
         }
         let value = self.instantiate(&value)?;
-        if value.has_expr_mvar() || value.has_level_mvar() {
+        if value.has_expr_mvar() {
             return Ok(false);
         }
-        let free = self.scan(&value)?.fvars;
-        if free.iter().any(|id| !declaration.lctx.contains(id)) {
+        let value_facts = self.scan(&value)?;
+        if value_facts
+            .fvars
+            .iter()
+            .any(|id| !declaration.lctx.contains(id))
+        {
             return Ok(false);
+        }
+        // Mirror the pin's `synthInstance?` (`withNewMCtxDepth (allowLevelAssignments := true)`):
+        // synthesized instances may mention universe metavariables already present in the
+        // goal's type or local context (e.g. auto-bound `[Monad m]` with `m : Type ?u → Type ?v`),
+        // which `check_prepared_value` generalizes before K1 validation, while any out-of-scope
+        // trial-local universe hole is still refused.
+        if !value_facts.uvars.is_empty() {
+            let mut allowed_uvars = HashSet::new();
+            let goal_type = self.instantiate(&declaration.type_)?;
+            if goal_type.has_level_mvar() {
+                allowed_uvars.extend(self.scan(&goal_type)?.uvars);
+            }
+            for local in declaration.lctx.decls() {
+                self.meter.node()?;
+                if local.type_.has_level_mvar() || local.type_.has_expr_mvar() {
+                    let local_type = self.instantiate(&local.type_)?;
+                    if local_type.has_level_mvar() {
+                        allowed_uvars.extend(self.scan(&local_type)?.uvars);
+                    }
+                }
+                if let Some(local_value) = &local.value
+                    && (local_value.has_level_mvar() || local_value.has_expr_mvar())
+                {
+                    let local_value = self.instantiate(local_value)?;
+                    if local_value.has_level_mvar() {
+                        allowed_uvars.extend(self.scan(&local_value)?.uvars);
+                    }
+                }
+            }
+            if value_facts
+                .uvars
+                .iter()
+                .any(|id| !allowed_uvars.contains(id))
+            {
+                return Ok(false);
+            }
         }
         let typing =
             self.assignment_type_equation(&declaration.type_, &value, &declaration.lctx)?;

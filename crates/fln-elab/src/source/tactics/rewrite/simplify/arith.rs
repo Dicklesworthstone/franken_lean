@@ -921,7 +921,7 @@ impl Context {
                     head = f;
                 }
                 args.reverse();
-                let Some(visit) = self.simp_application_argument_kinds(head, args.len()) else {
+                let Some(visit) = self.simp_application_argument_kinds(head, &args) else {
                     let mut all = vec![head];
                     all.extend(args);
                     return all;
@@ -971,8 +971,9 @@ impl Context {
             spine.push((head, a));
             head = f;
         }
+        let forward_args: Vec<&Expr> = spine.iter().rev().map(|(_, a)| *a).collect();
         let visit = self
-            .simp_application_argument_kinds(head, spine.len())
+            .simp_application_argument_kinds(head, &forward_args)
             .unwrap_or_else(|| vec![true; spine.len()]);
         let mut children = Vec::new();
         children.extend(spine.iter().skip(1).map(|(prefix, _)| (*prefix, true)));
@@ -993,7 +994,7 @@ impl Context {
     pub(in crate::source::tactics::rewrite) fn simp_application_argument_kinds(
         &self,
         head: &Expr,
-        count: usize,
+        args: &[&Expr],
     ) -> Option<Vec<bool>> {
         let type_ = match head.node() {
             ExprNode::Const { name, .. } => self
@@ -1004,13 +1005,21 @@ impl Context {
             ExprNode::FVar { id } => self.txn.lctx.find(id).map(|local| local.type_.clone()),
             _ => None,
         }?;
-        Some(self.simp_arith_argument_kinds(&type_, count))
+        Some(self.simp_arith_argument_kinds_with_args(&type_, args))
     }
 
-    /// For each of `count` arguments of a function of type `type_`, whether simp rewrites it
-    /// (`CongrArgKind.eq`): `getCongrSimpKinds` and `fixKindsForDependencies` over the
-    /// declared telescope. An argument past the telescope is rewritten.
-    pub(super) fn simp_arith_argument_kinds(&self, type_: &Expr, count: usize) -> Vec<bool> {
+    /// Argument-aware `getCongrSimpKinds` and `fixKindsForDependencies` over the
+    /// declared telescope: accounts for closed lambda arguments (such as a
+    /// non-dependent motive `fun _ _ _ => β` passed to a matcher
+    /// `Option.elim.match_1` or recursor) that ignore parameters of
+    /// `motive d₁ ... dₖ`, mirroring `simpMatchDiscrs?` / `simpAppUsingCongr`.
+    /// An argument past the telescope is rewritten.
+    pub(super) fn simp_arith_argument_kinds_with_args(
+        &self,
+        type_: &Expr,
+        args: &[&Expr],
+    ) -> Vec<bool> {
+        let count = args.len();
         #[derive(Clone, Copy, PartialEq)]
         enum Kind {
             Eq,
@@ -1034,12 +1043,121 @@ impl Context {
             result = body;
         }
         let n = binders.len();
+        // Record which lambda parameters each closed lambda argument actually
+        // uses, so `motive x x_1 x_2` under `motive := fun _ _ _ => β` does not
+        // spuriously mark discriminants `x`, `x_1`, `x_2` as `Fixed`.
+        let lambda_used: Vec<Option<Vec<bool>>> = (0..n)
+            .map(|m| {
+                let mut arg = *args.get(m)?;
+                while let ExprNode::MData { expr, .. } = arg.node() {
+                    arg = expr;
+                }
+                if arg.has_loose_bvars() || !matches!(arg.node(), ExprNode::Lam { .. }) {
+                    return None;
+                }
+                let mut body = arg;
+                let mut arity = 0usize;
+                while let ExprNode::Lam { body: inner, .. } = body.node() {
+                    arity += 1;
+                    body = inner;
+                }
+                let used: Vec<bool> = (0..arity)
+                    .map(|r| body.has_loose_bvar((arity - 1 - r) as u32))
+                    .collect();
+                used.iter().any(|u| !*u).then_some(used)
+            })
+            .collect();
+        let has_ignoring_lambda = lambda_used.iter().any(Option::is_some);
+        let expr_uses_param = |expr: &Expr, depth: usize, param: usize| -> bool {
+            let target_outer = (depth - 1 - param) as u32;
+            if !has_ignoring_lambda {
+                return expr.has_loose_bvar(target_outer);
+            }
+            if !expr.has_loose_bvar(target_outer) {
+                return false;
+            }
+            let mut work: Vec<(&Expr, u32)> = vec![(expr, 0)];
+            let mut seen = std::collections::HashSet::new();
+            while let Some((node, local)) = work.pop() {
+                if !node.has_loose_bvars()
+                    || !seen.insert((std::ptr::from_ref(node.node()) as usize, local))
+                {
+                    continue;
+                }
+                if matches!(node.node(), ExprNode::App { .. }) {
+                    let mut head = node;
+                    let mut app_args = Vec::new();
+                    loop {
+                        match head.node() {
+                            ExprNode::App { f, a } => {
+                                app_args.push(a);
+                                head = f;
+                            }
+                            ExprNode::MData { expr, .. } => head = expr,
+                            _ => break,
+                        }
+                    }
+                    app_args.reverse();
+                    if let ExprNode::BVar { idx } = head.node()
+                        && *idx >= local
+                    {
+                        let outer_idx = (*idx - local) as usize;
+                        if outer_idx < depth {
+                            let callee = depth - 1 - outer_idx;
+                            if callee == param {
+                                return true;
+                            }
+                            if let Some(used) = lambda_used.get(callee).and_then(Option::as_deref) {
+                                for (r, arg) in app_args.into_iter().enumerate() {
+                                    if r >= used.len() || used[r] {
+                                        work.push((arg, local));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                match node.node() {
+                    ExprNode::BVar { idx } => {
+                        if *idx == local + target_outer {
+                            return true;
+                        }
+                    }
+                    ExprNode::App { f, a } => {
+                        work.push((a, local));
+                        work.push((f, local));
+                    }
+                    ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        work.push((body, local + 1));
+                        work.push((binder_type, local));
+                    }
+                    ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        work.push((body, local + 1));
+                        work.push((value, local));
+                        work.push((type_, local));
+                    }
+                    ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                        work.push((expr, local));
+                    }
+                    _ => {}
+                }
+            }
+            false
+        };
         // Parameter `i` occurs in the type of parameter `j > i` as `BVar(j - 1 - i)`.
-        let depends = |j: usize, i: usize| binders[j].0.has_loose_bvar((j - 1 - i) as u32);
+        let depends = |j: usize, i: usize| expr_uses_param(binders[j].0, j, i);
         let mut kinds = Vec::with_capacity(n);
         for i in 0..n {
             let (binder_type, info) = binders[i];
-            let kind = if result.has_loose_bvar((n - 1 - i) as u32) {
+            let kind = if expr_uses_param(result, n, i) {
                 Kind::Fixed
             } else if self.simp_arith_is_proof_type(binder_type, &binders[..i]) {
                 Kind::Cast

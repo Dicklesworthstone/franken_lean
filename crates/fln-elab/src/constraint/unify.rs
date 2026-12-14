@@ -81,6 +81,13 @@ pub struct UnificationBudget {
     /// compared before either side is reduced. Only `rw`'s occurrence query sets it;
     /// elsewhere offsets are still compared after delta exposes `Nat.add`.
     pub offset_constraints: bool,
+    /// Enable the pin's exact `solveSelfMax` MGU (`?m =?= max ?m v` -> `?m := max ?n v`,
+    /// vendored `Lean/Meta/LevelDefEq.lean:38-44, 116-118`) inside `Engine::levels`.
+    pub solve_self_max: bool,
+    /// Enable the pin's fixed-point universe approximations (`tryApproxSelfMax` and
+    /// `tryApproxMaxMax`, vendored `Lean/Meta/LevelDefEq.lean:50-85`, `Basic.lean:2634-2637`)
+    /// only after all exact unification rules reach a fixed point with no progress.
+    pub univ_approx: bool,
     /// A separate, caller-calibrated bound for each assignment's K1 check.
     pub kernel: Budget,
 }
@@ -102,6 +109,8 @@ impl UnificationBudget {
             zeta_delta: true,
             proof_irrelevance: true,
             offset_constraints: false,
+            solve_self_max: false,
+            univ_approx: false,
             kernel,
         }
     }
@@ -343,6 +352,116 @@ fn facts(expr: &Expr, meter: &mut Meter<'_>) -> Result<Facts, UnificationError> 
 /// This is a metered sufficient conversion test, not a choice of hole values.
 fn simplify_level(level: &Level, meter: &mut Meter<'_>) -> Result<Level, UnificationError> {
     normalize::simplify(level, meter)
+}
+
+fn level_contains_mvar(
+    level: &Level,
+    target: &LMVarId,
+    meter: &mut Meter<'_>,
+) -> Result<bool, UnificationError> {
+    let mut stack = vec![level];
+    let mut visited = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(std::ptr::from_ref(cur)) {
+            continue;
+        }
+        meter.node()?;
+        match cur.view() {
+            LevelView::MVar(id) if id == target => return Ok(true),
+            LevelView::Succ(inner) => stack.push(inner),
+            LevelView::Max(a, b) | LevelView::IMax(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Mirror Lean 4's `strictOccursMax` (`Lean/Meta/LevelDefEq.lean:20-26`):
+/// true iff `target` occurs strictly inside some non-`max` operand of a `max`.
+fn level_strict_occurs_max(
+    target: &LMVarId,
+    level: &Level,
+    meter: &mut Meter<'_>,
+) -> Result<bool, UnificationError> {
+    let mut stack = vec![level];
+    while let Some(cur) = stack.pop() {
+        meter.node()?;
+        match cur.view() {
+            LevelView::Max(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            LevelView::MVar(id) if id == target => {}
+            _ => {
+                if level_contains_mvar(cur, target, meter)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Mirror Lean 4's `mkMaxArgsDiff` (`Lean/Meta/LevelDefEq.lean:29-32`).
+fn level_mk_max_args_diff(
+    target: &LMVarId,
+    level: &Level,
+    initial: Level,
+    meter: &mut Meter<'_>,
+) -> Result<Level, UnificationError> {
+    let mut leaves = Vec::new();
+    let mut stack = vec![level];
+    while let Some(cur) = stack.pop() {
+        meter.node()?;
+        match cur.view() {
+            LevelView::Max(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            LevelView::MVar(id) if id == target => {}
+            _ => leaves.push(cur.clone()),
+        }
+    }
+    let mut acc = initial;
+    for leaf in leaves {
+        meter.node()?;
+        acc = Level::max(acc, leaf).map_err(|_| UnificationError::ExpressionScope)?;
+    }
+    Ok(acc)
+}
+
+/// Mirror Lean 4's `decLevel?` (`Lean/Meta/DecLevel.lean`): decrement one
+/// `Succ` layer across `Max` nodes, returning `None` if any leaf is not `Succ`.
+fn level_dec(level: &Level, meter: &mut Meter<'_>) -> Result<Option<Level>, UnificationError> {
+    enum Step<'a> {
+        Visit(&'a Level),
+        Join,
+    }
+    let mut stack = vec![Step::Visit(level)];
+    let mut out: Vec<Level> = Vec::new();
+    while let Some(step) = stack.pop() {
+        meter.node()?;
+        match step {
+            Step::Visit(node) => match node.view() {
+                LevelView::Succ(inner) => out.push(inner.clone()),
+                LevelView::Max(a, b) => {
+                    stack.push(Step::Join);
+                    stack.push(Step::Visit(b));
+                    stack.push(Step::Visit(a));
+                }
+                _ => return Ok(None),
+            },
+            Step::Join => {
+                let b = out.pop().ok_or(UnificationError::ExpressionScope)?;
+                let a = out.pop().ok_or(UnificationError::ExpressionScope)?;
+                out.push(Level::max(a, b).map_err(|_| UnificationError::ExpressionScope)?);
+            }
+        }
+    }
+    Ok(out.pop())
 }
 
 /// The assignments [`same_terms_with`] reads through: an assigned hole is its value, as
@@ -843,6 +962,71 @@ impl Engine<'_> {
         }
     }
 
+    fn fresh_level_mvar(&mut self) -> Result<LMVarId, UnificationError> {
+        loop {
+            self.meter.tick()?;
+            let index = self.next_local;
+            self.next_local = self
+                .next_local
+                .checked_add(1)
+                .ok_or(UnificationError::ExpressionScope)?;
+            let suffix = index.to_string();
+            let id = LMVarId(Name::from_components(["_fln_unify_u", suffix.as_str()]));
+            if !self.work.universes.is_assigned(&id) {
+                self.work.universes.register_fresh_unify(id.clone());
+                return Ok(id);
+            }
+        }
+    }
+
+    /// Whether `type_` (after peeling any leading `∀` binders) is headed by a
+    /// registered type class (`Lean/Meta/ExprDefEq.lean:646` `isInstanceTyped`).
+    fn is_class_typed(&mut self, type_: &Expr) -> Result<bool, UnificationError> {
+        let mut cursor = type_;
+        loop {
+            self.meter.tick()?;
+            match cursor.node() {
+                ExprNode::ForallE { body, .. } | ExprNode::MData { expr: body, .. } => {
+                    cursor = body;
+                }
+                ExprNode::App { f, .. } => cursor = f,
+                ExprNode::Const { name, .. } => {
+                    return Ok(self
+                        .projection_registry
+                        .read(&self.work.env)
+                        .map_err(UnificationError::InstanceRegistry)?
+                        .is_class(name));
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    /// Queue or eagerly solve an assignment's type equation (`mvarType =?= vType`).
+    /// For non-instance metavariables when the caller's transparency is below
+    /// `Default` (e.g. `rw` / `simp` matching at `Abbreviations` / `Instances`),
+    /// mirror the pin's `checkTypesAndAssign` (`withInferTypeConfig`,
+    /// `Lean/Meta/ExprDefEq.lean:677-682`) so type aliases like `StateT σ m α`
+    /// unify against `∀ x : ?α, ?β x` without leaking `Default` delta into the
+    /// enclosing term comparison.
+    fn enqueue_assignment_type_equation(
+        &mut self,
+        equation: Equation,
+        is_pending_hole: bool,
+        pending: &mut VecDeque<Equation>,
+    ) -> Result<(), UnificationError> {
+        if self.budget.transparency < UnificationTransparency::Default
+            && self.budget.transparency != UnificationTransparency::None
+            && !is_pending_hole
+            && !self.is_class_typed(&equation.0)?
+            && self.try_assignment_type_equation(&equation, pending)?
+        {
+            return Ok(());
+        }
+        pending.push_front(equation);
+        Ok(())
+    }
+
     /// Instantiate the loose bvars that consecutive peeled binders bound in `body`, with the
     /// closed `values` in binder order (outermost first), in one substitution: the pin's
     /// `instantiateRange`/`betaRev`. One substitution per binder would walk every
@@ -1092,9 +1276,10 @@ impl Engine<'_> {
                 other => UnificationError::Metavariable(other),
             })?;
         self.awakened.extend(awakened);
+        let is_pending_hole = self.pending.owns_pending(&candidate.id);
         self.assigned.push(candidate.id);
         if let Some(equation) = typing {
-            pending.push_front(equation);
+            self.enqueue_assignment_type_equation(equation, is_pending_hole, pending)?;
         }
         Ok(true)
     }
@@ -1187,10 +1372,11 @@ impl Engine<'_> {
     fn first_order_postponed(
         &mut self,
         (left, right, locals): &Equation,
+        pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         let left = self.instantiate(left)?;
         let right = self.instantiate(right)?;
-        if self.first_order_sides(&left, &right, locals)? {
+        if self.first_order_sides(&left, &right, locals, pending)? {
             return Ok(true);
         }
         // After `whnfCore` the pin's `isDefEq` reaches `processAssignment` again, before any
@@ -1202,7 +1388,7 @@ impl Engine<'_> {
         {
             return Ok(false);
         }
-        self.first_order_sides(&reduced_left, &reduced_right, locals)
+        self.first_order_sides(&reduced_left, &reduced_right, locals, pending)
     }
 
     fn first_order_sides(
@@ -1210,10 +1396,11 @@ impl Engine<'_> {
         left: &Expr,
         right: &Expr,
         locals: &LocalContext,
+        pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         for (flexible, value) in [(left, right), (right, left)] {
             if self.first_order_at_once(flexible, locals)?
-                && self.first_order_approximation(flexible, value, locals)?
+                && self.first_order_approximation(flexible, value, locals, pending)?
             {
                 return Ok(true);
             }
@@ -1499,22 +1686,67 @@ impl Engine<'_> {
                         // for example ?u = imax ?u 0. Keep that forced solution
                         // without ever storing a cyclic raw assignment.
                         if std::ptr::eq(value, normalized) {
+                            if self.budget.solve_self_max
+                                && matches!(normalized.view(), LevelView::Max(_, _))
+                                && !level_strict_occurs_max(id, normalized, &mut self.meter)?
+                            {
+                                let fresh = self.fresh_level_mvar()?;
+                                let replacement = level_mk_max_args_diff(
+                                    id,
+                                    normalized,
+                                    Level::mvar(fresh),
+                                    &mut self.meter,
+                                )?;
+                                self.assignment_slot()?;
+                                self.work
+                                    .universes
+                                    .assign_scoped(id.clone(), replacement)
+                                    .map_err(|id| {
+                                        UnificationError::Deferred(
+                                            UnificationDeferred::ReadOnlyUniverse(id),
+                                        )
+                                    })?;
+                                self.assigned_levels.push(id.clone());
+                                break;
+                            }
                             return Err(UnificationError::Deferred(
                                 UnificationDeferred::CyclicUniverse(id.clone()),
                             ));
                         }
                         value = normalized;
                     }
-                    self.assignment_slot()?;
-                    self.work
-                        .universes
-                        .assign_scoped(id.clone(), value.clone())
-                        .map_err(|id| {
-                            UnificationError::Deferred(UnificationDeferred::ReadOnlyUniverse(id))
-                        })?;
-                    self.assigned_levels.push(id.clone());
+                    if !self.work.universes.is_assigned(id) {
+                        self.assignment_slot()?;
+                        self.work
+                            .universes
+                            .assign_scoped(id.clone(), value.clone())
+                            .map_err(|id| {
+                                UnificationError::Deferred(UnificationDeferred::ReadOnlyUniverse(
+                                    id,
+                                ))
+                            })?;
+                        self.assigned_levels.push(id.clone());
+                    }
                 }
                 (LevelView::Succ(a), LevelView::Succ(b)) => pending.push((a.clone(), b.clone())),
+                (LevelView::Succ(a), LevelView::Max(_, _)) => {
+                    if let Some(dec) = level_dec(&right, &mut self.meter)? {
+                        pending.push((a.clone(), dec));
+                    } else {
+                        return Err(UnificationError::Deferred(
+                            UnificationDeferred::UnsupportedEquation,
+                        ));
+                    }
+                }
+                (LevelView::Max(_, _), LevelView::Succ(b)) => {
+                    if let Some(dec) = level_dec(&left, &mut self.meter)? {
+                        pending.push((dec, b.clone()));
+                    } else {
+                        return Err(UnificationError::Deferred(
+                            UnificationDeferred::UnsupportedEquation,
+                        ));
+                    }
+                }
                 // Zero has forced preimages even though Max/IMax are not
                 // injective. max a b = 0 requires both operands to be zero;
                 // imax a b = 0 requires only b = 0. Its domain a is arbitrary.
@@ -1543,6 +1775,134 @@ impl Engine<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Fixed-point universe approximations matching `tryApproxSelfMax` and
+    /// `tryApproxMaxMax` (`Lean/Meta/LevelDefEq.lean:50-85`, `Basic.lean:2634-2637`).
+    /// Runs only after all exact unification rules reach a fixed point with no
+    /// progress, committing at most one approximation before replaying `postponed`.
+    fn try_approx_postponed_levels(
+        &mut self,
+        postponed: &VecDeque<Equation>,
+    ) -> Result<bool, UnificationError> {
+        let mut level_pairs: Vec<(Level, Level)> = Vec::new();
+        for (left, right, _) in postponed {
+            self.meter.tick()?;
+            let left = self.instantiate(left)?;
+            let right = self.instantiate(right)?;
+            match (left.node(), right.node()) {
+                (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => {
+                    level_pairs.push((a.clone(), b.clone()));
+                }
+                (
+                    ExprNode::Const {
+                        name: a,
+                        levels: ua,
+                    },
+                    ExprNode::Const {
+                        name: b,
+                        levels: ub,
+                    },
+                ) if a == b && ua.len() == ub.len() => {
+                    for (l, r) in ua.iter().zip(ub) {
+                        level_pairs.push((l.clone(), r.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (raw_a, raw_b) in level_pairs {
+            self.meter.tick()?;
+            let remaining = self
+                .budget
+                .max_visited_nodes
+                .saturating_sub(self.meter.nodes);
+            let a = self
+                .work
+                .universes
+                .instantiate_with_limit(&raw_a, remaining)
+                .map_err(UnificationError::Universe)?;
+            let b = self
+                .work
+                .universes
+                .instantiate_with_limit(&raw_b, remaining)
+                .map_err(UnificationError::Universe)?;
+            let mut a = simplify_level(&a, &mut self.meter)?;
+            let mut b = simplify_level(&b, &mut self.meter)?;
+            loop {
+                self.meter.tick()?;
+                if let (Some(da), Some(db)) = (
+                    level_dec(&a, &mut self.meter)?,
+                    level_dec(&b, &mut self.meter)?,
+                ) {
+                    a = simplify_level(&da, &mut self.meter)?;
+                    b = simplify_level(&db, &mut self.meter)?;
+                } else {
+                    break;
+                }
+            }
+            if same_levels(&a, &b, &mut self.meter)? {
+                continue;
+            }
+            for (lhs, rhs) in [(&a, &b), (&b, &a)] {
+                if let LevelView::Max(m1, m2) = rhs.view() {
+                    // `tryApproxSelfMax`: `u =?= max u ?m` -> `?m := u`.
+                    for (other, cand) in [(m1, m2), (m2, m1)] {
+                        if let LevelView::MVar(id) = cand.view()
+                            && self.work.universes.assignment_permitted(id)
+                            && same_levels(other, lhs, &mut self.meter)?
+                            && !level_contains_mvar(lhs, id, &mut self.meter)?
+                        {
+                            self.assignment_slot()?;
+                            self.work
+                                .universes
+                                .assign_scoped(id.clone(), lhs.clone())
+                                .map_err(|id| {
+                                    UnificationError::Deferred(
+                                        UnificationDeferred::ReadOnlyUniverse(id),
+                                    )
+                                })?;
+                            self.assigned_levels.push(id.clone());
+                            return Ok(true);
+                        }
+                    }
+                    // `tryApproxMaxMax`: `max u₁ u₂ =?= max u₁ ?w` -> `?w := u₂`.
+                    if let LevelView::Max(u1, u2) = lhs.view() {
+                        for (other, cand) in [(m1, m2), (m2, m1)] {
+                            if let LevelView::MVar(id) = cand.view()
+                                && self.work.universes.assignment_permitted(id)
+                            {
+                                let chosen = if same_levels(other, u1, &mut self.meter)?
+                                    && !level_contains_mvar(u2, id, &mut self.meter)?
+                                {
+                                    Some(u2)
+                                } else if same_levels(other, u2, &mut self.meter)?
+                                    && !level_contains_mvar(u1, id, &mut self.meter)?
+                                {
+                                    Some(u1)
+                                } else {
+                                    None
+                                };
+                                if let Some(chosen) = chosen {
+                                    self.assignment_slot()?;
+                                    self.work
+                                        .universes
+                                        .assign_scoped(id.clone(), chosen.clone())
+                                        .map_err(|id| {
+                                            UnificationError::Deferred(
+                                                UnificationDeferred::ReadOnlyUniverse(id),
+                                            )
+                                        })?;
+                                    self.assigned_levels.push(id.clone());
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// One constructor layer of the canonical admitted Nat family. A literal
@@ -1729,7 +2089,7 @@ impl Engine<'_> {
             // `?m σ =?= StateT δ (StateT σ Id) σ` assigns `?m := StateT δ (StateT σ Id)`
             // before `StateT` can unfold.
             if self.eager_first_order(flex, locals)?
-                && self.first_order_approximation(flex, rigid, locals)?
+                && self.first_order_approximation(flex, rigid, locals, pending)?
             {
                 return Ok(());
             }
@@ -1743,6 +2103,23 @@ impl Engine<'_> {
         }
         if self.budget.offset_constraints && self.class_offset_step(left, right, locals, pending)? {
             return Ok(());
+        }
+        // Mirror the pin's `whnfCore` -> `isDefEqDelta`'s `tryHeuristic` for
+        // `Abbreviations` transparency when metavariables are present: try
+        // shared-head argument congruence before unfolding a reducible head
+        // such as `MonadControlT.stM` (whose arguments carry `m =?= ?m`,
+        // unblocking `[MonadControlT ?m (ExceptT ε m)]`).
+        if self.budget.transparency == UnificationTransparency::Abbreviations
+            && (left.has_expr_mvar() || right.has_expr_mvar())
+        {
+            let lazy_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
+            let lazy_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
+            if self.same_up_to_assignment(&lazy_left, &lazy_right)? {
+                return Ok(());
+            }
+            if self.try_shared_head_congruence(&lazy_left, &lazy_right, locals, pending)? {
+                return Ok(());
+            }
         }
         // At instances and implicit transparency the pin's `isExprDefEqExpensive` reduces
         // both sides with `whnfCore` alone. A shared head's arguments are then
@@ -1763,6 +2140,48 @@ impl Engine<'_> {
             }
             if self.try_shared_head_congruence(&lazy_left, &lazy_right, locals, pending)? {
                 return Ok(());
+            }
+            // Mirror `unfoldNonProjFnDefEq`'s `packedInstanceOf?` before eager
+            // WHNF destroys intermediate class projections (e.g.
+            // `@Monad.toApplicative Option ?inst =?= @Alternative.toApplicative Option instAlternativeOption`).
+            fn head_const(expr: &Expr) -> Option<&Name> {
+                let mut cursor = expr;
+                loop {
+                    match cursor.node() {
+                        ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } => cursor = f,
+                        ExprNode::Const { name, .. } => return Some(name),
+                        _ => return None,
+                    }
+                }
+            }
+            if let (Some(left_name), Some(right_name)) =
+                (head_const(&lazy_left), head_const(&lazy_right))
+                && left_name != right_name
+            {
+                if let Some(unpacked_left) =
+                    self.packed_instance_of(&lazy_left, right_name, locals)?
+                    && (self.same_up_to_assignment(&unpacked_left, &lazy_right)?
+                        || self.try_shared_head_congruence(
+                            &unpacked_left,
+                            &lazy_right,
+                            locals,
+                            pending,
+                        )?)
+                {
+                    return Ok(());
+                }
+                if let Some(unpacked_right) =
+                    self.packed_instance_of(&lazy_right, left_name, locals)?
+                    && (self.same_up_to_assignment(&lazy_left, &unpacked_right)?
+                        || self.try_shared_head_congruence(
+                            &lazy_left,
+                            &unpacked_right,
+                            locals,
+                            pending,
+                        )?)
+                {
+                    return Ok(());
+                }
             }
             let left = if self.head_is_defn(&lazy_left) {
                 self.whnf_for_comparison(&lazy_left, locals)?
@@ -1803,7 +2222,7 @@ impl Engine<'_> {
             // `processAssignment'` after reduction: the same immediate first-order attempt
             // before the pattern rule, which leaves such an application unassigned.
             if self.eager_first_order(lhs, locals)?
-                && self.first_order_approximation(lhs, rhs, locals)?
+                && self.first_order_approximation(lhs, rhs, locals, pending)?
             {
                 return Ok(());
             }
@@ -2386,7 +2805,11 @@ impl Engine<'_> {
             }
             if typing_generation != Some(current_generation) {
                 typing_generation = Some(current_generation);
-                let mut typing = self.retry_assignment_types_from(assigned_start)?;
+                let raw_typing = self.retry_assignment_types_from(assigned_start)?;
+                let mut typing = VecDeque::new();
+                for equation in raw_typing {
+                    self.enqueue_assignment_type_equation(equation, false, &mut typing)?;
+                }
                 for obligation in typings {
                     self.meter.node()?;
                     if let Some(equation) = self.value_type_equation(
@@ -2431,7 +2854,7 @@ impl Engine<'_> {
                     // comes after ordinary constraints and pending instances, and before head
                     // recovery, which only aligns suffixes that are already equal.
                     for equation in &postponed {
-                        if self.first_order_postponed(equation)? {
+                        if self.first_order_postponed(equation, &mut pending)? {
                             progress = true;
                             break;
                         }
@@ -2480,6 +2903,12 @@ impl Engine<'_> {
                             break;
                         }
                     }
+                }
+                if !progress
+                    && self.budget.univ_approx
+                    && self.try_approx_postponed_levels(&postponed)?
+                {
+                    progress = true;
                 }
                 if !progress {
                     return Err(UnificationError::Deferred(

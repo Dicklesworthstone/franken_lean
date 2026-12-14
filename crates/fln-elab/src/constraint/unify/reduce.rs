@@ -59,6 +59,7 @@ enum Continuation {
         arguments: Vec<Expr>,
         projection: crate::records::projection::ClassProjection,
         transparency: UnificationTransparency,
+        fallback_unfold: bool,
     },
     Recursor {
         head: Expr,
@@ -223,6 +224,42 @@ impl Engine<'_> {
                                         .can_unfold(&self.work.env, name, definition.hints)
                                         .map_err(UnificationError::Reducibility)? =>
                             {
+                                // `backward.whnf.reducibleClassField` (`Lean/Meta/WHNF.lean:822-835`):
+                                // unfolding a `@[reducible]` class field at `.reducible`
+                                // (`Abbreviations`) transparency also reduces the exposed
+                                // instance projection at `.instances` transparency (e.g.
+                                // `stM m (StateT σ m) α ~> Prod α σ`), falling back to the
+                                // unfolded `Expr::Proj` when the receiver is stuck.
+                                if transparency == UnificationTransparency::Abbreviations
+                                    && self.budget.proj
+                                    && let Some(projection) =
+                                        crate::records::projection::class_projection(
+                                            &self.work.env,
+                                            definition,
+                                            || self.meter.node(),
+                                        )?
+                                    && args.len() > projection.parameters
+                                    && self
+                                        .projection_registry
+                                        .read(&self.work.env)
+                                        .map_err(UnificationError::InstanceRegistry)?
+                                        .is_class(&projection.structure)
+                                {
+                                    let receiver =
+                                        args[args.len() - projection.parameters - 1].clone();
+                                    continuations.push(Continuation::ClassProjection {
+                                        head,
+                                        arguments: std::mem::take(&mut args),
+                                        projection,
+                                        transparency,
+                                        fallback_unfold: true,
+                                    });
+                                    transparency = UnificationTransparency::Instances;
+                                    std::mem::swap(&mut memo, &mut instance_memo);
+                                    (head, args, complete) =
+                                        self.demand(receiver, &mut memo, &mut continuations)?;
+                                    continue;
+                                }
                                 let value = definition.value.clone();
                                 let parameters = definition.base.level_params.clone();
                                 // Unfolding `Nat.add` or `Nat.sub` takes its smart-unfolding step instead.
@@ -279,6 +316,7 @@ impl Engine<'_> {
                                     arguments: std::mem::take(&mut args),
                                     projection,
                                     transparency,
+                                    fallback_unfold: false,
                                 });
                                 if transparency == UnificationTransparency::Implicit {
                                     transparency = UnificationTransparency::Instances;
@@ -517,6 +555,7 @@ impl Engine<'_> {
                         arguments: mut outer,
                         projection,
                         transparency: caller,
+                        fallback_unfold,
                     } => {
                         if caller != transparency {
                             transparency = caller;
@@ -535,8 +574,15 @@ impl Engine<'_> {
                             head = self.apply_exposed_function(head, &mut args)?;
                             continue 'reduce;
                         }
-                        head = projection_head;
-                        args = outer;
+                        if fallback_unfold {
+                            let receiver = outer[outer.len() - projection.parameters - 1].clone();
+                            outer.truncate(outer.len() - projection.parameters - 1);
+                            head = Expr::proj(projection.structure, projection.index, receiver);
+                            args = outer;
+                        } else {
+                            head = projection_head;
+                            args = outer;
+                        }
                     }
                     Continuation::Recursor {
                         head: rec_head,
@@ -784,6 +830,18 @@ impl Engine<'_> {
             (Some(left), Some(right)) => (left, right),
         };
         let same_name = left_candidate.name == right_candidate.name;
+        if !same_name {
+            if let Some(unpacked_left) =
+                self.packed_instance_of(left, &right_candidate.name, locals)?
+            {
+                return Ok(Some((unpacked_left, right.clone())));
+            }
+            if let Some(unpacked_right) =
+                self.packed_instance_of(right, &left_candidate.name, locals)?
+            {
+                return Ok(Some((left.clone(), unpacked_right)));
+            }
+        }
         let preference = if !same_name && left_candidate.reducible != right_candidate.reducible {
             if left_candidate.reducible {
                 std::cmp::Ordering::Less
@@ -825,6 +883,114 @@ impl Engine<'_> {
                 self.unfold_delta(right_candidate, locals)?,
             ))),
         }
+    }
+
+    /// Mirrors Lean's `packedInstanceOf?` (`Lean/Meta/ExprDefEq.lean:1820-1827`):
+    /// unpack a class projection one step at a time while the resulting head is
+    /// still a class projection, returning the first intermediate whose head
+    /// matches `target_head` (e.g. `@Alternative.toApplicative Option instAlternativeOption`
+    /// -> `@Monad.toApplicative Option instMonadOption` to align with
+    /// `@Monad.toApplicative Option ?inst` before eager WHNF destroys it).
+    pub(super) fn packed_instance_of(
+        &mut self,
+        expr: &Expr,
+        target_head: &Name,
+        locals: &LocalContext,
+    ) -> Result<Option<Expr>, UnificationError> {
+        if !self.budget.proj || !self.budget.beta {
+            return Ok(None);
+        }
+        let mut current = expr.clone();
+        for _ in 0..16 {
+            self.meter.tick()?;
+            let mut head = current.clone();
+            let mut arguments = Vec::new();
+            loop {
+                self.meter.node()?;
+                match head.node() {
+                    ExprNode::App { f, a } => {
+                        arguments.push(a.clone());
+                        head = f.clone();
+                    }
+                    ExprNode::MData { expr, .. } => head = expr.clone(),
+                    _ => break,
+                }
+            }
+            let ExprNode::Const { name, levels } = head.node() else {
+                return Ok(None);
+            };
+            let Some(ConstantInfo::Defn(definition)) = self.work.env.find(name) else {
+                return Ok(None);
+            };
+            if definition.safety != DefinitionSafety::Safe
+                || definition.base.level_params.len() != levels.len()
+            {
+                return Ok(None);
+            }
+            let Some(projection) =
+                crate::records::projection::class_projection(&self.work.env, definition, || {
+                    self.meter.node()
+                })?
+            else {
+                return Ok(None);
+            };
+            if arguments.len() <= projection.parameters
+                || crate::reducibility::table(&self.work.env)
+                    .map_err(UnificationError::Reducibility)?
+                    .status(name)
+                    == crate::reducibility::Reducibility::Irreducible
+                || !self
+                    .projection_registry
+                    .read(&self.work.env)
+                    .map_err(UnificationError::InstanceRegistry)?
+                    .is_class(&projection.structure)
+            {
+                return Ok(None);
+            }
+            let receiver = arguments[arguments.len() - projection.parameters - 1].clone();
+            let saved_transparency = self.budget.transparency;
+            if saved_transparency == UnificationTransparency::Implicit {
+                self.budget.transparency = UnificationTransparency::Instances;
+            }
+            let reduced_receiver = self.whnf(&receiver, locals);
+            self.budget.transparency = saved_transparency;
+            let reduced_receiver = reduced_receiver?;
+            let mut recv_head = reduced_receiver;
+            let mut recv_args = Vec::new();
+            loop {
+                self.meter.node()?;
+                match recv_head.node() {
+                    ExprNode::App { f, a } => {
+                        recv_args.push(a.clone());
+                        recv_head = f.clone();
+                    }
+                    ExprNode::MData { expr, .. } => recv_head = expr.clone(),
+                    _ => break,
+                }
+            }
+            let Some(field) = crate::records::constructor_field(
+                &self.work.env,
+                &projection.structure,
+                projection.index,
+                &recv_head,
+                &recv_args,
+            ) else {
+                return Ok(None);
+            };
+            arguments.truncate(arguments.len() - projection.parameters - 1);
+            let applied = self.apply_exposed_function(field, &mut arguments)?;
+            let rebuilt = self.rebuild_application(applied, arguments)?;
+            let next = self.whnf_with_lazy_outer_delta(&rebuilt, locals, true)?;
+            let mut next_head = &next;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = next_head.node() {
+                next_head = f;
+            }
+            if matches!(next_head.node(), ExprNode::Const { name, .. } if name == target_head) {
+                return Ok(Some(next));
+            }
+            current = next;
+        }
+        Ok(None)
     }
 
     /// At `Instances` transparency, a stuck class field call `Mul.mul α inst a b`

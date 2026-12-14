@@ -147,7 +147,7 @@ impl Context {
                     head = f;
                 }
                 args.reverse();
-                let policy = self.simp_application_argument_kinds(head, args.len());
+                let policy = self.simp_application_argument_kinds(head, &args);
                 let mut children = Vec::new();
                 if policy.is_none() {
                     children.push((head.clone(), Edge::Function));
