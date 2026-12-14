@@ -15,7 +15,9 @@
 //! wrappers with provably erased fields. It also projects dictionaries over
 //! unary type constructors, including their methods and checked parents. Ordinary
 //! records and sums can also contain nondependent callbacks over builtin data,
-//! type parameters and nested function arguments. These do not authorize FIR lowering.
+//! type parameters and nested function arguments. Saturated applications of
+//! nontrivial families with uniform type parameters retain their projected
+//! carrier and recursively converted mono arguments. These do not authorize FIR lowering.
 //! Object fields precede Bool scalar bytes; each group preserves source order.
 //! The layout records are extracted from `ToImpureType.lean` and `Irrelevant.lean`.
 //! A separate metadata-only projection covers computed implementations with
@@ -60,7 +62,8 @@ enum DataProfile<'a> {
     /// Metadata-only projection for `.olean` compiler caches (`ctorLayoutExt`,
     /// `impureTypeExt`, `monoTypeExt`, `trivialStructureInfoExt`). Extends
     /// `Runtime` with fields whose types are other closed monomorphic inductives
-    /// (such as nested structures and enums), without widening FIR lowering.
+    /// or saturated nontrivial families with uniform type parameters, without
+    /// widening FIR lowering.
     Metadata,
     Computed {
         logical: &'a Name,
@@ -309,6 +312,81 @@ fn sort_singleton<'a>(
                         if matches!(u.view(), LevelView::Param(n) if n == param))))
 }
 
+/// A saturated family application preserves its name and recursively converts
+/// its type arguments in MonoTypes.toMonoType.visitApp. Only use a checked,
+/// nontrivial family whose carrier is independent of those arguments. A
+/// generic trivial wrapper needs specialization of its relevant field, which
+/// the erased generic projection cannot recover. Value parameters, indices,
+/// special runtime families and nested recursive occurrences remain outside
+/// this profile.
+fn applied_data_mono<'a, E>(
+    ty: &Expr,
+    scope: &mut Vec<MethodBinder>,
+    depth: usize,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+    visited: &mut std::collections::BTreeSet<Name>,
+) -> Result<Option<(IrType, Expr)>, E> {
+    charge(1)?;
+    if depth >= 64 {
+        return Ok(None);
+    }
+    let mut head = ty;
+    let mut arguments = Vec::new();
+    while let ExprNode::App { f, a } = head.node() {
+        charge(1)?;
+        arguments.push(a);
+        head = f;
+    }
+    let ExprNode::Const { name, levels } = head.node() else {
+        return Ok(None);
+    };
+    charge(levels.len() + 1)?;
+    let Some(ConstantInfo::Induct(family)) = find(name) else {
+        return Ok(None);
+    };
+    if family.base.name != *name
+        || arguments.is_empty()
+        || arguments.len() != family.num_params as usize
+        || levels.len() != family.base.level_params.len()
+    {
+        return Ok(None);
+    }
+    let mut signature = &family.base.type_;
+    for _ in &arguments {
+        charge(1)?;
+        let ExprNode::ForallE {
+            binder_type, body, ..
+        } = signature.node()
+        else {
+            return Ok(None);
+        };
+        if !type_sort(binder_type) {
+            return Ok(None);
+        }
+        signature = body;
+    }
+    let Some(data) =
+        CompilerData::project(family, find, charge, DataProfile::Metadata, visited)?
+    else {
+        return Ok(None);
+    };
+    if data.trivial.is_some()
+        || !matches!(data.carrier, IrType::Object | IrType::TObject | IrType::UInt8)
+    {
+        return Ok(None);
+    }
+    let mut mono = Expr::const_(name.clone(), vec![]);
+    for argument in arguments.into_iter().rev() {
+        let Some(argument) = method_mono(argument, scope, depth + 1, find, charge, visited)?
+        else {
+            return Ok(None);
+        };
+        mono = Expr::app(mono, argument);
+    }
+    Ok(Some((data.carrier, mono)))
+}
+
 /// MonoTypes.toMonoType substitutes lcAny under each method binder. Only
 /// type variables and saturated applications of a family parameter may be
 /// erased this way. Track value binders too so a reference to an earlier
@@ -319,6 +397,7 @@ fn method_mono<'a, E>(
     depth: usize,
     find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
     charge: &mut impl FnMut(usize) -> Result<(), E>,
+    visited: &mut std::collections::BTreeSet<Name>,
 ) -> Result<Option<Expr>, E> {
     charge(1)?;
     if depth >= 64 {
@@ -335,7 +414,9 @@ fn method_mono<'a, E>(
             let domain = if is_type {
                 Expr::const_(Name::from_components(["lcErased"]), vec![])
             } else {
-                let Some(domain) = method_mono(binder_type, scope, depth + 1, find, charge)? else {
+                let Some(domain) =
+                    method_mono(binder_type, scope, depth + 1, find, charge, visited)?
+                else {
                     return Ok(None);
                 };
                 domain
@@ -345,7 +426,7 @@ fn method_mono<'a, E>(
             } else {
                 MethodBinder::Value
             });
-            let result = method_mono(body, scope, depth + 1, find, charge);
+            let result = method_mono(body, scope, depth + 1, find, charge, visited);
             scope.pop();
             let result = result?;
             Ok(result.map(|body| Expr::forall_e(binder_name.clone(), domain, body, *binder_info)))
@@ -361,6 +442,9 @@ fn method_mono<'a, E>(
         {
             Ok(Some(Expr::const_(Name::from_components(["lcAny"]), vec![])))
         }
+        ExprNode::App { .. } => Ok(
+            applied_data_mono(ty, scope, depth, find, charge, visited)?.map(|(_, mono)| mono),
+        ),
         ExprNode::Const { name, levels } if levels.is_empty() => {
             // These builtin carriers survive mono-type conversion unchanged.
             // A scalar returned by a callback is not stored inline in the
@@ -855,7 +939,8 @@ impl CompilerData {
                         )
                     }
                     ExprNode::ForallE { .. } if metadata => {
-                        let Some(mono) = method_mono(field_type, &mut scope, 0, find, charge)?
+                        let Some(mono) =
+                            method_mono(field_type, &mut scope, 0, find, charge, visited)?
                         else {
                             return Ok(None);
                         };
@@ -918,6 +1003,14 @@ impl CompilerData {
                             |field| field.mono_type,
                         );
                         (data.carrier, mono)
+                    }
+                    ExprNode::App { .. } if metadata => {
+                        let Some(field) =
+                            applied_data_mono(field_type, &mut scope, 0, find, charge, visited)?
+                        else {
+                            return Ok(None);
+                        };
+                        field
                     }
                     ExprNode::BVar { idx }
                         if let Some(offset) = (*idx as usize).checked_sub(fields.len())

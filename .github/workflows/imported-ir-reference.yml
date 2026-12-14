@@ -13,6 +13,7 @@ on:
       - 'crates/fln/src/ir/source_macros/**'
       - 'crates/fln/src/ir/source_macros.rs'
       - 'crates/fln-olean/src/write/**'
+      - 'crates/fln-olean/tests/compiler_applied_data.rs'
       - 'crates/fln-olean/examples/source_macro_contracts.rs'
       - 'crates/fln/src/lib.rs'
       - 'crates/fln/src/source_check.rs'
@@ -109,6 +110,14 @@ jobs:
           cargo test --locked -p fln-olean --lib callback_ \
             -- --nocapture --test-threads=1 \
             2>&1 | tee target/imported-ir-reference/callback-metadata.log
+      - name: Verify applied container metadata and downstream execution
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln-olean --test compiler_applied_data \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/applied-data-metadata.log
       - name: Verify modular powers through the VM and pinned imported IR
         if: ${{ !cancelled() }}
         shell: bash
@@ -328,6 +337,9 @@ jobs:
           cargo clippy --locked -p fln-admission -p fln -p fln-cli --lib --tests -- -D warnings \
             2>&1 | tee target/imported-ir-reference/clippy.log || status=1
           files=(crates/fln-admission/src/reuse.rs
+            crates/fln-olean/src/write/source/compiler/data.rs
+            crates/fln-olean/src/write/source/compiler/data/tests.rs
+            crates/fln-olean/tests/compiler_applied_data.rs
             crates/fln/src/source_check/modules/reuse.rs
             crates/fln/src/source_check/modules/reuse/composed_tests.rs
             crates/fln/src/imported_ir/constructor_updates.rs

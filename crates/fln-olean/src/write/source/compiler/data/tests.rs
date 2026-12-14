@@ -936,7 +936,15 @@ fn erased_fields_keep_source_indices_without_consuming_runtime_slots() {
 fn method_projection_distinguishes_types_values_and_saturated_parameters() {
     let mut scope = vec![MethodBinder::Unary, MethodBinder::Type, MethodBinder::Value];
     let project = |ty: &Expr, scope: &mut Vec<_>| {
-        method_mono(ty, scope, 0, &mut |_| None, &mut |_| Ok::<_, ()>(())).unwrap()
+        method_mono(
+            ty,
+            scope,
+            0,
+            &mut |_| None,
+            &mut |_| Ok::<_, ()>(()),
+            &mut BTreeSet::new(),
+        )
+        .unwrap()
     };
     let var = |i| Expr::bvar(i).unwrap();
     let any = Expr::const_(name("lcAny"), vec![]);
@@ -958,10 +966,17 @@ fn method_projection_distinguishes_types_values_and_saturated_parameters() {
     assert!(project(&dependent, &mut scope).is_none());
     let mut remaining = 2usize;
     assert_eq!(
-        method_mono(&dependent, &mut scope, 0, &mut |_| None, &mut |work| {
-            remaining = remaining.checked_sub(work).ok_or("budget")?;
-            Ok(())
-        }),
+        method_mono(
+            &dependent,
+            &mut scope,
+            0,
+            &mut |_| None,
+            &mut |work| {
+                remaining = remaining.checked_sub(work).ok_or("budget")?;
+                Ok(())
+            },
+            &mut BTreeSet::new(),
+        ),
         Err("budget")
     );
     assert_eq!(scope.len(), 3);
