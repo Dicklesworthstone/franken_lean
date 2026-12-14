@@ -81,7 +81,19 @@ fn separated(items: &[Syntax]) -> Option<Vec<&Syntax>> {
     Some(found)
 }
 
-/// The numeral a `num` node spells, when it is a decimal one.
+/// Whether a `num` node spells a decimal natural-number literal (of any precision).
+fn is_decimal_numeral(syntax: &Syntax) -> bool {
+    let Some(args) = node_args(syntax, &Name::from_components(["num"])) else {
+        return false;
+    };
+    matches!(
+        args,
+        [Syntax::Atom { val, .. }]
+            if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
+/// The numeral a `num` node spells, when it is a decimal one fitting in `u64`.
 fn numeral(syntax: &Syntax) -> Option<u64> {
     let args = node_args(syntax, &Name::from_components(["num"]))?;
     match args {
@@ -284,19 +296,67 @@ impl Context {
                 break;
             }
         }
+        let written_discr_count = positions.len();
+        if all_param_discrs {
+            // `Lean/Elab/Match.lean` (`generalize := true` default): parameters
+            // whose types transitively mention a written discriminant are appended
+            // as extra dependent discriminants, except for 1-discriminant 1-arm
+            // simple identifier matches (`expandSimpleMatch`).
+            let skip_simple_single = written_discr_count == 1
+                && alternatives.len() == 1
+                && matches!(
+                    alternatives[0].0.as_slice(),
+                    [Syntax::Ident { val, .. }]
+                        if !val.is_anonymous() && !val.has_macro_scopes()
+                );
+            if !skip_simple_single {
+                let mut active = positions.clone();
+                let mut dependent_positions = Vec::new();
+                loop {
+                    let mut grew = false;
+                    for pos in 0..parameters.len() {
+                        if active.contains(&pos) {
+                            continue;
+                        }
+                        let Some(local) = self.txn.lctx.find(&parameters[pos]) else {
+                            return Ok(None);
+                        };
+                        if active
+                            .iter()
+                            .any(|&p| mentions(&local.type_, &parameters[p]))
+                        {
+                            active.push(pos);
+                            dependent_positions.push(pos);
+                            grew = true;
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                dependent_positions.sort_unstable();
+                positions.extend(dependent_positions);
+            }
+        }
         let site_discrs: Vec<crate::source::matcher::Discriminant> = if all_param_discrs {
             let mut out = Vec::with_capacity(positions.len());
-            for &position in &positions {
-                let type_ = self
+            for (index, &position) in positions.iter().enumerate() {
+                let local = self
                     .txn
                     .lctx
                     .find(&parameters[position])
-                    .map(|local| local.type_.clone())
                     .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                let type_ = local.type_.clone();
+                let binder_info = if index < written_discr_count {
+                    BinderInfo::Default
+                } else {
+                    local.binder_info
+                };
                 out.push(crate::source::matcher::Discriminant {
                     value: Expr::fvar(parameters[position].clone()),
                     type_,
                     parameter: Some(position),
+                    binder_info,
                 });
             }
             out
@@ -323,14 +383,20 @@ impl Context {
                     value: discr_value,
                     type_: discr_type,
                     parameter: None,
+                    binder_info: BinderInfo::Default,
                 });
             }
             out
         };
+        let expected_pattern_count = if all_param_discrs {
+            written_discr_count
+        } else {
+            site_discrs.len()
+        };
         let opened = self.txn.lctx.len();
         let mut elaborated = Vec::new();
         for (index, (patterns, rhs)) in alternatives.iter().enumerate() {
-            if patterns.len() != site_discrs.len() {
+            if patterns.len() != expected_pattern_count {
                 return Ok(None);
             }
             let recorded = match macros {
@@ -510,6 +576,36 @@ impl Context {
             };
             elaborated.push(pattern);
         }
+        // Generalized dependent parameters become trailing variable patterns with
+        // refined types (`expected[discr := pat]`) bound in the arm telescope.
+        for column in patterns.len()..discriminants.len() {
+            let Some(pos) = discriminants[column].parameter else {
+                return Ok(None);
+            };
+            let Some(orig_local) = self.txn.lctx.find(&parameters[pos]).cloned() else {
+                return Ok(None);
+            };
+            let mut expected = discriminants[column].type_.clone();
+            for (earlier, pattern) in elaborated.iter().enumerate() {
+                if let Some(earlier_pos) = discriminants[earlier].parameter {
+                    let Some(replaced) = replace_fvar(&expected, &parameters[earlier_pos], pattern)
+                    else {
+                        return Ok(None);
+                    };
+                    expected = replaced;
+                }
+            }
+            let id = FVarId(self.fresh_name()?);
+            let field_name = orig_local.user_name.clone();
+            self.txn.lctx.add_param(
+                id.clone(),
+                field_name.clone(),
+                expected,
+                orig_local.binder_info,
+            );
+            builder.fields.push((id.clone(), field_name));
+            elaborated.push(Expr::fvar(id));
+        }
         let mut expected = result.clone();
         for (column, pattern) in elaborated.iter().enumerate() {
             if let Some(position) = discriminants[column].parameter {
@@ -668,7 +764,7 @@ impl Context {
                 false,
             )?));
         }
-        if numeral(syntax).is_some() {
+        if is_decimal_numeral(syntax) {
             if !self.is_nat(expected)? {
                 return Ok(None);
             }

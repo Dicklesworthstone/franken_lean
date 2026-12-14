@@ -50,6 +50,9 @@ pub(in crate::source) struct Discriminant {
     /// When the discriminant is directly `parameters[pos]` (distinct from earlier
     /// discriminants), its parameter position so alternatives and the motive substitute it.
     pub parameter: Option<usize>,
+    /// Binder info used in the matcher's motive and discriminant telescope (`Default` for
+    /// explicit discriminants; preserved for generalized dependent parameters).
+    pub binder_info: BinderInfo,
 }
 
 /// A recorded root `match` of a definition, over its opened parameters.
@@ -503,15 +506,33 @@ impl Context {
                 .ok_or_else(|| failure(SourceInferenceError::Scope))
         };
         let mut discriminant_types = Vec::new();
-        for discr in discriminants {
+        for (index, discr) in discriminants.iter().enumerate() {
             let type_ = self.instantiate(&discr.type_)?;
-            if param_discriminants
+            // A discriminant's type may depend on earlier parameter discriminants
+            // (e.g. generalized `(h : n = n)` after `(n : Nat)`), never on itself
+            // or a later discriminant.
+            if discriminants[index..]
                 .iter()
+                .filter_map(|later| later.parameter.map(|pos| &parameters[pos]))
                 .any(|other| mentions(&type_, other))
             {
                 return Ok(None);
             }
             discriminant_types.push(type_);
+        }
+        // Patterns and arm field types are elaborated after substituting earlier
+        // discriminants with their patterns, so they must not mention any parameter
+        // discriminant directly.
+        for arm in arms {
+            for root in arm
+                .patterns
+                .iter()
+                .chain(arm.fields.iter().map(|field| &field.type_))
+            {
+                if param_discriminants.iter().any(|id| mentions(root, id)) {
+                    return Ok(None);
+                }
+            }
         }
         // The closure: the parameters the discriminants' types, the patterns and the fields'
         // types mention, and those their own types mention (`Closure.mkValueTypeClosure`).
@@ -524,13 +545,20 @@ impl Context {
         loop {
             let mut grew = false;
             for id in parameters {
-                if closure.contains(id) || !roots.iter().any(|root| mentions(root, id)) {
+                if closure.contains(id)
+                    || param_discriminants.contains(id)
+                    || !roots.iter().any(|root| mentions(root, id))
+                {
                     continue;
                 }
-                if param_discriminants.contains(id) {
+                let local_type = local(self, id)?.type_;
+                if param_discriminants
+                    .iter()
+                    .any(|discr_id| mentions(&local_type, discr_id))
+                {
                     return Ok(None);
                 }
-                roots.push(local(self, id)?.type_);
+                roots.push(local_type);
                 closure.push(id.clone());
                 grew = true;
             }
@@ -598,15 +626,35 @@ impl Context {
             return Ok(None);
         }
         // The matcher's own locals: motive, discriminants, alternatives.
-        let mut motive_type = Expr::sort(motive_level.clone());
-        for (type_, binder) in discriminant_types.iter().zip(motive_names).rev() {
-            motive_type = Expr::forall_e(
-                binder.clone(),
-                type_.clone(),
-                motive_type,
-                BinderInfo::Default,
-            );
+        // Build `motive_type` over fresh telescope binders so later discriminant
+        // domains properly abstract over earlier parameter discriminants.
+        let motive_checkpoint = self.txn.lctx.len();
+        let mut motive_vars: Vec<FVarId> = Vec::with_capacity(discriminants.len());
+        for (index, ((discr, type_), binder)) in discriminants
+            .iter()
+            .zip(&discriminant_types)
+            .zip(motive_names)
+            .enumerate()
+        {
+            let mut domain = type_.clone();
+            for earlier in 0..index {
+                if let Some(pos) = discriminants[earlier].parameter {
+                    domain = replace(
+                        &domain,
+                        &parameters[pos],
+                        &Expr::fvar(motive_vars[earlier].clone()),
+                    )?;
+                }
+            }
+            let id = FVarId(self.fresh_name()?);
+            self.txn
+                .lctx
+                .add_param(id.clone(), binder.clone(), domain, discr.binder_info);
+            motive_vars.push(id);
         }
+        let motive_type =
+            self.close_over(&motive_vars, Expr::sort(motive_level.clone()), Binder::Pi)?;
+        self.txn.lctx.truncate(motive_checkpoint);
         let motive = FVarId(self.fresh_name()?);
         self.txn.lctx.add_param(
             motive.clone(),
@@ -614,15 +662,27 @@ impl Context {
             motive_type,
             BinderInfo::Default,
         );
-        let mut matcher_discriminants = Vec::new();
-        for (type_, binder) in discriminant_types.iter().zip(motive_names) {
+        let mut matcher_discriminants: Vec<FVarId> = Vec::with_capacity(discriminants.len());
+        for (index, ((discr, type_), binder)) in discriminants
+            .iter()
+            .zip(&discriminant_types)
+            .zip(motive_names)
+            .enumerate()
+        {
+            let mut domain = type_.clone();
+            for earlier in 0..index {
+                if let Some(pos) = discriminants[earlier].parameter {
+                    domain = replace(
+                        &domain,
+                        &parameters[pos],
+                        &Expr::fvar(matcher_discriminants[earlier].clone()),
+                    )?;
+                }
+            }
             let id = FVarId(self.fresh_name()?);
-            self.txn.lctx.add_param(
-                id.clone(),
-                binder.clone(),
-                type_.clone(),
-                BinderInfo::Default,
-            );
+            self.txn
+                .lctx
+                .add_param(id.clone(), binder.clone(), domain, discr.binder_info);
             matcher_discriminants.push(id);
         }
         let mut alternatives = Vec::new();
@@ -803,7 +863,7 @@ impl Context {
                     .map_err(|_| failure(SourceInferenceError::Scope))?,
                 None => motive_value,
             };
-            motive_value = Expr::lam(binder.clone(), type_.clone(), body, BinderInfo::Default);
+            motive_value = Expr::lam(binder.clone(), type_.clone(), body, discr.binder_info);
         }
         application = Expr::app(application, motive_value);
         for discr in discriminants {

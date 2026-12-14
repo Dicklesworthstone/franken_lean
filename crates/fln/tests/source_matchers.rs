@@ -508,4 +508,108 @@ theorem mixed_3 : mixed 3 = 99 := rfl
         assert!(refused.is_err(), "false statement must be refused: {bad}");
         assert_eq!(after.logical_root(&KVMap::new()), root);
     }
+
+    // Arbitrary-precision `Nat` literals (> u64::MAX, e.g. 2^128) must also
+    // capture and declare a checked value-chain matcher (`huge.match_1`).
+    // (Note: the bounded source seed defines `instDecidableEqNat` via unary
+    // `Nat.rec`, so we verify the compiled 3-limb `2^128` matcher plus `rfl`
+    // reduction at `0`; full `Init` uses `Nat.beq` for O(1) `2^128` reduction.)
+    let huge = check(
+        &base,
+        r#"
+def huge : Nat -> Nat
+  | 340282366920938463463374607431768211456 => 17
+  | _ => 19
+theorem huge_zero : huge 0 = 19 := rfl
+"#,
+    );
+    let huge_env = huge.environment();
+    let Some(ConstantInfo::Defn(huge_matcher)) = huge_env.find(&name("huge.match_1")) else {
+        panic!("huge.match_1 must be declared for arbitrary-precision Nat literals");
+    };
+    assert!(
+        format!("{:?}", huge_matcher.value).contains("NatLit { limbs: [0, 0, 1] }"),
+        "huge.match_1 must preserve full 2^128 NatLit"
+    );
+    let Some(ConstantInfo::Defn(huge_def)) = huge_env.find(&name("huge")) else {
+        panic!("huge missing");
+    };
+    assert!(mentions(&huge_def.value, &name("huge.match_1")));
+    let huge_root = huge.logical_root(&KVMap::new());
+    assert!(
+        huge.check_source_files(
+            &[b"theorem bad_huge : huge 0 = 17 := rfl"],
+            &KVMap::new(),
+            limits(),
+        )
+        .is_err()
+    );
+    assert_eq!(huge.logical_root(&KVMap::new()), huge_root);
+}
+
+#[test]
+fn dependent_parameters_generalize_into_matcher_discriminants_matching_pin() {
+    let after = check(
+        &with_unit(),
+        r#"
+def sumTo (n : Nat) : Nat := match n with
+  | .zero => n
+  | .succ k => sumTo k + n
+
+def checkedSteps (n : Nat) (h : n = n) : Nat := match n with
+  | .zero => 0
+  | .succ k => checkedSteps k rfl + 1
+
+def implDep (n : Nat) {h : n = n} : Nat := match n with
+  | .zero => 0
+  | .succ k => k
+
+def useDep (n : Nat) (h : n = n) : n = n := match n with
+  | .zero => h
+  | .succ _ => h
+
+theorem steps_ok : checkedSteps 4 rfl = 4 := rfl
+theorem steps_eq_1 (h : (0 : Nat) = 0) : checkedSteps 0 h = 0 := checkedSteps.eq_1 h
+theorem steps_eq_2 (k : Nat) (h : Nat.succ k = Nat.succ k) :
+    checkedSteps (Nat.succ k) h = checkedSteps k rfl + 1 := checkedSteps.eq_2 k h
+theorem impl_ok : implDep 3 (h := rfl) = 2 := rfl
+theorem use_dep_ok : useDep 2 rfl = rfl := rfl
+"#,
+    );
+    let env = after.environment();
+    assert!(
+        matches!(
+            env.find(&name("checkedSteps.match_1")),
+            Some(ConstantInfo::Defn(_))
+        ),
+        "checkedSteps must declare its own 2-discriminant matcher rather than sharing sumTo.match_1"
+    );
+    let row = fln_elab::source::matcher::journal::find(env, &name("checkedSteps.match_1"))
+        .unwrap()
+        .expect("checkedSteps.match_1 journal row");
+    assert_eq!(row.num_discrs, 2);
+    assert_eq!(row.alt_fields, vec![1, 2]);
+    let Some(ConstantInfo::Defn(sunfold)) = env.find(&name("checkedSteps._sunfold")) else {
+        panic!("checkedSteps._sunfold missing");
+    };
+    assert!(mentions(&sunfold.value, &name("checkedSteps.match_1")));
+    assert!(
+        matches!(
+            env.find(&name("implDep.match_1")),
+            Some(ConstantInfo::Defn(_))
+        ),
+        "implicit dependent parameter must produce its own matcher preserving implicit BinderInfo"
+    );
+    // Negative control: false step count rejected cleanly.
+    let root = after.logical_root(&KVMap::new());
+    assert!(
+        after
+            .check_source_files(
+                &[b"theorem bad_steps : checkedSteps 4 rfl = 5 := rfl"],
+                &KVMap::new(),
+                limits(),
+            )
+            .is_err()
+    );
+    assert_eq!(after.logical_root(&KVMap::new()), root);
 }

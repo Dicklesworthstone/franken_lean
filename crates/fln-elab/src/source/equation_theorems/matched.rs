@@ -539,7 +539,22 @@ impl Context {
                         } else {
                             (b, a)
                         };
-                        substitution.push((newer, Expr::fvar(older)));
+                        // If `older`'s type mentions any already-substituted variable
+                        // (e.g. a generalized dependent parameter `h : n = n` after
+                        // `n := Nat.succ k`), keeping `older` at its earlier telescope
+                        // position would make its retyped domain reference newer pattern
+                        // fields like `k`. Keep `newer` (which already lives after the
+                        // pattern fields with the refined type) instead.
+                        let older_retyped = self.txn.lctx.find(&older).is_some_and(|local| {
+                            substitution
+                                .iter()
+                                .any(|(sub_id, _)| mentions(&local.type_, sub_id))
+                        });
+                        if older_retyped {
+                            substitution.push((older, Expr::fvar(newer)));
+                        } else {
+                            substitution.push((newer, Expr::fvar(older)));
+                        }
                     }
                     (Some(a), None) if !mentions(&rhs, &a) => substitution.push((a, rhs)),
                     (None, Some(b)) if !mentions(&lhs, &b) => substitution.push((b, lhs)),
@@ -574,10 +589,17 @@ impl Context {
                 self.txn.lctx = saved;
                 return Err(refuse(Unsupported::MatchInStatement));
             }
-            for id in &hypothesis_locals {
-                let local = self.txn.lctx.find(id).cloned().ok_or_else(scope_error)?;
-                let type_ = apply(self, &local.type_, &substitution)?;
-                self.retype_local(id, type_);
+            for local in self.txn.lctx.decls().to_vec() {
+                if substitution.iter().any(|(sub_id, _)| *sub_id == local.id) {
+                    continue;
+                }
+                if substitution
+                    .iter()
+                    .any(|(sub_id, _)| mentions(&local.type_, sub_id))
+                {
+                    let type_ = apply(self, &local.type_, &substitution)?;
+                    self.retype_local(&local.id, type_);
+                }
             }
             // `saveEqn`: the locals the equation mentions, with their types' locals, in context
             // order, then the hypotheses that mention one of them.
