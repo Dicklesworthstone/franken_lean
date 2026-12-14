@@ -36,12 +36,10 @@ enum TypeFrame {
 }
 
 impl Engine<'_> {
-    /// Keep the ordinary K1 typing verdict, then check the assignment's type
-    /// conversion at the pin's inference transparency. The pinned default for
-    /// `respectTransparency.types` is false, so `checkTypesAndAssign` uses
-    /// `withInferTypeConfig`: at least Default, including local let reduction.
-    /// This runs on the original, closed conditional obligation, before any
-    /// assignment or residual can be published.
+    /// Check the closed obligation with the opacity restrictions for type
+    /// inference, including conversions inside the assigned value. The pin
+    /// defaults `respectTransparency.types` to true. The additional result
+    /// type comparison at implicit transparency lives in `check_assignment`.
     pub(super) fn check_assignment_type_conversion(
         &mut self,
         target: &ValidationTarget,

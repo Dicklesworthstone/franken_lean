@@ -4,6 +4,24 @@
 use super::*;
 use fln_syntax::source::SourceInfo;
 
+/// Strict implicit brackets are independently either one Unicode atom or
+/// a parser group containing two braces (Lean/Parser/Term/Basic.lean).
+pub(super) fn expect_delimiter(
+    syntax: &Syntax,
+    value: &str,
+    expected: &'static str,
+) -> Result<(), NatDefinitionElabError> {
+    if matches!(syntax, Syntax::Node { .. }) && matches!(value, "⦃" | "⦄") {
+        let brace = if value == "⦃" { "{" } else { "}" };
+        let pair = expect_node(syntax, &Name::from_components(["group"]), 2, expected)?;
+        expect_atom(&pair[0], brace, expected)?;
+        expect_atom(&pair[1], brace, expected)?;
+    } else {
+        expect_atom(syntax, value, expected)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(super) struct Binder<'a> {
     names: Vec<Name>,
@@ -257,8 +275,8 @@ impl Context {
             return Err(invalid());
         };
         let parts = expect_node(syntax, kind, arity, "term binder")?;
-        expect_atom(&parts[0], open, "term binder opener")?;
-        expect_atom(&parts[arity - 1], close, "term binder closer")?;
+        expect_delimiter(&parts[0], open, "term binder opener")?;
+        expect_delimiter(&parts[arity - 1], close, "term binder closer")?;
         if arity == 5 {
             expect_empty_null(&parts[3], "unsupported binder default")?;
         }

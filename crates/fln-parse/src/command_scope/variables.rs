@@ -67,9 +67,40 @@ mod tests {
     }
 
     #[test]
+    fn strict_binders_keep_both_grouped_leaves_and_the_next_binder() {
+        let source = "variable { /- open -/ {A : Type} } {{B}} (x : A)";
+        let Some(ScopeCommand::Variable(Syntax::Node { ref args, .. })) =
+            super::super::parse(source.as_bytes()).unwrap()
+        else {
+            panic!("variable telescope expected")
+        };
+        assert_eq!(args.len(), 3);
+        for binder in &args[..2] {
+            let Syntax::Node { kind, args, .. } = binder else {
+                panic!("expected a strict binder")
+            };
+            assert_eq!(kind, &parser_kind(&["Term", "strictImplicitBinder"]));
+            for (slot, brace) in [(0, "{"), (3, "}")] {
+                let Syntax::Node { kind, args, .. } = &args[slot] else {
+                    panic!("expected a group")
+                };
+                assert_eq!(kind, &Name::from_components(["group"]));
+                assert_eq!(args.len(), 2);
+                for atom in args {
+                    assert!(matches!(atom, Syntax::Atom { val, .. } if val == brace));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn malformed_variables_and_trailing_commands_are_not_dropped() {
         for source in [
             "variable",
+            "variable {{A : Type}",
+            "variable {A : Type}}",
+            "variable {{A}}}",
+            "variable {{A : Type} x }",
             "variable x",
             "variable (x : Nat",
             "variable (x : Nat) garbage",

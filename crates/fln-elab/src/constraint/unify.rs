@@ -1013,10 +1013,9 @@ impl Engine<'_> {
     /// Queue or eagerly solve an assignment's type equation (`mvarType =?= vType`).
     /// For non-instance metavariables when the caller's transparency is below
     /// `Default` (e.g. `rw` / `simp` matching at `Abbreviations` / `Instances`),
-    /// mirror the pin's `checkTypesAndAssign` (`withInferTypeConfig`,
-    /// `Lean/Meta/ExprDefEq.lean:677-682`) so type aliases like `StateT σ m α`
-    /// unify against `∀ x : ?α, ?β x` without leaking `Default` delta into the
-    /// enclosing term comparison.
+    /// mirror the pin's `checkTypesAndAssign` (Lean/Meta/ExprDefEq.lean).
+    /// Compare result types at least at Implicit by default. The opt-out
+    /// raises this to Default only within the assignment-type query.
     fn enqueue_assignment_type_equation(
         &mut self,
         equation: Equation,

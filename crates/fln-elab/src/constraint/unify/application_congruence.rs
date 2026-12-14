@@ -15,6 +15,13 @@ pub(super) enum CongruenceResult {
     Refused { made_assignments: bool },
 }
 
+/// Keep postponed arguments in binder order, including when ordinary
+/// implicit arguments and instance dictionaries use different modes.
+pub(super) struct ImplicitGroup {
+    bump: bool,
+    equations: Vec<Equation>,
+}
+
 /// The pin's `withImplicitConfig` restores these reductions when comparing
 /// instance arguments and their types. `zetaUnused` retains the caller's setting.
 fn enable_implicit_reductions(budget: &mut UnificationBudget) {
@@ -159,11 +166,12 @@ impl Engine<'_> {
         let mut implicit = Vec::new();
         for (i, (left, right)) in left_arguments.into_iter().zip(right_arguments).enumerate() {
             self.meter.node()?;
-            if self.postpone_implicit(binders.get(i), &left, &right) {
-                implicit.push((left, right, locals.clone()));
-            } else {
-                equations.push((left, right, locals.clone()));
-            }
+            self.queue_argument(
+                binders.get(i),
+                (left, right, locals.clone()),
+                &mut equations,
+                &mut implicit,
+            );
         }
         for (left, right) in levels.iter().zip(right_levels) {
             self.meter.node()?;
@@ -223,7 +231,13 @@ impl Engine<'_> {
         Ok(binders)
     }
 
-    fn postpone_implicit(&self, binder: Option<&BinderInfo>, lhs: &Expr, rhs: &Expr) -> bool {
+    fn queue_argument(
+        &self,
+        binder: Option<&BinderInfo>,
+        equation: Equation,
+        first: &mut Vec<Equation>,
+        implicit: &mut Vec<ImplicitGroup>,
+    ) {
         let bare_assignable = |expr: &Expr| {
             matches!(
                 expr.node(),
@@ -235,9 +249,31 @@ impl Engine<'_> {
                         })
             )
         };
-        binder.is_some_and(|info| *info != BinderInfo::Default)
-            && !bare_assignable(lhs)
-            && !bare_assignable(rhs)
+        if matches!(binder, None | Some(BinderInfo::Default))
+            || bare_assignable(&equation.0)
+            || bare_assignable(&equation.1)
+        {
+            first.push(equation);
+            return;
+        }
+        // The annotation [..] determines this, even for a class-typed {..}
+        // argument. Disabling the bump leaves it in the second pass.
+        let bump = binder == Some(&BinderInfo::InstImplicit)
+            || self.work.options.is_empty()
+            || self.work.options.get_bool(
+                &Name::from_components(["backward", "isDefEq", "implicitBump"]),
+                true,
+            );
+        if let Some(group) = implicit.last_mut()
+            && group.bump == bump
+        {
+            group.equations.push(equation);
+        } else {
+            implicit.push(ImplicitGroup {
+                bump,
+                equations: vec![equation],
+            });
+        }
     }
 
     /// With the pin's default `backward.isDefEq.implicitBump`, all implicit
@@ -287,11 +323,12 @@ impl Engine<'_> {
             if self.same_up_to_assignment(&lhs, &rhs)? {
                 continue;
             }
-            if self.postpone_implicit(binder_infos.get(index), &lhs, &rhs) {
-                implicit_pass.push((lhs, rhs, locals.clone()));
-            } else {
-                first_pass.push((lhs, rhs, locals.clone()));
-            }
+            self.queue_argument(
+                binder_infos.get(index),
+                (lhs, rhs, locals.clone()),
+                &mut first_pass,
+                &mut implicit_pass,
+            );
         }
         if implicit_pass.is_empty() {
             return Ok(None);
@@ -322,7 +359,7 @@ impl Engine<'_> {
         }
         // `first_pass` already committed K1-checked assignments (e.g. carrier types
         // and explicit arguments) into `self`, so `implicit_pass` now sees them
-        // while checking at `Implicit` transparency. If `implicit_pass`
+        // while checking each group at its selected transparency. If `implicit_pass`
         // defers (e.g. waiting on a sibling outer equation), `self` keeps those
         // checked assignments and postpones the outer application for replay.
         let implicit_result = self.try_congruence_equations_inner(
@@ -370,7 +407,7 @@ impl Engine<'_> {
     pub(super) fn try_congruence_equations_inner(
         &mut self,
         equations: &[Equation],
-        implicit: &[Equation],
+        implicit: &[ImplicitGroup],
         fail_fast: bool,
         allow_pending: bool,
         deferred_levels_out: Option<&mut Vec<Equation>>,
@@ -427,11 +464,16 @@ impl Engine<'_> {
         } else {
             self.solve(equations, &[], &[])
         };
-        if result.is_ok() && !implicit.is_empty() {
+        for group in implicit {
+            if result.is_err() {
+                break;
+            }
             let saved_budget = self.budget;
-            self.budget.transparency = UnificationTransparency::Implicit;
-            enable_implicit_reductions(&mut self.budget);
-            result = self.solve(implicit, &[], &[]);
+            if group.bump {
+                self.budget.transparency = UnificationTransparency::Implicit;
+                enable_implicit_reductions(&mut self.budget);
+            }
+            result = self.solve(&group.equations, &[], &[]);
             self.budget = saved_budget;
         }
 

@@ -1823,7 +1823,9 @@ fn type_end(tokens: &[LexedToken], from: usize, delimiter: &str) -> usize {
             continue;
         }
         if let TokenKind::Symbol(symbol) = &token.kind {
-            if delimiters.is_empty() && symbol == delimiter {
+            if delimiters.is_empty()
+                && (symbol == delimiter || delimiter == "⦄" && double_brace(tokens, index, "}"))
+            {
                 if delimiter == ":=" && locals > 0 {
                     locals -= 1;
                     continue;
@@ -5278,6 +5280,14 @@ fn signature_binders(
     )
 }
 
+// Lean's strictImplicitLeftBracket and strictImplicitRightBracket each
+// accept a group of two braces. The leaves retain their own trivia.
+fn double_brace(tokens: &[LexedToken], at: usize, brace: &str) -> bool {
+    [at, at + 1]
+        .into_iter()
+        .all(|i| matches!(tokens.get(i).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == brace))
+}
+
 fn binder_groups(
     view: &SourceView,
     tokens: &[LexedToken],
@@ -5313,6 +5323,10 @@ fn binder_groups(
         }
         let open = cursor;
         let (kind, closing) = match tokens.get(cursor).map(|token| &token.kind) {
+            _ if double_brace(tokens, cursor, "{") => {
+                cursor += 1;
+                ("strictImplicitBinder", "⦄")
+            }
             Some(TokenKind::Symbol(symbol)) if symbol == "{" => ("implicitBinder", "}"),
             Some(TokenKind::Symbol(symbol)) if symbol == "⦃" => ("strictImplicitBinder", "⦄"),
             Some(TokenKind::Symbol(symbol)) if symbol == "[" => ("instBinder", "]"),
@@ -5364,14 +5378,21 @@ fn binder_groups(
                 expected: NatDefinitionExpectation::ParameterIdentifier,
             });
         }
+        let closing_width = |at| {
+            if closing == "⦄" && double_brace(tokens, at, "}") {
+                Some(2)
+            } else if matches!(tokens.get(at).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == closing)
+            {
+                Some(1)
+            } else {
+                None
+            }
+        };
         // A declaration's binders take their type optionally (`bracketedBinder (requireType :=
         // false)`, vendored `src/Lean/Parser/Term.lean`): `{α}` is a group with no binder type,
         // recorded with `colon` at its closing bracket.
         if grammar == DefinitionGrammar::Scalar
-            && matches!(
-                tokens.get(cursor).map(|token| &token.kind),
-                Some(TokenKind::Symbol(symbol)) if symbol == closing
-            )
+            && let Some(width) = closing_width(cursor)
         {
             parameter_groups.push(ExplicitBinderTokens {
                 open,
@@ -5382,7 +5403,7 @@ fn binder_groups(
                 kind,
                 default: None,
             });
-            cursor += 1;
+            cursor += width;
             continue;
         }
         // `(x := v)`: an explicit binder's default with no type before it.
@@ -5432,17 +5453,14 @@ fn binder_groups(
         let start = cursor;
         cursor = type_end(tokens, start, closing);
         let type_range = start..cursor;
-        if !matches!(
-            tokens.get(cursor).map(|token| &token.kind),
-            Some(TokenKind::Symbol(symbol)) if symbol == closing
-        ) {
+        let Some(width) = closing_width(cursor) else {
             return Err(NatDefinitionParseError::OutsideSeedGrammar {
                 at: original_position(view, tokens, cursor),
                 expected: NatDefinitionExpectation::ClosingParenthesis,
             });
-        }
+        };
         let close = cursor;
-        cursor += 1;
+        cursor += width;
         // `explicitBinder`'s `binderDefault <|> binderTactic` (`Lean/Parser/Term.lean`): a
         // top-level `:=` ends the type.
         let assign = type_end(&tokens[..close], type_range.start, ":=");
@@ -5519,7 +5537,18 @@ fn bounded_binder_syntax(
                 bounded_type(leaves, view, tokens, group.type_range, grammar)?,
             ])
         };
-        let mut children = vec![leaves.leaf(group.open)?, null_node(names), binder_type];
+        let bracket = |index, brace| -> Result<Syntax, BuildError> {
+            let first = leaves.leaf(index)?;
+            if group.kind == "strictImplicitBinder" && double_brace(tokens, index, brace) {
+                Ok(Syntax::node(
+                    Name::from_components(["group"]),
+                    vec![first, leaves.leaf(index + 1)?],
+                ))
+            } else {
+                Ok(first)
+            }
+        };
+        let mut children = vec![bracket(group.open, "{")?, null_node(names), binder_type];
         if group.kind == "explicitBinder" {
             children.push(match group.default {
                 Some(assign) => null_node(vec![binder_default(
@@ -5533,7 +5562,7 @@ fn bounded_binder_syntax(
                 None => null_node(Vec::new()),
             });
         }
-        children.push(leaves.leaf(group.close)?);
+        children.push(bracket(group.close, "}")?);
         parameters.push(Syntax::node(parser_kind(&["Term", group.kind]), children));
     }
     Ok(parameters)

@@ -135,6 +135,7 @@ fn pi_lambda_local_defaults_and_hygiene_share_the_same_annotation() {
          def explicitArrow : (i : Nat) → (j : optParam Nat 3) → Nat := fun i j => i + j\n\
          def keepLambda : (n : optParam Nat 42) → Nat := fun n => n\n\
          def explicitLambda : (n : optParam Nat 42) → Nat := fun (n : optParam Nat 42) => n\n\
+         def ordinaryLambda : (n : optParam Nat 42) → Nat := fun (n : Nat) => n\n\
          theorem universal : ∀ (i : Nat) (j : Nat := 3), j = j := fun _ _ => rfl\n\
          def localDefault : Nat := let f (n : Nat := 42) : Nat := n; f\n\
          def localGrouped (x : Nat) : Nat := let f (x y : Nat := x) : Nat := y; f 42\n\
@@ -151,11 +152,29 @@ fn pi_lambda_local_defaults_and_hygiene_share_the_same_annotation() {
          theorem local_hygiene : fromLocal 42 = 42 := rfl\n",
     );
     same(&engine, "arrow", "explicitArrow");
-    same(&engine, "keepLambda", "explicitLambda");
-    assert!(matches!(
-        definition(&engine, "keepLambda").1.node(),
-        ExprNode::Lam { .. }
-    ));
+    // FunBinders.propagateExpectedType cleans an inferred lambda domain.
+    // An explicit annotation stays on the lambda. Both declarations keep
+    // the original optParam in their public Pi type.
+    same(&engine, "keepLambda", "ordinaryLambda");
+    let (declared, inferred) = definition(&engine, "keepLambda");
+    let (explicit_type, written) = definition(&engine, "explicitLambda");
+    assert_eq!(declared, explicit_type);
+    let domain = domains(&declared)[0];
+    assert_annotation(domain, "optParam");
+    for (value, explicit) in [(&inferred, false), (&written, true)] {
+        let ExprNode::Lam {
+            binder_type, body, ..
+        } = value.node()
+        else {
+            panic!("expected a lambda, got {value:?}");
+        };
+        assert_eq!(body, &Expr::bvar(0).unwrap());
+        if explicit {
+            assert_eq!(binder_type, domain);
+        } else {
+            assert_nat(binder_type);
+        }
+    }
 }
 
 #[test]
@@ -394,9 +413,9 @@ fn actual_imported_array_extract_defaults_match_explicit_checked_applications() 
     let Some(lib) = lib else {
         assert!(
             std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
-            "the pinned v4.32.0 artifacts are required"
+            "the pinned v4.36.0 artifacts are required"
         );
-        eprintln!("SKIP: pinned v4.32.0 lib/lean is unavailable");
+        eprintln!("SKIP: pinned v4.36.0 lib/lean is unavailable");
         return;
     };
     std::thread::Builder::new().stack_size(STACK).spawn(move || {

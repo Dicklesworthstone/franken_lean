@@ -240,8 +240,8 @@ fn variable_binder(syntax: &Syntax) -> Result<VariableBinder<'_>, NatDefinitionE
         return Err(failure(SourceInferenceError::Scope));
     };
     let parts = expect_node(syntax, kind, arity, "section variable binder")?;
-    expect_atom(&parts[0], open, "binder opener")?;
-    expect_atom(&parts[arity - 1], close, "binder closer")?;
+    super::super::binders::expect_delimiter(&parts[0], open, "binder opener")?;
+    super::super::binders::expect_delimiter(&parts[arity - 1], close, "binder closer")?;
     let names = expect_null_args(&parts[1], "binder names")?;
     if names.is_empty() {
         return Err(failure(SourceInferenceError::Scope));

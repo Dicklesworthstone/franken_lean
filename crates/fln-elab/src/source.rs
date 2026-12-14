@@ -8370,8 +8370,8 @@ impl Context {
                         return Err(failure(SourceInferenceError::Scope));
                     };
                 let parts = expect_node(syntax, kind, arity, "typed binder")?;
-                expect_atom(&parts[0], open, "binder opener")?;
-                expect_atom(&parts[arity - 1], close, "binder closer")?;
+                binders::expect_delimiter(&parts[0], open, "binder opener")?;
+                binders::expect_delimiter(&parts[arity - 1], close, "binder closer")?;
                 if style == BinderInfo::Default {
                     expect_empty_null(&parts[3], "absent binder default")?;
                 }

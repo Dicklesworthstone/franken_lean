@@ -229,6 +229,96 @@ fn anonymous_instances_infer_multi_letter_term_indices_before_their_bodies() {
 
 const RELAX_TYPES: &str = "set_option backward.isDefEq.respectTransparency.types false in\n";
 
+fn implicit_argument(binder: &str, option: &str) -> String {
+    format!(
+        r#"class Witness where
+  n : Nat
+def original : Witness := ⟨0⟩
+@[implicit_reducible] def alternate : Witness := original
+axiom Key {binder} : Type
+class Needs (k : Type) where
+  n : Nat
+instance : Needs (@Key alternate) where
+  n := 0
+{option}def selected : Needs (@Key original) := inferInstance"#
+    )
+}
+
+const DISABLE_BUMP: &str = "set_option backward.isDefEq.implicitBump false in\n";
+
+const STRICT_BINDERS: &str = r#"def strictId {{A : Type}} (x : A) : A := x
+def strictFun : ∀ {{A : Type}}, A → A := fun {{A : Type}} (x : A) => x
+section
+variable {{A : Type}}
+def strictSection (x : A) : A := x
+end
+theorem from_header : strictId (3 : Nat) = 3 := rfl
+theorem from_fun : strictFun (5 : Nat) = 5 := rfl
+theorem from_section : strictSection (7 : Nat) = 7 := rfl"#;
+
+const MIXED_BINDERS: &str = r#"class Witness where
+  n : Nat
+def original : Witness := ⟨0⟩
+abbrev direct : Witness := original
+@[implicit_reducible] def alternate : Witness := original
+axiom Key {x : Witness} [w : Witness] {y : Witness} : Type
+class Needs (k : Type) where
+  n : Nat
+instance : Needs (@Key direct alternate alternate) where
+  n := 0
+set_option backward.isDefEq.implicitBump false in
+def instanceOnly : Needs (@Key original original alternate) := inferInstance
+def restored : Needs (@Key original original original) := inferInstance"#;
+
+fn blocked_after_instance() -> String {
+    format!(
+        "{MIXED_BINDERS}\n{DISABLE_BUMP}def blocked : Needs (@Key original original original) := inferInstance"
+    )
+}
+
+#[test]
+fn strict_ascii_binders_survive_headers_terms_and_sections() {
+    on_stack(|| {
+        let checked = checked(&seed(), STRICT_BINDERS);
+        for declaration in ["strictId", "strictFun", "strictSection"] {
+            assert_eq!(
+                first_binder(&checked, declaration).1,
+                BinderInfo::StrictImplicit
+            );
+        }
+    });
+}
+
+#[test]
+fn dictionary_transparency_does_not_escape_to_the_next_implicit() {
+    on_stack(|| {
+        let base = seed();
+        checked(&base, MIXED_BINDERS);
+        assert_instance_failure(&base, &blocked_after_instance(), "def blocked ");
+    });
+}
+
+#[test]
+fn implicit_bump_distinguishes_ordinary_and_instance_binders() {
+    on_stack(|| {
+        let base = seed();
+        for binder in ["{w : Witness}", "{{w : Witness}}", "⦃w : Witness⦄"] {
+            checked(&base, &implicit_argument(binder, ""));
+            assert_instance_failure(
+                &base,
+                &implicit_argument(binder, DISABLE_BUMP),
+                "def selected ",
+            );
+        }
+        checked(&base, &implicit_argument("[w : Witness]", DISABLE_BUMP));
+        assert_instance_failure(
+            &base,
+            &implicit_argument("(w : Witness)", ""),
+            "def selected ",
+        );
+    });
+}
+
 fn literal_index(attribute: &str, option: &str) -> String {
     format!(
         r#"{attribute}def Label := String
@@ -469,6 +559,8 @@ fn exact_pin_agrees_on_relaxed_header_option_and_unknown_name_cases() {
         relaxed.as_str(),
         TYPE_HEADERS,
         SCOPED_OPTIONS,
+        STRICT_BINDERS,
+        MIXED_BINDERS,
         UNIVERSE_HEADERS,
         EMPTY_PRELUDE,
     ];
@@ -482,6 +574,15 @@ fn exact_pin_agrees_on_relaxed_header_option_and_unknown_name_cases() {
             (literal_index("", ""), false),
             (literal_index("@[implicit_reducible] ", ""), true),
             (literal_index("", RELAX_TYPES), true),
+            (implicit_argument("{w : Witness}", ""), true),
+            (implicit_argument("{w : Witness}", DISABLE_BUMP), false),
+            (implicit_argument("{{w : Witness}}", ""), true),
+            (implicit_argument("{{w : Witness}}", DISABLE_BUMP), false),
+            (implicit_argument("⦃w : Witness⦄", ""), true),
+            (implicit_argument("⦃w : Witness⦄", DISABLE_BUMP), false),
+            (implicit_argument("[w : Witness]", DISABLE_BUMP), true),
+            (implicit_argument("(w : Witness)", ""), false),
+            (blocked_after_instance(), false),
         ])
         .chain(MODULE_HEADERS.iter().map(|(body, binder)| {
             (

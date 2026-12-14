@@ -164,6 +164,12 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "backward.isDefEq.implicitBump",
+        Bool(true),
+        "Lean/Meta/ExprDefEq.lean:79",
+        Honored,
+    ),
+    row(
         "backward.isDefEq.respectTransparency.types",
         Bool(true),
         "Lean/Meta/ExprDefEq.lean:57",
@@ -1152,6 +1158,7 @@ mod tests {
             .map(|row| row.name)
             .collect();
         // `genCtorIdx`: `finish_constructor_auxiliaries` (`fln`, `source_records/auxiliaries.rs`).
+        // `backward.isDefEq.implicitBump`: queue_argument and
         // `backward.isDefEq.respectTransparency.types`: assignment_transparency
         // in constraint/unify/application_congruence.rs, exercised by source_relaxed_auto_implicits.
         // `simprocs`: rewrite/simplify.rs; source_simp_config selects and disables
@@ -1197,6 +1204,7 @@ mod tests {
                 "genSizeOf",
                 "genSizeOfSpec",
                 "bootstrap.inductiveCheckResultingUniverse",
+                "backward.isDefEq.implicitBump",
                 "backward.isDefEq.respectTransparency.types",
                 "backward.match.rowMajor",
                 "backward.inferInstanceAs.wrap",
