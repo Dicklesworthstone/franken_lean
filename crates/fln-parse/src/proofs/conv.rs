@@ -1073,6 +1073,58 @@ mod tests {
         }
     }
 
+    // Each unbracketed sequence may consume one trailing semicolon. The second
+    // semicolon belongs to the outer tactic sequence after the inner conv sequence ends.
+    #[test]
+    fn conversion_bridge_separators_keep_inner_and_outer_ownership() {
+        for (source, continuation) in [
+            ("theorem t : True := by conv' => skip;;", false),
+            ("theorem t : True := by conv' => skip;; skip", true),
+        ] {
+            let parsed = parse_source_command(source.as_bytes()).unwrap();
+            assert_eq!(parsed.reconstruct_original(), source.as_bytes());
+            let ordinary_kind = parser_kind(&["Tactic", "tacticSeq1Indented"]);
+            let conversion_kind = conv_kind("convSeq1Indented");
+            let mut pending = vec![parsed.syntax()];
+            let mut ordinary = Vec::new();
+            let mut conversion = Vec::new();
+            while let Some(syntax) = pending.pop() {
+                if let Syntax::Node { kind, args, .. } = syntax {
+                    if kind == &ordinary_kind || kind == &conversion_kind {
+                        let [Syntax::Node {
+                            kind: list_kind,
+                            args: items,
+                            ..
+                        }] = args.as_slice()
+                        else {
+                            panic!("sequence does not contain one list: {source}");
+                        };
+                        assert_eq!(list_kind, &Name::from_components(["null"]));
+                        if kind == &ordinary_kind {
+                            ordinary.push(items);
+                        } else {
+                            conversion.push(items);
+                        }
+                    }
+                    pending.extend(args);
+                }
+            }
+            assert_eq!(ordinary.len(), 1, "{source}");
+            assert_eq!(conversion.len(), 1, "{source}");
+            let outer = ordinary[0];
+            let inner = conversion[0];
+            assert_eq!(inner.len(), 2, "{source}");
+            assert_eq!(inner[0].kind(), Some(&conv_kind("skip")));
+            assert!(matches!(&inner[1], Syntax::Atom { val, .. } if val == ";"));
+            assert_eq!(outer.len(), if continuation { 3 } else { 2 }, "{source}");
+            assert_eq!(outer[0].kind(), Some(&conv_kind("convTactic")));
+            assert!(matches!(&outer[1], Syntax::Atom { val, .. } if val == ";"));
+            if continuation {
+                assert_eq!(outer[2].kind(), Some(&parser_kind(&["Tactic", "skip"])));
+            }
+        }
+    }
+
     #[test]
     fn incomplete_conversion_bridges_and_empty_operands_are_refused() {
         for tactic in [
@@ -1081,8 +1133,10 @@ mod tests {
             "conv' =>",
             "conv' at h => skip",
             "conv' => ;",
-            "conv' => skip;;",
+            "conv' => skip;;;",
+            "conv' => skip;;; skip",
             "conv' => { skip;; }",
+            "conv' => { skip;; skip }",
             "conv => conv' => skip",
         ] {
             let source = format!("theorem t : True := by {tactic}");

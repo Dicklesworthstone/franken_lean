@@ -2244,6 +2244,12 @@ const TACTIC_BRIDGE_ACCEPTED: &[(&str, &str)] = &[
 "#,
     ),
     (
+        "OuterSeparatorContinuation.lean",
+        r#"example : True := by
+  conv' => skip;; exact True.intro
+"#,
+    ),
+    (
         "OuterProofBoundary.lean",
         r#"example (a b : Nat) (h : a = b) (P : Prop) (hp : P) : (a + a = b + b) ∧ P := by
   constructor
