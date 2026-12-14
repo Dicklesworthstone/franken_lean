@@ -936,23 +936,46 @@ impl Context {
                 // `∀ (x₁ : α₁) … (xₖ : αₖ), …`. Instantiate the telescope with the last `k`
                 // arguments of `major` and continue searching the resulting sub-dictionary.
                 let mut resolved_major = major.clone();
-                while let ExprNode::FVar { id } = resolved_major.node() {
+                loop {
                     self.tick()?;
-                    if let Some(local) = self.txn.lctx.find(id)
-                        && let Some(let_value) = &local.value
-                    {
-                        resolved_major = let_value.clone();
-                    } else {
-                        break;
+                    match resolved_major.node() {
+                        ExprNode::FVar { id } => {
+                            if let Some(local) = self.txn.lctx.find(id)
+                                && let Some(let_value) = &local.value
+                            {
+                                resolved_major = let_value.clone();
+                            } else {
+                                break;
+                            }
+                        }
+                        ExprNode::LetE {
+                            value: let_value,
+                            body,
+                            ..
+                        } => {
+                            resolved_major = self.substitute(body, let_value)?;
+                        }
+                        ExprNode::MData { expr, .. } => {
+                            resolved_major = expr.clone();
+                        }
+                        _ => break,
                     }
                 }
                 let (_, major_args) = self.course_spine(&resolved_major)?;
                 let mut binder_count = 0usize;
                 let mut probe = type_.clone();
-                while let ExprNode::ForallE { body, .. } = probe.node() {
+                loop {
                     self.tick()?;
-                    binder_count += 1;
-                    probe = body.clone();
+                    match probe.node() {
+                        ExprNode::ForallE { body, .. } => {
+                            binder_count += 1;
+                            probe = body.clone();
+                        }
+                        ExprNode::MData { expr, .. } => {
+                            probe = expr.clone();
+                        }
+                        _ => break,
+                    }
                 }
                 if binder_count > 0 && major_args.len() >= binder_count {
                     let tail = &major_args[major_args.len() - binder_count..];

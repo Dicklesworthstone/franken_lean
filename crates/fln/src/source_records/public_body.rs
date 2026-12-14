@@ -82,8 +82,12 @@ impl Engine {
                 local_named_simp: Vec::new(),
             }));
         }
-        self.admit_declarations(declarations, options, limits)
-            .map_err(EngineExecutionError::from)
+        match self.admit_source_auxiliaries(declarations, options, limits)? {
+            Outcome::Complete(Some(batch)) => Ok(Outcome::Complete(batch)),
+            Outcome::Complete(None) => unreachable!("declarations is non-empty"),
+            Outcome::Inconclusive(reason) => Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => Ok(Outcome::InternalFault(fault)),
+        }
     }
 
     /// Header quotations are closed Syntax data needed by the public type and
@@ -202,6 +206,32 @@ impl Engine {
                             });
                         }
                     }
+                } else if matches!(
+                    candidate,
+                    Declaration::Defn(definition)
+                        if definition.safety == DefinitionSafety::Safe
+                            && definition.hints == fln_env::constants::ReducibilityHints::Abbrev
+                            && definition.base.name.leaf_view()
+                                == fln_core::name::LeafView::Str("_f")
+                ) {
+                    // Exposed structural `brecOn` functionals (`<fn>._f`,
+                    // `Lean/Elab/PreDefinition/Structural/Main.lean:94-107`) are called
+                    // directly by the owner's exposed public body and remain full checked
+                    // `@[reducible]` definitions in the public world (checking against
+                    // public constants only).
+                    let step = match public_engine.admit_source_auxiliaries(
+                        std::slice::from_ref(candidate),
+                        options,
+                        limits,
+                    )? {
+                        Outcome::Complete(Some(checked)) => checked,
+                        Outcome::Complete(None) => unreachable!("singleton auxiliary slice"),
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    public_engine = step.engine;
+                    public_admissions.extend(step.admissions);
+                    continue;
                 } else {
                     let checked = match public_engine.admit_declarations(
                         std::slice::from_ref(candidate),

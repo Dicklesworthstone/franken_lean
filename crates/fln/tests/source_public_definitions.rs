@@ -881,3 +881,73 @@ fn hidden_proof_instance_helpers_remain_private_checked_implementations() {
             .contains(&n("selected.helper"))
     );
 }
+
+#[test]
+fn exposed_and_hidden_structural_brecon_defs_publish_reducible_f_and_reject_private_leaks() {
+    use fln_env::constants::ReducibilityHints;
+
+    let base = Engine::with_source_seed(limits().source.admission)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let api = r#"module
+prelude
+private def secret : Nat := 1
+@[expose] public def exposedCopy (n : Nat) : Nat := match n with
+  | .zero => 0
+  | .succ k => Nat.succ (exposedCopy k)
+public def hiddenCopy (n : Nat) : Nat := match n with
+  | .zero => secret
+  | .succ k => Nat.succ (hiddenCopy k)
+"#;
+    let local = complete(&base, &[("Api", api)]);
+    let local_env = local.checked.engine.environment();
+    let local_red = fln_elab::reducibility::ReducibilityTable::read(local_env).unwrap();
+    for name in ["exposedCopy._f", "hiddenCopy._f"] {
+        let Some(ConstantInfo::Defn(def)) = local_env.find(&n(name)) else {
+            panic!("missing `{name}` in defining module");
+        };
+        assert_eq!(def.hints, ReducibilityHints::Abbrev, "{name}");
+        assert_eq!(
+            local_red.get(&n(name)),
+            Some(fln_elab::reducibility::Reducibility::Reducible),
+            "`{name}` must be registered @[reducible] in the defining module"
+        );
+    }
+
+    let main = r#"module
+prelude
+public import Api
+public theorem exposed_ok : exposedCopy 3 = 3 := rfl
+"#;
+    let imported = complete(&base, &[("Main", main), ("Api", api)]);
+    let imported_env = imported.checked.engine.environment();
+    let imported_red = fln_elab::reducibility::ReducibilityTable::read(imported_env).unwrap();
+    let Some(ConstantInfo::Defn(exposed_f)) = imported_env.find(&n("exposedCopy._f")) else {
+        panic!("exposedCopy._f must be exported as a public definition");
+    };
+    assert_eq!(exposed_f.hints, ReducibilityHints::Abbrev);
+    assert_eq!(
+        imported_red.get(&n("exposedCopy._f")),
+        Some(fln_elab::reducibility::Reducibility::Reducible)
+    );
+    assert!(!imported_env.contains(&n("hiddenCopy._f")));
+    assert!(matches!(
+        imported_env.find(&n("hiddenCopy")),
+        Some(ConstantInfo::Axiom(_))
+    ));
+
+    // Negative control: an exposed structural `brecOn` functional that calls a
+    // private definition must be refused when checked against the public world.
+    let leaky = r#"module
+prelude
+private def secret : Nat := 1
+@[expose] public def leakyCopy (n : Nat) : Nat := match n with
+  | .zero => secret
+  | .succ k => Nat.succ (leakyCopy k)
+"#;
+    assert!(
+        check(&base, &[("Leaky", leaky)]).is_err(),
+        "exposed brecOn ._f must not leak a private body dependency"
+    );
+}

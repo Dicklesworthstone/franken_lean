@@ -64,11 +64,25 @@ impl Engine {
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         if helpers.is_empty() {
             let mut updated = false;
+            let existing =
+                fln_elab::reducibility::ReducibilityTable::read(batch.engine.environment())
+                    .map_err(|error| {
+                        EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                            fln_elab::NatDefinitionElabError::Inference(
+                                fln_elab::source::SourceInferenceError::Unification(Box::new(
+                                    fln_elab::constraint::unify::UnificationError::Reducibility(
+                                        error,
+                                    ),
+                                )),
+                            ),
+                        ))
+                    })?;
             for (helper_name, status) in helper_reducibilities {
                 if matches!(
                     batch.engine.environment().find(helper_name),
                     Some(ConstantInfo::Defn(_))
-                ) {
+                ) && existing.get(helper_name) != Some(*status)
+                {
                     batch.engine.environment =
                         set_reducibility(&batch.engine, helper_name, *status)?;
                     updated = true;

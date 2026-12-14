@@ -797,4 +797,34 @@ theorem check_results :
     // Prop-inductive structural `def` admits `_unsafe_rec` (matching `shouldGenCodeFor`).
     assert!(env.contains(&Name::from_components(["inc", "_unsafe_rec"])));
     assert!(!env.contains(&Name::from_components(["inc", "_sunfold"])));
+
+    // `let`-aliased higher-order children lower via `brecOn` + `._f`, and
+    // `noncomputable` structural defs register `@[reducible]` on `._f` once without
+    // emitting `_unsafe_rec`.
+    let extra = check(
+        r#"
+inductive Branching where
+  | leaf (value : Nat)
+  | node (children : Nat -> Branching)
+
+def followLet (tree : Branching) (route : Nat) : Nat := match tree with
+  | .leaf value => value
+  | .node children =>
+    let next := children route
+    followLet next (route + 1)
+
+noncomputable def ncCopy (n : Nat) : Nat := match n with
+  | .zero => 0
+  | .succ k => Nat.succ (ncCopy k)
+"#,
+    );
+    let extra_env = extra.engine.environment();
+    assert!(extra_env.contains(&Name::from_components(["followLet", "_f"])));
+    assert!(extra_env.contains(&Name::from_components(["ncCopy", "_f"])));
+    assert!(!extra_env.contains(&Name::from_components(["ncCopy", "_unsafe_rec"])));
+    let extra_red = fln_elab::reducibility::ReducibilityTable::read(extra_env).unwrap();
+    assert_eq!(
+        extra_red.get(&Name::from_components(["ncCopy", "_f"])),
+        Some(fln_elab::reducibility::Reducibility::Reducible)
+    );
 }

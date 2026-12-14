@@ -221,8 +221,8 @@ impl Engine {
         let scratch = if auxiliary_declarations.is_empty() {
             None
         } else {
-            match self.admit_declarations(&auxiliary_declarations, options, limits)? {
-                Outcome::Complete(admission) => Some(admission.engine),
+            match self.admit_source_auxiliaries(&auxiliary_declarations, options, limits)? {
+                Outcome::Complete(admission) => admission.map(|batch| batch.engine),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
