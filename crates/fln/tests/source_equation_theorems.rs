@@ -392,7 +392,6 @@ theorem simp_copy (n : Nat) : copy n = n := by
     ));
 }
 
-
 #[test]
 fn typed_lambda_matches_generate_checked_equations_for_the_complete_telescope() {
     let base = check(

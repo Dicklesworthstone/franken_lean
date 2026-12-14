@@ -352,7 +352,9 @@ impl Context {
     ) -> Result<ProofGoal, NatDefinitionElabError> {
         let (level, alpha, lhs, rhs) = self.conv_sides(&goal)?;
         let lhs_new = self.instantiate(&lhs_new)?;
-        if self.rewrite_same(&lhs, &lhs_new)? {
+        // The rewrite comparison ignores let/have annotations. Preserve
+        // changes to those annotations even though they are definitionally equal.
+        if self.rewrite_same(&lhs, &lhs_new)? && lhs == lhs_new {
             return Ok(goal);
         }
         let old_target = equality::equation(level.clone(), alpha.clone(), lhs, rhs.clone());
@@ -724,6 +726,23 @@ impl Context {
                 proof.instructions.splice(at..=at, inner);
                 proof.cursor = at;
                 proof.work.push(Work::Goal(goal));
+                Ok(())
+            }
+            "letToHave" => {
+                let [keyword] = args.as_slice() else {
+                    return Err(error(TacticError::MalformedScript));
+                };
+                expect_atom(keyword, "let_to_have", "conv let_to_have keyword")?;
+                let (_, _, lhs, _) = self.conv_sides(&goal)?;
+                let level_params = self.level_params.clone();
+                let converted = self.let_to_have(&lhs, &level_params)?;
+                if lhs == converted {
+                    return Err(error(TacticError::ConvFailure(
+                        "Tactic `let_to_have` failed: made no progress".to_owned(),
+                    )));
+                }
+                let next = self.conv_change_lhs(goal, converted)?;
+                proof.work.push(Work::Goal(next));
                 Ok(())
             }
             "whnf" | "reduce" => {

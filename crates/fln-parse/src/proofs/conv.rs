@@ -458,7 +458,7 @@ fn conv_tactic(
 
 /// The conv tactics that are one keyword (`syntax (name := skip) "skip" : conv`, `Init/Conv.lean`)
 /// and the one-keyword macros (`macro "left" : conv`, kind `convLeft`): spelling, kind.
-const KEYWORDS: [(&str, &str); 16] = [
+const KEYWORDS: [(&str, &str); 17] = [
     ("lhs", "lhs"),
     ("rhs", "rhs"),
     ("congr", "congr"),
@@ -467,6 +467,7 @@ const KEYWORDS: [(&str, &str); 16] = [
     ("fun", "fun"),
     ("whnf", "whnf"),
     ("zeta", "zeta"),
+    ("let_to_have", "letToHave"),
     ("reduce", "reduce"),
     ("simp_match", "simpMatch"),
     ("rfl", "convRfl"),

@@ -2058,7 +2058,6 @@ const CONV_GUARD_REFUSED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-
 /// Bridges expose the current frontier while preserving focus and deferred closes.
 #[test]
 fn conversion_tactic_bridges_preserve_frontiers_and_continuations() {
@@ -2297,5 +2296,131 @@ example (n : Nat) : n = n := by
   conv' => skip
 "#,
         "unsolved goals",
+    ),
+];
+
+/// Converting lets must preserve the changed annotation and its typing boundary.
+#[test]
+fn conv_let_to_have_preserves_annotations_and_dependent_lets() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace("let-to-have");
+    for (name, body, before, after) in LET_TO_HAVE_ACCEPTED {
+        std::fs::write(root.join(name), format!("{GOAL_CONTROL_HEADER}{body}")).unwrap();
+        let expected = pinned(&lib, &root, name);
+        if let Some((code, stdout)) = &expected {
+            assert_eq!(*code, 0, "{name}: {stdout}");
+        }
+        let (code, stdout, stderr) = ours(&lib, &root, name);
+        assert_eq!(code, 0, "{name}: {stdout}{stderr}");
+        assert!(stderr.is_empty(), "{name}: {stderr}");
+        assert!(stdout.contains(before), "{name}: {stdout}");
+        assert!(stdout.contains(after), "{name}: {stdout}");
+        if let Some((_, expected)) = expected {
+            assert_eq!(stdout, expected, "{name}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn conv_let_to_have_refuses_no_progress() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace("let-to-have-refused");
+    for (name, body) in LET_TO_HAVE_REFUSED {
+        std::fs::write(root.join(name), format!("{GOAL_CONTROL_HEADER}{body}")).unwrap();
+        if let Some((code, stdout)) = pinned(&lib, &root, name) {
+            assert_eq!(code, 1, "{name}: the pin accepted: {stdout}");
+        }
+        let (code, stdout, stderr) = ours(&lib, &root, name);
+        assert_eq!(code, 1, "{name}: {stdout}{stderr}");
+        assert!(
+            stdout.contains("let_to_have") && stdout.contains("failed: made no progress"),
+            "{name}: {stdout}{stderr}"
+        );
+        assert!(stderr.is_empty(), "{name}: {stderr}");
+    }
+}
+
+const LET_TO_HAVE_ACCEPTED: &[(&str, &str, &str, &str)] = &[
+    (
+        "LetToHaveTrace.lean",
+        r#"example (n : Nat) : (let x := n; x + 1) = n + 1 := by
+  conv =>
+    lhs
+    trace_state
+    let_to_have
+    trace_state
+    fail_if_success let_to_have
+"#,
+        "let x",
+        "have x",
+    ),
+    (
+        "LetToHaveUnderBinder.lean",
+        r#"example (n : Nat) :
+    (fun m : Nat => let x := n + m; x + x) =
+      (fun m : Nat => (n + m) + (n + m)) := by
+  conv =>
+    lhs
+    let_to_have
+    trace_state
+    fail_if_success let_to_have
+"#,
+        "fun m",
+        "have x",
+    ),
+    (
+        "LetToHaveUniverse.lean",
+        r#"universe u
+example (α : Type u) (x : α) : (let y := x; y) = x := by
+  conv =>
+    lhs
+    let_to_have
+    trace_state
+    fail_if_success let_to_have
+"#,
+        "have y",
+        "α",
+    ),
+    (
+        "DependentLetRemains.lean",
+        r#"example : (let α := Nat; fun x : α => Nat.succ x) = Nat.succ := by
+  conv =>
+    lhs
+    fail_if_success let_to_have
+    trace_state
+"#,
+        "let α",
+        "Nat.succ",
+    ),
+];
+
+const LET_TO_HAVE_REFUSED: &[(&str, &str)] = &[
+    (
+        "NoLet.lean",
+        r#"example (n : Nat) : n = n := by
+  conv =>
+    lhs
+    let_to_have
+"#,
+    ),
+    (
+        "AlreadyHave.lean",
+        r#"example (n : Nat) : (have x := n; x + 1) = n + 1 := by
+  conv =>
+    lhs
+    let_to_have
+"#,
+    ),
+    (
+        "DependentLet.lean",
+        r#"example : (let α := Nat; fun x : α => Nat.succ x) = Nat.succ := by
+  conv =>
+    lhs
+    let_to_have
+"#,
     ),
 ];
