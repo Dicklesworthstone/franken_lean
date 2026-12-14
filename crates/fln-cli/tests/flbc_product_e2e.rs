@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "support/executable.rs"]
+mod executable;
+
 static LEAN_PROCESS: Mutex<()> = Mutex::new(());
 
 fn lean_process() -> MutexGuard<'static, ()> {
@@ -162,8 +165,7 @@ fn bounded_native_lean_personality_runs_checks_and_evaluations_and_recovers_from
     std::fs::create_dir_all(&bin).expect("create the conventional toolchain bin directory");
     std::fs::create_dir_all(&libdir).expect("create the conventional Lean library directory");
     let installed_lean = bin.join("lean");
-    std::fs::copy(env!("CARGO_BIN_EXE_lean"), &installed_lean)
-        .expect("copy the real lean binary into the conventional installed layout");
+    executable::copy_executable(Path::new(env!("CARGO_BIN_EXE_lean")), &installed_lean);
 
     let prefix = Command::new(&installed_lean)
         .arg("--print-prefix")

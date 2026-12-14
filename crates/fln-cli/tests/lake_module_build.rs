@@ -6,6 +6,9 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "support/executable.rs"]
+mod executable;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Package(PathBuf);
 impl Package {
@@ -403,7 +406,7 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
     package.write("Lib/Top.lean", source);
     let binary = package.0.join("native-bin/lake");
     std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_lake"), &binary).unwrap();
+    executable::copy_executable(Path::new(env!("CARGO_BIN_EXE_lake")), &binary);
     let build = || {
         Command::new(&binary)
             .arg("--dir")

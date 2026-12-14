@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "lake_local_dependencies/environment.rs"]
 mod environment;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "lake_local_dependencies/query.rs"]
 mod query;
 
@@ -1868,6 +1870,27 @@ lean_lib Left where
   srcDir := FilePath.mk "lib"
 "#;
 
+/// A copy held open for writing, as a sibling test's fork holds one, cannot be executed; the
+/// settle step waits until it can, so a copied binary is never run while it is busy.
+#[test]
+fn a_copied_executable_runs_once_no_writer_holds_it() {
+    let copy = Workspace::new().0.join("busy-lake");
+    std::fs::copy(env!("CARGO_BIN_EXE_lake"), &copy).unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
+    let refused = Command::new(&copy).arg("--version").output().unwrap_err();
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::ExecutableFileBusy,
+        "{refused}"
+    );
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(writer);
+    });
+    executable::settle_executable(&copy);
+    release.join().unwrap();
+}
+
 fn mixed_configuration_workspace() -> Workspace {
     let mut workspace = artifact_workspace();
     // Reuse records attest the running checker's exact bytes. Keep the
@@ -1875,7 +1898,7 @@ fn mixed_configuration_workspace() -> Workspace {
     // concurrent development build replaces Cargo's binary in between calls.
     let binary = workspace.0.join("native-bin/lake");
     std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_lake"), &binary).unwrap();
+    executable::copy_executable(Path::new(env!("CARGO_BIN_EXE_lake")), &binary);
     workspace.1 = Some(binary);
     // Both formats exist. The Lean files select a three-package graph; the
     // TOML files deliberately describe the different original diamond.
