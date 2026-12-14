@@ -353,3 +353,48 @@ def chainRefl (c : Chain) : c = c :=
     );
     assert_eq!(after.logical_root(&KVMap::new()), base);
 }
+
+#[test]
+fn pattern_functions_in_types_and_bodies_declare_and_share_matchers() {
+    let after = check(
+        &with_unit(),
+        r#"
+inductive Flag where
+  | on
+  | off
+structure Reader where
+  run : Flag → Nat
+def reader : Reader := { run := fun | .on => 7 | .off => 9 }
+def apply (f : Flag → Nat) (b : Flag) : Nat := f b
+theorem supplied : apply (fun | .on => 17 | .off => 19) Flag.on = 17 := by rfl
+"#,
+    );
+    let environment = after.environment();
+    assert!(matches!(
+        environment.find(&name("reader.match_1")),
+        Some(ConstantInfo::Defn(_))
+    ));
+    // `supplied`'s inline pattern function has the same Flag match shape and shares `reader.match_1`.
+    assert!(!environment.contains(&name("supplied.match_1")));
+    let Some(ConstantInfo::Defn(reader)) = environment.find(&name("reader")) else {
+        panic!("reader missing");
+    };
+    assert!(mentions(&reader.value, &name("reader.match_1")));
+    let Some(ConstantInfo::Thm(supplied)) = environment.find(&name("supplied")) else {
+        panic!("supplied missing");
+    };
+    assert!(mentions(&supplied.base.type_, &name("reader.match_1")));
+
+    // Redundant pattern-function alternatives must still be rejected cleanly.
+    let base = after.logical_root(&KVMap::new());
+    let refused = after.check_source_files(
+        &[b"def bad : Flag -> Nat := fun | _ => 1 | .on => 2\n"],
+        &KVMap::new(),
+        limits(),
+    );
+    assert!(
+        refused.is_err(),
+        "redundant pattern-function alternative must be refused"
+    );
+    assert_eq!(after.logical_root(&KVMap::new()), base);
+}

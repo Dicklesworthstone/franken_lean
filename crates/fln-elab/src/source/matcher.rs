@@ -605,6 +605,9 @@ impl Context {
         let Some(body) = self.compile_match(&plan, vars, rows, goal.clone(), 0)? else {
             return Ok(None);
         };
+        if !alternatives.iter().all(|alt| mentions(&body, alt)) {
+            return Ok(None);
+        }
         let mut binders = closure.clone();
         binders.push(motive.clone());
         binders.extend(matcher_discriminants.iter().cloned());

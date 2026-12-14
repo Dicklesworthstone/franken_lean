@@ -832,6 +832,7 @@ impl Context {
     fn compile_pattern_function(
         &mut self,
         mut syntax: Syntax,
+        original: &Syntax,
     ) -> Result<Syntax, NatDefinitionElabError> {
         let Syntax::Node { args, .. } = &mut syntax else {
             return Err(invalid());
@@ -849,9 +850,7 @@ impl Context {
         let mut discriminants = Vec::new();
         for index in 0..arity {
             self.tick()?;
-            let serial = self.next;
-            let _ = self.fresh_name()?;
-            let name = Name::num(Name::anonymous(), serial);
+            let name = self.fresh_inaccessible(&Name::from_components(["x"]))?;
             names.push(identifier(name.clone()));
             if index != 0 {
                 discriminants.push(atom(","));
@@ -878,17 +877,21 @@ impl Context {
                 alternatives,
             ],
         );
-        let mut required = Vec::new();
-        let body = self.compile_pattern_matrix(&body, &mut required, None)?;
-        // Coverage belongs to the match body. Keeping this scope inside the
-        // lambda also preserves an enclosing `@fun` telescope marker.
-        let body = if required.is_empty() {
+        let body = if self.should_defer_for_inline_matcher(&body, original) {
             body
         } else {
-            Syntax::node(
-                parser_kind(&["Term", "matrixScope"]),
-                vec![null(required.into_iter().map(identifier).collect()), body],
-            )
+            let mut required = Vec::new();
+            let body = self.compile_pattern_matrix(&body, &mut required, None)?;
+            // Coverage belongs to the match body. Keeping this scope inside the
+            // lambda also preserves an enclosing `@fun` telescope marker.
+            if required.is_empty() {
+                body
+            } else {
+                Syntax::node(
+                    parser_kind(&["Term", "matrixScope"]),
+                    vec![null(required.into_iter().map(identifier).collect()), body],
+                )
+            }
         };
         Ok(Syntax::node(
             parser_kind(&["Term", "fun"]),
@@ -2202,7 +2205,7 @@ impl Context {
                         // when the local definition is actually elaborated.
                         self.local_recursive_matrices(node)?
                     } else if pattern_function(&node) {
-                        self.compile_pattern_function(node)?
+                        self.compile_pattern_function(node, original)?
                     } else if self.complex_pattern_match(&node)?
                         && !self.should_defer_for_inline_matcher(&node, original)
                         && (std::ptr::eq(original, root)

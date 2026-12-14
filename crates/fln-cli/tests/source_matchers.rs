@@ -406,6 +406,56 @@ fun x =>
   | x => false
 ",
     ),
+    (
+        "pattern_functions_in_types_and_bodies",
+        "structure Reader where
+  run : Bool → Nat
+def reader : Reader := { run := fun | true => 7 | false => 9 }
+def apply (f : Bool → Nat) (b : Bool) : Nat := f b
+theorem supplied : apply (fun | true => 17 | false => 19) true = 17 := by rfl
+theorem callback : (fun | 7 => 11 | _ => 13) 7 = 11 := by rfl
+#print reader
+#check @reader.match_1
+#print supplied
+#print callback
+#check @callback.match_1
+",
+        "def reader : Reader :=
+{
+  run := fun x =>
+    match x with
+    | true => 7
+    | false => 9 }
+reader.match_1 : (motive : Bool → Sort u_1) → (x : Bool) → (Unit → motive true) → (Unit → motive false) → motive x
+theorem supplied : apply
+    (fun x =>
+      match x with
+      | true => 17
+      | false => 19)
+    true =
+  17 :=
+Eq.refl
+  (apply
+    (fun x =>
+      match x with
+      | true => 17
+      | false => 19)
+    true)
+theorem callback : (fun x =>
+      match x with
+      | 7 => 11
+      | x => 13)
+    7 =
+  11 :=
+Eq.refl
+  ((fun x =>
+      match x with
+      | 7 => 11
+      | x => 13)
+    7)
+callback.match_1 : (motive : Nat → Sort u_1) → (x : Nat) → (Unit → motive 7) → ((x : Nat) → motive x) → motive x
+",
+    ),
 ];
 
 /// Programs the pin refuses because the definition's auxiliary was already declared or reserved.
