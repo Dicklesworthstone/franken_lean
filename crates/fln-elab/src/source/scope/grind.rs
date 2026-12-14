@@ -588,9 +588,36 @@ pub fn apply(
     kernel: Budget,
     standalone: bool,
 ) -> Result<Environment, NatDefinitionElabError> {
+    apply_with_kind_env(
+        environment,
+        None,
+        scope,
+        declaration,
+        requests,
+        kernel,
+        standalone,
+    )
+}
+
+/// Like [`apply`], but consults `kind_environment` (when present, e.g. a module's
+/// private world while publishing the public interface world where `public theorem`
+/// and unexposed `public def` are represented as `ConstantInfo::Axiom`) to classify
+/// the original declaration kind, matching Lean's `wasOriginallyTheorem`.
+pub fn apply_with_kind_env(
+    environment: &Environment,
+    kind_environment: Option<&Environment>,
+    scope: &SourceScope,
+    declaration: &Name,
+    requests: &[Request],
+    kernel: Budget,
+    standalone: bool,
+) -> Result<Environment, NatDefinitionElabError> {
     let info = environment.find(declaration).ok_or_else(|| {
         registry_error(GrindPatternError::UnknownDeclaration(declaration.clone()))
     })?;
+    let kind_info = kind_environment
+        .and_then(|env| env.find(declaration))
+        .unwrap_or(info);
     let mut next = environment.clone();
     let mut new_rows = Vec::new();
     for request in requests {
@@ -680,7 +707,7 @@ pub fn apply(
                 if request.min_indexable {
                     return Err(invalid("redundant modifier `!` in `grind` attribute"));
                 }
-                match info {
+                match kind_info {
                     ConstantInfo::Thm(_) => {}
                     ConstantInfo::Defn(_) => {
                         if matches!(
@@ -702,7 +729,7 @@ pub fn apply(
             }
             _ => {
                 // Lean/Meta/Tactic/Grind/EMatchTheorem.lean:1451-1457 & Attr.lean:209
-                match info {
+                match kind_info {
                     ConstantInfo::Induct(_) if matches!(request.modifier, Modifier::Infer) => {
                         continue;
                     }

@@ -691,6 +691,8 @@ struct Engine<'a> {
     // equation used it). Depth-0 reservations are never rolled back and `self.work.lctx` is
     // immutable inside `Engine`, so nested congruence trials need not re-walk it.
     lctx_reserved: bool,
+    pending_reserve_lctx: bool,
+    pending_reserve_roots: Vec<Expr>,
     work_lctx_validated: bool,
     // Active only inside `try_shared_head_congruence` / `try_instance_arg_congruence`
     // trials when assignments are permitted: mirrors Lean's `postponeIsLevelDefEq`
@@ -809,7 +811,42 @@ impl Engine<'_> {
         Ok(expanded)
     }
 
+    fn ensure_reserved(&mut self) -> Result<(), UnificationError> {
+        if !self.pending_reserve_lctx && self.pending_reserve_roots.is_empty() {
+            return Ok(());
+        }
+        let reserve_lctx = self.pending_reserve_lctx && !self.lctx_reserved;
+        let saved_roots = std::mem::take(&mut self.pending_reserve_roots);
+        let mut roots = saved_roots.clone();
+        if reserve_lctx {
+            let lctx_decls: Vec<_> = self.work.lctx.decls().to_vec();
+            for local in lctx_decls {
+                self.reserved.insert(local.id);
+                if local.type_.has_fvar() || local.type_.has_expr_mvar() {
+                    roots.push(local.type_);
+                }
+                if let Some(value) = local.value
+                    && (value.has_fvar() || value.has_expr_mvar())
+                {
+                    roots.push(value);
+                }
+            }
+        }
+        if !roots.is_empty()
+            && let Err(error) = self.reserve_reachable(roots)
+        {
+            self.pending_reserve_roots = saved_roots;
+            return Err(error);
+        }
+        if reserve_lctx {
+            self.lctx_reserved = true;
+            self.pending_reserve_lctx = false;
+        }
+        Ok(())
+    }
+
     fn fresh(&mut self) -> Result<FVarId, UnificationError> {
+        self.ensure_reserved()?;
         loop {
             self.meter.tick()?;
             let suffix = self.next_local.to_string();
@@ -2198,31 +2235,27 @@ impl Engine<'_> {
     ) -> Result<(), UnificationError> {
         let mut pending = VecDeque::new();
         if self.congruence_depth > 0
-            && self.lctx_reserved
+            && (self.lctx_reserved || self.pending_reserve_lctx)
             && typings.is_empty()
             && delayed.is_empty()
         {
             // Nested congruence/frozen-query subtrials only receive subterms
             // and contexts derived from the depth-0 batch (plus `self.fresh()`
             // locals already registered in `self.reserved`). Skip redundant
-            // context/subterm rescans and only traverse any mvar-bearing roots
-            // that a mid-batch `pending` synthesis could have introduced.
-            let mut roots = Vec::new();
+            // context/subterm rescans and queue any mvar-bearing roots
+            // lazily in case `self.fresh()` is needed.
             for (left, right, locals) in equations {
                 self.meter.tick()?;
                 if left.has_loose_bvars() || right.has_loose_bvars() {
                     return Err(UnificationError::LooseBoundVariable);
                 }
                 if left.has_expr_mvar() {
-                    roots.push(left.clone());
+                    self.pending_reserve_roots.push(left.clone());
                 }
                 if right.has_expr_mvar() {
-                    roots.push(right.clone());
+                    self.pending_reserve_roots.push(right.clone());
                 }
                 pending.push_back((left.clone(), right.clone(), locals.clone()));
-            }
-            if !roots.is_empty() {
-                self.reserve_reachable(roots)?;
             }
         } else {
             let mut prev_locals: Option<&LocalContext> = None;
@@ -2279,56 +2312,36 @@ impl Engine<'_> {
                     self.reserve_id(local.clone());
                 }
             }
-            // Reserve the pre-existing identities a fresh local could meet before
-            // opening binders. Fresh locals are numbered from the store's counter, which
-            // every earlier batch advanced past its own locals, so what remains to avoid
-            // are identities from elsewhere, and only where a fresh local could be
-            // captured: the transaction's context and the local contexts of the
-            // metavariables this batch can reach (an assignment's free variables must be
-            // declared in its metavariable's context). Walking that closure rather than
-            // the whole store keeps a batch proportional to what it can touch.
-            let mut roots = Vec::new();
+            // Queue the pre-existing identities a fresh local could meet so
+            // `fresh()` reserves them on demand before opening any binder.
+            // Most first-order/failing unification batches never call `fresh()`
+            // and pay zero unused-context AST traversal.
             for (left, right, _) in equations {
                 if left.has_fvar() || left.has_expr_mvar() {
-                    roots.push(left.clone());
+                    self.pending_reserve_roots.push(left.clone());
                 }
                 if right.has_fvar() || right.has_expr_mvar() {
-                    roots.push(right.clone());
+                    self.pending_reserve_roots.push(right.clone());
                 }
             }
             for typing in typings {
                 if typing.expr.has_fvar() || typing.expr.has_expr_mvar() {
-                    roots.push(typing.expr.clone());
+                    self.pending_reserve_roots.push(typing.expr.clone());
                 }
                 if typing.expected_type.has_fvar() || typing.expected_type.has_expr_mvar() {
-                    roots.push(typing.expected_type.clone());
+                    self.pending_reserve_roots
+                        .push(typing.expected_type.clone());
                 }
             }
             for obligation in delayed {
-                roots.push(Expr::mvar(obligation.mvar.clone()));
+                self.pending_reserve_roots
+                    .push(Expr::mvar(obligation.mvar.clone()));
                 if obligation.val.has_fvar() || obligation.val.has_expr_mvar() {
-                    roots.push(obligation.val.clone());
+                    self.pending_reserve_roots.push(obligation.val.clone());
                 }
             }
             if !self.lctx_reserved {
-                let lctx_decls: Vec<_> = self.work.lctx.decls().to_vec();
-                for local in lctx_decls {
-                    self.reserve_id(local.id);
-                    if local.type_.has_fvar() || local.type_.has_expr_mvar() {
-                        roots.push(local.type_);
-                    }
-                    if let Some(value) = local.value
-                        && (value.has_fvar() || value.has_expr_mvar())
-                    {
-                        roots.push(value);
-                    }
-                }
-            }
-            if !roots.is_empty() {
-                self.reserve_reachable(roots)?;
-            }
-            if self.congruence_depth == 0 {
-                self.lctx_reserved = true;
+                self.pending_reserve_lctx = true;
             }
         }
         // Revisit assignment-derived typing at most once per generation. A
@@ -2557,6 +2570,7 @@ impl Engine<'_> {
         let mut kept = Vec::new();
         let mut seen = HashSet::new();
         let mut reached = HashSet::new();
+        let mut seen_decls: HashSet<(FVarId, usize, Option<usize>)> = HashSet::new();
         while let Some(current) = pending.pop() {
             if !seen.insert(std::ptr::from_ref(current.node())) {
                 continue;
@@ -2565,7 +2579,7 @@ impl Engine<'_> {
             if current.has_fvar() || current.has_expr_mvar() {
                 match current.node() {
                     ExprNode::FVar { id } => {
-                        self.reserve_id(id.clone());
+                        self.reserved.insert(id.clone());
                     }
                     ExprNode::MVar { id } => {
                         if reached.insert(id.clone()) {
@@ -2574,8 +2588,16 @@ impl Engine<'_> {
                                     pending.push(decl.type_);
                                 }
                                 for local in decl.lctx.decls() {
+                                    let decl_key = (
+                                        local.id.clone(),
+                                        local.type_.allocation_identity(),
+                                        local.value.as_ref().map(Expr::allocation_identity),
+                                    );
+                                    if !seen_decls.insert(decl_key) {
+                                        continue;
+                                    }
                                     self.meter.node()?;
-                                    self.reserve_id(local.id.clone());
+                                    self.reserved.insert(local.id.clone());
                                     if local.type_.has_fvar() || local.type_.has_expr_mvar() {
                                         pending.push(local.type_.clone());
                                     }
@@ -2608,9 +2630,10 @@ impl Engine<'_> {
     }
 
     /// Saved contexts can be absent from the active transaction and from every
-    /// metavariable declaration. Reserve all their identities before opening
-    /// binders, and meter their type/value roots under the same request budget.
+    /// metavariable declaration. Validate structure, reserve their identities,
+    /// and queue non-ambient type/value roots for lazy reservation on `fresh()`.
     fn reserve_context(&mut self, locals: &LocalContext) -> Result<(), UnificationError> {
+        let queue_roots = locals != &self.work.lctx;
         let mut seen = HashSet::new();
         for (index, local) in locals.decls().iter().enumerate() {
             self.meter.node()?;
@@ -2620,9 +2643,15 @@ impl Engine<'_> {
                 ));
             }
             self.reserve_id(local.id.clone());
-            self.scan(&local.type_)?;
-            if let Some(value) = &local.value {
-                self.scan(value)?;
+            if queue_roots {
+                if local.type_.has_fvar() || local.type_.has_expr_mvar() {
+                    self.pending_reserve_roots.push(local.type_.clone());
+                }
+                if let Some(value) = &local.value
+                    && (value.has_fvar() || value.has_expr_mvar())
+                {
+                    self.pending_reserve_roots.push(value.clone());
+                }
             }
         }
         Ok(())
@@ -2780,6 +2809,8 @@ impl ElabTxn {
             first_order_trial: false,
             fail_fast: false,
             lctx_reserved: false,
+            pending_reserve_lctx: false,
+            pending_reserve_roots: Vec::new(),
             work_lctx_validated: false,
             postponed_levels: None,
         }

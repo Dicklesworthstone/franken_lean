@@ -58,6 +58,22 @@ fn binding_order(left: &Binding, right: &Binding) -> Ordering {
     }
 }
 
+fn binding_order_in_context(
+    left: &Binding,
+    right: &Binding,
+    local_positions: &HashMap<FVarId, usize>,
+) -> Ordering {
+    match (left, right) {
+        (Binding::Local(a), Binding::Local(b)) => local_positions
+            .get(a)
+            .cmp(&local_positions.get(b))
+            .then_with(|| name_order(&a.0, &b.0)),
+        (Binding::Residual(a), Binding::Residual(b)) => name_order(&a.0, &b.0),
+        (Binding::Local(_), Binding::Residual(_)) => Ordering::Less,
+        (Binding::Residual(_), Binding::Local(_)) => Ordering::Greater,
+    }
+}
+
 struct PlannedRestriction {
     old_id: MVarId,
     declaration: MetavarDecl,
@@ -348,6 +364,22 @@ impl Engine<'_> {
         Ok(true)
     }
 
+    fn index_local_context(
+        &mut self,
+        locals: &LocalContext,
+    ) -> Result<HashMap<FVarId, usize>, UnificationError> {
+        let mut local_positions = HashMap::with_capacity(locals.decls().len());
+        for (index, local) in locals.decls().iter().enumerate() {
+            self.meter.tick()?;
+            if local.index != index || local_positions.insert(local.id.clone(), index).is_some() {
+                return Err(UnificationError::Deferred(
+                    UnificationDeferred::InvalidLocalContext,
+                ));
+            }
+        }
+        Ok(local_positions)
+    }
+
     /// Check latent scope before choosing an assignment orientation. A residual
     /// can capture a private local even when its type contains no free variable.
     /// Use the same binding dependency walk as conditional K1 validation, but do
@@ -369,6 +401,7 @@ impl Engine<'_> {
         if pending.contains(&Binding::Residual(target.clone())) {
             return Ok(());
         }
+        let local_positions = self.index_local_context(allowed)?;
         let mut seen = HashSet::new();
         let validation_target = ValidationTarget::Assignment(target.clone());
         while let Some(binding) = pending.pop() {
@@ -376,8 +409,13 @@ impl Engine<'_> {
             if !seen.insert(binding.clone()) || binding == Binding::Residual(target.clone()) {
                 continue;
             }
-            let (_, dependencies) =
-                self.prepare_binding(binding, &validation_target, allowed, target_depth)?;
+            let (_, dependencies) = self.prepare_binding(
+                binding,
+                &validation_target,
+                allowed,
+                &local_positions,
+                target_depth,
+            )?;
             pending.extend(dependencies);
         }
         Ok(())
@@ -425,23 +463,16 @@ impl Engine<'_> {
         binding: Binding,
         target: &ValidationTarget,
         allowed: &LocalContext,
+        local_positions: &HashMap<FVarId, usize>,
         target_depth: u32,
     ) -> Result<(PreparedBinding, Vec<Binding>), UnificationError> {
         self.meter.tick()?;
         let (prepared, mut dependencies) = match &binding {
             Binding::Local(id) => {
-                let position = allowed
-                    .decls()
-                    .iter()
-                    .position(|local| &local.id == id)
-                    .ok_or_else(|| UnificationError::Deferred(target.escaping()))?;
+                let Some(&position) = local_positions.get(id) else {
+                    return Err(UnificationError::Deferred(target.escaping()));
+                };
                 let local = &allowed.decls()[position];
-                let mut dependencies = Vec::new();
-                // Preserve the original ordering of local declarations. Residual
-                // type holes may be inserted before them, never reorder them.
-                if position > 0 {
-                    dependencies.push(Binding::Local(allowed.decls()[position - 1].id.clone()));
-                }
                 (
                     PreparedBinding {
                         binding: binding.clone(),
@@ -450,7 +481,7 @@ impl Engine<'_> {
                         value: local.value.clone(),
                         style: local.binder_info,
                     },
-                    dependencies,
+                    Vec::new(),
                 )
             }
             Binding::Residual(id) => {
@@ -464,14 +495,15 @@ impl Engine<'_> {
                         UnificationDeferred::MetavariableDepth(id.clone()),
                     ));
                 }
-                let mut dependencies = Vec::new();
                 let mut seen = HashSet::new();
                 for local in declaration.lctx.decls() {
                     self.meter.tick()?;
-                    if !seen.insert(local.id.clone()) || allowed.find(&local.id) != Some(local) {
+                    let Some(&position) = local_positions.get(&local.id) else {
+                        return Err(UnificationError::Deferred(target.escaping()));
+                    };
+                    if !seen.insert(local.id.clone()) || &allowed.decls()[position] != local {
                         return Err(UnificationError::Deferred(target.escaping()));
                     }
-                    dependencies.push(Binding::Local(local.id.clone()));
                 }
                 (
                     PreparedBinding {
@@ -481,7 +513,7 @@ impl Engine<'_> {
                         value: None,
                         style: BinderInfo::Default,
                     },
-                    dependencies,
+                    Vec::new(),
                 )
             }
         };
@@ -489,7 +521,7 @@ impl Engine<'_> {
         if let Some(value) = &prepared.value {
             dependencies.extend(self.binding_reads(value)?);
         }
-        dependencies.sort_by(binding_order);
+        dependencies.sort_by(|left, right| binding_order_in_context(left, right, local_positions));
         dependencies.dedup();
         Ok((prepared, dependencies))
     }
@@ -535,17 +567,8 @@ impl Engine<'_> {
     ) -> Result<(Expr, Expr, Vec<MVarId>), UnificationError> {
         let mut roots = self.binding_reads(raw_value)?;
         roots.extend(self.binding_reads(raw_type)?);
-        let mut local_ids = HashSet::new();
-        for (index, local) in locals.decls().iter().enumerate() {
-            self.meter.tick()?;
-            if !local_ids.insert(local.id.clone()) || local.index != index {
-                return Err(UnificationError::Deferred(
-                    UnificationDeferred::InvalidLocalContext,
-                ));
-            }
-            roots.push(Binding::Local(local.id.clone()));
-        }
-        roots.sort_by(binding_order);
+        let local_positions = self.index_local_context(locals)?;
+        roots.sort_by(|left, right| binding_order_in_context(left, right, &local_positions));
         roots.dedup();
         let mut tasks: Vec<_> = roots.into_iter().rev().map(Task::Enter).collect();
         let mut visiting = HashSet::new();
@@ -564,7 +587,7 @@ impl Engine<'_> {
                         return Err(UnificationError::Deferred(target.unresolved()));
                     }
                     let (prepared, dependencies) =
-                        self.prepare_binding(binding, target, locals, depth)?;
+                        self.prepare_binding(binding, target, locals, &local_positions, depth)?;
                     tasks.push(Task::Exit(prepared));
                     tasks.extend(dependencies.into_iter().rev().map(Task::Enter));
                 }
@@ -1031,5 +1054,30 @@ mod tests {
             ))
         ));
         assert_eq!(txn.mvars, before_mvars);
+    }
+
+    #[test]
+    fn unused_locals_do_not_enter_assignment_validation_telescope() {
+        let mut txn = transaction();
+        let type0 = Expr::sort(Level::one());
+        let carrier = local(&mut txn, "carrier", type0);
+        // Build a deep unused local type mentioning `carrier` so `has_fvar()` is true.
+        let mut deep = Expr::fvar(carrier);
+        for _ in 0..40 {
+            deep = Expr::forall_e(name("_"), deep.clone(), deep, BinderInfo::Default);
+        }
+        for i in 0..8 {
+            local(&mut txn, &format!("unused_{i}"), deep.clone());
+        }
+        let target = declare(&mut txn, "target", nat(), MetavarKind::Natural);
+        let report = txn
+            .unify(&Expr::mvar(target.clone()), &number(42), budget())
+            .unwrap();
+        assert_eq!(txn.mvars.get_assigned_expr(&target), Some(&number(42)));
+        assert!(
+            report.unifier_steps < 250,
+            "unused locals bloated assignment check: {} steps",
+            report.unifier_steps
+        );
     }
 }

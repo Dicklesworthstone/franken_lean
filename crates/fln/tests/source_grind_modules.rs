@@ -385,5 +385,27 @@ fn dependent_proof_parameter_pattern_round_trips_through_olean_artifacts() {
     assert_eq!(rows[0].captured.as_ref().unwrap().symbols, [n("choose")]);
 }
 
+#[test]
+fn public_module_grind_eq_distinguishes_theorems_and_defs_from_axioms() {
+    let base = Engine::with_source_seed(limits().source.admission)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let header = "module\nprelude\npublic section\npublic def f (x : Nat) : Nat := x\n";
+    let ok_src = format!(
+        "{header}@[grind =] theorem f_eq (x : Nat) : Eq (f x) x := Eq.refl x\n@[grind =] def id_nat (x : Nat) : Nat := x\n"
+    );
+    let result = complete(&base, &[("Main", &ok_src)]);
+    assert!(result.checked.engine.environment().contains(&n("f_eq")));
+    assert!(result.checked.engine.environment().contains(&n("id_nat")));
+
+    let bad_src = format!("{header}@[grind =] axiom bad_eq (x : Nat) : Eq (f x) x\n");
+    let error = check(&base, &[("Main", &bad_src)]).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("equational `grind` attribute"),
+        "expected public axiom rejection, got: {error:?}"
+    );
+}
+
 #[path = "source_grind_modules/artifacts.rs"]
 mod artifacts;

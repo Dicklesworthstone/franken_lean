@@ -956,18 +956,22 @@ impl Engine {
         let private_implementation =
             public_body::prepend_auxiliaries(private_implementation, auxiliaries.private);
         Ok(
-            match auxiliaries.public.engine.admit_scoped_candidate(
-                parsed.syntax(),
-                interface,
-                false,
-                None,
-                false,
-                Vec::new(),
-                Vec::new(),
-                options,
-                limits,
-                public_scope,
-            )? {
+            match auxiliaries
+                .public
+                .engine
+                .admit_scoped_candidate_with_private_implementations(
+                    parsed.syntax(),
+                    interface,
+                    false,
+                    None,
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    options,
+                    limits,
+                    public_scope,
+                    Some((&private_implementation.engine, private_scope)),
+                )? {
                 Outcome::Complete(public) => {
                     let private_implementation = match public_body::sync_public_post_declarations(
                         private_implementation,
@@ -1497,8 +1501,9 @@ impl Engine {
                             detail: "grind metadata requires one checked declaration",
                         });
                     };
-                    let environment = match tag_grind(
+                    let environment = match tag_grind_with_kind_env(
                         &batch.engine,
+                        private.map(|(engine, _)| engine.environment()),
                         &admitted.declaration,
                         &grind_scope,
                         &grind,
@@ -2708,12 +2713,27 @@ pub(crate) fn tag_grind(
     requests: &[fln_elab::source::scope::grind::Request],
     kernel: Budget,
 ) -> Result<Outcome<Environment>, EngineExecutionError> {
+    tag_grind_with_kind_env(engine, None, declaration, scope, requests, kernel)
+}
+
+/// Like [`tag_grind`], consulting `kind_environment` (e.g. a module's private
+/// world) to distinguish erased `public theorem` / unexposed `public def`
+/// interfaces from genuine axioms.
+pub(crate) fn tag_grind_with_kind_env(
+    engine: &Engine,
+    kind_environment: Option<&Environment>,
+    declaration: &Declaration,
+    scope: &fln_elab::source::scope::SourceScope,
+    requests: &[fln_elab::source::scope::grind::Request],
+    kernel: Budget,
+) -> Result<Outcome<Environment>, EngineExecutionError> {
     use fln_elab::source::scope::grind;
     let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
         detail: "grind metadata requires one checked constant",
     })?;
-    elaboration_outcome(grind::apply(
+    elaboration_outcome(grind::apply_with_kind_env(
         engine.environment(),
+        kind_environment,
         scope,
         name,
         requests,

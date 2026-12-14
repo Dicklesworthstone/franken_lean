@@ -108,8 +108,9 @@ pub(super) fn apply_module(
         };
         if public_env.contains(&name) {
             public_env = match elaborate(
-                grind::apply(
+                grind::apply_with_kind_env(
                     &public_env,
+                    Some(&private_env),
                     &public_scope,
                     &name,
                     &requests,

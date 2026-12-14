@@ -92,19 +92,47 @@ impl Engine<'_> {
         locals: &LocalContext,
     ) -> Result<Option<Equation>, UnificationError> {
         let expected = self.instantiate(expected)?;
-        // A closed type with a value holding no universe hole needs no type synthesis: the K1
-        // verdict stands. A value with one (`?α : Type := PUnit.{?u+1}`) is checked with that
-        // hole generalized, which no closed type survives; the pin's `checkTypesAndAssign`
-        // unifies the two types first (`Type =?= Sort (?u+1)` assigns `?u := 0`).
-        if !expected.has_expr_mvar()
-            && !expected.has_level_mvar()
-            && !self.instantiate(value)?.has_level_mvar()
-        {
+        let value = self.instantiate(value)?;
+        // A closed type with a value holding no universe hole — and referencing no
+        // local whose declared type/value still holds an expression or universe
+        // hole — needs no type synthesis: the K1 verdict stands. A value with a
+        // universe hole (`?α : Type := PUnit.{?u+1}`) or a local whose declared
+        // type still has a hole (`?β' : Type u := β` where `β : Sort ?u2`) is
+        // checked with that hole generalized, which no closed type survives; the
+        // pin's `checkTypesAndAssign` unifies the two types first (`Type u =?=
+        // Sort ?u2` assigns `?u2 := u + 1`).
+        let mut needs_synthesis =
+            expected.has_expr_mvar() || expected.has_level_mvar() || value.has_level_mvar();
+        if !needs_synthesis && value.has_fvar() {
+            let fvars = self.scan(&value)?.fvars;
+            for decl in locals.decls() {
+                if !fvars.contains(&decl.id) {
+                    continue;
+                }
+                if decl.type_.has_expr_mvar() || decl.type_.has_level_mvar() {
+                    let ty = self.instantiate(&decl.type_)?;
+                    if ty.has_expr_mvar() || ty.has_level_mvar() {
+                        needs_synthesis = true;
+                        break;
+                    }
+                }
+                if let Some(decl_val) = &decl.value
+                    && (decl_val.has_expr_mvar() || decl_val.has_level_mvar())
+                {
+                    let val = self.instantiate(decl_val)?;
+                    if val.has_expr_mvar() || val.has_level_mvar() {
+                        needs_synthesis = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !needs_synthesis {
             // Preserve the existing K1 verdict for a closed ill-typed value.
             // Do not make every ordinary assignment pay for type synthesis.
             return Ok(None);
         }
-        self.value_type_equation(&expected, value, locals)
+        self.value_type_equation(&expected, &value, locals)
     }
 
     /// A HasType row may constrain holes in the value's declared type even

@@ -1066,7 +1066,7 @@ fn attributes_the_elaborator_does_not_implement_are_refused_after_parsing() {
         "@[simp, inline] theorem t : (0 : Nat) = 0 := by rfl",
         "@[local simp] theorem t : (0 : Nat) = 0 := by rfl",
         "@[scoped simp] theorem t : (0 : Nat) = 0 := by rfl",
-        "@[grind =] theorem t : (0 : Nat) = 0 := by rfl",
+        "@[grind =] axiom t : (0 : Nat) = 0",
         "@[simp 4294967296] theorem t : (0 : Nat) = 0 := by rfl",
         "@[simp 0xff] theorem t : (0 : Nat) = 0 := by rfl",
         "@[simp] example : (0 : Nat) = 0 := by rfl",
@@ -1077,6 +1077,9 @@ fn attributes_the_elaborator_does_not_implement_are_refused_after_parsing() {
         );
         refused(&base, source);
     }
+    // `@[grind =]` is implemented on equational theorems (`39a275d69`, matching pinned
+    // `lean` v4.36.0 exit 0); invalid targets like axioms stay refused above.
+    checked(&base, &["@[grind =] theorem t : (0 : Nat) = 0 := by rfl"]);
     checked(&base, &["instance : OfNat Bool 7 := ⟨false⟩"]);
     // A default instance is now admitted through checked registration, including
     // when the same declaration also installs an ordinary instance.

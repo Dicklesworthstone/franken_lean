@@ -8,6 +8,52 @@ impl Context {
         &mut self,
         expression: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
+        // Fast structural path: `∀ ..., C a₁ ... aₙ` inhabits `Prop` whenever `C`
+        // is an admitted constant whose declared type has exactly `n` binders
+        // ending in literal `Prop` (`Sort 0`, e.g. `Eq`, `Iff`, `And`, `True`).
+        // This avoids opening the whole telescope, calling `known_type`, and
+        // invoking the unifier on every binder step of quantified simp goals.
+        let mut cursor = expression;
+        loop {
+            self.tick()?;
+            match cursor.node() {
+                ExprNode::ForallE { body, .. } => cursor = body,
+                ExprNode::MData { expr, .. } => cursor = expr,
+                _ => break,
+            }
+        }
+        let mut head = cursor;
+        let mut args = 0usize;
+        loop {
+            match head.node() {
+                ExprNode::App { f, .. } => {
+                    args += 1;
+                    head = f;
+                }
+                ExprNode::MData { expr, .. } => head = expr,
+                _ => break,
+            }
+        }
+        if let ExprNode::Const { name, levels } = head.node()
+            && let Some(info) = self.txn.env.find(name)
+            && info.constant_val().level_params.len() == levels.len()
+        {
+            let mut ty = &info.constant_val().type_;
+            let mut arity = 0usize;
+            loop {
+                match ty.node() {
+                    ExprNode::ForallE { body, .. } => {
+                        arity += 1;
+                        ty = body;
+                    }
+                    ExprNode::MData { expr, .. } => ty = expr,
+                    _ => break,
+                }
+            }
+            if arity == args && matches!(ty.node(), ExprNode::Sort { level } if level.is_zero()) {
+                return Ok(true);
+            }
+        }
         let Some(sort) = self.known_type(expression)? else {
             return Ok(false);
         };
@@ -40,6 +86,57 @@ impl Context {
         let Some(local) = &frame.local else {
             return Err(error(TacticError::MalformedScript));
         };
+        // Fast direct proof via canonical `Init.SimpLemmas.forall_congr`: avoids
+        // re-typing the entire quantified body, `funext_step`, `close_proof_goal`
+        // (full unification), and `selector_congruence` (`Eq.rec`) on every binder.
+        if has_canonical_forall_congr(&self.txn.env)
+            && let Some((level, domain, _, _)) = equality_target(&evidence.type_)
+            && level.normalize() == Level::one()
+            && matches!(domain.node(), ExprNode::Sort { level } if level.normalize().is_zero())
+        {
+            let closed = body
+                .abstract_fvar(&local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let next = Expr::forall_e(
+                binder_name.clone(),
+                binder_type.clone(),
+                closed.clone(),
+                *binder_info,
+            );
+            let pointwise = self.close_equality_binder(local, evidence.value, true)?;
+            self.txn.lctx = frame.outer.clone();
+            let domain_sort = self
+                .known_type(binder_type)?
+                .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+            let u = self.sort_level(&Typed {
+                value: binder_type.clone(),
+                type_: domain_sort,
+            })?;
+            let p = Expr::lam(
+                binder_name.clone(),
+                binder_type.clone(),
+                original_body.clone(),
+                *binder_info,
+            );
+            let q = Expr::lam(
+                binder_name.clone(),
+                binder_type.clone(),
+                closed,
+                *binder_info,
+            );
+            let value = [binder_type.clone(), p, q, pointwise].into_iter().fold(
+                Expr::const_(Name::from_components(["forall_congr"]), vec![u]),
+                Expr::app,
+            );
+            let prop = Expr::sort(Level::zero());
+            return Ok((
+                next.clone(),
+                Typed {
+                    value,
+                    type_: equality::equation(Level::one(), prop, frame.binder.clone(), next),
+                },
+            ));
+        }
         let family_frame = BinderFrame {
             parent: frame.parent,
             root: frame.root.clone(),
@@ -256,4 +353,98 @@ fn implies_true_statement(type_: &Expr) -> bool {
         && matches!(left.node(), ExprNode::ForallE { binder_type, body, .. }
             if matches!(binder_type.node(), ExprNode::BVar { idx: 0 }) && is_true(body))
         && is_true(&right)
+}
+
+/// Whether `env` declares canonical `Init.SimpLemmas.forall_congr`:
+/// `∀ {α : Sort u} {p q : α → Prop} (h : ∀ a, p a = q a), (∀ a, p a) = (∀ a, q a)`.
+fn has_canonical_forall_congr(env: &Environment) -> bool {
+    let Some(info) = env.find(&Name::from_components(["forall_congr"])) else {
+        return false;
+    };
+    if matches!(info, ConstantInfo::Axiom(a) if a.is_unsafe)
+        || matches!(info, ConstantInfo::Defn(d) if d.safety != fln_env::constants::DefinitionSafety::Safe)
+    {
+        return false;
+    }
+    let val = info.constant_val();
+    let [u_param] = val.level_params.as_slice() else {
+        return false;
+    };
+    let is_bvar =
+        |e: &Expr, expected: u32| matches!(e.node(), ExprNode::BVar { idx } if *idx == expected);
+    let is_app_bvar = |e: &Expr, f_idx: u32, a_idx: u32| matches!(e.node(), ExprNode::App { f, a } if is_bvar(f, f_idx) && is_bvar(a, a_idx));
+    let is_prop =
+        |e: &Expr| matches!(e.node(), ExprNode::Sort { level } if level.normalize().is_zero());
+    let ExprNode::ForallE {
+        binder_type: alpha_ty,
+        body: b1,
+        ..
+    } = val.type_.node()
+    else {
+        return false;
+    };
+    if !matches!(alpha_ty.node(), ExprNode::Sort { level } if matches!(level.view(), LevelView::Param(n) if n == u_param))
+    {
+        return false;
+    }
+    let ExprNode::ForallE {
+        binder_type: p_ty,
+        body: b2,
+        ..
+    } = b1.node()
+    else {
+        return false;
+    };
+    if !matches!(p_ty.node(), ExprNode::ForallE { binder_type, body, .. } if is_bvar(binder_type, 0) && is_prop(body))
+    {
+        return false;
+    }
+    let ExprNode::ForallE {
+        binder_type: q_ty,
+        body: b3,
+        ..
+    } = b2.node()
+    else {
+        return false;
+    };
+    if !matches!(q_ty.node(), ExprNode::ForallE { binder_type, body, .. } if is_bvar(binder_type, 1) && is_prop(body))
+    {
+        return false;
+    }
+    let ExprNode::ForallE {
+        binder_type: h_ty,
+        body: concl,
+        ..
+    } = b3.node()
+    else {
+        return false;
+    };
+    let ExprNode::ForallE {
+        binder_type: ha_dom,
+        body: ha_body,
+        ..
+    } = h_ty.node()
+    else {
+        return false;
+    };
+    if !is_bvar(ha_dom, 2) {
+        return false;
+    }
+    let Some((h_lvl, h_dom, h_lhs, h_rhs)) = equality_target(ha_body) else {
+        return false;
+    };
+    if h_lvl.normalize() != Level::one()
+        || !is_prop(&h_dom)
+        || !is_app_bvar(&h_lhs, 2, 0)
+        || !is_app_bvar(&h_rhs, 1, 0)
+    {
+        return false;
+    }
+    let Some((c_lvl, c_dom, c_lhs, c_rhs)) = equality_target(concl) else {
+        return false;
+    };
+    c_lvl.normalize() == Level::one()
+        && is_prop(&c_dom)
+        && matches!(c_lhs.node(), ExprNode::ForallE { binder_type, body, .. } if is_bvar(binder_type, 3) && is_app_bvar(body, 3, 0))
+        && matches!(c_rhs.node(), ExprNode::ForallE { binder_type, body, .. } if is_bvar(binder_type, 3) && is_app_bvar(body, 2, 0))
 }

@@ -281,3 +281,71 @@ fn reserve_reachable_skips_closed_subtrees_and_retains_fvars_through_mvars() {
         engine.meter.nodes
     );
 }
+
+#[test]
+fn lazy_reservation_skips_unused_lctx_until_fresh_and_still_avoids_hidden_collision() {
+    let env = fln_env::environment::Environment::new();
+    let mut txn = ElabTxn::new(env, KVMap::new(), 0);
+    let collision = FVarId(Name::from_components(["_fln_unify_local", "0"]));
+    let mut wide = Expr::fvar(collision.clone());
+    for _ in 0..64 {
+        wide = Expr::app(Expr::sort(Level::one()), wide);
+    }
+    txn.lctx.add_param(
+        FVarId(name("carrier")),
+        name("carrier"),
+        wide,
+        BinderInfo::Default,
+    );
+    let budget = UnificationBudget::new(Budget::for_stack_bytes(1024 * 1024));
+    // First-order unification that never opens a binder avoids walking `wide`.
+    let report = txn
+        .unify(&Expr::sort(Level::one()), &Expr::sort(Level::one()), budget)
+        .unwrap();
+    assert!(
+        report.visited_nodes < 32,
+        "first-order unify walked unused local type: {} nodes",
+        report.visited_nodes
+    );
+    // Once `fresh()` is actually needed, lazy reservation discovers `collision`
+    // inside the local's type and skips `_fln_unify_local.0`.
+    let mut engine = txn.engine(budget, &|| false, None);
+    engine.pending_reserve_lctx = true;
+    let fresh = engine.fresh().unwrap();
+    assert_ne!(fresh, collision);
+    assert!(engine.reserved.contains(&collision));
+}
+
+#[test]
+fn assignment_with_closed_expected_type_solves_local_declared_universe_hole() {
+    let env = fln_env::environment::Environment::new();
+    let mut txn = ElabTxn::new(env, KVMap::new(), 0);
+    let u2 = LMVarId(name("u2"));
+    let beta = FVarId(name("beta"));
+    txn.lctx.add_param(
+        beta.clone(),
+        name("beta"),
+        Expr::sort(Level::mvar(u2.clone())),
+        BinderInfo::Implicit,
+    );
+    let u_param = Level::param(name("u"));
+    let type_u = Expr::sort(Level::succ(u_param.clone()).unwrap());
+    let hole = MVarId(name("beta_target"));
+    txn.mvars.declare(
+        hole.clone(),
+        name("beta_target"),
+        type_u,
+        txn.lctx.clone(),
+        MetavarKind::Natural,
+        0,
+        None,
+    );
+    let budget = UnificationBudget::new(Budget::for_stack_bytes(1024 * 1024));
+    txn.unify(&Expr::mvar(hole.clone()), &Expr::fvar(beta.clone()), budget)
+        .unwrap();
+    assert_eq!(txn.mvars.get_assigned_expr(&hole), Some(&Expr::fvar(beta)));
+    assert_eq!(
+        txn.universes.instantiate(&Level::mvar(u2)).unwrap(),
+        Level::succ(u_param).unwrap()
+    );
+}

@@ -525,12 +525,56 @@ impl Context {
         ) {
             return matches!(side, SimpKeySide::Rewrite);
         }
-        let (Some(index), Some(entry)) = (index, simp_rule_entry(rule)) else {
+        let Some(index) = index else {
             return true;
         };
-        self.with_simp_key(&entry, &index.environment, &index.table, side, |key| {
-            key.is_none_or(|key| index.admits(key))
-        })
+        if let Some(entry) = simp_rule_entry(rule) {
+            return self.with_simp_key(&entry, &index.environment, &index.table, side, |key| {
+                key.is_none_or(|key| index.admits(key))
+            });
+        }
+        if matches!(side, SimpKeySide::Rewrite)
+            && let Some(key) = self.simp_local_rule_key(rule, &index.table, side)
+        {
+            return index.admits(&key);
+        }
+        true
+    }
+
+    fn simp_local_rule_key(
+        &self,
+        rule: &SimpRule<'_>,
+        table: &crate::reducibility::ReducibilityTable,
+        side: SimpKeySide,
+    ) -> Option<SimpKey> {
+        let (local, reverse) = match rule {
+            SimpRule::Local(id) => (self.txn.lctx.find(id)?, false),
+            SimpRule::Explicit(RewriteRule {
+                global: None,
+                syntax: Syntax::Ident { val, .. },
+                reverse,
+                ..
+            }) => {
+                if self
+                    .induction_specializations
+                    .iter()
+                    .any(|(raw, _)| raw == val)
+                {
+                    return None;
+                }
+                (self.txn.lctx.find_by_user_name(val)?, *reverse)
+            }
+            _ => return None,
+        };
+        let type_ = if local.type_.has_expr_mvar() {
+            self.txn.mvars.instantiate(&local.type_)
+        } else {
+            local.type_.clone()
+        };
+        if type_.has_expr_mvar() {
+            return None;
+        }
+        simp_type_keys(&self.txn.env, table, &type_, reverse, true)[side as usize].clone()
     }
 
     /// Read a registered rule's memoized key in the environment `environment`
@@ -573,21 +617,40 @@ impl Context {
         &mut self,
         rule: &SimpRule<'_>,
     ) -> Result<Option<SimpKey>, NatDefinitionElabError> {
-        let Some(entry) = simp_rule_entry(rule) else {
-            return Ok(None);
-        };
-        self.tick()?;
-        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
-            failure(SourceInferenceError::Unification(Box::new(
-                UnificationError::Reducibility(error),
-            )))
-        })?;
-        let environment = simp_key_environment(&self.txn.env);
-        Ok(
-            self.with_simp_key(&entry, &environment, &table, SimpKeySide::Rewrite, |key| {
-                key.cloned()
-            }),
-        )
+        if let Some(entry) = simp_rule_entry(rule) {
+            self.tick()?;
+            let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Reducibility(error),
+                )))
+            })?;
+            let environment = simp_key_environment(&self.txn.env);
+            return Ok(self.with_simp_key(
+                &entry,
+                &environment,
+                &table,
+                SimpKeySide::Rewrite,
+                |key| key.cloned(),
+            ));
+        }
+        if matches!(
+            rule,
+            SimpRule::Local(_)
+                | SimpRule::Explicit(RewriteRule {
+                    global: None,
+                    syntax: Syntax::Ident { .. },
+                    ..
+                })
+        ) {
+            self.tick()?;
+            let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Reducibility(error),
+                )))
+            })?;
+            return Ok(self.simp_local_rule_key(rule, &table, SimpKeySide::Rewrite));
+        }
+        Ok(None)
     }
 
     /// Whether a rule keyed `key` may match at `node` itself. A node whose head the pin's
@@ -715,22 +778,35 @@ impl Context {
                         applications.entry(projection).or_default().push(keys);
                     }
                 }
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    let keys = if args.is_empty() {
+                        vec![
+                            simp_target_arg_key(env, &table, &self.txn.lctx, binder_type, 0),
+                            simp_target_arg_key(env, &table, &self.txn.lctx, body, 0),
+                        ]
+                    } else {
+                        vec![SimpArgKey::Any, SimpArgKey::Any]
+                    };
+                    applications.entry(simp_arrow_key()).or_default().push(keys);
+                }
+                ExprNode::Lam { .. } => {
+                    applications
+                        .entry(simp_other_key())
+                        .or_default()
+                        .push(Vec::new());
+                }
                 // A `let` is keyed as both: the pin keys what its zeta reduction leaves.
-                ExprNode::ForallE { .. } | ExprNode::Lam { .. } | ExprNode::LetE { .. } => {
-                    for (key, keyed) in [
-                        (
-                            simp_arrow_key(),
-                            !matches!(head.node(), ExprNode::Lam { .. }),
-                        ),
-                        (
-                            simp_other_key(),
-                            !matches!(head.node(), ExprNode::ForallE { .. }),
-                        ),
-                    ] {
-                        if keyed {
-                            applications.entry(key).or_default().push(Vec::new());
-                        }
-                    }
+                ExprNode::LetE { .. } => {
+                    applications
+                        .entry(simp_arrow_key())
+                        .or_default()
+                        .push(vec![SimpArgKey::Any, SimpArgKey::Any]);
+                    applications
+                        .entry(simp_other_key())
+                        .or_default()
+                        .push(Vec::new());
                 }
                 ExprNode::MVar { .. } => {
                     applications
@@ -809,19 +885,34 @@ impl Context {
         // the same binder. An application headed by a metavariable is `.other` too: there
         // every rule was tried, at a pending decreasing proof `?h x y …` some 8,000 to 14,000
         // heartbeats each, which stopped `ackermann`'s default `decreasing_by` at the limit.
-        let keys = match head.node() {
-            ExprNode::ForallE { .. } if args.is_empty() => vec![simp_arrow_key()],
-            ExprNode::Lam { .. } if args.is_empty() => vec![simp_other_key()],
-            ExprNode::LetE { .. } if args.is_empty() => vec![simp_arrow_key(), simp_other_key()],
-            ExprNode::MVar { id } if !self.txn.mvars.is_assigned(id) => vec![simp_other_key()],
-            _ => Vec::new(),
+        let applications: HashMap<Name, Vec<Vec<SimpArgKey>>> = match head.node() {
+            ExprNode::ForallE {
+                binder_type, body, ..
+            } if args.is_empty() => HashMap::from([(
+                simp_arrow_key(),
+                vec![vec![
+                    simp_target_arg_key(env, &table, &self.txn.lctx, binder_type, 0),
+                    simp_target_arg_key(env, &table, &self.txn.lctx, body, 0),
+                ]],
+            )]),
+            ExprNode::Lam { .. } if args.is_empty() => {
+                HashMap::from([(simp_other_key(), vec![Vec::new()])])
+            }
+            ExprNode::LetE { .. } if args.is_empty() => HashMap::from([
+                (
+                    simp_arrow_key(),
+                    vec![vec![SimpArgKey::Any, SimpArgKey::Any]],
+                ),
+                (simp_other_key(), vec![Vec::new()]),
+            ]),
+            ExprNode::MVar { id } if !self.txn.mvars.is_assigned(id) => {
+                HashMap::from([(simp_other_key(), vec![Vec::new()])])
+            }
+            _ => HashMap::new(),
         };
-        if !keys.is_empty() {
+        if !applications.is_empty() {
             return Ok(Some(SimpTargetIndex {
-                applications: keys
-                    .into_iter()
-                    .map(|key| (key, vec![Vec::new()]))
-                    .collect(),
+                applications,
                 environment: simp_key_environment(env),
                 table,
             }));
@@ -2503,6 +2594,13 @@ enum SimpArgKey {
     App(Name, Vec<SimpArgKey>),
     /// A numeral, keyed by its value as the pin's `toNatLit?` keys it.
     Lit(fln_core::expr::NatLit),
+    /// A lambda binder (`fun ... => ...`), keyed as `.other` in the pin's
+    /// `DiscrTree`: matches another lambda (e.g. `id_map'` on `(fun _ => PUnit.unit) <$> a`),
+    /// never a rigid non-reducible constant application (`const Unit Unit.unit <$> x`).
+    Lam,
+    /// A `∀` / arrow binder (`α → β`), disjoint from rigid constants, lambdas, literals,
+    /// parameters, and sorts.
+    Arrow,
     Other,
 }
 
@@ -2524,6 +2622,8 @@ impl SimpArgKey {
                         .all(|(rule, target)| rule.admits(target))
             }
             (Self::Lit(rule), Self::Lit(target)) => rule == target,
+            (Self::Lam, Self::Lam) => true,
+            (Self::Arrow, Self::Arrow) => true,
             _ => false,
         }
     }
@@ -2603,16 +2703,39 @@ fn simp_rule_keys(
     if entry.proof.is_none() && matches!(info, ConstantInfo::Defn(_)) {
         return [None, None];
     }
-    let mut body = &info.constant_val().type_;
+    simp_type_keys(env, table, &info.constant_val().type_, entry.reverse, false)
+}
+
+fn simp_type_keys(
+    env: &Environment,
+    table: &crate::reducibility::ReducibilityTable,
+    type_: &Expr,
+    reverse: bool,
+    propositional_only: bool,
+) -> [Option<SimpKey>; 2] {
+    let mut body = type_;
+    let named = |text: &[&str]| Name::from_components(text.iter().copied());
     loop {
         match body.node() {
             ExprNode::ForallE { body: next, .. } => body = next,
             ExprNode::MData { expr, .. } => body = expr,
+            ExprNode::App { .. } => {
+                // Mirror `Expr.cleanupAnnotations`: header defaults (`:= by ...` / `:= val`)
+                // wrap a local rule's type in `autoParam`/`optParam` around its `∀` telescope.
+                let (head, args) = simp_key_spine(body);
+                if args.len() == 2
+                    && matches!(head.node(), ExprNode::Const { name, .. }
+                        if *name == named(&["autoParam"]) || *name == named(&["optParam"]))
+                {
+                    body = args[0];
+                    continue;
+                }
+                break;
+            }
             _ => break,
         }
     }
     let (head, args) = simp_key_spine(body);
-    let named = |text: &[&str]| Name::from_components(text.iter().copied());
     let (forward, backward) = match head.node() {
         ExprNode::Const { name, .. } if *name == named(&["Eq"]) && args.len() == 3 => {
             (Some(args[1]), Some(args[2]))
@@ -2629,10 +2752,10 @@ fn simp_rule_keys(
         // fact. Keying the whole reduced conclusion would then exclude its
         // actual rewrite lhs. Leave that classification to the checked matcher.
         ExprNode::Const { name, .. } if simp_key_unfolds(env, table, name) => (None, None),
-        ExprNode::Const { .. } => (Some(body), None),
+        ExprNode::Const { .. } if !propositional_only => (Some(body), None),
         _ => (None, None),
     };
-    let pattern = if entry.reverse { backward } else { forward };
+    let pattern = if reverse { backward } else { forward };
     let key =
         |pattern: Option<&Expr>| pattern.and_then(|pattern| simp_pattern_key(env, table, pattern));
     [key(pattern), key(forward)]
@@ -2649,16 +2772,27 @@ fn simp_pattern_key(
     if simp_key_noindex(pattern) {
         return None;
     }
-    let pattern = simp_key_head_beta(pattern);
+    let pattern = simp_key_eta_reduce(&simp_key_head_beta(pattern), 0);
     let (head, args) = simp_key_spine(&pattern);
     match head.node() {
-        // The pin keys a `∀` as `.arrow` and a `fun` as `.other`: only the same binder in
-        // the target matches.
-        ExprNode::ForallE { .. } if args.is_empty() => {
+        // The pin keys a `∀` as `.arrow` followed by its domain (and we also key its
+        // body): `false_implies`, `forall_false`, `true_implies`, `and_imp`, `implies_true`,
+        // `imp_false`, `imp_not_self` are only retrieved when a matching `∀` domain/body
+        // exists in the target.
+        ExprNode::ForallE {
+            binder_type, body, ..
+        } if args.is_empty() => {
+            let mut keys = vec![
+                simp_rule_arg_key(env, table, binder_type, 0),
+                simp_rule_arg_key(env, table, body, 0),
+            ];
+            while keys.last() == Some(&SimpArgKey::Any) {
+                keys.pop();
+            }
             return Some(SimpKey {
                 head: simp_arrow_key(),
-                arity: 0,
-                args: Vec::new(),
+                arity: 2,
+                args: keys,
             });
         }
         ExprNode::Lam { .. } if args.is_empty() => {
@@ -2765,6 +2899,41 @@ fn simp_key_head_beta(pattern: &Expr) -> Expr {
             .fold(reduced, |function, arg| Expr::app(function, (*arg).clone()));
     }
     pattern
+}
+
+fn simp_key_strip_mdata(mut expr: &Expr) -> &Expr {
+    while let ExprNode::MData { expr: inner, .. } = expr.node() {
+        expr = inner;
+    }
+    expr
+}
+
+/// Strip eta-redexes (`fun x => f x` where `x` does not occur in `f`), matching
+/// how Lean's `Simp` / `DiscrTree` normalizes eta-reducible lambdas when keying
+/// arguments: `fun a => pure a` keys as `Pure.pure` (matching `bind_pure`),
+/// while non-eta-reducible lambdas like `fun a => a` keep `SimpArgKey::Lam`.
+fn simp_key_eta_reduce(expr: &Expr, depth: usize) -> Expr {
+    if depth >= 8 {
+        return expr.clone();
+    }
+    let stripped = simp_key_strip_mdata(expr);
+    let ExprNode::Lam { body, .. } = stripped.node() else {
+        return expr.clone();
+    };
+    let reduced_body = simp_key_eta_reduce(body, depth + 1);
+    let body = simp_key_strip_mdata(&reduced_body);
+    let ExprNode::App { f, a } = body.node() else {
+        return expr.clone();
+    };
+    if !matches!(simp_key_strip_mdata(a).node(), ExprNode::BVar { idx: 0 }) || f.has_loose_bvar(0) {
+        return expr.clone();
+    }
+    // `BVar(0)` does not occur in `f`, so substituting a dummy at index 0
+    // lowers every remaining loose `BVar(k + 1)` to `BVar(k)`.
+    match f.subst_loose(0, &[Expr::sort(Level::zero())]) {
+        Ok(lowered) => simp_key_eta_reduce(&lowered, depth + 1),
+        Err(_) => expr.clone(),
+    }
 }
 
 /// The pin's `.arrow` key, which every `∀` is indexed under (dependent or not), and a rule
@@ -3018,11 +3187,14 @@ fn simp_rule_arg_key(
     if simp_key_noindex(arg) {
         return SimpArgKey::Any;
     }
-    if let Some(value) = simp_key_numeral(arg) {
+    let arg = simp_key_eta_reduce(&simp_key_head_beta(arg), 0);
+    if let Some(value) = simp_key_numeral(&arg) {
         return SimpArgKey::Lit(value);
     }
-    let (head, args) = simp_key_spine(arg);
+    let (head, args) = simp_key_spine(&arg);
     match head.node() {
+        ExprNode::Lam { .. } if args.is_empty() => SimpArgKey::Lam,
+        ExprNode::ForallE { .. } if args.is_empty() => SimpArgKey::Arrow,
         ExprNode::Const { name, .. }
             if !simp_key_is_numeral_or_offset(name, &args)
                 && !simp_key_unfolds(env, table, name) =>
@@ -3104,10 +3276,11 @@ fn simp_target_arg_key(
     arg: &Expr,
     level: usize,
 ) -> SimpArgKey {
-    if let Some(value) = simp_key_numeral(arg) {
+    let arg = simp_key_eta_reduce(arg, 0);
+    if let Some(value) = simp_key_numeral(&arg) {
         return SimpArgKey::Lit(value);
     }
-    let (head, args) = simp_key_spine(arg);
+    let (head, args) = simp_key_spine(&arg);
     match head.node() {
         ExprNode::Const { name, .. } => {
             // A `Nat.succ` whose value is not read here may still be a numeral.
@@ -3128,6 +3301,8 @@ fn simp_target_arg_key(
                 )
             }
         }
+        ExprNode::Lam { .. } if args.is_empty() => SimpArgKey::Lam,
+        ExprNode::ForallE { .. } if args.is_empty() => SimpArgKey::Arrow,
         ExprNode::FVar { id } => match lctx.find(id) {
             Some(local) if local.value.is_none() => SimpArgKey::Other,
             _ => SimpArgKey::Any,
@@ -4476,5 +4651,363 @@ mod tests {
             assert_eq!(limited.txn.mvars, original.txn.mvars);
             assert_eq!(limited.txn.lctx, original.txn.lctx);
         }
+    }
+
+    #[test]
+    fn lambda_arg_key_and_local_equational_rules_filter_non_matching_nodes() {
+        let nat = c("Nat");
+        let fn_nat = pi(nat.clone(), nat.clone(), BinderInfo::Default);
+        let lam_id = Expr::lam(Name::anonymous(), nat.clone(), bvar(0), BinderInfo::Default);
+        let lam_const = Expr::lam(
+            Name::anonymous(),
+            nat.clone(),
+            c("Nat.zero"),
+            BinderInfo::Default,
+        );
+        let lam_eta = Expr::lam(
+            Name::anonymous(),
+            nat.clone(),
+            Expr::app(c("const_fn"), bvar(0)),
+            BinderInfo::Default,
+        );
+        let env = environment()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("map"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        fn_nat.clone(),
+                        pi(nat.clone(), nat.clone(), BinderInfo::Default),
+                        BinderInfo::Default,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("const_fn"),
+                    level_params: Vec::new(),
+                    type_: fn_nat.clone(),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("id_map_prime"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        nat.clone(),
+                        eq(
+                            nat.clone(),
+                            Expr::app(Expr::app(c("map"), lam_id.clone()), bvar(0)),
+                            bvar(0),
+                        ),
+                        BinderInfo::Default,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("const_map"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        nat.clone(),
+                        eq(
+                            nat.clone(),
+                            Expr::app(Expr::app(c("map"), c("const_fn")), bvar(0)),
+                            bvar(0),
+                        ),
+                        BinderInfo::Default,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap();
+        let mut context = Context::new(&env, Budget::DEFAULT);
+        let global_rule = SimpRule::Global(scope::simp::SimpEntry {
+            declaration: n("id_map_prime"),
+            proof: None,
+            priority: 1000,
+            reverse: false,
+            post: true,
+            order: 0,
+        });
+        let key = context.simp_rule_node_key(&global_rule).unwrap().unwrap();
+        assert_eq!(key.args, vec![SimpArgKey::Lam]);
+        let lam_target = Expr::app(Expr::app(c("map"), lam_const), c("Nat.zero"));
+        let const_target = Expr::app(Expr::app(c("map"), c("const_fn")), c("Nat.zero"));
+        let eta_target = Expr::app(Expr::app(c("map"), lam_eta), c("Nat.zero"));
+        assert!(context.simp_node_admits(&key, &lam_target).unwrap());
+        assert!(!context.simp_node_admits(&key, &const_target).unwrap());
+        // Eta-reducible `fun a => const_fn a` keys as `const_fn`, matching `const_map`
+        // (analogous to `y >>= fun a => pure a` matching `bind_pure`).
+        let const_rule = SimpRule::Global(scope::simp::SimpEntry {
+            declaration: n("const_map"),
+            proof: None,
+            priority: 1000,
+            reverse: false,
+            post: true,
+            order: 1,
+        });
+        let const_key = context.simp_rule_node_key(&const_rule).unwrap().unwrap();
+        assert_eq!(const_key.args, vec![SimpArgKey::Const(n("const_fn"))]);
+        assert!(context.simp_node_admits(&const_key, &eta_target).unwrap());
+        assert!(!context.simp_node_admits(&const_key, &lam_target).unwrap());
+        assert!(!context.simp_node_admits(&key, &eta_target).unwrap());
+
+        let local_eq_type = pi(
+            nat.clone(),
+            eq(
+                nat.clone(),
+                Expr::app(Expr::app(c("map"), lam_id), bvar(0)),
+                bvar(0),
+            ),
+            BinderInfo::Default,
+        );
+        let local_eq_id = FVarId(n("h_map"));
+        context.txn.lctx.add_param(
+            local_eq_id.clone(),
+            n("h_map"),
+            local_eq_type.clone(),
+            BinderInfo::Default,
+        );
+        let local_autoparam_id = FVarId(n("h_map_auto"));
+        context.txn.lctx.add_param(
+            local_autoparam_id.clone(),
+            n("h_map_auto"),
+            apps(c("autoParam"), &[local_eq_type, c("Nat.zero")]),
+            BinderInfo::Default,
+        );
+        let local_nat_id = FVarId(n("n_val"));
+        context
+            .txn
+            .lctx
+            .add_param(local_nat_id.clone(), n("n_val"), nat, BinderInfo::Default);
+        for id in [local_eq_id, local_autoparam_id] {
+            let local_key = context
+                .simp_rule_node_key(&SimpRule::Local(id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(local_key.head, n("map"));
+            assert_eq!(local_key.args, vec![SimpArgKey::Lam]);
+            assert!(context.simp_node_admits(&local_key, &lam_target).unwrap());
+            assert!(!context.simp_node_admits(&local_key, &const_target).unwrap());
+        }
+        assert!(
+            context
+                .simp_rule_node_key(&SimpRule::Local(local_nat_id))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn arrow_keys_filter_by_domain_and_body_while_admitting_reducible_abbrevs() {
+        use fln_core::level::Level;
+        use fln_env::constants::{
+            AxiomVal, ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
+        };
+        let n = |s: &str| Name::from_components(s.split('.'));
+        let c = |s: &str| Expr::const_(n(s), Vec::new());
+        let bvar = |i| Expr::bvar(i).unwrap();
+        let pi = |d, b, info| Expr::forall_e(Name::anonymous(), d, b, info);
+        let prop = Expr::sort(Level::zero());
+        let eq = |ty, a, b| {
+            Expr::app(
+                Expr::app(Expr::app(Expr::const_(n("Eq"), vec![Level::one()]), ty), a),
+                b,
+            )
+        };
+        let env = Environment::new()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("Nat"),
+                    level_params: Vec::new(),
+                    type_: Expr::sort(Level::one()),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("True"),
+                    level_params: Vec::new(),
+                    type_: prop.clone(),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("False"),
+                    level_params: Vec::new(),
+                    type_: prop.clone(),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: n("MyTrue"),
+                    level_params: Vec::new(),
+                    type_: prop.clone(),
+                },
+                value: c("True"),
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: vec![n("MyTrue")],
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: n("MyFalse"),
+                    level_params: Vec::new(),
+                    type_: prop.clone(),
+                },
+                value: c("False"),
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: vec![n("MyFalse")],
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("Eq"),
+                    level_params: vec![n("u")],
+                    type_: pi(
+                        Expr::sort(Level::param(n("u"))),
+                        pi(
+                            bvar(0),
+                            pi(bvar(1), prop.clone(), BinderInfo::Default),
+                            BinderInfo::Default,
+                        ),
+                        BinderInfo::Implicit,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("false_implies"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        prop.clone(),
+                        eq(
+                            prop.clone(),
+                            pi(c("False"), bvar(0), BinderInfo::Default),
+                            c("True"),
+                        ),
+                        BinderInfo::Default,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("implies_true"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        prop.clone(),
+                        eq(
+                            prop.clone(),
+                            pi(bvar(0), c("True"), BinderInfo::Default),
+                            c("True"),
+                        ),
+                        BinderInfo::Default,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap()
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("imp_self"),
+                    level_params: Vec::new(),
+                    type_: pi(
+                        prop.clone(),
+                        eq(
+                            prop.clone(),
+                            pi(bvar(0), bvar(1), BinderInfo::Default),
+                            c("True"),
+                        ),
+                        BinderInfo::Default,
+                    ),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap();
+        let table = crate::reducibility::table(&env).unwrap();
+        let false_imp = simp_type_keys(
+            &env,
+            &table,
+            &env.find(&n("false_implies")).unwrap().constant_val().type_,
+            false,
+            false,
+        )[0]
+        .clone()
+        .unwrap();
+        let imp_true = simp_type_keys(
+            &env,
+            &table,
+            &env.find(&n("implies_true")).unwrap().constant_val().type_,
+            false,
+            false,
+        )[0]
+        .clone()
+        .unwrap();
+        let imp_self = simp_type_keys(
+            &env,
+            &table,
+            &env.find(&n("imp_self")).unwrap().constant_val().type_,
+            false,
+            false,
+        )[0]
+        .clone()
+        .unwrap();
+        assert_eq!(false_imp.args, vec![SimpArgKey::Const(n("False"))]);
+        assert_eq!(
+            imp_true.args,
+            vec![SimpArgKey::Any, SimpArgKey::Const(n("True"))]
+        );
+        assert!(imp_self.args.is_empty());
+
+        let mut ctx = Context::new(&env, Budget::DEFAULT);
+        // `∀ (x : Nat), ∀ (y : Nat), x = y`: neither `false_implies` nor `implies_true` admitted.
+        let quant_eq = pi(
+            c("Nat"),
+            pi(
+                c("Nat"),
+                eq(c("Nat"), bvar(1), bvar(0)),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        );
+        let idx = ctx.simp_target_index(&quant_eq).unwrap().unwrap();
+        assert!(!idx.admits(&false_imp));
+        assert!(!idx.admits(&imp_true));
+        assert!(idx.admits(&imp_self));
+        assert!(!ctx.simp_node_admits(&false_imp, &quant_eq).unwrap());
+        assert!(!ctx.simp_node_admits(&imp_true, &quant_eq).unwrap());
+
+        // `∀ (x : Nat), True`: `implies_true` is admitted, `false_implies` is not.
+        let nat_to_true = pi(c("Nat"), c("True"), BinderInfo::Default);
+        let idx_true = ctx.simp_target_index(&nat_to_true).unwrap().unwrap();
+        assert!(idx_true.admits(&imp_true));
+        assert!(!idx_true.admits(&false_imp));
+
+        // Reducible aliases (`MyFalse`, `MyTrue`) remain conservatively admitted.
+        let my_false_to_my_true = pi(c("MyFalse"), c("MyTrue"), BinderInfo::Default);
+        let idx_abbrev = ctx
+            .simp_target_index(&my_false_to_my_true)
+            .unwrap()
+            .unwrap();
+        assert!(idx_abbrev.admits(&false_imp));
+        assert!(idx_abbrev.admits(&imp_true));
     }
 }

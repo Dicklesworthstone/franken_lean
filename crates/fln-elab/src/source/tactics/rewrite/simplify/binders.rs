@@ -21,6 +21,8 @@ struct Scan {
     root: Expr,
     term: Expr,
     parent: Option<usize>,
+    /// Already known to inhabit `Prop` (e.g. body of an enclosing known-Prop `∀`).
+    known_prop: bool,
 }
 
 impl Context {
@@ -149,7 +151,7 @@ impl Context {
             return Ok(None);
         }
         Ok(self
-            .simp_binder_rule(target, rule, premises)?
+            .simp_binder_rule_with_key(target, rule, premises, Some(key.as_ref()))?
             .map(|evidence| {
                 (
                     evidence,
@@ -245,6 +247,7 @@ impl Context {
         body: &Expr,
         rule: &SimpRule<'_>,
         premises: &[SimpRule<'_>],
+        key: Option<&SimpKey>,
     ) -> Result<Option<(Expr, Typed)>, NatDefinitionElabError> {
         // Decision never opens a binder: its walk already reaches every closed proposition.
         if matches!(rule, SimpRule::Decide) {
@@ -289,21 +292,50 @@ impl Context {
         // `.toUnfold` definitions into a theorem's statement before matching
         // erases patterns and burns work on every candidate rule under binders.
         let term = self.selected_simp_term(rule)?;
-        let key = self.simp_rule_node_key(rule)?;
-        let Some(found) = self.instantiate_simp_rule(
-            term,
-            body,
-            rule.reverse(),
-            rule.post(),
-            premises,
-            key.as_ref(),
-        )?
+        let Some(found) =
+            self.instantiate_simp_rule(term, body, rule.reverse(), rule.post(), premises, key)?
         else {
             return Ok(None);
         };
         assert!(found.premises.is_empty(), "simp discharges its premises");
         self.simp_occurrence_equality(body, &found.occurrence, found.rule, rule.reverse())
             .map(Some)
+    }
+
+    /// For a known-Prop dependent `∀` (`body.has_loose_bvar(0)`) or a `fun` whose body has
+    /// loose bvars, `simp_binder_walk` is guaranteed to open the binder on the next iteration.
+    /// When the rule's key does not admit that binder node itself, skip cloning a trial context
+    /// and elaborating the rule on this intermediate binder layer (any closed subterms inside
+    /// the body are visited once the binder opens).
+    fn simp_open_body_cannot_match(
+        &mut self,
+        opened: &Expr,
+        parent_known_prop: bool,
+        rule: &SimpRule<'_>,
+        key: Option<&SimpKey>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if matches!(
+            rule,
+            SimpRule::Ac
+                | SimpRule::Conditional { .. }
+                | SimpRule::Decide
+                | SimpRule::Arith
+                | SimpRule::Simprocs(_)
+        ) {
+            return Ok(false);
+        }
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        let will_open_next = match opened.node() {
+            ExprNode::ForallE { body, .. } => parent_known_prop && body.has_loose_bvar(0),
+            ExprNode::Lam { body, .. } => body.has_loose_bvars(),
+            _ => false,
+        };
+        if !will_open_next {
+            return Ok(false);
+        }
+        Ok(!self.simp_node_admits(key, opened)?)
     }
 
     fn simp_close_lambda(
@@ -324,6 +356,70 @@ impl Context {
         let Some(local) = &frame.local else {
             return Err(error(TacticError::MalformedScript));
         };
+        // Fast direct proof via canonical `Init.Prelude.funext`: avoids re-typing
+        // the full lambda body (`known_type`), constructing a synthetic `ProofGoal`,
+        // running `funext_step`, and invoking the unifier in `close_proof_goal`.
+        if let Some((v, codomain, _, _)) = equality_target(&evidence.type_)
+            && let Some(u_first) = canonical_funext_level_order(&self.txn.env)
+        {
+            let closed = body
+                .abstract_fvar(&local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let codomain_body = codomain
+                .abstract_fvar(&local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let next = Expr::lam(
+                binder_name.clone(),
+                binder_type.clone(),
+                closed,
+                *binder_info,
+            );
+            let pointwise = self.close_equality_binder(local, evidence.value, true)?;
+            self.txn.lctx = frame.outer.clone();
+            if let Some(domain_sort) = self.known_type(binder_type)? {
+                let u = self.sort_level(&Typed {
+                    value: binder_type.clone(),
+                    type_: domain_sort,
+                })?;
+                let fn_level = Level::try_smart_imax(u.clone(), v.clone())
+                    .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+                let beta = Expr::lam(
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    codomain_body.clone(),
+                    *binder_info,
+                );
+                let fn_type = Expr::forall_e(
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    codomain_body,
+                    *binder_info,
+                );
+                let levels = if u_first { vec![u, v] } else { vec![v, u] };
+                let value = [
+                    binder_type.clone(),
+                    beta,
+                    frame.binder.clone(),
+                    next.clone(),
+                    pointwise,
+                ]
+                .into_iter()
+                .fold(
+                    Expr::const_(Name::from_components(["funext"]), levels),
+                    Expr::app,
+                );
+                let equation =
+                    equality::equation(fn_level, fn_type, frame.binder.clone(), next.clone());
+                return Ok((
+                    next,
+                    Typed {
+                        value,
+                        type_: equation,
+                    },
+                ));
+            }
+            return Err(failure(SourceInferenceError::ExpectedType));
+        }
         let closed = body
             .abstract_fvar(&local.id, 0)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
@@ -445,7 +541,16 @@ impl Context {
         target: &Expr,
         rule: &SimpRule<'_>,
         premises: &[SimpRule<'_>],
+        precomputed_key: Option<Option<&SimpKey>>,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let computed_key = match precomputed_key {
+            Some(_) => None,
+            None => self.simp_rule_node_key(rule)?,
+        };
+        let key = match precomputed_key {
+            Some(key) => key,
+            None => computed_key.as_ref(),
+        };
         let mut frames = Vec::<BinderFrame>::new();
         let conditional = if !rule.post() {
             Some(self.conditional_selections(premises)?)
@@ -457,6 +562,7 @@ impl Context {
             root: target.clone(),
             term: target.clone(),
             parent: None,
+            known_prop: false,
         }];
         // Allocation identity alone is insufficient after opening binders.
         // Keep every traversed term alive and distinguish lexical contexts.
@@ -509,9 +615,8 @@ impl Context {
                     Some(index) => frames[index].inner.clone(),
                     None => outer.clone(),
                 };
-                if matches!(scan.term.node(), ExprNode::ForallE { .. })
-                    && !self.simp_known_proposition(&scan.term)?
-                {
+                let is_forall = matches!(scan.term.node(), ExprNode::ForallE { .. });
+                if is_forall && !scan.known_prop && !self.simp_known_proposition(&scan.term)? {
                     // The pin's dependent non-Prop Pi path only performs
                     // definitional simplification, not theorem rewriting.
                     continue;
@@ -533,36 +638,41 @@ impl Context {
                 };
                 let index = frames.len();
                 frames.push(frame);
-                let before = self.rewrite_trial();
-                match self.simp_open_body_rule(&opened, rule, premises) {
-                    Ok(Some((mut next, mut evidence))) => {
-                        let mut current = Some(index);
-                        while let Some(at) = current {
-                            self.tick()?;
-                            let frame = &frames[at];
-                            let lifted = self.simp_close_binder_equality(frame, next, evidence)?;
-                            (next, evidence) = self.simp_occurrence_equality(
-                                &frame.root,
-                                &frame.binder,
-                                lifted,
-                                false,
-                            )?;
-                            current = frame.parent;
+                if !self.simp_open_body_cannot_match(&opened, is_forall, rule, key)? {
+                    let before = self.rewrite_trial();
+                    match self.simp_open_body_rule(&opened, rule, premises, key) {
+                        Ok(Some((mut next, mut evidence))) => {
+                            let mut current = Some(index);
+                            while let Some(at) = current {
+                                self.tick()?;
+                                let frame = &frames[at];
+                                let lifted =
+                                    self.simp_close_binder_equality(frame, next, evidence)?;
+                                (next, evidence) = self.simp_occurrence_equality(
+                                    &frame.root,
+                                    &frame.binder,
+                                    lifted,
+                                    false,
+                                )?;
+                                current = frame.parent;
+                            }
+                            return Ok(Some(evidence));
                         }
-                        return Ok(Some(evidence));
+                        Ok(None) => self.restore_simp_trial(before),
+                        Err(problem) => return Err(problem),
                     }
-                    Ok(None) => self.restore_simp_trial(before),
-                    Err(problem) => return Err(problem),
                 }
                 pending.push(Scan {
                     root: opened.clone(),
                     term: opened,
                     parent: Some(index),
+                    // `∀ x, B` inhabits `Prop` iff `B` inhabits `Prop`.
+                    known_prop: is_forall,
                 });
                 // A non-dependent propositional arrow `P → Q` also simplifies
                 // binders inside `P` (`simpArrow` at the pin), lifting `P = P'`
                 // via `congrArg (fun X => X → Q)` without disturbing `Q`.
-                if matches!(scan.term.node(), ExprNode::ForallE { .. }) && !body.has_loose_bvars() {
+                if is_forall && !body.has_loose_bvars() {
                     let domain_index = frames.len();
                     frames.push(BinderFrame {
                         parent: scan.parent,
@@ -576,6 +686,7 @@ impl Context {
                         root: binder_type.clone(),
                         term: binder_type.clone(),
                         parent: Some(domain_index),
+                        known_prop: false,
                     });
                 }
                 continue;
@@ -595,6 +706,7 @@ impl Context {
                     root: scan.root.clone(),
                     term: child.clone(),
                     parent: scan.parent,
+                    known_prop: false,
                 });
             }
         }
@@ -607,11 +719,149 @@ impl Context {
         rule: &SimpRule<'_>,
         premises: &[SimpRule<'_>],
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        self.simp_binder_rule_with_key(target, rule, premises, None)
+    }
+
+    fn simp_binder_rule_with_key(
+        &mut self,
+        target: &Expr,
+        rule: &SimpRule<'_>,
+        premises: &[SimpRule<'_>],
+        precomputed_key: Option<Option<&SimpKey>>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
         let before = self.rewrite_trial();
-        let result = self.simp_binder_walk(target, rule, premises);
+        let result = self.simp_binder_walk(target, rule, premises, precomputed_key);
         if !matches!(result, Ok(Some(_))) {
             self.restore_simp_trial(before);
         }
         result
     }
+}
+
+/// Whether `env` declares the canonical `Init.Prelude.funext`:
+/// `∀ {α : Sort u} {β : α → Sort v} {f g : (x : α) → β x} (h : ∀ x, Eq (f x) (g x)), Eq f g`.
+/// Returns `Some(true)` if `level_params` is `[u, v]`, `Some(false)` if `[v, u]`.
+fn canonical_funext_level_order(env: &Environment) -> Option<bool> {
+    let info = env.find(&Name::from_components(["funext"]))?;
+    if matches!(info, ConstantInfo::Axiom(a) if a.is_unsafe)
+        || matches!(info, ConstantInfo::Defn(d) if d.safety != fln_env::constants::DefinitionSafety::Safe)
+    {
+        return None;
+    }
+    let val = info.constant_val();
+    let [p0, p1] = val.level_params.as_slice() else {
+        return None;
+    };
+    let is_bvar =
+        |e: &Expr, expected: u32| matches!(e.node(), ExprNode::BVar { idx } if *idx == expected);
+    let is_app_bvar = |e: &Expr, f_idx: u32, a_idx: u32| matches!(e.node(), ExprNode::App { f, a } if is_bvar(f, f_idx) && is_bvar(a, a_idx));
+    let ExprNode::ForallE {
+        binder_type: alpha_ty,
+        body: b1,
+        ..
+    } = val.type_.node()
+    else {
+        return None;
+    };
+    let ExprNode::Sort { level: u_level } = alpha_ty.node() else {
+        return None;
+    };
+    let LevelView::Param(u_name) = u_level.view() else {
+        return None;
+    };
+    let (u_first, v_name) = if u_name == p0 {
+        (true, p1)
+    } else if u_name == p1 {
+        (false, p0)
+    } else {
+        return None;
+    };
+    let ExprNode::ForallE {
+        binder_type: beta_ty,
+        body: b2,
+        ..
+    } = b1.node()
+    else {
+        return None;
+    };
+    if !matches!(
+        beta_ty.node(),
+        ExprNode::ForallE { binder_type, body, .. }
+            if is_bvar(binder_type, 0)
+                && matches!(body.node(), ExprNode::Sort { level } if matches!(level.view(), LevelView::Param(n) if n == v_name))
+    ) {
+        return None;
+    }
+    let ExprNode::ForallE {
+        binder_type: f_ty,
+        body: b3,
+        ..
+    } = b2.node()
+    else {
+        return None;
+    };
+    if !matches!(
+        f_ty.node(),
+        ExprNode::ForallE { binder_type, body, .. }
+            if is_bvar(binder_type, 1) && is_app_bvar(body, 1, 0)
+    ) {
+        return None;
+    }
+    let ExprNode::ForallE {
+        binder_type: g_ty,
+        body: b4,
+        ..
+    } = b3.node()
+    else {
+        return None;
+    };
+    if !matches!(
+        g_ty.node(),
+        ExprNode::ForallE { binder_type, body, .. }
+            if is_bvar(binder_type, 2) && is_app_bvar(body, 2, 0)
+    ) {
+        return None;
+    }
+    let ExprNode::ForallE {
+        binder_type: h_ty,
+        body: concl,
+        ..
+    } = b4.node()
+    else {
+        return None;
+    };
+    let ExprNode::ForallE {
+        binder_type: hx_dom,
+        body: hx_body,
+        ..
+    } = h_ty.node()
+    else {
+        return None;
+    };
+    if !is_bvar(hx_dom, 3) {
+        return None;
+    }
+    let (h_lvl, h_dom, h_lhs, h_rhs) = equality_target(hx_body)?;
+    if !matches!(h_lvl.view(), LevelView::Param(n) if n == v_name)
+        || !is_app_bvar(&h_dom, 3, 0)
+        || !is_app_bvar(&h_lhs, 2, 0)
+        || !is_app_bvar(&h_rhs, 1, 0)
+    {
+        return None;
+    }
+    let (c_lvl, c_dom, c_lhs, c_rhs) = equality_target(concl)?;
+    let expected_imax =
+        Level::try_smart_imax(Level::param(u_name.clone()), Level::param(v_name.clone())).ok()?;
+    if c_lvl.normalize() != expected_imax.normalize()
+        || !matches!(
+            c_dom.node(),
+            ExprNode::ForallE { binder_type, body, .. }
+                if is_bvar(binder_type, 4) && is_app_bvar(body, 4, 0)
+        )
+        || !is_bvar(&c_lhs, 2)
+        || !is_bvar(&c_rhs, 1)
+    {
+        return None;
+    }
+    Some(u_first)
 }

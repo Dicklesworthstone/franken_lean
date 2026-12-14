@@ -572,7 +572,7 @@ impl Engine {
             is_unsafe: false,
         });
         Ok(
-            match public.admit_scoped_candidate(
+            match public.admit_scoped_candidate_with_private_implementations(
                 syntax,
                 interface,
                 false,
@@ -583,6 +583,7 @@ impl Engine {
                 options,
                 limits,
                 worlds.public_scope,
+                Some((&private_implementation.engine, worlds.private_scope)),
             )? {
                 Outcome::Complete(public) => Outcome::Complete(PublicSourceAdmission {
                     public,
