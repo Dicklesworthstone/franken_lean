@@ -446,3 +446,66 @@ theorem simpleVar_ok : simpleVar 4 = 5 := rfl
         "1-discriminant 1-arm variable match must not declare a matcher (Lean Match.lean:1290)"
     );
 }
+
+#[test]
+fn mixed_constructor_and_nat_literal_patterns_decrement_value_expression() {
+    // Regression test for `expandNatValuePattern`: a `Nat` literal `n > 0` in the
+    // same column as a constructor (`Nat.zero`) expands to `Nat.succ (n - 1)`,
+    // so the inner `compile_values` equality test must compare against `n - 1`
+    // (here `1`), not the original `n` (`2`).
+    let base = check(
+        &with_unit(),
+        r#"
+def Eq.ndrec_symm.{v, u} {alpha : Sort u} {a : alpha} {motive : alpha -> Sort v}
+    (m : motive a) {b : alpha} (h : b = a) : motive b :=
+  Eq.rec (motive := fun x _ => motive x -> motive b) (fun y => y) h m
+"#,
+    );
+    let after = check(
+        &base,
+        r#"
+def mixed : Nat -> Nat
+  | Nat.zero => 0
+  | 2 => 20
+  | _ => 99
+theorem mixed_0 : mixed 0 = 0 := rfl
+theorem mixed_1 : mixed 1 = 99 := rfl
+theorem mixed_2 : mixed 2 = 20 := rfl
+theorem mixed_3 : mixed 3 = 99 := rfl
+"#,
+    );
+    let env = after.environment();
+    let Some(ConstantInfo::Defn(matcher)) = env.find(&name("mixed.match_1")) else {
+        panic!("mixed.match_1 must be declared for mixed constructor + Nat literal patterns");
+    };
+    let Some(ConstantInfo::Defn(mixed)) = env.find(&name("mixed")) else {
+        panic!("mixed missing");
+    };
+    assert!(mentions(&mixed.value, &name("mixed.match_1")));
+    // Verify the compiled matcher body (beneath its outer lambda binders, where `h_2`
+    // legitimately has domain `Unit → motive 2`) compares against `1`, not `2`.
+    let mut inner = &matcher.value;
+    while let fln_core::expr::ExprNode::Lam { body, .. } = inner.node() {
+        inner = body;
+    }
+    let body_debug = format!("{inner:?}");
+    assert!(
+        body_debug.contains("NatLit { limbs: [1] }"),
+        "expected decremented literal 1 in mixed.match_1 body, got: {body_debug}"
+    );
+    assert!(
+        !body_debug.contains("NatLit { limbs: [2] }"),
+        "stale un-decremented literal 2 must not appear in mixed.match_1 body: {body_debug}"
+    );
+
+    // Negative controls: wrong outputs for `mixed 2` and `mixed 3` must be refused.
+    let root = after.logical_root(&KVMap::new());
+    for bad in [
+        "theorem bad1 : mixed 2 = 99 := rfl",
+        "theorem bad2 : mixed 3 = 20 := rfl",
+    ] {
+        let refused = after.check_source_files(&[bad.as_bytes()], &KVMap::new(), limits());
+        assert!(refused.is_err(), "false statement must be refused: {bad}");
+        assert_eq!(after.logical_root(&KVMap::new()), root);
+    }
+}

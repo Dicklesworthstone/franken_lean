@@ -510,6 +510,12 @@ impl Context {
         } else {
             None
         };
+        if let Some(name) = &lift_name {
+            let body = original(self, binding.value)?;
+            self.local_function_lifting
+                .body_syntaxes
+                .insert(name.clone(), body.clone());
+        }
         let outer_parent = self.local_function_lifting.parent.clone();
         let outer_local_self = self.local_function_lifting.active_local_self.clone();
         let partial = binding.recursive && self.collect_partial_locals();

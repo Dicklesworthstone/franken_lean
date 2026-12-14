@@ -63,7 +63,12 @@ impl Context {
                 .as_ref()
                 .map(|names| names.prefix().clone())
                 .unwrap_or_else(|| Name::from_components(["_example"]))
-        } else if let Some(decl_name) = &self.diagnostic_declaration {
+        } else if let Some(decl_name) = self
+            .local_function_lifting
+            .parent
+            .as_ref()
+            .or(self.diagnostic_declaration.as_ref())
+        {
             if decl_name.to_display_string().starts_with("_fln") {
                 return Ok(None);
             }

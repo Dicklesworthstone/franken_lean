@@ -28,6 +28,7 @@
 //! one's is shared, as the pin's `matcherExt` cache shares it within a module.
 use super::*;
 use crate::source::equation_theorems::capture::{erase_names, mentions};
+use fln_core::expr::NatLit;
 use fln_core::level::{LMVarId, LevelView};
 use fln_env::constants::{ConstantInfo, DefinitionVal};
 
@@ -90,7 +91,7 @@ enum Pattern {
         fields: Vec<Pattern>,
     },
     Value {
-        number: u64,
+        number: NatLit,
         expr: Expr,
     },
 }
@@ -126,11 +127,11 @@ fn nat_type() -> Expr {
 }
 
 /// The number a `Nat` literal pattern is, in any of the forms elaboration leaves.
-fn literal(expr: &Expr) -> Option<u64> {
+fn literal(expr: &Expr) -> Option<NatLit> {
     match expr.node() {
         ExprNode::Lit {
             literal: Literal::Nat(value),
-        } => value.to_u64(),
+        } => Some(value.clone()),
         ExprNode::MData { expr, .. } => literal(expr),
         _ => {
             let (head, args) = spine(expr);
@@ -144,6 +145,55 @@ fn literal(expr: &Expr) -> Option<u64> {
             }
         }
     }
+}
+
+/// Decrement a positive arbitrary-precision `NatLit` by 1, returning `None` for 0.
+fn pred_nat_lit(number: &NatLit) -> Option<NatLit> {
+    let mut limbs = number.limbs_le().to_vec();
+    if limbs.is_empty() {
+        return None;
+    }
+    for limb in &mut limbs {
+        if *limb > 0 {
+            *limb -= 1;
+            break;
+        }
+        *limb = u64::MAX;
+    }
+    Some(NatLit::from_limbs_le(limbs))
+}
+
+/// Rebuild a `Nat` literal pattern expression at its decremented value `pred`,
+/// preserving `OfNat.ofNat Nat (nat_lit pred) (instOfNatNat (nat_lit pred))` when
+/// the input used `OfNat.ofNat` (matching Lean's `expandNatValuePattern`).
+fn decrement_nat_literal_expr(expr: &Expr, pred: &NatLit) -> Expr {
+    let mut unwrapped = expr;
+    while let ExprNode::MData { expr: inner, .. } = unwrapped.node() {
+        unwrapped = inner;
+    }
+    let pred_lit = Expr::lit(Literal::Nat(pred.clone()));
+    let (head, args) = spine(unwrapped);
+    if let (
+        ExprNode::Const {
+            name: head_name, ..
+        },
+        [type_, _, inst],
+    ) = (head.node(), args.as_slice())
+        && *head_name == name("OfNat.ofNat")
+        && *type_ == nat_type()
+        && let ExprNode::App { f: inst_head, a } = inst.node()
+        && literal(a).is_some()
+    {
+        return app(
+            head.clone(),
+            [
+                nat_type(),
+                pred_lit.clone(),
+                Expr::app(inst_head.clone(), pred_lit),
+            ],
+        );
+    }
+    pred_lit
 }
 
 fn spine(expr: &Expr) -> (&Expr, Vec<Expr>) {
@@ -909,20 +959,20 @@ impl Context {
             // `expandNatValuePattern`: beside a constructor a literal is `Nat.zero`/`Nat.succ`.
             for row in &mut rows {
                 if let Pattern::Value { number, expr } = &row.patterns[0] {
-                    let number = *number;
-                    let expr = expr.clone();
-                    row.patterns[0] = if number == 0 {
-                        Pattern::Constructor {
+                    row.patterns[0] = match pred_nat_lit(number) {
+                        None => Pattern::Constructor {
                             name: name("Nat.zero"),
                             fields: Vec::new(),
-                        }
-                    } else {
-                        Pattern::Constructor {
-                            name: name("Nat.succ"),
-                            fields: vec![Pattern::Value {
-                                number: number - 1,
-                                expr,
-                            }],
+                        },
+                        Some(pred) => {
+                            let pred_expr = decrement_nat_literal_expr(expr, &pred);
+                            Pattern::Constructor {
+                                name: name("Nat.succ"),
+                                fields: vec![Pattern::Value {
+                                    number: pred,
+                                    expr: pred_expr,
+                                }],
+                            }
                         }
                     };
                 }
@@ -957,12 +1007,12 @@ impl Context {
                 return Ok(None);
             }
         }
-        let mut values: Vec<(u64, Expr)> = Vec::new();
+        let mut values: Vec<(NatLit, Expr)> = Vec::new();
         for row in &rows {
             if let Pattern::Value { number, expr } = &row.patterns[0]
                 && !values.iter().any(|(existing, _)| existing == number)
             {
-                values.push((*number, expr.clone()));
+                values.push((number.clone(), expr.clone()));
             }
         }
         if values.is_empty() {
@@ -976,7 +1026,7 @@ impl Context {
         &mut self,
         plan: &Plan<'_>,
         decl: &LocalDecl,
-        values: &[(u64, Expr)],
+        values: &[(NatLit, Expr)],
         index: usize,
         rest: &[Expr],
         rows: &[Row],
@@ -1476,4 +1526,64 @@ fn substitute_branch_expr(
 enum Binder {
     Lam,
     Pi,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pred_nat_lit_handles_zero_small_and_multi_limb_borrows() {
+        assert_eq!(pred_nat_lit(&NatLit::from_u64(0)), None);
+        assert_eq!(
+            pred_nat_lit(&NatLit::from_u64(1)),
+            Some(NatLit::from_u64(0))
+        );
+        assert_eq!(
+            pred_nat_lit(&NatLit::from_u64(2)),
+            Some(NatLit::from_u64(1))
+        );
+        // 2^64 -> 2^64 - 1
+        assert_eq!(
+            pred_nat_lit(&NatLit::from_limbs_le(vec![0, 1])),
+            Some(NatLit::from_u64(u64::MAX))
+        );
+        // 2^128 -> 2^128 - 1 (two full u64::MAX limbs)
+        assert_eq!(
+            pred_nat_lit(&NatLit::from_limbs_le(vec![0, 0, 1])),
+            Some(NatLit::from_limbs_le(vec![u64::MAX, u64::MAX]))
+        );
+    }
+
+    #[test]
+    fn decrement_nat_literal_expr_rewrites_ofnat_and_raw_literals() {
+        let two = NatLit::from_u64(2);
+        let one = NatLit::from_u64(1);
+        let raw_two = Expr::lit(Literal::Nat(two.clone()));
+        assert_eq!(
+            decrement_nat_literal_expr(&raw_two, &one),
+            Expr::lit(Literal::Nat(one.clone()))
+        );
+
+        let of_nat_two = app(
+            constant("OfNat.ofNat", Vec::new()),
+            [
+                nat_type(),
+                raw_two.clone(),
+                Expr::app(constant("instOfNatNat", Vec::new()), raw_two),
+            ],
+        );
+        let expected_one = app(
+            constant("OfNat.ofNat", Vec::new()),
+            [
+                nat_type(),
+                Expr::lit(Literal::Nat(one.clone())),
+                Expr::app(
+                    constant("instOfNatNat", Vec::new()),
+                    Expr::lit(Literal::Nat(one.clone())),
+                ),
+            ],
+        );
+        assert_eq!(decrement_nat_literal_expr(&of_nat_two, &one), expected_one);
+    }
 }

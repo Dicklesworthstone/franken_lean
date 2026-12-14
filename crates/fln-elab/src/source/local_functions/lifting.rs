@@ -27,6 +27,7 @@ pub(in crate::source) struct Lifting {
     matrix_rows: HashSet<Name>,
     pub active_matrix_row: Option<Name>,
     pub(super) closed: Vec<Closed>,
+    pub(super) body_syntaxes: HashMap<Name, Syntax>,
     pub(in crate::source) reducibilities: Vec<(Name, crate::reducibility::Reducibility)>,
 }
 
@@ -148,8 +149,10 @@ impl Context {
             }
         };
         let closed = std::mem::take(&mut self.local_function_lifting.closed);
+        let body_syntaxes = std::mem::take(&mut self.local_function_lifting.body_syntaxes);
         let mut result = Vec::new();
-        let mut lifted_defs: Vec<DefinitionVal> = Vec::new();
+        let mut lifted_defs: Vec<(DefinitionVal, Option<(Expr, matcher::journal::Row)>)> =
+            Vec::new();
         for Closed {
             name,
             term,
@@ -177,6 +180,7 @@ impl Context {
                     captures.push(local.clone());
                 }
             }
+            let capture_count = captures.len();
             for local in captures {
                 self.tick()?;
                 let domain = self.instantiate(&local.type_)?;
@@ -232,24 +236,100 @@ impl Context {
                     all: vec![name],
                 }));
             } else {
-                if attributes.macro_inline {
-                    term.value =
-                        self.mark_source_recursors(&term.value, &self.source_recursors.clone())?;
-                }
                 if let Some(status) = attributes.reducibility {
                     self.local_function_lifting
                         .reducibilities
                         .push((name.clone(), status));
                 }
-                let helper_def = DefinitionVal {
+                let mut helper_def = DefinitionVal {
                     base,
                     value: term.value,
                     hints: ReducibilityHints::Regular(1),
                     safety,
                     all: vec![name],
                 };
+                let mut helper_sunfold_matcher = None;
+                if helper_def.safety == DefinitionSafety::Safe
+                    && self.allow_auxiliary_declarations
+                    && !self.private_definition_body
+                    && !self.private_instance_body
+                    && !helper_def.base.name.to_display_string().starts_with("_fln")
+                    && let Some(body_syntax) = body_syntaxes.get(&helper_def.base.name)
+                {
+                    let saved_macros = self.equation_macros.take();
+                    let captured =
+                        self.capture_equation_info(&helper_def, body_syntax, capture_count);
+                    self.equation_macros = saved_macros;
+                    if let Some(captured) = captured?
+                        && let Some(built) = captured.matcher
+                    {
+                        let mut admitted = true;
+                        if let Some(decl) = &built.matcher.declaration {
+                            let base_env = self.txn.env.clone();
+                            match self.admit_auxiliary_into_env(
+                                &base_env,
+                                Declaration::Defn(decl.clone()),
+                            ) {
+                                Ok(next) => {
+                                    let status = if decl
+                                        .base
+                                        .name
+                                        .to_display_string()
+                                        .starts_with("_private")
+                                    {
+                                        crate::reducibility::Reducibility::Semireducible
+                                    } else {
+                                        crate::reducibility::Reducibility::InstanceReducible
+                                    };
+                                    let next = crate::reducibility::register(
+                                        &next,
+                                        &decl.base.name,
+                                        status,
+                                    )
+                                    .map_err(|e| {
+                                        NatDefinitionElabError::Inference(
+                                            SourceInferenceError::Unification(Box::new(
+                                                crate::constraint::unify::UnificationError::Reducibility(
+                                                    e,
+                                                ),
+                                            )),
+                                        )
+                                    })?;
+                                    let next = matcher::journal::push(&next, &built.matcher.info)?;
+                                    self.txn.env = next;
+                                }
+                                Err(err)
+                                    if equation_theorems::macro_replay::capture_stopped(&err) =>
+                                {
+                                    return Err(err);
+                                }
+                                Err(_) => {
+                                    admitted = false;
+                                }
+                            }
+                        }
+                        if admitted {
+                            if !captured.recursive {
+                                helper_def.value = built.value;
+                            } else {
+                                helper_sunfold_matcher =
+                                    Some((built.value, built.matcher.info.clone()));
+                            }
+                            if built.matcher.declaration.is_some() {
+                                self.matcher_state
+                                    .get_or_insert_with(|| Box::new(MatcherState::default()))
+                                    .matchers
+                                    .push(built.matcher);
+                            }
+                        }
+                    }
+                }
+                if attributes.macro_inline {
+                    helper_def.value = self
+                        .mark_source_recursors(&helper_def.value, &self.source_recursors.clone())?;
+                }
                 if helper_def.safety == DefinitionSafety::Safe {
-                    lifted_defs.push(helper_def.clone());
+                    lifted_defs.push((helper_def.clone(), helper_sunfold_matcher));
                 }
                 result.push(Declaration::Defn(helper_def));
             }
@@ -258,15 +338,27 @@ impl Context {
         // definition and lifted `let rec` helper
         // (`Lean/Elab/PreDefinition/Structural/SmartUnfolding.lean:66-74`),
         // after the helper/owner itself has been admitted so self-calls resolve.
-        for helper_def in &lifted_defs {
+        for (helper_def, helper_sunfold_matcher) in &mut lifted_defs {
             if !self
                 .txn
                 .env
                 .contains(&Name::str(helper_def.base.name.clone(), "_sunfold"))
                 && !self.is_prop_typed_definition(helper_def)
-                && let Some(sunfold) =
+                && let Some(compiled) =
                     super::super::recursion::structural_smart_unfolding(&self.txn.env, helper_def)
             {
+                let sunfold = if let Some((matcher_value, row)) = helper_sunfold_matcher.take()
+                    && let Some(matched) =
+                        super::super::recursion::structural_smart_unfolding_from_matcher(
+                            &self.txn.env,
+                            helper_def,
+                            &matcher_value,
+                            &row,
+                        ) {
+                    matched
+                } else {
+                    compiled
+                };
                 result.push(Declaration::Defn(sunfold));
             }
         }
@@ -300,7 +392,7 @@ impl Context {
         // after every lifted helper their original body may call (`Structural/Main.lean:198`,
         // `shouldGenCodeFor`: every safe non-theorem, non-noncomputable structural `def`).
         if !self.declaration_is_noncomputable {
-            for helper_def in &lifted_defs {
+            for (helper_def, _) in &lifted_defs {
                 if !self
                     .txn
                     .env

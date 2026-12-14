@@ -525,3 +525,120 @@ end
         Reducibility::ImplicitReducible
     );
 }
+
+#[test]
+fn lifted_let_rec_matchers_declare_share_and_respect_hidden_bodies() {
+    use fln::SourceModuleInput;
+    use fln::source_check::modules::SourceModuleCheckLimits;
+
+    let with_unit = check(
+        &engine(),
+        "abbrev Unit : Type := PUnit\nabbrev Unit.unit : Unit := PUnit.unit",
+    );
+    let after = check(
+        &with_unit,
+        r#"
+def iterate (step : Nat -> Nat) (seed count : Nat) : Nat :=
+  let rec go (acc remaining : Nat) : Nat :=
+    match acc, remaining with
+    | _, .zero => acc
+    | _, .succ k => go (step acc) k
+  go seed count
+
+def pairHelpers (n : Nat) : Nat :=
+  let rec first (a b : Nat) : Nat :=
+    match a, b with
+    | _, .zero => a
+    | _, .succ k => first (a + 1) k
+  let rec second (a b : Nat) : Nat :=
+    match a, b with
+    | _, .zero => a
+    | _, .succ k => second (a + 2) k
+  first n 2 + second n 2
+
+def nonRecMatch (n : Nat) : Nat :=
+  let rec pick (x : Nat) : Nat :=
+    match x with
+    | .zero => 7
+    | .succ k => k
+  pick n
+
+theorem iterate_ok : iterate (fun x => x + 2) 2 5 = 12 := rfl
+theorem pair_ok : pairHelpers 3 = 12 := rfl
+theorem non_rec_ok : nonRecMatch 4 = 3 := rfl
+"#,
+    );
+    let env = after.environment();
+    let go_match = Name::from_components(["iterate", "go", "match_1"]);
+    assert!(
+        matches!(env.find(&go_match), Some(ConstantInfo::Defn(_))),
+        "lifted structural let rec must declare iterate.go.match_1"
+    );
+    let go_sunfold = helper(&after, &["iterate", "go", "_sunfold"]);
+    assert!(
+        format!("{:?}", go_sunfold.value).contains("match_1"),
+        "iterate.go._sunfold must apply iterate.go.match_1"
+    );
+    // `pairHelpers.first` and `pairHelpers.second` have the exact same match shape
+    // as `iterate.go`, so both must share `iterate.go.match_1` rather than emitting
+    // duplicate matchers.
+    assert!(!env.contains(&Name::from_components(["pairHelpers", "first", "match_1"])));
+    assert!(!env.contains(&Name::from_components(["pairHelpers", "second", "match_1"])));
+    // Non-recursive lifted `let rec` with a `match` declares its own matcher and applies it.
+    let pick_match = Name::from_components(["nonRecMatch", "pick", "match_1"]);
+    assert!(matches!(env.find(&pick_match), Some(ConstantInfo::Defn(_))));
+    let pick_def = helper(&after, &["nonRecMatch", "pick"]);
+    assert!(
+        format!("{:?}", pick_def.value).contains("match_1"),
+        "non-recursive lifted let rec should apply its matcher"
+    );
+
+    // Negative control: false theorem against iterate.go must be rejected cleanly.
+    let root = after.logical_root(&KVMap::new());
+    assert!(
+        after
+            .check_source_files(
+                &[b"theorem bad : iterate (fun x => x + 2) 2 5 = 99 := rfl"],
+                &KVMap::new(),
+                SourceCheckLimits::new(EngineAdmissionLimits::new(budget())),
+            )
+            .is_err()
+    );
+    assert_eq!(after.logical_root(&KVMap::new()), root);
+
+    // Module hidden `public def` with a structural `let rec` must check cleanly
+    // without exporting or referencing a stripped private matcher.
+    let mod_name = Name::from_components(["HiddenLetRec"]);
+    let mod_source = br#"module
+prelude
+private def secret : Nat := 1
+public def hiddenIter (n : Nat) : Nat :=
+  let rec go (acc remaining : Nat) : Nat :=
+    match acc, remaining with
+    | _, .zero => acc
+    | _, .succ k => go (acc + secret) k
+  go 0 n
+"#;
+    let mod_checked = with_unit
+        .check_source_modules(
+            &[SourceModuleInput {
+                name: &mod_name,
+                source: mod_source,
+            }],
+            &mod_name,
+            &KVMap::new(),
+            SourceModuleCheckLimits::new(SourceCheckLimits::new(EngineAdmissionLimits::new(
+                budget(),
+            ))),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert!(
+        !mod_checked
+            .checked
+            .engine
+            .environment()
+            .contains(&Name::from_components(["hiddenIter", "go", "match_1"]))
+    );
+}
