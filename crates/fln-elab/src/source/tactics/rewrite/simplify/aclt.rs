@@ -365,7 +365,10 @@ impl Context {
             &SimpRule<'_>,
         ) -> Result<SimpRewrite<T>, NatDefinitionElabError>,
     ) -> Result<Option<(usize, T)>, NatDefinitionElabError> {
-        let mut chosen: Option<(Self, usize, T, SimpPlace)> = None;
+        // Discharging a premise can re-enter this search. Keep the large
+        // candidate contexts off the recursive stack, and move the winner
+        // into place only after the search succeeds.
+        let mut chosen: Option<(Box<Self>, usize, T, SimpPlace)> = None;
         let mut group = 0;
         let mut chosen_group = 0;
         // A conditional may recursively simplify its condition. Find theorem
@@ -411,12 +414,12 @@ impl Context {
                 continue;
             }
             self.tick()?;
-            let original = self.rewrite_trial();
+            let mut trial = Box::new(self.rewrite_trial());
             // Only an occurrence no later than the chosen one can still be chosen.
             // Without permutation rules, still honor post-order traversal across
             // explicit and default rules so an outer rewrite (e.g. `OptionT.run_bind`)
             // cannot pre-empt an inner subterm rewrite (e.g. `bind_map_left`).
-            self.simp_reach_limit = match chosen.as_ref().map(|(_, _, _, place)| place.reach) {
+            trial.simp_reach_limit = match chosen.as_ref().map(|(_, _, _, place)| place.reach) {
                 Some(SimpReach::Unfold) => Some(0),
                 Some(SimpReach::Node(position)) if strict_earlier_node => {
                     Some(position.saturating_sub(1))
@@ -429,60 +432,61 @@ impl Context {
                 Some(SimpReach::Node(position) | SimpReach::PreNode(position)) => Some(position),
                 _ => None,
             };
-            let tried = try_rule(self, rule);
-            self.simp_reach_limit = None;
+            let tried = try_rule(&mut trial, rule);
+            trial.simp_reach_limit = None;
+            self.charge_rewrite_trial(&trial);
             let Some((found, place)) = tried? else {
-                self.restore_simp_trial(original);
                 continue;
             };
-            if !permute && !self.simp_single_pass {
+            if !permute && !trial.simp_single_pass {
                 match (&chosen, place.reach) {
                     (None, SimpReach::Node(pos))
                         if pos > 1 && !matches!(rule, SimpRule::Global(_)) =>
                     {
                         chosen_group = group;
-                        chosen = Some((self.rewrite_trial(), index, found, place));
-                        self.restore_simp_trial(original);
+                        chosen = Some((trial, index, found, place));
                         continue;
                     }
-                    (None, _) => return Ok(Some((index, found))),
+                    (None, _) => {
+                        chosen = Some((trial, index, found, place));
+                        break;
+                    }
                     (Some((_, _, _, other)), SimpReach::Node(pos)) if matches!(other.reach, SimpReach::Node(other_pos) if pos < other_pos) =>
                     {
                         chosen_group = group;
-                        chosen = Some((self.rewrite_trial(), index, found, place));
-                        self.restore_simp_trial(original);
+                        chosen = Some((trial, index, found, place));
                         if pos <= 1 {
                             break;
                         }
                         continue;
                     }
-                    (Some(_), _) => {
-                        self.restore_simp_trial(original);
-                        continue;
-                    }
+                    (Some(_), _) => continue,
                 }
             }
             let earlier = match &chosen {
                 None => true,
-                Some((_, at, _, other)) => self.simp_place_precedes(
-                    rules,
-                    index,
-                    &place,
-                    *at,
-                    other,
-                    (group, chosen_group),
-                )?,
+                Some((_, at, _, other)) => {
+                    let result = trial.simp_place_precedes(
+                        rules,
+                        index,
+                        &place,
+                        *at,
+                        other,
+                        (group, chosen_group),
+                    );
+                    self.charge_rewrite_trial(&trial);
+                    result?
+                }
             };
             if earlier {
                 chosen_group = group;
-                chosen = Some((self.rewrite_trial(), index, found, place));
+                chosen = Some((trial, index, found, place));
             }
-            self.restore_simp_trial(original);
         }
         let Some((state, index, found, _)) = chosen else {
             return Ok(None);
         };
-        self.restore_simp_trial(state);
+        self.restore_simp_trial(*state);
         Ok(Some((index, found)))
     }
 

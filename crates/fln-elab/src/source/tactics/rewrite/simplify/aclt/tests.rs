@@ -2,20 +2,25 @@
 //! permutation test on rule sides.
 use super::*;
 
-fn context() -> Context {
+fn context() -> Result<Context, String> {
     use fln_env::environment::{DeclarationBudget, DeclarationCommitted};
     use fln_env::pmap::CollisionBudget;
     use fln_kernel::capability::{Published, admit};
     use fln_kernel::council::{Council, CouncilOutcome, convene};
     let mut env = Environment::new();
     let budget = Budget::for_stack_bytes(2 * 1024 * 1024);
-    for declaration in crate::seed::source_seed_declarations() {
-        let Outcome::Complete(admitted) = admit(&env, declaration, budget) else {
-            panic!("seed nonanswer")
+    for (index, declaration) in crate::seed::source_seed_declarations_iter().enumerate() {
+        let admitted = match admit(&env, declaration, budget) {
+            Outcome::Complete(admitted) => admitted,
+            Outcome::Inconclusive(stop) => return Err(format!("seed {index} stopped at {stop:?}")),
+            Outcome::InternalFault(fault) => return Err(format!("seed {index} fault {fault:?}")),
         };
-        let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted)
-        else {
-            panic!("seed rejected")
+        let checked = match convene(&Council::nobody_was_asked(), admitted) {
+            CouncilOutcome::Agreed(checked) => checked,
+            CouncilOutcome::Halted(halt) => return Err(format!("seed {index} {}", halt.summary())),
+            CouncilOutcome::KernelRejected { class, message, .. } => {
+                return Err(format!("seed {index} rejected ({class:?}) {message}"));
+            }
         };
         env = match checked.publish(
             DeclarationBudget::default(),
@@ -26,10 +31,10 @@ fn context() -> Context {
                 result.environment
             }
             Outcome::Complete(Published::BlockCommitted(result)) => result.environment,
-            other => panic!("seed publication {other:?}"),
+            other => return Err(format!("seed {index} publication failed with {other:?}")),
         };
     }
-    Context::new(&env, budget)
+    Ok(Context::new(&env, budget))
 }
 
 fn local(context: &mut Context, name: &str, type_: Expr) -> Expr {
@@ -65,8 +70,61 @@ fn locals(context: &mut Context) -> (Expr, Expr, Expr, Expr) {
 }
 
 #[test]
-fn locals_are_ordered_by_declaration_and_terms_by_their_arguments() {
-    let mut ctx = context();
+fn interrupted_simp_rule_charges_work_without_leaking_the_trial() -> Result<(), String> {
+    let mut ctx = context()?;
+    ctx.txn.budget.max_heartbeats = ctx.txn.budget.heartbeats_consumed + 1;
+    let mut expected = ctx.txn.clone();
+    let result = ctx.simp_first_rewrite::<()>(
+        &[SimpRule::Ac],
+        true,
+        |_, _| Ok(true),
+        |trial, _| {
+            local(trial, "discard", Expr::sort(Level::one()));
+            trial.tick()?;
+            Ok(None)
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(NatDefinitionElabError::Inference(
+            SourceInferenceError::ResourceLimit
+        ))
+    ));
+    expected.budget.heartbeats_consumed += 2;
+    assert_eq!(ctx.txn, expected);
+    Ok(())
+}
+
+#[test]
+fn simp_rule_selection_keeps_only_the_winning_state_and_all_costs() -> Result<(), String> {
+    let mut ctx = context()?;
+    let before = ctx.txn.budget.heartbeats_consumed;
+    let mut positions = [3, 1, 2].into_iter();
+    let chosen = ctx
+        .simp_first_rewrite(
+            &[SimpRule::Ac, SimpRule::Ac, SimpRule::Ac],
+            true,
+            |_, _| Ok(true),
+            |trial, _| {
+                let pos = positions.next().unwrap();
+                assert!(trial.txn.lctx.is_empty());
+                trial.tick()?;
+                let value = local(trial, &format!("candidate{pos}"), Expr::sort(Level::one()));
+                Ok(Some((value, SimpPlace::of(SimpReach::Node(pos)))))
+            },
+        )
+        .unwrap();
+    let winner = FVarId(Name::from_components(["candidate1"]));
+    assert_eq!(chosen, Some((1, Expr::fvar(winner.clone()))));
+    assert!(ctx.txn.lctx.contains(&winner));
+    assert_eq!(ctx.txn.lctx.len(), 1);
+    assert_eq!(ctx.txn.budget.heartbeats_consumed - before, 6);
+    Ok(())
+}
+
+#[test]
+fn locals_are_ordered_by_declaration_and_terms_by_their_arguments() -> Result<(), String> {
+    let mut ctx = context()?;
     let (_, a, b, f) = locals(&mut ctx);
     let fab = app(f.clone(), [a.clone(), b.clone()]);
     let fba = app(f.clone(), [b.clone(), a.clone()]);
@@ -92,11 +150,12 @@ fn locals_are_ordered_by_declaration_and_terms_by_their_arguments() {
     let nested_right = app(f, [fab, a]);
     assert!(ctx.simp_ac_lt(&nested_left, &nested_right).unwrap());
     assert!(!ctx.simp_ac_lt(&nested_right, &nested_left).unwrap());
+    Ok(())
 }
 
 #[test]
-fn leaves_compare_as_the_pin_compares_them() {
-    let mut ctx = context();
+fn leaves_compare_as_the_pin_compares_them() -> Result<(), String> {
+    let mut ctx = context()?;
     let zero = Expr::const_(Name::from_components(["Nat", "zero"]), vec![]);
     let succ = Expr::const_(Name::from_components(["Nat", "succ"]), vec![]);
     let two = nat_lit(2);
@@ -121,11 +180,12 @@ fn leaves_compare_as_the_pin_compares_them() {
             "{left:?} < {right:?}"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn the_order_is_strict_and_total_on_ground_terms() {
-    let mut ctx = context();
+fn the_order_is_strict_and_total_on_ground_terms() -> Result<(), String> {
+    let mut ctx = context()?;
     let (_, a, b, f) = locals(&mut ctx);
     let terms = [
         a.clone(),
@@ -151,11 +211,12 @@ fn the_order_is_strict_and_total_on_ground_terms() {
             assert!(forward != backward, "{x:?} and {y:?}: {forward} {backward}");
         }
     }
+    Ok(())
 }
 
 #[test]
-fn a_permutation_is_equality_up_to_pattern_variables() {
-    let mut ctx = context();
+fn a_permutation_is_equality_up_to_pattern_variables() -> Result<(), String> {
+    let mut ctx = context()?;
     let (type_, a, b, f) = locals(&mut ctx);
     let x = ctx.hole(type_.clone()).unwrap();
     let y = ctx.hole(type_.clone()).unwrap();
@@ -174,6 +235,7 @@ fn a_permutation_is_equality_up_to_pattern_variables() {
     // Two variables of different types do not unify.
     let other = ctx.hole(Expr::sort(Level::zero())).unwrap();
     assert!(!ctx.simp_is_perm(&app(f.clone(), [x, y]), &app(f, [other, type_])));
+    Ok(())
 }
 
 #[test]
