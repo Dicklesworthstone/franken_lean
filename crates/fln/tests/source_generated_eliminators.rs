@@ -259,17 +259,41 @@ fn recursive_source_families_publish_checked_course_of_values_with_exact_tags() 
         "inductive Flag where | off | on\n\
          inductive ProofChain : Prop where | nil | cons : ProofChain -> ProofChain",
     );
-    for n in [
-        "Prod.below",
-        "Flag.below",
-        "ProofChain.below",
-        "ProofChain.brecOn",
-    ] {
-        assert!(
-            !nonrecursive_and_proof.environment().contains(&name(n)),
-            "{n}"
-        );
+    let penv = nonrecursive_and_proof.environment();
+    for n in ["Prod.below", "Flag.below", "ProofChain.brecOn.go"] {
+        assert!(!penv.contains(&name(n)), "{n}");
     }
+    // Recursive inductive predicates generate `IndPredBelow` (`inductive <I>.below`,
+    // `@[reducible] <I>.below.casesOn`, and `theorem <I>.brecOn`), not data-family
+    // `PProd` definitions (`Lean/Meta/IndPredBelow.lean`).
+    assert!(matches!(
+        penv.find(&name("ProofChain.below")),
+        Some(ConstantInfo::Induct(_))
+    ));
+    assert!(matches!(
+        penv.find(&name("ProofChain.below.casesOn")),
+        Some(ConstantInfo::Defn(_))
+    ));
+    assert!(matches!(
+        penv.find(&name("ProofChain.brecOn")),
+        Some(ConstantInfo::Thm(_))
+    ));
+    assert_eq!(
+        ReducibilityTable::read(penv)
+            .unwrap()
+            .get(&name("ProofChain.below.casesOn")),
+        Some(Reducibility::Reducible)
+    );
+    assert!(
+        AuxRecursors::read(penv)
+            .unwrap()
+            .contains(&name("ProofChain.below.casesOn"))
+    );
+    assert!(
+        !ProtectedNames::read(penv)
+            .unwrap()
+            .contains(&name("ProofChain.below.casesOn"))
+    );
 }
 
 #[test]

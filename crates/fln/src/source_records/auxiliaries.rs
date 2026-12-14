@@ -4,8 +4,9 @@
 use super::*;
 use fln_elab::inductive::auxiliaries::{
     AuxiliaryError, CtorIdxConstMeta, below_declaration, brec_on_declarations,
-    cases_on_declaration, ctor_elim_declarations, ctor_idx_declarations, injective_declarations,
-    no_confusion_declarations, rec_on_declaration_for,
+    cases_on_declaration, ctor_elim_declarations, ctor_idx_declarations,
+    ind_pred_below_declarations, injective_declarations, no_confusion_declarations,
+    rec_on_declaration_for,
 };
 use fln_elab::source::SourceInferenceError;
 use fln_env::constants::{DefinitionVal, InductiveVal, RecursorVal};
@@ -329,8 +330,11 @@ impl Engine {
         // chain of kernel declaration transitions (`pair[0].result == pair[1].base`)
         // before `sizeOf` elaboration runs.
         Self::finish_auxiliary_metadata(&mut batch, &metadata)?;
-        // Vendored `Lean/Elab/MutualInductive.lean:1574-1575`:
-        // `unless view0.isClass do mkSizeOfInstances view0.declName`.
+        // Vendored `Lean/Elab/MutualInductive.lean:1579-1583`:
+        // `unless view0.isClass do`
+        //   `mkSizeOfInstances view0.declName`
+        //   `IndPredBelow.mkBelow view0.declName`
+        //   `for e in elabs do mkInjectiveTheorems e.view.declName`
         if !is_class {
             batch =
                 match self.finish_source_inductive_size_of(batch, None, options, limits, scope)? {
@@ -338,14 +342,17 @@ impl Engine {
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
+            batch = match self.finish_source_inductive_ind_pred_below(batch, options, limits)? {
+                Outcome::Complete(batch) => batch,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            batch = match self.finish_source_inductive_injective(batch, options, limits, scope)? {
+                Outcome::Complete(batch) => batch,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
         }
-        // Vendored `Lean/Elab/MutualInductive.lean:1583`:
-        // `mkInjectiveTheorems e.view.declName` runs for both inductives and classes.
-        batch = match self.finish_source_inductive_injective(batch, options, limits, scope)? {
-            Outcome::Complete(batch) => batch,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-        };
         batch.result_logical_root = batch.engine.logical_root(options);
         Ok(Outcome::Complete(batch))
     }
@@ -1029,6 +1036,75 @@ impl Engine {
             }
             batch.engine = spec_batch.engine;
         }
+        Ok(Outcome::Complete(batch))
+    }
+
+    /// Generate and admit `<I>.below`, `<I>.below.casesOn`, and `<I>.brecOn`
+    /// for newly admitted safe recursive inductive predicates
+    /// (`Lean/Meta/IndPredBelow.lean:211-235`).
+    fn finish_source_inductive_ind_pred_below(
+        &self,
+        mut batch: DeclarationBatchAdmission,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        let budget = fln_elab::records::RecordBudget::default();
+        let blocks: Vec<(InductiveVal, RecursorVal)> = batch
+            .admissions
+            .iter()
+            .filter_map(|admission| match &admission.declaration {
+                Declaration::Inductive(block) => {
+                    let first = block.types.first()?.clone();
+                    let rec = block.recursors.first()?.clone();
+                    Some((first, rec))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut declarations = Vec::new();
+        let mut metadata = AuxiliaryMetadata::default();
+        for (first, rec) in &blocks {
+            let Some(cands) = ind_pred_below_declarations(first, rec, budget)
+                .map_err(|error| frontend(SourceInferenceError::Auxiliary(error)))?
+            else {
+                continue;
+            };
+            let below_is_mutual = matches!(
+                &cands.below_block,
+                Declaration::Inductive(b) if b.types.len() > 1
+            );
+            let allow_cases_on = !below_is_mutual
+                || batch
+                    .engine
+                    .environment()
+                    .contains(&Name::from_components(["PUnit"]));
+            declarations.push(cands.below_block);
+            if allow_cases_on {
+                for cases in cands.cases_on {
+                    metadata.reducible.push(cases.base.name.clone());
+                    metadata.tagged.push(cases.base.name.clone());
+                    declarations.push(Declaration::Defn(cases));
+                }
+            }
+            for brec in cands.brec_on {
+                declarations.push(Declaration::Thm(brec));
+            }
+        }
+        if declarations.is_empty() {
+            return Ok(Outcome::Complete(batch));
+        }
+        let admitted = match batch
+            .engine
+            .admit_declarations(&declarations, options, limits)
+            .map_err(EngineExecutionError::from)?
+        {
+            Outcome::Complete(successor) => successor,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        batch.admissions.extend(admitted.admissions);
+        batch.engine = admitted.engine;
+        Self::finish_auxiliary_metadata(&mut batch, &metadata)?;
         Ok(Outcome::Complete(batch))
     }
 

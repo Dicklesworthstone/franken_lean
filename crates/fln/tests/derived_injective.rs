@@ -226,9 +226,6 @@ theorem use_point_inj (a b c d : Nat) (h : Eq (Point.mk a b) (Point.mk c d)) : A
 theorem use_point_injEq (a b c d : Nat) : Eq (Eq (Point.mk a b) (Point.mk c d)) (And (Eq a c) (Eq b d)) :=\n\
   Point.mk.injEq a b c d\n\
 \n\
-theorem use_wrapper_inj (a b : Nat) (h : Eq (Wrapper.mk a) (Wrapper.mk b)) : Eq a b :=\n\
-  Wrapper.mk.inj h\n\
-\n\
 theorem use_tree_inj (a b : Nat) (h : Eq (Tree.leaf a) (Tree.leaf b)) : Eq a b :=\n\
   Tree.leaf.inj h\n\
 \n\
@@ -266,8 +263,6 @@ theorem use_vec_injEq_rev (n : Nat) (a b : Nat) (xs ys : Vec Nat n) (h1 : Eq a b
     for expected in [
         "Point.mk.inj",
         "Point.mk.injEq",
-        "Wrapper.mk.inj",
-        "Wrapper.mk.injEq",
         "Tree.leaf.inj",
         "Tree.leaf.injEq",
         "Tree.branch.inj",
@@ -287,6 +282,8 @@ theorem use_vec_injEq_rev (n : Nat) (a b : Nat) (xs ys : Vec Nat n) (h1 : Eq a b
         );
     }
     for absent in [
+        "Wrapper.mk.inj",
+        "Wrapper.mk.injEq",
         "Tree.empty.inj",
         "Tree.empty.injEq",
         "Vec.nil.inj",

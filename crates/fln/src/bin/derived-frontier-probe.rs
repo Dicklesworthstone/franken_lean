@@ -14,12 +14,13 @@ use fln_core::name::{LeafView, Name};
 use fln_elab::inductive::auxiliaries::{
     CtorIdxConstMeta, below_declaration, brec_on_declarations, cases_on_declaration,
     constructor_injective_declarations, ctor_elim_declarations, ctor_idx_declarations,
-    no_confusion_declarations, rec_on_declaration_for,
+    ind_pred_below_declarations, no_confusion_declarations, rec_on_declaration_for,
 };
 use fln_elab::records::RecordBudget;
 use fln_env::constants::{
     ConstantInfo, ConstructorVal, DefinitionVal, InductiveVal, RecursorVal, TheoremVal,
 };
+use fln_kernel::Declaration;
 use fln_olean::decl::{ChainLimits, DeclDecoder, decode_chain_constants_from_parts};
 use fln_olean::region::{OleanView, WalkBudget};
 use std::collections::{BTreeMap, BTreeSet};
@@ -493,6 +494,101 @@ impl FamilyTally {
         }
     }
 
+    fn record_induct(&mut self, actual: &InductiveVal, expected: &InductiveVal) {
+        self.population += 1;
+        let level_map = BTreeMap::new();
+        let name_ok = actual.base.name == expected.base.name;
+        let levels_ok = actual.base.level_params == expected.base.level_params;
+        let type_ok = expr_eq_mod_binder_and_level_names(
+            &actual.base.type_,
+            &expected.base.type_,
+            &level_map,
+        );
+        let meta_ok = actual.num_params == expected.num_params
+            && actual.num_indices == expected.num_indices
+            && actual.all == expected.all
+            && actual.ctors == expected.ctors
+            && actual.num_nested == expected.num_nested
+            && actual.is_rec == expected.is_rec
+            && actual.is_unsafe == expected.is_unsafe
+            && actual.is_reflexive == expected.is_reflexive;
+        if name_ok && levels_ok && type_ok && meta_ok {
+            self.identical += 1;
+        } else {
+            self.mismatches += 1;
+            let diff = first_expr_diff(&actual.base.type_, &expected.base.type_, &level_map)
+                .unwrap_or_else(|| {
+                    format!(
+                        "meta(params={}/{}, idx={}/{}, rec={}/{}, refl={}/{}, ctors={:?}/{:?})",
+                        actual.num_params,
+                        expected.num_params,
+                        actual.num_indices,
+                        expected.num_indices,
+                        actual.is_rec,
+                        expected.is_rec,
+                        actual.is_reflexive,
+                        expected.is_reflexive,
+                        actual.ctors,
+                        expected.ctors,
+                    )
+                });
+            let msg = format!(
+                "{}: mismatch (name_ok={name_ok} levels_ok={levels_ok} type_ok={type_ok} meta_ok={meta_ok} diff={diff})",
+                expected.base.name.to_display_string(),
+            );
+            if self.first_mismatch.is_none() {
+                self.first_mismatch = Some(msg.clone());
+            }
+            if self.samples.len() < 10 {
+                self.samples.push(msg);
+            }
+        }
+    }
+
+    fn record_ctor(&mut self, actual: &ConstructorVal, expected: &ConstructorVal) {
+        self.population += 1;
+        let level_map = BTreeMap::new();
+        let name_ok = actual.base.name == expected.base.name;
+        let levels_ok = actual.base.level_params == expected.base.level_params;
+        let type_ok = expr_eq_mod_binder_and_level_names(
+            &actual.base.type_,
+            &expected.base.type_,
+            &level_map,
+        );
+        let meta_ok = actual.induct == expected.induct
+            && actual.cidx == expected.cidx
+            && actual.num_params == expected.num_params
+            && actual.num_fields == expected.num_fields
+            && actual.is_unsafe == expected.is_unsafe;
+        if name_ok && levels_ok && type_ok && meta_ok {
+            self.identical += 1;
+        } else {
+            self.mismatches += 1;
+            let diff = first_expr_diff(&actual.base.type_, &expected.base.type_, &level_map)
+                .unwrap_or_else(|| {
+                    format!(
+                        "meta(cidx={}/{}, params={}/{}, fields={}/{})",
+                        actual.cidx,
+                        expected.cidx,
+                        actual.num_params,
+                        expected.num_params,
+                        actual.num_fields,
+                        expected.num_fields,
+                    )
+                });
+            let msg = format!(
+                "{}: mismatch (name_ok={name_ok} levels_ok={levels_ok} type_ok={type_ok} meta_ok={meta_ok} diff={diff})",
+                expected.base.name.to_display_string(),
+            );
+            if self.first_mismatch.is_none() {
+                self.first_mismatch = Some(msg.clone());
+            }
+            if self.samples.len() < 10 {
+                self.samples.push(msg);
+            }
+        }
+    }
+
     fn record_error(&mut self, label: &Name, detail: String) {
         self.population += 1;
         self.mismatches += 1;
@@ -879,7 +975,11 @@ fn main() -> ExitCode {
     let mut constructor_no_confusion_tally = FamilyTally::default();
     let mut ctor_inj_tally = FamilyTally::default();
     let mut ctor_inj_eq_tally = FamilyTally::default();
-    // Per-shape (single / mutual / nested) parity totals across all 15 implemented generators.
+    let mut ind_pred_below_tally = FamilyTally::default();
+    let mut ind_pred_below_ctor_tally = FamilyTally::default();
+    let mut ind_pred_below_cases_on_tally = FamilyTally::default();
+    let mut ind_pred_brec_on_tally = FamilyTally::default();
+    // Per-shape (single / mutual / nested) parity totals across all 19 implemented generators.
     let mut shape_totals: [(usize, usize, usize); 3] = [(0, 0, 0); 3];
 
     for ind_name in &ind_names {
@@ -893,7 +993,7 @@ fn main() -> ExitCode {
         } else {
             0
         };
-        let snap_totals = |tallies: [&FamilyTally; 15]| -> (usize, usize, usize) {
+        let snap_totals = |tallies: [&FamilyTally; 19]| -> (usize, usize, usize) {
             let pop = tallies.iter().map(|t| t.population).sum();
             let id = tallies.iter().map(|t| t.identical).sum();
             let mm = tallies.iter().map(|t| t.mismatches).sum();
@@ -915,6 +1015,10 @@ fn main() -> ExitCode {
             &constructor_no_confusion_tally,
             &ctor_inj_tally,
             &ctor_inj_eq_tally,
+            &ind_pred_below_tally,
+            &ind_pred_below_ctor_tally,
+            &ind_pred_below_cases_on_tally,
+            &ind_pred_brec_on_tally,
         ]);
         let block: Vec<InductiveVal> = inductive
             .all
@@ -1261,6 +1365,59 @@ fn main() -> ExitCode {
                 }
             }
         }
+        // IndPredBelow: inductive `<I>.below`, its constructors, `<I>.below.casesOn`, and `theorem <I>.brecOn`
+        if inductive.all.first() == Some(ind_name)
+            && let Some(ConstantInfo::Induct(_)) =
+                constants.get(&Name::str(ind_name.clone(), "below"))
+            && let Some(ConstantInfo::Rec(recursor)) =
+                constants.get(&Name::str(ind_name.clone(), "rec"))
+        {
+            match ind_pred_below_declarations(inductive, recursor, budget) {
+                Ok(Some(cands)) => {
+                    if let Declaration::Inductive(below_block) = &cands.below_block {
+                        for act_ind in &below_block.types {
+                            if let Some(ConstantInfo::Induct(exp_ind)) =
+                                constants.get(&act_ind.base.name)
+                            {
+                                ind_pred_below_tally.record_induct(act_ind, exp_ind);
+                            }
+                        }
+                        for act_ctor in &below_block.ctors {
+                            if let Some(ConstantInfo::Ctor(exp_ctor)) =
+                                constants.get(&act_ctor.base.name)
+                            {
+                                ind_pred_below_ctor_tally.record_ctor(act_ctor, exp_ctor);
+                            }
+                        }
+                    }
+                    for act_cases in &cands.cases_on {
+                        if let Some(ConstantInfo::Defn(exp_cases)) =
+                            constants.get(&act_cases.base.name)
+                        {
+                            ind_pred_below_cases_on_tally
+                                .record_def_with_alpha_levels(act_cases, exp_cases, true);
+                        }
+                    }
+                    for act_brec in &cands.brec_on {
+                        if let Some(ConstantInfo::Thm(exp_brec)) =
+                            constants.get(&act_brec.base.name)
+                        {
+                            ind_pred_brec_on_tally.record_thm(act_brec, exp_brec);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    ind_pred_below_tally.record_error(
+                        &Name::str(ind_name.clone(), "below"),
+                        "generator returned None for pin IndPredBelow".to_owned(),
+                    );
+                }
+                Err(e) => {
+                    ind_pred_below_tally
+                        .record_error(&Name::str(ind_name.clone(), "below"), e.to_string());
+                }
+            }
+        }
         let after = snap_totals([
             &rec_on_tally,
             &cases_on_tally,
@@ -1277,6 +1434,10 @@ fn main() -> ExitCode {
             &constructor_no_confusion_tally,
             &ctor_inj_tally,
             &ctor_inj_eq_tally,
+            &ind_pred_below_tally,
+            &ind_pred_below_ctor_tally,
+            &ind_pred_below_cases_on_tally,
+            &ind_pred_brec_on_tally,
         ]);
         shape_totals[shape_idx].0 += after.0 - before.0;
         shape_totals[shape_idx].1 += after.1 - before.1;
@@ -1311,8 +1472,12 @@ fn main() -> ExitCode {
     constructor_no_confusion_tally.print("ctor.noConfusion");
     ctor_inj_tally.print("ctor.inj");
     ctor_inj_eq_tally.print("ctor.injEq");
+    ind_pred_below_tally.print("ind_pred.below");
+    ind_pred_below_ctor_tally.print("ind_pred.b.ctor");
+    ind_pred_below_cases_on_tally.print("ind_pred.b.cas");
+    ind_pred_brec_on_tally.print("ind_pred.brecOn");
 
-    println!("=== PARITY BY INDUCTIVE SHAPE (15 IMPLEMENTED GENERATORS) ===");
+    println!("=== PARITY BY INDUCTIVE SHAPE (19 IMPLEMENTED GENERATORS) ===");
     for (label, (pop, id, mm)) in [
         ("single", shape_totals[0]),
         ("mutual", shape_totals[1]),
@@ -1379,6 +1544,14 @@ fn main() -> ExitCode {
         ),
         ("ctor.inj", ctor_inj_tally.population, 3000),
         ("ctor.injEq", ctor_inj_eq_tally.population, 3000),
+        ("ind_pred.below", ind_pred_below_tally.population, 25),
+        ("ind_pred.b.ctor", ind_pred_below_ctor_tally.population, 80),
+        (
+            "ind_pred.b.cas",
+            ind_pred_below_cases_on_tally.population,
+            25,
+        ),
+        ("ind_pred.brecOn", ind_pred_brec_on_tally.population, 25),
     ];
     let mut floor_failures = Vec::new();
     for (label, observed, floor) in floor_checks {
@@ -1404,7 +1577,11 @@ fn main() -> ExitCode {
         + no_confusion_tally.mismatches
         + constructor_no_confusion_tally.mismatches
         + ctor_inj_tally.mismatches
-        + ctor_inj_eq_tally.mismatches;
+        + ctor_inj_eq_tally.mismatches
+        + ind_pred_below_tally.mismatches
+        + ind_pred_below_ctor_tally.mismatches
+        + ind_pred_below_cases_on_tally.mismatches
+        + ind_pred_brec_on_tally.mismatches;
     if (total_mismatches == 0 && floor_failures.is_empty()) || report_only {
         ExitCode::SUCCESS
     } else {

@@ -90,7 +90,7 @@ pub fn mutual_inductive_declaration(
     specs: &[InductiveSpec],
     budget: RecordBudget,
 ) -> Result<Declaration, InductiveError> {
-    build_mutual(specs, budget, None, 8)
+    build_mutual(specs, budget, None, 8, false)
 }
 
 /// [`mutual_inductive_declaration`] for a block whose trailing parameters were
@@ -104,7 +104,7 @@ pub(crate) fn mutual_inductive_with_promoted_parameters(
     budget: RecordBudget,
     promoted: &[Vec<Vec<LocalDecl>>],
 ) -> Result<Declaration, InductiveError> {
-    build_mutual(specs, budget, Some(promoted), 8)
+    build_mutual(specs, budget, Some(promoted), 8, false)
 }
 
 /// A nested block translated to its main and auxiliary families. The pin bounds neither, so
@@ -114,7 +114,16 @@ pub(super) fn build_nested_block(
     budget: RecordBudget,
     promoted: &[Vec<Vec<LocalDecl>>],
 ) -> Result<Declaration, InductiveError> {
-    build_mutual(specs, budget, Some(promoted), budget.max_binders)
+    build_mutual(specs, budget, Some(promoted), budget.max_binders, false)
+}
+
+/// Mutual inductive-predicate `.below` block (`Lean/Meta/IndPredBelow.lean:122-134`), where
+/// nested recursor minor names such as `List.nil` carry multi-component suffixes.
+pub(super) fn build_ind_pred_below_block(
+    specs: &[InductiveSpec],
+    budget: RecordBudget,
+) -> Result<Declaration, InductiveError> {
+    build_mutual(specs, budget, None, budget.max_binders, true)
 }
 
 fn build_mutual(
@@ -122,6 +131,7 @@ fn build_mutual(
     budget: RecordBudget,
     promoted: Option<&[Vec<Vec<LocalDecl>>]>,
     max_families: usize,
+    allow_compound_ctor_names: bool,
 ) -> Result<Declaration, InductiveError> {
     if specs.len() < 2 || specs.len() > max_families {
         return Err(InductiveError::InvalidTelescope);
@@ -237,7 +247,7 @@ fn build_mutual(
         for (position, ctor) in spec.constructors.iter().enumerate() {
             builder.tick()?;
             if !matches!(ctor.name.leaf_view(), LeafView::Str(s) if !s.is_empty())
-                || !ctor.name.parent().is_anonymous()
+                || (!allow_compound_ctor_names && !ctor.name.parent().is_anonymous())
             {
                 return Err(InductiveError::InvalidName);
             }
