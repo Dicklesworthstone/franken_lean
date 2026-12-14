@@ -6,6 +6,7 @@
 //! library module contains zero pin-locator coordinates.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -20,8 +21,11 @@ use fln_core::name::Name;
 use fln_env::constants::ConstantInfo;
 
 use super::{
-    CheckpointJournal, ModuleSnapshot, ObservedFileRow, SideVerdict, SnapshotError, T2LedgerRow,
-    T2NormalizerId, T2RatchetLedger, TierStatus, compare_modules, fixture_digest_hex, scratch_root,
+    CheckpointJournal, CheckpointProblem, EpochMigrationDiff, LedgerParseError, MigrationError,
+    ModuleSnapshot, ObservedFileRow, RatchetVerdict, SideVerdict, SnapshotError,
+    T2ExecutableIdentity, T2NormalizerId, T2RatchetLedger, T2RunIdentity, TierStatus,
+    compare_modules, compute_population_digest, execute_epoch_migration, fixture_digest_hex,
+    plan_epoch_migration, scratch_root,
 };
 
 pub const LEDGER_REL: &str = "crates/fln-conformance/evidence/t2_differential/ledger.tsv";
@@ -38,22 +42,132 @@ pub const FLOOR_UPSTREAM_ELAB: usize = 20;
 const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_WORKERS: usize = 4;
 
+/// Execution mode separating read-only ratchet verification from deliberate
+/// epoch/normalizer baseline migration.
+#[derive(Debug, Clone)]
+pub enum RunMode {
+    /// Ordinary verification against an existing baseline ledger.
+    /// Never modifies the ledger and checks baseline identity before expensive work.
+    Verify { ledger_path: Option<PathBuf> },
+    /// Deliberate epoch migration: compares an existing old baseline (v1 or v2)
+    /// against live measurements, writes a review report, and publishes only
+    /// when `publish` is true and every required explanation/invariant passes.
+    Migrate {
+        old_ledger_path: PathBuf,
+        output_ledger_path: PathBuf,
+        backup_ledger_path: PathBuf,
+        report_path: PathBuf,
+        publish: bool,
+        reviewed_explanations: BTreeMap<String, String>,
+    },
+}
+
+impl Default for RunMode {
+    fn default() -> Self {
+        Self::Verify { ledger_path: None }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub workers: usize,
-    pub write_ledger: bool,
+    pub mode: RunMode,
+    pub normalizer: T2NormalizerId,
     pub log_path: Option<PathBuf>,
+    pub resume_path: Option<PathBuf>,
+    pub allow_partial_resume: bool,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
         Self {
             workers: DEFAULT_WORKERS,
-            write_ledger: false,
+            mode: RunMode::default(),
+            normalizer: T2NormalizerId::V1,
             log_path: None,
+            resume_path: None,
+            allow_partial_resume: false,
         }
     }
 }
+
+/// Typed runner failure carrying distinct machine-readable codes and CLI exit codes.
+#[derive(Debug, Clone)]
+pub enum RunError {
+    LedgerRead { path: PathBuf, detail: String },
+    LedgerParse(LedgerParseError),
+    PreflightFailed(RatchetVerdict),
+    ResumeRejected(Vec<CheckpointProblem>),
+    RatchetFailed(RatchetVerdict),
+    MigrationFailed(MigrationError),
+    Runtime(String),
+}
+
+impl RunError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::LedgerRead { .. } => "LEDGER_READ_ERROR",
+            Self::LedgerParse(err) => err.code(),
+            Self::PreflightFailed(verdict) | Self::RatchetFailed(verdict) => verdict
+                .earliest_kind()
+                .map_or("RATCHET_FAILED", |kind| kind.code()),
+            Self::ResumeRejected(problems) => problems
+                .first()
+                .map_or("CHECKPOINT_REJECTED", |problem| problem.kind.code()),
+            Self::MigrationFailed(err) => err.code(),
+            Self::Runtime(_) => "RUNNER_ERROR",
+        }
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::LedgerRead { .. } | Self::LedgerParse(_) => 4,
+            Self::PreflightFailed(verdict) | Self::RatchetFailed(verdict) => {
+                if verdict.has_identity_problem() { 5 } else { 7 }
+            }
+            Self::ResumeRejected(_) => 6,
+            Self::MigrationFailed(_) => 8,
+            Self::Runtime(_) => 1,
+        }
+    }
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LedgerRead { path, detail } => {
+                write!(f, "[{}] read {}: {detail}", self.code(), path.display())
+            }
+            Self::LedgerParse(err) => write!(f, "{err}"),
+            Self::PreflightFailed(verdict) => write!(
+                f,
+                "T2 baseline preflight failed before work ({} problem(s)):\n{}",
+                verdict.problems.len(),
+                verdict.problems.join("\n")
+            ),
+            Self::ResumeRejected(problems) => write!(
+                f,
+                "T2 checkpoint resume rejected before work ({} problem(s)):\n{}",
+                problems.len(),
+                problems
+                    .iter()
+                    .map(|p| p.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            Self::RatchetFailed(verdict) => write!(
+                f,
+                "T2 ratchet ledger verification failed ({} problem(s)):\n{}",
+                verdict.problems.len(),
+                verdict.problems.join("\n")
+            ),
+            Self::MigrationFailed(err) => write!(f, "{err}"),
+            Self::Runtime(msg) => write!(f, "[{}] {msg}", self.code()),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
 
 #[derive(Debug, Clone)]
 pub struct FamilySummary {
@@ -70,12 +184,17 @@ pub struct FamilySummary {
 
 #[derive(Debug, Clone)]
 pub struct RunSummary {
+    pub identity: T2RunIdentity,
     pub pin_tag: String,
     pub pin_commit: String,
     pub binary_digest: String,
+    pub pin_executable: T2ExecutableIdentity,
+    pub native_executable: T2ExecutableIdentity,
     pub observed: Vec<ObservedFileRow>,
     pub per_family: BTreeMap<String, FamilySummary>,
     pub improvements: Vec<String>,
+    pub migration_diff: Option<EpochMigrationDiff>,
+    pub resumed_rows: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -271,14 +390,15 @@ fn observe_single_file(
     pin_lean: &Path,
     pin_tag: &str,
     pin_commit: &str,
+    normalizer: T2NormalizerId,
     binary_digest: &str,
     scratch: &Path,
     index: usize,
     target: &TargetFile,
+    source_digest: &str,
     base_cache: &Arc<LeanImportBaseCache>,
 ) -> ObservedFileRow {
-    let source_bytes = fs::read(&target.abs_path).unwrap_or_default();
-    let source_digest = fixture_digest_hex(&source_bytes);
+    let source_digest = source_digest.to_owned();
 
     let olean_out = scratch.join(format!("single_{index}.olean"));
     let pin_verdict = match pin_compile_olean(pin_lean, root, &target.abs_path, &olean_out, None) {
@@ -314,7 +434,7 @@ fn observe_single_file(
                     pin_tag: pin_tag.to_owned(),
                     pin_commit: pin_commit.to_owned(),
                     binary_digest: binary_digest.to_owned(),
-                    normalizer: T2NormalizerId::V1.as_str().to_owned(),
+                    normalizer: normalizer.as_str().to_owned(),
                     pin_verdict: SideVerdict::Inconclusive,
                     native_verdict,
                     primary_t2: TierStatus::NotApplicable,
@@ -335,7 +455,7 @@ fn observe_single_file(
                 pin_tag: pin_tag.to_owned(),
                 pin_commit: pin_commit.to_owned(),
                 binary_digest: binary_digest.to_owned(),
-                normalizer: T2NormalizerId::V1.as_str().to_owned(),
+                normalizer: normalizer.as_str().to_owned(),
                 pin_verdict,
                 native_verdict: SideVerdict::Inconclusive,
                 primary_t2: TierStatus::NotApplicable,
@@ -348,7 +468,7 @@ fn observe_single_file(
             };
         };
         let native_snap = ModuleSnapshot::from_captured_module(native_mod);
-        match compare_modules(&native_snap, &pin_snap, T2NormalizerId::V1) {
+        match compare_modules(&native_snap, &pin_snap, normalizer) {
             Ok(cmp) => ObservedFileRow {
                 family: target.family.to_owned(),
                 file: target.rel_key.clone(),
@@ -356,7 +476,7 @@ fn observe_single_file(
                 pin_tag: pin_tag.to_owned(),
                 pin_commit: pin_commit.to_owned(),
                 binary_digest: binary_digest.to_owned(),
-                normalizer: T2NormalizerId::V1.as_str().to_owned(),
+                normalizer: normalizer.as_str().to_owned(),
                 pin_verdict,
                 native_verdict,
                 primary_t2: if cmp.primary_t2_identical {
@@ -386,7 +506,7 @@ fn observe_single_file(
                 pin_tag: pin_tag.to_owned(),
                 pin_commit: pin_commit.to_owned(),
                 binary_digest: binary_digest.to_owned(),
-                normalizer: T2NormalizerId::V1.as_str().to_owned(),
+                normalizer: normalizer.as_str().to_owned(),
                 pin_verdict,
                 native_verdict: SideVerdict::Inconclusive,
                 primary_t2: TierStatus::NotApplicable,
@@ -412,7 +532,7 @@ fn observe_single_file(
             pin_tag: pin_tag.to_owned(),
             pin_commit: pin_commit.to_owned(),
             binary_digest: binary_digest.to_owned(),
-            normalizer: T2NormalizerId::V1.as_str().to_owned(),
+            normalizer: normalizer.as_str().to_owned(),
             pin_verdict,
             native_verdict,
             primary_t2: TierStatus::NotApplicable,
@@ -426,11 +546,13 @@ fn observe_single_file(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn observe_local_import_chain(
     root: &Path,
     pin_lean: &Path,
     pin_tag: &str,
     pin_commit: &str,
+    normalizer: T2NormalizerId,
     binary_digest: &str,
     scratch: &Path,
     base_cache: &Arc<LeanImportBaseCache>,
@@ -501,7 +623,7 @@ fn observe_local_import_chain(
         let native_snap = native_snaps
             .get(module)
             .ok_or_else(|| format!("missing native snap for {module}"))?;
-        let cmp = compare_modules(native_snap, pin_snap, T2NormalizerId::V1)
+        let cmp = compare_modules(native_snap, pin_snap, normalizer)
             .map_err(|e| format!("compare {module}: {e}"))?;
         rows.push(ObservedFileRow {
             family: "local_imports".to_owned(),
@@ -510,7 +632,7 @@ fn observe_local_import_chain(
             pin_tag: pin_tag.to_owned(),
             pin_commit: pin_commit.to_owned(),
             binary_digest: binary_digest.to_owned(),
-            normalizer: T2NormalizerId::V1.as_str().to_owned(),
+            normalizer: normalizer.as_str().to_owned(),
             pin_verdict: SideVerdict::Accept,
             native_verdict: SideVerdict::Accept,
             primary_t2: if cmp.primary_t2_identical {
@@ -561,33 +683,150 @@ fn flip_first_implicit_binder(expr: &Expr) -> Expr {
     }
 }
 
+/// Collect the canonical `(file -> (family, source_digest))` inventory across all
+/// four file-scale T2 families (`source_ladder`, `ordinary_probe`, `upstream_elab`,
+/// `local_imports`) by reading exact source bytes from disk.
+pub fn collect_canonical_population(
+    root: &Path,
+) -> Result<BTreeMap<String, (String, String)>, String> {
+    let targets = collect_population(root)?;
+    let mut map = BTreeMap::new();
+    for target in &targets {
+        let bytes = fs::read(&target.abs_path)
+            .map_err(|e| format!("read {}: {e}", target.abs_path.display()))?;
+        map.insert(
+            target.rel_key.clone(),
+            (target.family.to_owned(), fixture_digest_hex(&bytes)),
+        );
+    }
+    let fixture_dir = root.join(LOCAL_IMPORTS_DIR);
+    for module in ["Lib", "Main", "Consumer"] {
+        let src_path = fixture_dir.join(format!("{module}.lean"));
+        let bytes = fs::read(&src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
+        map.insert(
+            format!("{LOCAL_IMPORTS_DIR}/{module}.lean"),
+            ("local_imports".to_owned(), fixture_digest_hex(&bytes)),
+        );
+    }
+    Ok(map)
+}
+
 /// Run the full file-scale T2/T3 differential suite against the live pinned
 /// Reference `pin_lean`, execute all four live negative/trivia/corruption/resume
-/// controls, and verify (or write, when `options.write_ledger`) the ratchet ledger.
+/// controls, and either verify the ratchet ledger (`RunMode::Verify`, preflighting
+/// baseline identity before any expensive work) or execute a deliberate epoch
+/// migration (`RunMode::Migrate`).
 pub fn run_file_scale_differential(
     root: &Path,
     pin_lean: &Path,
     pin_tag: &str,
     pin_commit: &str,
     options: &RunOptions,
-) -> Result<RunSummary, String> {
-    let exe_bytes = std::env::current_exe()
-        .and_then(fs::read)
-        .unwrap_or_else(|_| b"unknown-binary".to_vec());
-    let binary_digest = fixture_digest_hex(&exe_bytes);
-    let scratch = scratch_root("file-scale").map_err(|e| format!("create scratch root: {e}"))?;
-    let targets = collect_population(root)?;
+) -> Result<RunSummary, RunError> {
+    let pin_executable = T2ExecutableIdentity::inspect(pin_lean).map_err(RunError::Runtime)?;
+    let current_exe = std::env::current_exe()
+        .map_err(|e| RunError::Runtime(format!("resolve current_exe: {e}")))?;
+    let native_executable =
+        T2ExecutableIdentity::inspect(&current_exe).map_err(RunError::Runtime)?;
+    let binary_digest = native_executable.content_digest.clone();
+
+    let targets = collect_population(root).map_err(RunError::Runtime)?;
+    let mut population_map = BTreeMap::new();
+    let mut target_digests = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let bytes = fs::read(&target.abs_path)
+            .map_err(|e| RunError::Runtime(format!("read {}: {e}", target.abs_path.display())))?;
+        let digest = fixture_digest_hex(&bytes);
+        population_map.insert(
+            target.rel_key.clone(),
+            (target.family.to_owned(), digest.clone()),
+        );
+        target_digests.push(digest);
+    }
+    let fixture_dir = root.join(LOCAL_IMPORTS_DIR);
+    for module in ["Lib", "Main", "Consumer"] {
+        let src_path = fixture_dir.join(format!("{module}.lean"));
+        let bytes = fs::read(&src_path)
+            .map_err(|e| RunError::Runtime(format!("read {}: {e}", src_path.display())))?;
+        population_map.insert(
+            format!("{LOCAL_IMPORTS_DIR}/{module}.lean"),
+            ("local_imports".to_owned(), fixture_digest_hex(&bytes)),
+        );
+    }
+    let population_digest = compute_population_digest(
+        population_map
+            .iter()
+            .map(|(file, (family, digest))| (file.as_str(), family.as_str(), digest.as_str())),
+    );
+    let run_identity = T2RunIdentity::new(
+        pin_tag.to_owned(),
+        pin_commit.to_owned(),
+        options.normalizer,
+        population_digest,
+    );
+
+    // Pre-work gate: validate baseline ledger identity & population BEFORE invoking
+    // the pinned Reference or loading expensive Lean imports.
+    let preloaded_verify_ledger = match &options.mode {
+        RunMode::Verify { ledger_path } => {
+            let path = ledger_path.clone().unwrap_or_else(|| root.join(LEDGER_REL));
+            let text = fs::read_to_string(&path).map_err(|e| RunError::LedgerRead {
+                path: path.clone(),
+                detail: e.to_string(),
+            })?;
+            let ledger = T2RatchetLedger::parse(&text).map_err(RunError::LedgerParse)?;
+            let preflight = ledger.verify_preflight(&run_identity, &population_map);
+            if !preflight.is_clean() {
+                return Err(RunError::PreflightFailed(preflight));
+            }
+            Some(ledger)
+        }
+        RunMode::Migrate {
+            old_ledger_path, ..
+        } => {
+            let text = fs::read_to_string(old_ledger_path).map_err(|e| RunError::LedgerRead {
+                path: old_ledger_path.clone(),
+                detail: e.to_string(),
+            })?;
+            let old = T2RatchetLedger::parse_for_migration(&text).map_err(RunError::LedgerParse)?;
+            Some(old)
+        }
+    };
+
+    // Pre-work checkpoint validation: refuse mixed-epoch or partial records before work.
+    let resume_journal = if let Some(resume_path) = &options.resume_path {
+        let journal = CheckpointJournal::load(resume_path).map_err(RunError::Runtime)?;
+        let problems = journal.validate_for_resume(
+            &run_identity,
+            &population_map,
+            options.allow_partial_resume,
+        );
+        if !problems.is_empty() {
+            return Err(RunError::ResumeRejected(problems));
+        }
+        Some(journal)
+    } else {
+        None
+    };
+
+    let scratch = scratch_root("file-scale")
+        .map_err(|e| RunError::Runtime(format!("create scratch root: {e}")))?;
     let workers = options.workers.max(1);
+    let normalizer = options.normalizer;
 
     let base_cache = Arc::new(LeanImportBaseCache::new());
     let next_index = AtomicUsize::new(0);
+    let resumed_count = AtomicUsize::new(0);
     let results: Mutex<Vec<(usize, ObservedFileRow)>> = Mutex::new(Vec::new());
     let binary_digest_ref = binary_digest.as_str();
+    let resume_ref = resume_journal.as_ref();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let scratch_path = scratch.path();
             let targets = &targets;
+            let target_digests = &target_digests;
             let next_index = &next_index;
+            let resumed_count = &resumed_count;
             let results = &results;
             let base_cache = &base_cache;
             scope.spawn(move || {
@@ -596,17 +835,35 @@ pub fn run_file_scale_differential(
                     if idx >= targets.len() {
                         break;
                     }
-                    let row = observe_single_file(
-                        root,
-                        pin_lean,
-                        pin_tag,
-                        pin_commit,
-                        binary_digest_ref,
-                        scratch_path,
-                        idx,
-                        &targets[idx],
-                        base_cache,
-                    );
+                    let target = &targets[idx];
+                    let digest = &target_digests[idx];
+                    let row = if let Some(cached) = resume_ref.and_then(|journal| {
+                        journal.reusable(
+                            &target.rel_key,
+                            digest,
+                            pin_tag,
+                            pin_commit,
+                            binary_digest_ref,
+                            normalizer.as_str(),
+                        )
+                    }) {
+                        resumed_count.fetch_add(1, Ordering::Relaxed);
+                        cached.clone()
+                    } else {
+                        observe_single_file(
+                            root,
+                            pin_lean,
+                            pin_tag,
+                            pin_commit,
+                            normalizer,
+                            binary_digest_ref,
+                            scratch_path,
+                            idx,
+                            target,
+                            digest,
+                            base_cache,
+                        )
+                    };
                     if let Ok(mut guard) = results.lock() {
                         guard.push((idx, row));
                     }
@@ -617,7 +874,7 @@ pub fn run_file_scale_differential(
 
     let mut indexed = results
         .into_inner()
-        .map_err(|_| "worker results mutex poisoned".to_owned())?;
+        .map_err(|_| RunError::Runtime("worker results mutex poisoned".to_owned()))?;
     indexed.sort_by_key(|(idx, _)| *idx);
     let mut observed: Vec<ObservedFileRow> = indexed.into_iter().map(|(_, row)| row).collect();
 
@@ -626,20 +883,22 @@ pub fn run_file_scale_differential(
         pin_lean,
         pin_tag,
         pin_commit,
+        normalizer,
         &binary_digest,
         scratch.path(),
         &base_cache,
-    )?;
+    )
+    .map_err(RunError::Runtime)?;
     observed.extend(chain_rows);
 
     // Control 1: Planted implicit-binder mutation on live Main.wrapBox must fail T2.
-    let main_clean_cmp = compare_modules(&main_native, &main_pin, T2NormalizerId::V1)
-        .map_err(|e| format!("compare clean Main: {e}"))?;
+    let main_clean_cmp = compare_modules(&main_native, &main_pin, normalizer)
+        .map_err(|e| RunError::Runtime(format!("compare clean Main: {e}")))?;
     if !main_clean_cmp.primary_t2_identical {
-        return Err(format!(
+        return Err(RunError::Runtime(format!(
             "local_imports Main.lean primary declarations not T2-identical: {:?}",
             main_clean_cmp.first_difference
-        ));
+        )));
     }
     let mut mutated_main = main_native;
     if let Some(ConstantInfo::Defn(def)) = mutated_main
@@ -648,34 +907,39 @@ pub fn run_file_scale_differential(
     {
         def.base.type_ = flip_first_implicit_binder(&def.base.type_);
     }
-    let main_mut_cmp = compare_modules(&mutated_main, &main_pin, T2NormalizerId::V1)
-        .map_err(|e| format!("compare mutated Main: {e}"))?;
+    let main_mut_cmp = compare_modules(&mutated_main, &main_pin, normalizer)
+        .map_err(|e| RunError::Runtime(format!("compare mutated Main: {e}")))?;
     if main_mut_cmp.primary_t2_identical || main_mut_cmp.full_t2_identical {
-        return Err(
+        return Err(RunError::Runtime(
             "planted implicit->explicit binder mutation on live Main.wrapBox did not fail T2"
                 .to_owned(),
-        );
+        ));
     }
 
     // Control 2: Harmless comment & whitespace edit preserves T2 on live pin + native.
     let trivia_dir = scratch.join("trivia_control");
-    fs::create_dir_all(&trivia_dir).map_err(|e| format!("create trivia dir: {e}"))?;
+    fs::create_dir_all(&trivia_dir)
+        .map_err(|e| RunError::Runtime(format!("create trivia dir: {e}")))?;
     let orig_lib = fs::read_to_string(root.join(LOCAL_IMPORTS_DIR).join("Lib.lean"))
-        .map_err(|e| format!("read Lib.lean: {e}"))?;
+        .map_err(|e| RunError::Runtime(format!("read Lib.lean: {e}")))?;
     let trivia_lib_path = trivia_dir.join("LibTrivia.lean");
     let trivia_source = format!("-- leading comment\n\n{orig_lib}\n/- trailing comment -/\n\n");
     fs::write(&trivia_lib_path, &trivia_source)
-        .map_err(|e| format!("write LibTrivia.lean: {e}"))?;
+        .map_err(|e| RunError::Runtime(format!("write LibTrivia.lean: {e}")))?;
     let trivia_olean = trivia_dir.join("LibTrivia.olean");
-    if !pin_compile_olean(pin_lean, &trivia_dir, &trivia_lib_path, &trivia_olean, None)? {
-        return Err("pinned lean rejected comment/whitespace-edited LibTrivia.lean".to_owned());
+    if !pin_compile_olean(pin_lean, &trivia_dir, &trivia_lib_path, &trivia_olean, None)
+        .map_err(RunError::Runtime)?
+    {
+        return Err(RunError::Runtime(
+            "pinned lean rejected comment/whitespace-edited LibTrivia.lean".to_owned(),
+        ));
     }
     let trivia_pin_snap = ModuleSnapshot::from_olean_file(
         Name::from_components(["LibTrivia"]),
         &trivia_olean,
         OleanDecodeLimits::new(32 * 1024 * 1024),
     )
-    .map_err(|e| format!("decode LibTrivia.olean: {e}"))?;
+    .map_err(|e| RunError::Runtime(format!("decode LibTrivia.olean: {e}")))?;
     let trivia_native_cap = capture_lean_source_with_cache(
         &trivia_lib_path,
         MAX_SOURCE_BYTES,
@@ -684,32 +948,32 @@ pub fn run_file_scale_differential(
         &base_cache,
     );
     if trivia_native_cap.outcome != LeanSourceCaptureOutcome::Accepted {
-        return Err("FrankenLean rejected comment/whitespace-edited LibTrivia.lean".to_owned());
+        return Err(RunError::Runtime(
+            "FrankenLean rejected comment/whitespace-edited LibTrivia.lean".to_owned(),
+        ));
     }
-    let trivia_native_snap = ModuleSnapshot::from_captured_module(
-        trivia_native_cap
-            .modules
-            .last()
-            .ok_or_else(|| "LibTrivia capture missing entry module".to_owned())?,
-    );
-    let trivia_cmp = compare_modules(&trivia_native_snap, &trivia_pin_snap, T2NormalizerId::V1)
-        .map_err(|e| format!("compare trivia snapshots: {e}"))?;
+    let trivia_native_snap =
+        ModuleSnapshot::from_captured_module(trivia_native_cap.modules.last().ok_or_else(
+            || RunError::Runtime("LibTrivia capture missing entry module".to_owned()),
+        )?);
+    let trivia_cmp = compare_modules(&trivia_native_snap, &trivia_pin_snap, normalizer)
+        .map_err(|e| RunError::Runtime(format!("compare trivia snapshots: {e}")))?;
     if !trivia_cmp.primary_t2_identical {
-        return Err(format!(
+        return Err(RunError::Runtime(format!(
             "comment/whitespace edit changed primary T2: {:?}",
             trivia_cmp.first_difference
-        ));
+        )));
     }
 
     // Control 3: Truncated live pin .olean returns typed Decode error; pristine recovers.
     let corrupt_olean = trivia_dir.join("LibTrivia.corrupt.olean");
-    let pristine_bytes =
-        fs::read(&trivia_olean).map_err(|e| format!("read pristine LibTrivia.olean: {e}"))?;
+    let pristine_bytes = fs::read(&trivia_olean)
+        .map_err(|e| RunError::Runtime(format!("read pristine LibTrivia.olean: {e}")))?;
     fs::write(
         &corrupt_olean,
         &pristine_bytes[..pristine_bytes.len().min(24)],
     )
-    .map_err(|e| format!("write truncated olean: {e}"))?;
+    .map_err(|e| RunError::Runtime(format!("write truncated olean: {e}")))?;
     if !matches!(
         ModuleSnapshot::from_olean_file(
             Name::from_components(["LibTrivia"]),
@@ -718,37 +982,54 @@ pub fn run_file_scale_differential(
         ),
         Err(SnapshotError::Decode { .. })
     ) {
-        return Err("truncated live pin .olean did not return typed Decode error".to_owned());
+        return Err(RunError::Runtime(
+            "truncated live pin .olean did not return typed Decode error".to_owned(),
+        ));
     }
     let recovered = ModuleSnapshot::from_olean_file(
         Name::from_components(["LibTrivia"]),
         &trivia_olean,
         OleanDecodeLimits::new(32 * 1024 * 1024),
     )
-    .map_err(|e| format!("pristine LibTrivia.olean recovery failed: {e}"))?;
+    .map_err(|e| RunError::Runtime(format!("pristine LibTrivia.olean recovery failed: {e}")))?;
     if recovered.constants.len() != trivia_pin_snap.constants.len() {
-        return Err("pristine LibTrivia.olean recovery constant count drifted".to_owned());
+        return Err(RunError::Runtime(
+            "pristine LibTrivia.olean recovery constant count drifted".to_owned(),
+        ));
     }
 
     // Control 4: Crash/resume checkpoint over live rows with truncated tail recovery.
     let ckpt_path = scratch.join("live_checkpoint.jsonl");
     {
-        let mut journal = CheckpointJournal::load(&ckpt_path)?;
+        let mut journal = CheckpointJournal::load(&ckpt_path).map_err(RunError::Runtime)?;
         let half = observed.len() / 2;
         for row in &observed[..half] {
-            journal.record(row.clone())?;
+            journal.record(row.clone()).map_err(RunError::Runtime)?;
         }
-        let mut raw =
-            fs::read_to_string(&ckpt_path).map_err(|e| format!("read live checkpoint: {e}"))?;
+        let mut raw = fs::read_to_string(&ckpt_path)
+            .map_err(|e| RunError::Runtime(format!("read live checkpoint: {e}")))?;
         raw.push_str("{\"schema\":\"fln.t2-differential-checkpoint/1\",\"file\":\"truncated");
-        fs::write(&ckpt_path, raw).map_err(|e| format!("write simulated crash tail: {e}"))?;
+        fs::write(&ckpt_path, raw)
+            .map_err(|e| RunError::Runtime(format!("write simulated crash tail: {e}")))?;
     }
-    let resumed = CheckpointJournal::load(&ckpt_path)?;
+    let resumed = CheckpointJournal::load(&ckpt_path).map_err(RunError::Runtime)?;
     if resumed.corrupted_lines() != 1 {
-        return Err(format!(
+        return Err(RunError::Runtime(format!(
             "expected exactly 1 corrupted tail line in crash/resume control, got {}",
             resumed.corrupted_lines()
+        )));
+    }
+    let strict_resume_check = resumed.validate_for_resume(&run_identity, &population_map, false);
+    if strict_resume_check.is_empty() {
+        return Err(RunError::Runtime(
+            "strict resume validation failed to flag truncated tail record".to_owned(),
         ));
+    }
+    let lenient_resume_check = resumed.validate_for_resume(&run_identity, &population_map, true);
+    if !lenient_resume_check.is_empty() {
+        return Err(RunError::Runtime(format!(
+            "same-epoch crash/resume control unexpectedly flagged clean prefix rows: {lenient_resume_check:?}"
+        )));
     }
     for row in &observed[..observed.len() / 2] {
         let Some(cached) = resumed.reusable(
@@ -757,22 +1038,25 @@ pub fn run_file_scale_differential(
             pin_tag,
             pin_commit,
             &binary_digest,
-            T2NormalizerId::V1.as_str(),
+            normalizer.as_str(),
         ) else {
-            return Err(format!(
+            return Err(RunError::Runtime(format!(
                 "completed prefix row {} did not resume cleanly from checkpoint",
                 row.file
-            ));
+            )));
         };
         if cached != row {
-            return Err(format!("resumed row {} differed from original", row.file));
+            return Err(RunError::Runtime(format!(
+                "resumed row {} differed from original",
+                row.file
+            )));
         }
     }
 
     if let Some(log_path) = &options.log_path {
-        let mut log_journal = CheckpointJournal::load(log_path)?;
+        let mut log_journal = CheckpointJournal::load(log_path).map_err(RunError::Runtime)?;
         for row in &observed {
-            log_journal.record(row.clone())?;
+            log_journal.record(row.clone()).map_err(RunError::Runtime)?;
         }
     }
 
@@ -810,77 +1094,72 @@ pub fn run_file_scale_differential(
         }
     }
 
-    let false_accepts: Vec<&str> = observed
-        .iter()
-        .filter(|r| r.pin_verdict == SideVerdict::Reject && r.native_verdict == SideVerdict::Accept)
-        .map(|r| r.file.as_str())
-        .collect();
-    if !false_accepts.is_empty() {
-        return Err(format!(
-            "FALSE ACCEPTS detected (Reference rejected, FrankenLean accepted): {false_accepts:?}"
-        ));
-    }
-
-    let ledger_path = root.join(LEDGER_REL);
-    if options.write_ledger {
-        let mut family_floors = BTreeMap::new();
-        family_floors.insert("source_ladder".to_owned(), FLOOR_SOURCE_LADDER);
-        family_floors.insert("ordinary_probe".to_owned(), FLOOR_ORDINARY_PROBE);
-        family_floors.insert("local_imports".to_owned(), FLOOR_LOCAL_IMPORTS);
-        family_floors.insert("upstream_elab".to_owned(), FLOOR_UPSTREAM_ELAB);
-        let mut rows = BTreeMap::new();
-        for row in &observed {
-            rows.insert(
-                row.file.clone(),
-                T2LedgerRow {
-                    family: row.family.clone(),
-                    file: row.file.clone(),
-                    pin_verdict: row.pin_verdict,
-                    native_verdict: row.native_verdict,
-                    primary_t2: row.primary_t2,
-                    full_t2: row.full_t2,
-                    t3: row.t3,
-                    diff_class: row.diff_class.clone(),
-                    owner_or_note: owner_for_diff(
+    let (improvements, migration_diff) = match &options.mode {
+        RunMode::Verify { .. } => {
+            let ledger = preloaded_verify_ledger.expect("verify ledger preloaded");
+            let verdict = ledger.verify(&run_identity, &observed);
+            if !verdict.is_clean() {
+                return Err(RunError::RatchetFailed(verdict));
+            }
+            (verdict.improvements, None)
+        }
+        RunMode::Migrate {
+            old_ledger_path,
+            output_ledger_path,
+            backup_ledger_path,
+            report_path,
+            publish,
+            reviewed_explanations,
+        } => {
+            let old = preloaded_verify_ledger.expect("migration old ledger preloaded");
+            let plan = plan_epoch_migration(
+                &old,
+                &run_identity,
+                &observed,
+                reviewed_explanations,
+                |row| {
+                    owner_for_diff(
                         row.pin_verdict,
                         row.native_verdict,
                         &row.diff_class,
                         &row.first_difference,
-                    ),
+                    )
                 },
+            )
+            .map_err(RunError::MigrationFailed)?;
+            let control_summary = format!(
+                "binder_mutation=PASS, trivia=PASS, olean_corruption_recovery=PASS, crash_resume=PASS, pin_exe={} (resolved={}, digest={}), native_exe_digest={}",
+                pin_executable.supplied_path.display(),
+                pin_executable.resolved_path.display(),
+                &pin_executable.content_digest[..16],
+                &native_executable.content_digest[..16],
             );
+            execute_epoch_migration(
+                &plan,
+                &observed,
+                old_ledger_path,
+                output_ledger_path,
+                backup_ledger_path,
+                report_path,
+                &control_summary,
+                *publish,
+            )
+            .map_err(RunError::MigrationFailed)?;
+            (Vec::new(), Some(plan.diff))
         }
-        let ledger = T2RatchetLedger {
-            pin_tag: pin_tag.to_owned(),
-            normalizer_id: T2NormalizerId::V1.as_str().to_owned(),
-            family_floors,
-            rows,
-        };
-        if let Some(parent) = ledger_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create ledger dir: {e}"))?;
-        }
-        fs::write(&ledger_path, ledger.render())
-            .map_err(|e| format!("write {}: {e}", ledger_path.display()))?;
-    }
-
-    let ledger_text = fs::read_to_string(&ledger_path)
-        .map_err(|e| format!("read {}: {e}", ledger_path.display()))?;
-    let ledger = T2RatchetLedger::parse(&ledger_text)?;
-    let verdict = ledger.verify(&observed);
-    if !verdict.is_clean() {
-        return Err(format!(
-            "T2 ratchet ledger verification failed ({} problem(s)):\n{}",
-            verdict.problems.len(),
-            verdict.problems.join("\n")
-        ));
-    }
+    };
 
     Ok(RunSummary {
+        identity: run_identity,
         pin_tag: pin_tag.to_owned(),
         pin_commit: pin_commit.to_owned(),
         binary_digest,
+        pin_executable,
+        native_executable,
         observed,
         per_family,
-        improvements: verdict.improvements,
+        improvements,
+        migration_diff,
+        resumed_rows: resumed_count.load(Ordering::Relaxed),
     })
 }

@@ -1,0 +1,36 @@
+# Reviewed explanations for every lost primary/full T2 identity in the
+# Lean v4.32.0 -> v4.36.0 (611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9) baseline migration.
+# Reference verdict changes: 0. Native acceptance regressions: 0. False accepts: 0. Inconclusives: 0.
+# Format: <file><TAB><reviewed explanation>
+crates/fln-cli/tests/fixtures/ordinary_lean_probe/a12_inductive_tree.lean	Lean v4.36.0 (Lean/Meta/Constructions/CtorIdx.lean) newly emits unsafe Tree.ctorIdx._impl for multi-constructor inductives; FrankenLean does not emit ._impl yet (franken_lean-z8j.1.12).
+crates/fln-cli/tests/fixtures/source_ladder/inductive_equation_compiler.lean	Lean v4.36.0 newly emits unsafe Tree.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_constructor_equalities.lean	Lean v4.36.0 newly emits unsafe Chain.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_constructor_tactics.lean	Lean v4.36.0 newly emits unsafe At.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_dependent_vector_pipeline.lean	Lean v4.36.0 newly emits unsafe Vec.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_empty_elimination.lean	Lean v4.36.0 newly emits unsafe NeverValue.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_equations.lean	Lean v4.36.0 newly emits unsafe Sequence.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_expression_elimination.lean	Lean v4.36.0 newly emits unsafe ComputedFlag.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_function_child_runtime.lean	Lean v4.36.0 newly emits unsafe Branching.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_impossible_patterns.lean	Lean v4.36.0 newly emits unsafe Choice.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_indexed_function_children.lean	Lean v4.36.0 newly emits unsafe Tree.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_indexed_recursion.lean	Lean v4.36.0 newly emits unsafe Vec.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_indexed_smart_unfolding.lean	Lean v4.36.0 newly emits unsafe Trace.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_indexed_vectors.lean	Lean v4.36.0 newly emits unsafe Vec.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_induction.lean	Lean v4.36.0 newly emits unsafe Tree.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_mutual_data.lean	Lean v4.36.0 newly emits unsafe Forest.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_mutual_groups.lean	Lean v4.36.0 newly emits unsafe Forest.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_parameterized_recursion.lean	Lean v4.36.0 newly emits unsafe Sequence.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_pattern_matrices.lean	Lean v4.36.0 newly emits unsafe Maybe.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_recursion.lean	Lean v4.36.0 newly emits unsafe Tree.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_recursive_data.lean	Lean v4.36.0 newly emits unsafe Chain.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_scopes.lean	Lean v4.36.0 newly emits unsafe Collections.Sequence.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_section_inductives.lean	Lean v4.36.0 newly emits unsafe Chain.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_staged_callbacks.lean	Lean v4.36.0 newly emits unsafe Vec.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_structural_selection.lean	Lean v4.36.0 newly emits unsafe Vec.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+examples/native_variants.lean	Lean v4.36.0 newly emits unsafe Response.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+vendor/lean4-src/tests/elab/1389.lean	Lean v4.36.0 newly emits unsafe Bit.ctorIdx._impl for multi-constructor inductives (affecting both primary and full T2); tracked under franken_lean-z8j.1.12.
+vendor/lean4-src/tests/elab/def11.lean	Lean v4.36.0 newly emits unsafe Formula.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+vendor/lean4-src/tests/elab/def14.lean	Lean v4.36.0 newly emits unsafe Formula.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+vendor/lean4-src/tests/elab/mutualWithNamespaceMacro.lean	Lean v4.36.0 newly emits unsafe Boo.Tree.ctorIdx._impl for multi-constructor inductives; tracked under franken_lean-z8j.1.12.
+crates/fln-conformance/tests/fixtures/t2_local_imports/Lib.lean	Lean v4.36.0 removed the deprecated NatBox.toCtorIdx alias (replaced by ctorIdx); FrankenLean still emits toCtorIdx for v4.32 compatibility (franken_lean-z8j.1.12).
+vendor/lean4-src/tests/elab/univPolyEnum.lean	Lean v4.36.0 removed the deprecated T.toCtorIdx alias (replaced by ctorIdx); FrankenLean still emits toCtorIdx for v4.32 compatibility (franken_lean-z8j.1.12).

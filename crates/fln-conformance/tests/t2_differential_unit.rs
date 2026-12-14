@@ -20,9 +20,12 @@ use std::fs;
 
 use fln::OleanDecodeLimits;
 use fln_conformance::t2_differential::{
-    AuxClass, CheckpointJournal, DeclarationRole, ModuleSnapshot, ObservedFileRow, SideVerdict,
-    SnapshotError, T2NormalizerId, T2RatchetLedger, TierStatus, classify_declaration_name,
-    compare_modules, fixture_digest_hex, normalize_expr, scratch_root,
+    AuxClass, CheckpointJournal, CheckpointProblemKind, DeclarationRole, LEDGER_SCHEMA,
+    LEGACY_LEDGER_SCHEMA_V1, LedgerParseError, MigrationError, ModuleSnapshot, ObservedFileRow,
+    RatchetProblemKind, SideVerdict, SnapshotError, T2ExecutableIdentity, T2LedgerRow,
+    T2NormalizerId, T2RatchetLedger, T2RunIdentity, TierStatus, classify_declaration_name,
+    compare_modules, compute_population_digest, execute_epoch_migration, fixture_digest_hex,
+    normalize_expr, plan_epoch_migration, scratch_root,
 };
 use fln_core::expr::{BinderInfo, Expr};
 use fln_core::level::Level;
@@ -318,8 +321,9 @@ fn missing_and_corrupted_olean_artifacts_refuse_typed_and_pristine_recovers() {
     ));
 
     // 3. Pristine native-emitted `.olean` recovers cleanly into the exact constants.
+    //    `prelude` omits `lcAny`, so a polymorphic `def` must be `noncomputable` (Lean v4.36+).
     let initial = fln::Engine::builder().build_empty();
-    let source = b"prelude\ndef pristine.{u} {A : Sort u} (x : A) : A := x\n";
+    let source = b"prelude\nnoncomputable def pristine.{u} {A : Sort u} (x : A) : A := x\n";
     let built = initial
         .compile_source_modules(
             &[fln::SourceModuleInput {
@@ -418,16 +422,30 @@ fn crash_resume_checkpoint_recovers_truncated_tail_and_invalidates_changed_sourc
 
 #[test]
 fn ratchet_ledger_enforces_floors_forbids_false_accepts_and_catches_t2_regression() {
-    let ledger_text = "\
-# schema=fln.t2-differential-ledger/1
+    let pop_digest = compute_population_digest([
+        ("examples/id.lean", "source_ladder", "aaa"),
+        ("probe/bad.lean", "ordinary_probe", "ccc"),
+    ]);
+    let ledger_text = format!(
+        "\
+# schema={LEDGER_SCHEMA}
 # pin_tag=v4.32.0
+# pin_commit=8c9756b2
 # normalizer=fln.t2-decl-normalizer/1
+# population_digest={pop_digest}
 # floor source_ladder 1
 # floor ordinary_probe 1
-source_ladder\texamples/id.lean\taccept\taccept\tidentical\tidentical\tidentical\tidentical\tverified
-ordinary_probe\tprobe/bad.lean\treject\treject\tn/a\tn/a\tn/a\tboth_reject\tnegative_control
-";
-    let ledger = T2RatchetLedger::parse(ledger_text).unwrap();
+source_ladder\texamples/id.lean\taaa\taccept\taccept\tidentical\tidentical\tidentical\tidentical\tverified
+ordinary_probe\tprobe/bad.lean\tccc\treject\treject\tn/a\tn/a\tn/a\tboth_reject\tnegative_control
+"
+    );
+    let ledger = T2RatchetLedger::parse(&ledger_text).unwrap();
+    let run_id = T2RunIdentity::new(
+        "v4.32.0",
+        "8c9756b2",
+        T2NormalizerId::V1,
+        pop_digest.clone(),
+    );
 
     let ok_rows = vec![
         ObservedFileRow {
@@ -467,14 +485,15 @@ ordinary_probe\tprobe/bad.lean\treject\treject\tn/a\tn/a\tn/a\tboth_reject\tnega
             pin_decls: 0,
         },
     ];
-    assert!(ledger.verify(&ok_rows).is_clean());
+    assert!(ledger.verify(&run_id, &ok_rows).is_clean());
 
     // 1. T2 regression fails the ratchet.
     let mut regressed = ok_rows.clone();
     regressed[0].full_t2 = TierStatus::Diff;
     regressed[0].first_difference = "pin_only_aux(equation): id.eq_1".to_owned();
-    let v_reg = ledger.verify(&regressed);
+    let v_reg = ledger.verify(&run_id, &regressed);
     assert!(!v_reg.is_clean());
+    assert!(v_reg.has_kind(RatchetProblemKind::FullT2Regression));
     assert!(
         v_reg
             .problems
@@ -485,14 +504,17 @@ ordinary_probe\tprobe/bad.lean\treject\treject\tn/a\tn/a\tn/a\tboth_reject\tnega
     // 2. False accept fails loudly.
     let mut false_accept = ok_rows.clone();
     false_accept[1].native_verdict = SideVerdict::Accept;
-    let v_fa = ledger.verify(&false_accept);
+    let v_fa = ledger.verify(&run_id, &false_accept);
     assert!(!v_fa.is_clean());
+    assert!(v_fa.has_kind(RatchetProblemKind::FalseAccept));
     assert!(v_fa.problems.iter().any(|p| p.contains("FALSE ACCEPT")));
 
     // 3. Dropped family below floor fails loudly.
     let dropped = vec![ok_rows[0].clone()];
-    let v_drop = ledger.verify(&dropped);
+    let v_drop = ledger.verify(&run_id, &dropped);
     assert!(!v_drop.is_clean());
+    assert!(v_drop.has_kind(RatchetProblemKind::MissingObservedFile));
+    assert!(v_drop.has_kind(RatchetProblemKind::FamilyFloorViolation));
     assert!(
         v_drop
             .problems
@@ -502,7 +524,544 @@ ordinary_probe\tprobe/bad.lean\treject\treject\tn/a\tn/a\tn/a\tboth_reject\tnega
 
     // 4. Zero floor in ledger header is refused at parse time.
     let zero_floor = ledger_text.replace("# floor source_ladder 1", "# floor source_ladder 0");
-    assert!(T2RatchetLedger::parse(&zero_floor).is_err());
+    assert!(matches!(
+        T2RatchetLedger::parse(&zero_floor),
+        Err(LedgerParseError::ZeroFloor { .. })
+    ));
+}
+
+#[test]
+fn ratchet_ledger_parser_refuses_missing_duplicate_headers_and_unsupported_schema() {
+    let pop_digest = compute_population_digest([("examples/id.lean", "source_ladder", "aaa")]);
+    let valid = format!(
+        "\
+# schema={LEDGER_SCHEMA}
+# pin_tag=v4.36.0
+# pin_commit=611c117b
+# normalizer=fln.t2-decl-normalizer/1
+# population_digest={pop_digest}
+# floor source_ladder 1
+source_ladder\texamples/id.lean\taaa\taccept\taccept\tidentical\tidentical\tidentical\tidentical\tverified
+"
+    );
+    assert!(T2RatchetLedger::parse(&valid).is_ok());
+
+    // Duplicate headers are refused distinctly.
+    let dup_tag = format!("# pin_tag=v4.32.0\n{valid}");
+    assert!(matches!(
+        T2RatchetLedger::parse(&dup_tag),
+        Err(LedgerParseError::DuplicateHeader {
+            header: "pin_tag",
+            ..
+        })
+    ));
+    let dup_floor = valid.replace(
+        "# floor source_ladder 1\n",
+        "# floor source_ladder 1\n# floor source_ladder 2\n",
+    );
+    assert!(matches!(
+        T2RatchetLedger::parse(&dup_floor),
+        Err(LedgerParseError::DuplicateFloor { .. })
+    ));
+
+    // Missing required headers are refused distinctly.
+    for (needle, expected_header) in [
+        (format!("# schema={LEDGER_SCHEMA}\n"), "schema"),
+        ("# pin_tag=v4.36.0\n".to_owned(), "pin_tag"),
+        ("# pin_commit=611c117b\n".to_owned(), "pin_commit"),
+        (
+            "# normalizer=fln.t2-decl-normalizer/1\n".to_owned(),
+            "normalizer",
+        ),
+        (
+            format!("# population_digest={pop_digest}\n"),
+            "population_digest",
+        ),
+    ] {
+        let missing = valid.replace(&needle, "");
+        assert!(
+            matches!(
+                T2RatchetLedger::parse(&missing),
+                Err(LedgerParseError::MissingHeader { header }) if header == expected_header
+            ),
+            "missing {expected_header} must fail with MissingHeader"
+        );
+    }
+
+    // Unsupported schema (including legacy v1 in ordinary verify) is refused distinctly.
+    let future_schema = valid.replace(LEDGER_SCHEMA, "fln.t2-differential-ledger/99");
+    assert!(matches!(
+        T2RatchetLedger::parse(&future_schema),
+        Err(LedgerParseError::UnsupportedSchema { .. })
+    ));
+    let legacy_v1 = format!(
+        "\
+# schema={LEGACY_LEDGER_SCHEMA_V1}
+# pin_tag=v4.32.0
+# normalizer=fln.t2-decl-normalizer/1
+# floor source_ladder 1
+source_ladder\texamples/id.lean\taccept\taccept\tidentical\tidentical\tidentical\tidentical\tverified
+"
+    );
+    assert!(matches!(
+        T2RatchetLedger::parse(&legacy_v1),
+        Err(LedgerParseError::UnsupportedSchema { ref found, .. })
+            if found == LEGACY_LEDGER_SCHEMA_V1
+    ));
+    // Legacy v1 is accepted ONLY by the explicit migration parser.
+    let parsed_legacy = T2RatchetLedger::parse_for_migration(&legacy_v1).unwrap();
+    assert_eq!(parsed_legacy.pin_tag, "v4.32.0");
+
+    // Inconsistent declared population_digest vs rows is refused at parse time.
+    let bad_pop = valid.replace(&pop_digest, "0000000000000000");
+    assert!(matches!(
+        T2RatchetLedger::parse(&bad_pop),
+        Err(LedgerParseError::PopulationDigestMismatch { .. })
+    ));
+}
+
+#[test]
+fn ratchet_identity_binding_catches_tag_commit_normalizer_source_and_mixed_epoch_rows() {
+    let pop_digest = compute_population_digest([
+        ("examples/id.lean", "source_ladder", "digest_a"),
+        ("probe/bad.lean", "ordinary_probe", "digest_b"),
+    ]);
+    let mk_ledger = |tag: &str, commit: &str, norm: &str| {
+        let text = format!(
+            "\
+# schema={LEDGER_SCHEMA}
+# pin_tag={tag}
+# pin_commit={commit}
+# normalizer={norm}
+# population_digest={pop_digest}
+# floor source_ladder 1
+# floor ordinary_probe 1
+source_ladder\texamples/id.lean\tdigest_a\taccept\taccept\tidentical\tidentical\tidentical\tidentical\tverified
+ordinary_probe\tprobe/bad.lean\tdigest_b\treject\treject\tn/a\tn/a\tn/a\tboth_reject\tnegative_control
+"
+        );
+        T2RatchetLedger::parse(&text).unwrap()
+    };
+    let run = T2RunIdentity::new(
+        "v4.36.0",
+        "611c117b",
+        T2NormalizerId::V1,
+        pop_digest.clone(),
+    );
+    let mk_rows = |tag: &str, commit: &str, norm: &str, digest_a: &str| {
+        vec![
+            ObservedFileRow {
+                family: "source_ladder".to_owned(),
+                file: "examples/id.lean".to_owned(),
+                source_digest: digest_a.to_owned(),
+                pin_tag: tag.to_owned(),
+                pin_commit: commit.to_owned(),
+                binary_digest: "bin1".to_owned(),
+                normalizer: norm.to_owned(),
+                pin_verdict: SideVerdict::Accept,
+                native_verdict: SideVerdict::Accept,
+                primary_t2: TierStatus::Identical,
+                full_t2: TierStatus::Identical,
+                t3: TierStatus::Identical,
+                diff_class: "identical".to_owned(),
+                first_difference: String::new(),
+                native_decls: 1,
+                pin_decls: 1,
+            },
+            ObservedFileRow {
+                family: "ordinary_probe".to_owned(),
+                file: "probe/bad.lean".to_owned(),
+                source_digest: "digest_b".to_owned(),
+                pin_tag: tag.to_owned(),
+                pin_commit: commit.to_owned(),
+                binary_digest: "bin1".to_owned(),
+                normalizer: norm.to_owned(),
+                pin_verdict: SideVerdict::Reject,
+                native_verdict: SideVerdict::Reject,
+                primary_t2: TierStatus::NotApplicable,
+                full_t2: TierStatus::NotApplicable,
+                t3: TierStatus::NotApplicable,
+                diff_class: "both_reject".to_owned(),
+                first_difference: String::new(),
+                native_decls: 0,
+                pin_decls: 0,
+            },
+        ]
+    };
+
+    let matching_ledger = mk_ledger("v4.36.0", "611c117b", T2NormalizerId::V1.as_str());
+    let matching_rows = mk_rows(
+        "v4.36.0",
+        "611c117b",
+        T2NormalizerId::V1.as_str(),
+        "digest_a",
+    );
+    assert!(matching_ledger.verify(&run, &matching_rows).is_clean());
+
+    // 1. Vary tag in BOTH directions with identical semantic rows.
+    for bad_tag in ["v4.32.0", "v4.99.0"] {
+        let wrong_tag = mk_ledger(bad_tag, "611c117b", T2NormalizerId::V1.as_str());
+        let v = wrong_tag.verify(&run, &matching_rows);
+        assert_eq!(
+            v.earliest_kind(),
+            Some(RatchetProblemKind::LedgerPinTagMismatch)
+        );
+        assert!(v.problems[0].contains("v4.36.0") && v.problems[0].contains(bad_tag));
+    }
+
+    // 2. Vary commit under the exact same reused tag.
+    let wrong_commit = mk_ledger("v4.36.0", "deadbeef", T2NormalizerId::V1.as_str());
+    let v_commit = wrong_commit.verify(&run, &matching_rows);
+    assert_eq!(
+        v_commit.earliest_kind(),
+        Some(RatchetProblemKind::LedgerPinCommitMismatch)
+    );
+    assert!(v_commit.problems[0].contains("611c117b") && v_commit.problems[0].contains("deadbeef"));
+
+    // 3. Vary normalizer header (`fln.t2-decl-normalizer/999`) with identical rows.
+    let wrong_norm = mk_ledger("v4.36.0", "611c117b", "fln.t2-decl-normalizer/999");
+    let v_norm = wrong_norm.verify(&run, &matching_rows);
+    assert_eq!(
+        v_norm.earliest_kind(),
+        Some(RatchetProblemKind::LedgerNormalizerMismatch)
+    );
+    assert!(
+        v_norm.problems[0].contains("fln.t2-decl-normalizer/1")
+            && v_norm.problems[0].contains("fln.t2-decl-normalizer/999")
+    );
+
+    // 4. Changed source bytes under identical semantic rows (both preflight & verify).
+    let changed_pop_digest = compute_population_digest([
+        ("examples/id.lean", "source_ladder", "digest_a_mutated"),
+        ("probe/bad.lean", "ordinary_probe", "digest_b"),
+    ]);
+    let changed_run = T2RunIdentity::new(
+        "v4.36.0",
+        "611c117b",
+        T2NormalizerId::V1,
+        changed_pop_digest,
+    );
+    let mut changed_pop = BTreeMap::new();
+    changed_pop.insert(
+        "examples/id.lean".to_owned(),
+        ("source_ladder".to_owned(), "digest_a_mutated".to_owned()),
+    );
+    changed_pop.insert(
+        "probe/bad.lean".to_owned(),
+        ("ordinary_probe".to_owned(), "digest_b".to_owned()),
+    );
+    let preflight = matching_ledger.verify_preflight(&changed_run, &changed_pop);
+    assert!(preflight.has_kind(RatchetProblemKind::LedgerPopulationDigestMismatch));
+    assert!(preflight.has_kind(RatchetProblemKind::RowSourceDigestMismatch));
+
+    let changed_rows = mk_rows(
+        "v4.36.0",
+        "611c117b",
+        T2NormalizerId::V1.as_str(),
+        "digest_a_mutated",
+    );
+    let v_src = matching_ledger.verify(&changed_run, &changed_rows);
+    assert!(v_src.has_kind(RatchetProblemKind::LedgerPopulationDigestMismatch));
+    assert!(v_src.has_kind(RatchetProblemKind::RowSourceDigestMismatch));
+
+    // 5. Mixed-epoch row inside an otherwise matching run, while still preserving
+    //    per-file semantic diagnostics (missing second file).
+    let mut mixed_single = vec![matching_rows[0].clone()];
+    mixed_single[0].pin_tag = "v4.32.0".to_owned();
+    let v_mixed = matching_ledger.verify(&run, &mixed_single);
+    assert!(v_mixed.has_kind(RatchetProblemKind::RowPinTagMismatch));
+    assert!(
+        v_mixed.has_kind(RatchetProblemKind::MissingObservedFile),
+        "identity failure must not hide per-file missing-row diagnostics"
+    );
+}
+
+#[test]
+fn checkpoint_resume_validation_refuses_mixed_epoch_and_partial_records_distinctly() {
+    let dir = scratch_root("resume-identity").unwrap();
+    let mut population = BTreeMap::new();
+    population.insert(
+        "examples/a.lean".to_owned(),
+        ("source_ladder".to_owned(), "src_a".to_owned()),
+    );
+    let pop_digest = compute_population_digest([("examples/a.lean", "source_ladder", "src_a")]);
+    let run = T2RunIdentity::new("v4.36.0", "611c117b", T2NormalizerId::V1, pop_digest);
+
+    let mk_row = |tag: &str, commit: &str, norm: &str, src: &str| ObservedFileRow {
+        family: "source_ladder".to_owned(),
+        file: "examples/a.lean".to_owned(),
+        source_digest: src.to_owned(),
+        pin_tag: tag.to_owned(),
+        pin_commit: commit.to_owned(),
+        binary_digest: "bin".to_owned(),
+        normalizer: norm.to_owned(),
+        pin_verdict: SideVerdict::Accept,
+        native_verdict: SideVerdict::Accept,
+        primary_t2: TierStatus::Identical,
+        full_t2: TierStatus::Identical,
+        t3: TierStatus::Identical,
+        diff_class: "identical".to_owned(),
+        first_difference: String::new(),
+        native_decls: 1,
+        pin_decls: 1,
+    };
+
+    // Mixed tag, mixed commit, mixed normalizer, changed source -> each produces its own typed kind.
+    for (case, row, expected_kind) in [
+        (
+            "tag",
+            mk_row("v4.32.0", "611c117b", T2NormalizerId::V1.as_str(), "src_a"),
+            CheckpointProblemKind::MixedEpochPinTag,
+        ),
+        (
+            "commit",
+            mk_row("v4.36.0", "8c9756b2", T2NormalizerId::V1.as_str(), "src_a"),
+            CheckpointProblemKind::MixedEpochPinCommit,
+        ),
+        (
+            "norm",
+            mk_row("v4.36.0", "611c117b", "fln.t2-decl-normalizer/999", "src_a"),
+            CheckpointProblemKind::MixedEpochNormalizer,
+        ),
+        (
+            "src",
+            mk_row(
+                "v4.36.0",
+                "611c117b",
+                T2NormalizerId::V1.as_str(),
+                "src_changed",
+            ),
+            CheckpointProblemKind::ChangedSourceDigest,
+        ),
+    ] {
+        let path = dir.join(format!("{case}.jsonl"));
+        let mut journal = CheckpointJournal::load(&path).unwrap();
+        journal.record(row).unwrap();
+        let loaded = CheckpointJournal::load(&path).unwrap();
+        let problems = loaded.validate_for_resume(&run, &population, false);
+        assert_eq!(problems.len(), 1, "{case}: {problems:?}");
+        assert_eq!(problems[0].kind, expected_kind, "{case}");
+    }
+
+    // Partial/truncated JSONL record is flagged distinctly unless partial recovery is opted in.
+    let partial_path = dir.join("partial.jsonl");
+    let mut journal = CheckpointJournal::load(&partial_path).unwrap();
+    journal
+        .record(mk_row(
+            "v4.36.0",
+            "611c117b",
+            T2NormalizerId::V1.as_str(),
+            "src_a",
+        ))
+        .unwrap();
+    let mut raw = fs::read_to_string(&partial_path).unwrap();
+    raw.push_str("{\"schema\":\"fln.t2-differential-checkpoint/1\",\"file\":\"truncated");
+    fs::write(&partial_path, raw).unwrap();
+    let loaded = CheckpointJournal::load(&partial_path).unwrap();
+    let strict = loaded.validate_for_resume(&run, &population, false);
+    assert_eq!(strict.len(), 1);
+    assert_eq!(
+        strict[0].kind,
+        CheckpointProblemKind::PartialOrCorruptedRecord
+    );
+    assert!(
+        loaded
+            .validate_for_resume(&run, &population, true)
+            .is_empty()
+    );
+}
+
+#[test]
+fn deliberate_epoch_migration_gates_explanations_and_preserves_old_bytes_on_failure() {
+    let dir = scratch_root("migration-atomic").unwrap();
+    let legacy_v1 = format!(
+        "\
+# schema={LEGACY_LEDGER_SCHEMA_V1}
+# pin_tag=v4.32.0
+# normalizer=fln.t2-decl-normalizer/1
+# floor source_ladder 1
+source_ladder\texamples/a.lean\taccept\taccept\tidentical\tidentical\tidentical\tidentical\tverified
+source_ladder\texamples/b.lean\taccept\taccept\tidentical\tidentical\tidentical\tidentical\tverified
+"
+    );
+    let old_path = dir.join("ledger.tsv");
+    let backup_path = dir.join("ledger.v4.32.0.tsv");
+    let report_path = dir.join("migration_report.md");
+    fs::write(&old_path, &legacy_v1).unwrap();
+    let old_ledger = T2RatchetLedger::parse_for_migration(&legacy_v1).unwrap();
+
+    let pop_digest = compute_population_digest([
+        ("examples/a.lean", "source_ladder", "dig_a"),
+        ("examples/b.lean", "source_ladder", "dig_b"),
+    ]);
+    let new_id = T2RunIdentity::new("v4.36.0", "611c117b", T2NormalizerId::V1, pop_digest);
+    let observed = vec![
+        ObservedFileRow {
+            family: "source_ladder".to_owned(),
+            file: "examples/a.lean".to_owned(),
+            source_digest: "dig_a".to_owned(),
+            pin_tag: "v4.36.0".to_owned(),
+            pin_commit: "611c117b".to_owned(),
+            binary_digest: "bin".to_owned(),
+            normalizer: T2NormalizerId::V1.as_str().to_owned(),
+            pin_verdict: SideVerdict::Accept,
+            native_verdict: SideVerdict::Accept,
+            primary_t2: TierStatus::Identical,
+            full_t2: TierStatus::Diff, // lost full T2 -> needs explanation
+            t3: TierStatus::Diff,
+            diff_class: "auxiliary_name_set".to_owned(),
+            first_difference: "pin_only_aux: a.ctorIdx._impl".to_owned(),
+            native_decls: 2,
+            pin_decls: 3,
+        },
+        ObservedFileRow {
+            family: "source_ladder".to_owned(),
+            file: "examples/b.lean".to_owned(),
+            source_digest: "dig_b".to_owned(),
+            pin_tag: "v4.36.0".to_owned(),
+            pin_commit: "611c117b".to_owned(),
+            binary_digest: "bin".to_owned(),
+            normalizer: T2NormalizerId::V1.as_str().to_owned(),
+            pin_verdict: SideVerdict::Accept,
+            native_verdict: SideVerdict::Accept,
+            primary_t2: TierStatus::Identical,
+            full_t2: TierStatus::Identical,
+            t3: TierStatus::Diff, // T3-only change tracked separately, does NOT block T2
+            diff_class: "identical".to_owned(),
+            first_difference: String::new(),
+            native_decls: 1,
+            pin_decls: 1,
+        },
+    ];
+
+    // 1. Dropping a file is refused before touching disk.
+    let dropped_err = plan_epoch_migration(
+        &old_ledger,
+        &new_id,
+        &observed[..1],
+        &BTreeMap::new(),
+        |_| "verified".to_owned(),
+    )
+    .unwrap_err();
+    assert!(matches!(dropped_err, MigrationError::DroppedFiles { .. }));
+    assert_eq!(fs::read(&old_path).unwrap(), legacy_v1.as_bytes());
+
+    // 2. False accept is refused before touching disk.
+    let mut with_fa = observed.clone();
+    with_fa[0].pin_verdict = SideVerdict::Reject;
+    let fa_err = plan_epoch_migration(&old_ledger, &new_id, &with_fa, &BTreeMap::new(), |_| {
+        "verified".to_owned()
+    })
+    .unwrap_err();
+    assert!(matches!(fa_err, MigrationError::FalseAccept { .. }));
+
+    // 3. Publishing without a reviewed explanation for lost full T2 fails AND preserves
+    //    old baseline bytes verbatim while still emitting the review report.
+    let unexplained_plan =
+        plan_epoch_migration(&old_ledger, &new_id, &observed, &BTreeMap::new(), |r| {
+            if r.full_t2 == TierStatus::Identical {
+                "verified".to_owned()
+            } else {
+                "fln-j0hb:ctor_idx_impl".to_owned()
+            }
+        })
+        .unwrap();
+    assert_eq!(unexplained_plan.diff.lost_full_t2.len(), 1);
+    assert_eq!(unexplained_plan.diff.t3_changes.len(), 2);
+    let err = execute_epoch_migration(
+        &unexplained_plan,
+        &observed,
+        &old_path,
+        &old_path,
+        &backup_path,
+        &report_path,
+        "controls=PASS",
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, MigrationError::UnexplainedChanges { ref files } if files == &vec!["examples/a.lean".to_owned()])
+    );
+    assert_eq!(
+        fs::read(&old_path).unwrap(),
+        legacy_v1.as_bytes(),
+        "failed migration must preserve older baseline bytes verbatim"
+    );
+    assert!(report_path.is_file());
+
+    // 4. With explicit reviewed explanation, migration backs up v1 verbatim and publishes valid v2.
+    let mut explanations = BTreeMap::new();
+    explanations.insert(
+        "examples/a.lean".to_owned(),
+        "Lean v4.36 emits ctorIdx._impl auxiliary; tracked under franken_lean-z8j.1.12".to_owned(),
+    );
+    let explained_plan =
+        plan_epoch_migration(&old_ledger, &new_id, &observed, &explanations, |r| {
+            if r.full_t2 == TierStatus::Identical {
+                "verified".to_owned()
+            } else {
+                "franken_lean-z8j.1.12:inductive_auxiliaries".to_owned()
+            }
+        })
+        .unwrap();
+    execute_epoch_migration(
+        &explained_plan,
+        &observed,
+        &old_path,
+        &old_path,
+        &backup_path,
+        &report_path,
+        "controls=PASS",
+        true,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&backup_path).unwrap(), legacy_v1.as_bytes());
+    let published = T2RatchetLedger::parse(&fs::read_to_string(&old_path).unwrap()).unwrap();
+    assert!(published.verify(&new_id, &observed).is_clean());
+    // Ensure a newly added row with an empty source_digest is never accepted by v2 parser.
+    let mut bad_v2 = published.clone();
+    bad_v2.rows.insert(
+        "examples/c.lean".to_owned(),
+        T2LedgerRow {
+            family: "source_ladder".to_owned(),
+            file: "examples/c.lean".to_owned(),
+            source_digest: String::new(),
+            pin_verdict: SideVerdict::Accept,
+            native_verdict: SideVerdict::Accept,
+            primary_t2: TierStatus::Identical,
+            full_t2: TierStatus::Identical,
+            t3: TierStatus::Identical,
+            diff_class: "identical".to_owned(),
+            owner_or_note: "verified".to_owned(),
+        },
+    );
+    assert!(T2RatchetLedger::parse(&bad_v2.render()).is_err());
+}
+
+#[test]
+fn executable_identity_path_spelling_and_changed_bytes_control() {
+    let dir = scratch_root("path-spelling").unwrap();
+    let bin_dir = dir.join("bin");
+    let lib_dir = dir.join("lib/lean");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&lib_dir).unwrap();
+    let canonical_bin = bin_dir.join("lean");
+    fs::write(&canonical_bin, b"lean-v4.36.0-payload-a").unwrap();
+
+    let non_canonical_bin = lib_dir.join("../../bin/lean");
+    let id_canonical = T2ExecutableIdentity::inspect(&canonical_bin).unwrap();
+    let id_non_canonical = T2ExecutableIdentity::inspect(&non_canonical_bin).unwrap();
+    assert_ne!(id_canonical.supplied_path, id_non_canonical.supplied_path);
+    assert_eq!(id_canonical.resolved_path, id_non_canonical.resolved_path);
+    assert_eq!(id_canonical.content_digest, id_non_canonical.content_digest);
+    assert!(id_canonical.same_executable(&id_non_canonical));
+
+    // Same nominal path/tag with changed bytes MUST produce a different content digest.
+    fs::write(&canonical_bin, b"lean-v4.36.0-payload-b").unwrap();
+    let id_mutated = T2ExecutableIdentity::inspect(&canonical_bin).unwrap();
+    assert_eq!(id_canonical.resolved_path, id_mutated.resolved_path);
+    assert_ne!(id_canonical.content_digest, id_mutated.content_digest);
+    assert!(!id_canonical.same_executable(&id_mutated));
 }
 
 #[test]

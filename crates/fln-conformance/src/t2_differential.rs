@@ -42,14 +42,27 @@ use fln_olean::source_extensions::{
 };
 use fln_server::json_string;
 
+pub mod ratchet;
 pub mod runner;
+
+pub use ratchet::{
+    CheckpointProblem, CheckpointProblemKind, EpochMigrationDiff, EpochMigrationPlan,
+    LedgerParseError, MigrationError, MigrationFileChange, RatchetProblem, RatchetProblemKind,
+    RatchetVerdict, T2ExecutableIdentity, T2LedgerRow, T2RatchetLedger, T2RunIdentity,
+    compute_population_digest, execute_epoch_migration, parse_reviewed_explanations,
+    plan_epoch_migration,
+};
 
 /// Versioned identifier of the T2/T3 declaration normalizer (plan §18.2).
 pub const T2_NORMALIZER_V1_ID: &str = "fln.t2-decl-normalizer/1";
 /// On-disk JSONL checkpoint schema for crash/resume differential runs.
 pub const CHECKPOINT_SCHEMA: &str = "fln.t2-differential-checkpoint/1";
-/// Checked-in TSV ratchet ledger schema identifier.
-pub const LEDGER_SCHEMA: &str = "fln.t2-differential-ledger/1";
+/// Legacy v1 TSV ratchet ledger schema (accepted ONLY as a migration source,
+/// never by ordinary verification).
+pub const LEGACY_LEDGER_SCHEMA_V1: &str = "fln.t2-differential-ledger/1";
+/// Current checked-in TSV ratchet ledger schema identifier (binds `pin_commit`,
+/// `population_digest`, and per-file `source_digest`).
+pub const LEDGER_SCHEMA: &str = "fln.t2-differential-ledger/2";
 
 const DEFAULT_NORMALIZE_BUDGET: usize = 2_000_000;
 const DEFAULT_DIFF_BUDGET: usize = 200_000;
@@ -80,6 +93,13 @@ impl T2NormalizerId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::V1 => T2_NORMALIZER_V1_ID,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            T2_NORMALIZER_V1_ID => Some(Self::V1),
+            _ => None,
         }
     }
 }
@@ -1579,6 +1599,14 @@ impl CheckpointJournal {
         })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn entries(&self) -> &BTreeMap<String, ObservedFileRow> {
+        &self.entries
+    }
+
     pub fn corrupted_lines(&self) -> usize {
         self.corrupted_lines
     }
@@ -1621,293 +1649,5 @@ impl CheckpointJournal {
             .map_err(|error| format!("flush checkpoint {}: {error}", self.path.display()))?;
         self.entries.insert(row.file.clone(), row);
         Ok(())
-    }
-}
-
-/// One row of the checked-in T2 ratchet ledger.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct T2LedgerRow {
-    pub family: String,
-    pub file: String,
-    pub pin_verdict: SideVerdict,
-    pub native_verdict: SideVerdict,
-    pub primary_t2: TierStatus,
-    pub full_t2: TierStatus,
-    pub t3: TierStatus,
-    pub diff_class: String,
-    pub owner_or_note: String,
-}
-
-/// Checked-in T2 ratchet ledger with per-family nonzero floors.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct T2RatchetLedger {
-    pub pin_tag: String,
-    pub normalizer_id: String,
-    pub family_floors: BTreeMap<String, usize>,
-    pub rows: BTreeMap<String, T2LedgerRow>,
-}
-
-/// Result of verifying live observations against a [`T2RatchetLedger`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RatchetVerdict {
-    pub problems: Vec<String>,
-    pub improvements: Vec<String>,
-}
-
-impl RatchetVerdict {
-    pub fn is_clean(&self) -> bool {
-        self.problems.is_empty()
-    }
-}
-
-impl T2RatchetLedger {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let mut pin_tag = String::new();
-        let mut normalizer_id = String::new();
-        let mut family_floors = BTreeMap::new();
-        let mut rows = BTreeMap::new();
-
-        for (index, line) in text.lines().enumerate() {
-            let line_no = index + 1;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(rest) = trimmed.strip_prefix('#') {
-                let rest = rest.trim();
-                if let Some(val) = rest.strip_prefix("pin_tag=") {
-                    pin_tag = val.trim().to_owned();
-                } else if let Some(val) = rest.strip_prefix("normalizer=") {
-                    normalizer_id = val.trim().to_owned();
-                } else if let Some(val) = rest.strip_prefix("floor ") {
-                    let parts: Vec<&str> = val.split_whitespace().collect();
-                    if parts.len() != 2 {
-                        return Err(format!("ledger:{line_no}: malformed floor directive"));
-                    }
-                    let floor = parts[1]
-                        .parse::<usize>()
-                        .map_err(|_| format!("ledger:{line_no}: invalid floor count"))?;
-                    if floor == 0 {
-                        return Err(format!(
-                            "ledger:{line_no}: family floor for {} must be nonzero",
-                            parts[0]
-                        ));
-                    }
-                    family_floors.insert(parts[0].to_owned(), floor);
-                }
-                continue;
-            }
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() != 9 {
-                return Err(format!(
-                    "ledger:{line_no}: expected 9 tab-separated fields, found {}",
-                    fields.len()
-                ));
-            }
-            let pin_verdict = SideVerdict::parse(fields[2])
-                .ok_or_else(|| format!("ledger:{line_no}: invalid pin_verdict {:?}", fields[2]))?;
-            let native_verdict = SideVerdict::parse(fields[3]).ok_or_else(|| {
-                format!("ledger:{line_no}: invalid native_verdict {:?}", fields[3])
-            })?;
-            let primary_t2 = TierStatus::parse(fields[4])
-                .ok_or_else(|| format!("ledger:{line_no}: invalid primary_t2 {:?}", fields[4]))?;
-            let full_t2 = TierStatus::parse(fields[5])
-                .ok_or_else(|| format!("ledger:{line_no}: invalid full_t2 {:?}", fields[5]))?;
-            let t3 = TierStatus::parse(fields[6])
-                .ok_or_else(|| format!("ledger:{line_no}: invalid t3 {:?}", fields[6]))?;
-            let row = T2LedgerRow {
-                family: fields[0].to_owned(),
-                file: fields[1].to_owned(),
-                pin_verdict,
-                native_verdict,
-                primary_t2,
-                full_t2,
-                t3,
-                diff_class: fields[7].to_owned(),
-                owner_or_note: fields[8].to_owned(),
-            };
-            if rows.insert(row.file.clone(), row).is_some() {
-                return Err(format!("ledger:{line_no}: duplicate row for {}", fields[1]));
-            }
-        }
-        if pin_tag.is_empty() || normalizer_id.is_empty() {
-            return Err("ledger missing required pin_tag or normalizer header".to_owned());
-        }
-        if family_floors.is_empty() {
-            return Err("ledger must declare nonzero family floors".to_owned());
-        }
-        Ok(Self {
-            pin_tag,
-            normalizer_id,
-            family_floors,
-            rows,
-        })
-    }
-
-    pub fn render(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&format!("# schema={LEDGER_SCHEMA}\n"));
-        out.push_str(&format!("# pin_tag={}\n", self.pin_tag));
-        out.push_str(&format!("# normalizer={}\n", self.normalizer_id));
-        for (family, floor) in &self.family_floors {
-            out.push_str(&format!("# floor {family} {floor}\n"));
-        }
-        out.push_str("# family\tfile\tpin_verdict\tnative_verdict\tprimary_t2\tfull_t2\tt3\tdiff_class\towner_or_note\n");
-        for row in self.rows.values() {
-            out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                row.family,
-                row.file,
-                row.pin_verdict.as_str(),
-                row.native_verdict.as_str(),
-                row.primary_t2.as_str(),
-                row.full_t2.as_str(),
-                row.t3.as_str(),
-                row.diff_class,
-                row.owner_or_note,
-            ));
-        }
-        out
-    }
-
-    /// Enforce all T2 ratchet laws against live observed rows:
-    /// 1. Every declared family meets its nonzero floor.
-    /// 2. Zero false accepts (`pin=reject, native=accept`).
-    /// 3. Zero T2 regressions (once `full_t2=identical` or `primary_t2=identical`,
-    ///    regressing fails; losing acceptance fails).
-    /// 4. Every residual non-identical row has a non-empty `diff_class` and `owner_or_note`.
-    /// 5. Exact population bijection between observed files and ledger rows.
-    pub fn verify(&self, observed: &[ObservedFileRow]) -> RatchetVerdict {
-        let mut verdict = RatchetVerdict::default();
-        let mut counts_by_family: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-
-        for row in observed {
-            if !seen.insert(row.file.as_str()) {
-                verdict
-                    .problems
-                    .push(format!("duplicate observed file {}", row.file));
-                continue;
-            }
-            *counts_by_family.entry(row.family.as_str()).or_default() += 1;
-
-            // Constitutional compatibility law: never falsely accept what the Reference rejects.
-            if row.pin_verdict == SideVerdict::Reject && row.native_verdict == SideVerdict::Accept {
-                verdict.problems.push(format!(
-                    "FALSE ACCEPT: {} rejected by pinned Reference but accepted by FrankenLean",
-                    row.file
-                ));
-            }
-            if row.pin_verdict == SideVerdict::Inconclusive
-                || row.native_verdict == SideVerdict::Inconclusive
-            {
-                verdict.problems.push(format!(
-                    "INCONCLUSIVE: {} pin={} native={} ({})",
-                    row.file,
-                    row.pin_verdict.as_str(),
-                    row.native_verdict.as_str(),
-                    row.first_difference
-                ));
-                continue;
-            }
-
-            let Some(expected) = self.rows.get(&row.file) else {
-                verdict.problems.push(format!(
-                    "unrecorded file {} (family {}); update ledger deliberately",
-                    row.file, row.family
-                ));
-                continue;
-            };
-            if expected.family != row.family {
-                verdict.problems.push(format!(
-                    "{}: family drifted {} -> {}",
-                    row.file, expected.family, row.family
-                ));
-            }
-            if expected.pin_verdict != row.pin_verdict {
-                verdict.problems.push(format!(
-                    "{}: pinned Reference verdict drifted {} -> {}",
-                    row.file,
-                    expected.pin_verdict.as_str(),
-                    row.pin_verdict.as_str()
-                ));
-            }
-            if expected.native_verdict == SideVerdict::Accept
-                && row.native_verdict != SideVerdict::Accept
-            {
-                verdict.problems.push(format!(
-                    "REGRESSION (acceptance): {} was accept, now {}",
-                    row.file,
-                    row.native_verdict.as_str()
-                ));
-            }
-            if expected.primary_t2 == TierStatus::Identical
-                && row.primary_t2 != TierStatus::Identical
-            {
-                verdict.problems.push(format!(
-                    "REGRESSION (primary T2): {} was identical, now {} ({})",
-                    row.file,
-                    row.primary_t2.as_str(),
-                    row.first_difference
-                ));
-            }
-            if expected.full_t2 == TierStatus::Identical && row.full_t2 != TierStatus::Identical {
-                verdict.problems.push(format!(
-                    "REGRESSION (full T2): {} was identical, now {} ({})",
-                    row.file,
-                    row.full_t2.as_str(),
-                    row.first_difference
-                ));
-            }
-
-            if row.full_t2 != TierStatus::Identical
-                && row.pin_verdict == SideVerdict::Accept
-                && (expected.diff_class.trim().is_empty()
-                    || expected.owner_or_note.trim().is_empty())
-            {
-                verdict.problems.push(format!(
-                    "UNOWNED RESIDUAL: {} has non-identical status without diff_class and owner_or_note",
-                    row.file
-                ));
-            }
-
-            if expected.full_t2 != TierStatus::Identical && row.full_t2 == TierStatus::Identical {
-                verdict
-                    .improvements
-                    .push(format!("IMPROVED (full T2): {}", row.file));
-            } else if expected.primary_t2 != TierStatus::Identical
-                && row.primary_t2 == TierStatus::Identical
-            {
-                verdict
-                    .improvements
-                    .push(format!("IMPROVED (primary T2): {}", row.file));
-            } else if expected.native_verdict != SideVerdict::Accept
-                && row.native_verdict == SideVerdict::Accept
-                && row.pin_verdict == SideVerdict::Accept
-            {
-                verdict
-                    .improvements
-                    .push(format!("IMPROVED (accepted): {}", row.file));
-            }
-        }
-
-        for file in self.rows.keys() {
-            if !seen.contains(file.as_str()) {
-                verdict.problems.push(format!(
-                    "missing observed file for ledger row {file} (population cannot shrink silently)"
-                ));
-            }
-        }
-
-        for (family, floor) in &self.family_floors {
-            let count = counts_by_family.get(family.as_str()).copied().unwrap_or(0);
-            if count < *floor {
-                verdict.problems.push(format!(
-                    "family {family} observed {count} files, below declared nonzero floor {floor}"
-                ));
-            }
-        }
-
-        verdict
     }
 }
