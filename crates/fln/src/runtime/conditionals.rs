@@ -435,7 +435,9 @@ impl Preparation<'_> {
     /// Called as an ordinary function, every alternative was evaluated before one was chosen:
     /// `Option.get!`'s matcher passes `h_2 Unit.unit`, so its panic printed on every call
     /// (fln-panic-contract-seed-regression-q8iy). Inlining is delta reduction of a checked,
-    /// safe, non-recursive definition. `Decidable.casesOn` keeps its decision path.
+    /// safe, non-recursive definition. Seed `Decidable.casesOn` keeps its 2-constructor
+    /// decision path; under Lean v4.36+ (`class Decidable | intro`), `Decidable.falseTrueCases`
+    /// and 1-constructor `Decidable.casesOn` inline lazily to `Decidable.rec` and `Bool.rec`.
     pub(super) fn lazy_eliminator(
         &mut self,
         head: &Expr,
@@ -451,11 +453,21 @@ impl Preparation<'_> {
         let fln_core::name::LeafView::Str(leaf) = callee.leaf_view() else {
             return Ok(None);
         };
+        let v436_decidable = (callee == &name("Decidable.casesOn")
+            || callee == &name("Decidable.falseTrueCases"))
+            && self.canonical_v436_decidable_family();
         let cases_on = leaf == "casesOn";
         let matcher = leaf
             .strip_prefix("match_")
             .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()));
-        if !cases_on && !matcher || callee == &name("Decidable.casesOn") {
+        if (!cases_on && !matcher && !v436_decidable)
+            || (callee == &name("Decidable.casesOn") && !v436_decidable)
+        {
+            return Ok(None);
+        }
+        if v436_decidable
+            && (self.has_implementation(callee)? || self.has_extern_attribute(callee)?)
+        {
             return Ok(None);
         }
         let Some(ConstantInfo::Defn(definition)) = self.environment.find(callee).cloned() else {

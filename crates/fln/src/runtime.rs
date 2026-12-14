@@ -761,26 +761,43 @@ impl<'a> Preparation<'a> {
                         }
                         if matches!(head.node(), ExprNode::Const { name: n, levels }
                             if n == &name("Bool.rec") && levels.len() == 1)
-                            && args.len() == 4
+                            && args.len() >= 4
                         {
                             self.check_bool_recursor()?;
                             let motive = self
                                 .indexed_motive(&args[0], &[], &Expr::const_(name("Bool"), vec![]))?
                                 .ok_or_else(|| unsupported("dependent Boolean motive"))?;
-                            let result = self
-                                .value_type(&motive)?
-                                .ok_or_else(|| unsupported("dependent Boolean motive"))?;
+                            let applied = &args[4..];
+                            let (result_type, result) = if applied.is_empty() {
+                                let result = self
+                                    .value_type(&motive)?
+                                    .ok_or_else(|| unsupported("dependent Boolean motive"))?;
+                                (motive.clone(), result)
+                            } else {
+                                self.variant_application_type(&motive, applied.len())?
+                                    .ok_or_else(|| unsupported("dependent Boolean motive"))?
+                            };
                             let case = self.branch_name(result, ValueType::Bool)?;
-                            let yes = self.typed_callable_result(
-                                args[2].clone(),
-                                motive.clone(),
-                                result,
-                            )?;
-                            let no = self.typed_callable_result(
-                                args[1].clone(),
-                                motive.clone(),
-                                result,
-                            )?;
+                            let yes = if applied.is_empty() {
+                                self.typed_callable_result(args[2].clone(), motive.clone(), result)?
+                            } else {
+                                let body = self
+                                    .apply_producer(args[2].clone(), motive.clone(), applied, 0)?
+                                    .ok_or_else(|| {
+                                        unsupported("dependent Boolean recursor application")
+                                    })?;
+                                self.typed_callable_result(body, result_type.clone(), result)?
+                            };
+                            let no = if applied.is_empty() {
+                                self.typed_callable_result(args[1].clone(), motive.clone(), result)?
+                            } else {
+                                let body = self
+                                    .apply_producer(args[1].clone(), motive.clone(), applied, 0)?
+                                    .ok_or_else(|| {
+                                        unsupported("dependent Boolean recursor application")
+                                    })?;
+                                self.typed_callable_result(body, result_type.clone(), result)?
+                            };
                             tasks.push(Task::Case {
                                 name: case,
                                 parameter: ValueType::Bool,
@@ -1651,6 +1668,83 @@ mod tests {
         );
         assert!(matches!(
             Preparation::new(&environment, IngressLimits::default()).expression(&expression),
+            Err(IngressError::UnsupportedNode {
+                kind: "noncanonical Boolean recursor"
+            })
+        ));
+    }
+
+    #[test]
+    fn overapplied_bool_rec_distributes_operands_into_lazy_branches_before_joining() {
+        let engine = Engine::with_source_seed(EngineAdmissionLimits::new(Budget::for_stack_bytes(
+            2 * 1024 * 1024,
+        )))
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let bool_ty = Expr::const_(name("Bool"), vec![]);
+        let nat_ty = Expr::const_(name("Nat"), vec![]);
+        let arrow =
+            |dom: Expr, cod: Expr| Expr::forall_e(Name::anonymous(), dom, cod, BinderInfo::Default);
+        let lam =
+            |dom: Expr, body: Expr| Expr::lam(Name::anonymous(), dom, body, BinderInfo::Default);
+        let b = |i| Expr::bvar(i).unwrap();
+
+        // Motive `fun (_ : Bool) => Bool -> Nat -> Nat`, overapplied to `Bool.false`.
+        // False branch has strict work (`let paid := Nat.add 1 2`) before its inner
+        // `Nat -> Nat` lambda (staged), while true branch is a flat 2-arg lambda.
+        let motive = lam(
+            bool_ty.clone(),
+            arrow(bool_ty.clone(), arrow(nat_ty.clone(), nat_ty.clone())),
+        );
+        let strict_staged_no = lam(
+            bool_ty.clone(),
+            Expr::let_e(
+                name("paid"),
+                nat_ty.clone(),
+                Expr::app(
+                    Expr::app(Expr::const_(name("Nat.add"), vec![]), nat::literal(1)),
+                    nat::literal(2),
+                ),
+                lam(
+                    nat_ty.clone(),
+                    Expr::app(Expr::app(Expr::const_(name("Nat.add"), vec![]), b(0)), b(1)),
+                ),
+                false,
+            ),
+        );
+        let flat_yes = lam(bool_ty.clone(), lam(nat_ty.clone(), b(0)));
+        let overapplied = [
+            motive.clone(),
+            strict_staged_no.clone(),
+            flat_yes.clone(),
+            Expr::const_(name("Bool.false"), vec![]),
+            Expr::const_(name("Bool.false"), vec![]),
+        ]
+        .into_iter()
+        .fold(
+            Expr::const_(name("Bool.rec"), vec![Level::one()]),
+            Expr::app,
+        );
+
+        let mut prep = Preparation::new(engine.environment(), IngressLimits::default());
+        let prepared = prep.expression(&overapplied).unwrap();
+        let residual = prep
+            .value_type(&arrow(nat_ty.clone(), nat_ty.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep.cases.len(), 1);
+        assert_eq!(
+            prep.cases[0].result, residual,
+            "overapplied Bool.rec must join at the residual `Nat -> Nat` interface"
+        );
+        let (head, _) = prep.spine(&prepared).unwrap();
+        assert_eq!(head, Expr::const_(prep.cases[0].name.clone(), vec![]));
+
+        // Noncanonical environment still refuses overapplied Bool.rec.
+        assert!(matches!(
+            Preparation::new(&Environment::new(), IngressLimits::default())
+                .expression(&overapplied),
             Err(IngressError::UnsupportedNode {
                 kind: "noncanonical Boolean recursor"
             })

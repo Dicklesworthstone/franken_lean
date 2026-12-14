@@ -365,3 +365,130 @@ fn macro_inline_unfolds_only_tagged_definitions_over_unevaluated_arguments() {
             .is_err()
     );
 }
+
+#[test]
+fn v436_decidable_false_true_cases_and_cases_on_inline_lazily_without_affecting_seed() {
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let seed = Engine::with_source_seed(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let nat = Expr::const_(name("Nat"), vec![]);
+    let true_prop = Expr::const_(name("True"), vec![]);
+    let dec_true = Expr::app(Expr::const_(name("Decidable"), vec![]), true_prop.clone());
+    let motive = Expr::lam(Name::anonymous(), dec_true, nat, BinderInfo::Default);
+    let no_branch = Expr::lam(
+        Name::anonymous(),
+        Expr::app(Expr::const_(name("Not"), vec![]), true_prop.clone()),
+        nat::literal(0),
+        BinderInfo::Default,
+    );
+    let yes_branch = Expr::lam(
+        Name::anonymous(),
+        true_prop.clone(),
+        nat::literal(1),
+        BinderInfo::Default,
+    );
+    let discr = Expr::const_(name("instDecidableTrue"), vec![]);
+
+    // Under the 2-constructor source seed, `Decidable.casesOn` keeps its decision path.
+    assert!(
+        Preparation::new(seed.environment(), IngressLimits::default())
+            .lazy_eliminator(
+                &Expr::const_(name("Decidable.casesOn"), vec![Level::one()]),
+                &[
+                    true_prop.clone(),
+                    motive.clone(),
+                    discr.clone(),
+                    no_branch.clone(),
+                    yes_branch.clone(),
+                ],
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // Under the real v4.36+ 1-constructor `class Decidable | intro`, both
+    // `Decidable.falseTrueCases` and `Decidable.casesOn` require their journals
+    // (`reducibility` and `aux_recursors`) and then inline lazily.
+    crate::runtime::array_iteration::with_fixture(|environment| {
+        // Negative control: without the reducibility / aux_recursors journals,
+        // neither eliminator inlines blindly.
+        let mut raw_prep = Preparation::new(environment, IngressLimits::default());
+        assert!(raw_prep.canonical_v436_decidable_family());
+        assert!(
+            raw_prep
+                .lazy_eliminator(
+                    &Expr::const_(name("Decidable.falseTrueCases"), vec![Level::one()]),
+                    &[
+                        true_prop.clone(),
+                        motive.clone(),
+                        no_branch.clone(),
+                        yes_branch.clone(),
+                        discr.clone(),
+                    ],
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        let activated = fln_elab::reducibility::register(
+            environment,
+            &name("Decidable.falseTrueCases"),
+            fln_elab::reducibility::Reducibility::Reducible,
+        )
+        .unwrap();
+        let activated =
+            fln_elab::aux_recursors::register_module(&activated, &[name("Decidable.casesOn")])
+                .unwrap();
+
+        let mut prep = Preparation::new(&activated, IngressLimits::default());
+        let inlined_ftc = prep
+            .lazy_eliminator(
+                &Expr::const_(name("Decidable.falseTrueCases"), vec![Level::one()]),
+                &[
+                    true_prop.clone(),
+                    motive.clone(),
+                    no_branch.clone(),
+                    yes_branch.clone(),
+                    discr.clone(),
+                ],
+            )
+            .unwrap()
+            .expect("v4.36 Decidable.falseTrueCases must inline lazily");
+        let (ftc_head, ftc_args) = prep.spine(&inlined_ftc).unwrap();
+        assert!(
+            matches!(ftc_head.node(), ExprNode::Const { name: n, .. } if n == &name("Decidable.casesOn")),
+            "{inlined_ftc:?}"
+        );
+        let inlined_co = prep
+            .lazy_eliminator(&ftc_head, &ftc_args)
+            .unwrap()
+            .expect("v4.36 Decidable.casesOn must inline lazily to Decidable.rec");
+        let (co_head, _) = prep.spine(&inlined_co).unwrap();
+        assert!(
+            matches!(co_head.node(), ExprNode::Const { name: n, .. } if n == &name("Decidable.rec")),
+            "{inlined_co:?}"
+        );
+
+        // An explicit extern on the journal-activated `Decidable.falseTrueCases` blocks inlining.
+        let with_extern = fln_elab::externs::register(
+            &activated,
+            &name("Decidable.falseTrueCases"),
+            vec![fln_elab::externs::ExternEntry::Standard {
+                backend: name("all"),
+                symbol: "foreign_ftc".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert!(
+            Preparation::new(&with_extern, IngressLimits::default())
+                .lazy_eliminator(
+                    &Expr::const_(name("Decidable.falseTrueCases"), vec![Level::one()]),
+                    &[true_prop, motive, no_branch, yes_branch, discr],
+                )
+                .unwrap()
+                .is_none()
+        );
+    });
+}

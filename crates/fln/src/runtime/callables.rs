@@ -154,6 +154,20 @@ impl Preparation<'_> {
             type_ = self.minor_apply(type_, arg.clone(), nat::MinorApplication::Strict)?;
         }
         let type_ = self.erase_runtime_type(&type_)?;
+        if name == &super::name("Bool.rec")
+            && levels.len() == 1
+            && self
+                .variant_application_type(&type_, args.len() - arity)?
+                .is_some()
+        {
+            // Keep supplied operands for the lazy Bool branches before joining,
+            // matching the non-recursive variant path below. Lean v4.36+ `dite`
+            // and `Decidable.falseTrueCases` overapply `Bool.rec` with their
+            // erased `Bool.Reflects` proof; fixing the pre-application callback
+            // ABI early fails when a branch has strict work before a later
+            // lambda stage (such as `StateT`).
+            return Ok(None);
+        }
         if rec.all.len() == 1
             && rec.num_indices == 0
             && rec.num_minors >= 2

@@ -180,6 +180,242 @@ impl Preparation<'_> {
         Ok(true)
     }
 
+    /// Lean v4.36+ (`Lean/Meta/Constructions/CtorIdx.lean:40-69,131-140`) attaches
+    /// `@[implemented_by T.ctorIdx._impl]` to every non-builtin multi-constructor
+    /// inductive's `T.ctorIdx`, where `T.ctorIdx._impl` is solely the C-runtime
+    /// shortcut `fun params indices (x : T ...) => getObjTagNat x`. When the
+    /// admitted edge, body, and `getObjTagNat` extern match that exact pinned
+    /// construction, retain `T.ctorIdx`'s own safe kernel-checked `T.casesOn`
+    /// logical definition instead of failing ingress on `getObjTagNat`.
+    fn logical_ctor_idx_implementation(&mut self, requested: &Name) -> Result<bool, IngressError> {
+        if !matches!(
+            requested.leaf_view(),
+            fln_core::name::LeafView::Str("ctorIdx")
+        ) {
+            return Ok(false);
+        }
+        let ind_name = requested.parent();
+        if ind_name.is_anonymous() {
+            return Ok(false);
+        }
+        let env = self.environment;
+        let Some(ConstantInfo::Induct(ind)) = env.find(&ind_name) else {
+            return Ok(false);
+        };
+        if ind.is_unsafe || ind.ctors.len() <= 1 {
+            return Ok(false);
+        }
+        let impl_name = Name::str(requested.clone(), "_impl");
+        let get_tag_name = name("getObjTagNat");
+        if self.runtime_initializers.is_some_and(|names| {
+            names.contains(requested) || names.contains(&impl_name) || names.contains(&get_tag_name)
+        }) {
+            return Ok(false);
+        }
+        {
+            let table = self.implementations()?;
+            if table.get(requested) != Some(&impl_name)
+                || table.get(&impl_name).is_some()
+                || table.get(&get_tag_name).is_some()
+            {
+                return Ok(false);
+            }
+        }
+        let Some(ConstantInfo::Defn(logical)) = env.find(requested) else {
+            return Ok(false);
+        };
+        if logical.safety != DefinitionSafety::Safe
+            || logical.base.level_params != ind.base.level_params
+            || self.is_noncomputable_name(requested)?
+        {
+            return Ok(false);
+        }
+        let Some(ConstantInfo::Defn(impl_def)) = env.find(&impl_name) else {
+            return Ok(false);
+        };
+        if impl_def.safety != DefinitionSafety::Unsafe
+            || impl_def.base.level_params != logical.base.level_params
+            || !crate::olean_imports::expr_eqv(&impl_def.base.type_, &logical.base.type_)
+        {
+            return Ok(false);
+        }
+        let Some(expected_binders) = (ind.num_params as usize)
+            .checked_add(ind.num_indices as usize)
+            .and_then(|count| count.checked_add(1))
+        else {
+            return Ok(false);
+        };
+        let Some(ConstantInfo::Opaque(get_tag_opaque)) = env.find(&get_tag_name) else {
+            return Ok(false);
+        };
+        if !get_tag_opaque.is_unsafe {
+            return Ok(false);
+        }
+        let mut cursor = &impl_def.value;
+        for _ in 0..expected_binders {
+            while let ExprNode::MData { expr, .. } = cursor.node() {
+                self.tick()?;
+                cursor = expr;
+            }
+            self.tick()?;
+            let ExprNode::Lam { body, .. } = cursor.node() else {
+                return Ok(false);
+            };
+            cursor = body;
+        }
+        while let ExprNode::MData { expr, .. } = cursor.node() {
+            self.tick()?;
+            cursor = expr;
+        }
+        let ExprNode::App { f, a: discr } = cursor.node() else {
+            return Ok(false);
+        };
+        let mut discr = discr;
+        while let ExprNode::MData { expr, .. } = discr.node() {
+            self.tick()?;
+            discr = expr;
+        }
+        if !matches!(discr.node(), ExprNode::BVar { idx: 0 }) {
+            return Ok(false);
+        }
+        let mut f = f;
+        while let ExprNode::MData { expr, .. } = f.node() {
+            self.tick()?;
+            f = expr;
+        }
+        let ExprNode::App { f: head, a: ind_ty } = f.node() else {
+            return Ok(false);
+        };
+        let mut head = head;
+        while let ExprNode::MData { expr, .. } = head.node() {
+            self.tick()?;
+            head = expr;
+        }
+        if !matches!(
+            head.node(),
+            ExprNode::Const { name: constant, levels }
+                if constant == &get_tag_name && levels.len() == 1
+        ) {
+            return Ok(false);
+        }
+        let mut ty_head = ind_ty;
+        loop {
+            self.tick()?;
+            match ty_head.node() {
+                ExprNode::App { f, .. } => ty_head = f,
+                ExprNode::MData { expr, .. } => ty_head = expr,
+                _ => break,
+            }
+        }
+        if !matches!(
+            ty_head.node(),
+            ExprNode::Const { name: constant, .. } if constant == &ind_name
+        ) {
+            return Ok(false);
+        }
+        // Verify the logical body itself matches `mkCtorIdx`'s exact `T.casesOn`
+        // dispatch returning each constructor's ordinal `cidx`, so using the
+        // logical definition is provably equivalent to `getObjTagNat`.
+        let mut logical_cursor = &logical.value;
+        for _ in 0..expected_binders {
+            while let ExprNode::MData { expr, .. } = logical_cursor.node() {
+                self.tick()?;
+                logical_cursor = expr;
+            }
+            self.tick()?;
+            let ExprNode::Lam { body, .. } = logical_cursor.node() else {
+                return Ok(false);
+            };
+            logical_cursor = body;
+        }
+        let (logical_head, logical_args) = self.spine(logical_cursor)?;
+        let cases_on_name = Name::str(ind_name.clone(), "casesOn");
+        let Some(expected_args) = expected_binders
+            .checked_add(1)
+            .and_then(|count| count.checked_add(ind.ctors.len()))
+        else {
+            return Ok(false);
+        };
+        if !matches!(
+            logical_head.node(),
+            ExprNode::Const { name: constant, levels }
+                if constant == &cases_on_name
+                    && levels.len() == ind.base.level_params.len().saturating_add(1)
+        ) || logical_args.len() != expected_args
+        {
+            return Ok(false);
+        }
+        let major_idx = (ind.num_params as usize)
+            .saturating_add(1)
+            .saturating_add(ind.num_indices as usize);
+        let mut major = &logical_args[major_idx];
+        while let ExprNode::MData { expr, .. } = major.node() {
+            self.tick()?;
+            major = expr;
+        }
+        if !matches!(major.node(), ExprNode::BVar { idx: 0 }) {
+            return Ok(false);
+        }
+        for (cidx, ctor_name) in ind.ctors.iter().enumerate() {
+            let Some(ConstantInfo::Ctor(ctor)) = env.find(ctor_name) else {
+                return Ok(false);
+            };
+            if ctor.induct != ind_name || usize::try_from(ctor.cidx).ok() != Some(cidx) {
+                return Ok(false);
+            }
+            let mut minor = &logical_args[major_idx + 1 + cidx];
+            for _ in 0..ctor.num_fields {
+                while let ExprNode::MData { expr, .. } = minor.node() {
+                    self.tick()?;
+                    minor = expr;
+                }
+                self.tick()?;
+                let ExprNode::Lam { body, .. } = minor.node() else {
+                    return Ok(false);
+                };
+                minor = body;
+            }
+            while let ExprNode::MData { expr, .. } = minor.node() {
+                self.tick()?;
+                minor = expr;
+            }
+            let Ok(expected_cidx) = u64::try_from(cidx) else {
+                return Ok(false);
+            };
+            if minor != &nat::literal(expected_cidx) {
+                return Ok(false);
+            }
+        }
+        source_intrinsics::read_extern_attributes(
+            self.environment,
+            &mut self.externs,
+            &mut self.visited,
+            self.limits,
+        )?;
+        let externs = self.externs.as_ref();
+        if externs
+            .is_some_and(|table| table.get(requested).is_some() || table.get(&impl_name).is_some())
+        {
+            return Ok(false);
+        }
+        let has_tag_extern = externs
+            .and_then(|table| table.get(&get_tag_name))
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        fln_elab::externs::ExternEntry::Standard { symbol, .. }
+                            if symbol == "lean_obj_tag_nat"
+                    )
+                })
+            });
+        if !has_tag_extern {
+            return Ok(false);
+        }
+        self.check_noncomputable_head(&Expr::const_(impl_name, vec![]))?;
+        Ok(true)
+    }
+
     /// Lean v4.36+ marks `Bool.and`, `Bool.or`, and `Bool.not` `noncomputable`
     /// with `@[csimp]` theorems equating them to computable `Bool.Internal.{and,or,not}`.
     /// Replace only when the admitted equation theorem and safe computable target exist.
@@ -301,7 +537,9 @@ impl Preparation<'_> {
         &mut self,
         requested: &Name,
     ) -> Result<Option<Name>, IngressError> {
-        if self.logical_name_implementation(requested)? {
+        if self.logical_name_implementation(requested)?
+            || self.logical_ctor_idx_implementation(requested)?
+        {
             return Ok(None);
         }
         let parent = self.recursive_parent_candidate(requested);
@@ -677,6 +915,119 @@ mod tests {
             assert!(!preparation.name_model_checked);
             assert!(preparation.lambdas.is_empty());
             assert!(preparation.constructors.is_empty());
+        });
+    }
+
+    #[test]
+    fn pinned_ctor_idx_impls_use_logical_body_unless_mutated_or_redirected() {
+        use crate::runtime::array_iteration::replace;
+        use fln_elab::implemented_by;
+
+        crate::runtime::array_iteration::with_fixture(|environment| {
+            for label in ["Bool.ctorIdx", "Option.ctorIdx", "List.ctorIdx"] {
+                let mut preparation = Preparation::new(environment, IngressLimits::default());
+                assert!(
+                    preparation
+                        .logical_ctor_idx_implementation(&name(label))
+                        .unwrap(),
+                    "{label}"
+                );
+                assert_eq!(
+                    preparation.implementation_target(&name(label)).unwrap(),
+                    None,
+                    "{label}"
+                );
+            }
+
+            // Mutating `Bool.ctorIdx._impl`'s body disqualifies the logical shortcut.
+            let ConstantInfo::Defn(mut mutated_impl) = environment
+                .find(&name("Bool.ctorIdx._impl"))
+                .unwrap()
+                .clone()
+            else {
+                panic!("Bool.ctorIdx._impl must be a definition");
+            };
+            mutated_impl.value = Expr::lam(
+                Name::anonymous(),
+                Expr::const_(name("Bool"), vec![]),
+                nat::literal(0),
+                fln_core::expr::BinderInfo::Default,
+            );
+            let mutated_env = replace(environment, ConstantInfo::Defn(mutated_impl));
+            let mut prep = Preparation::new(&mutated_env, IngressLimits::default());
+            assert!(
+                !prep
+                    .logical_ctor_idx_implementation(&name("Bool.ctorIdx"))
+                    .unwrap()
+            );
+            assert_eq!(
+                prep.implementation_target(&name("Bool.ctorIdx")).unwrap(),
+                Some(name("Bool.ctorIdx._impl"))
+            );
+
+            // Redirecting `Bool.ctorIdx` to a different target disqualifies it too.
+            let ConstantInfo::Defn(mut alt) = environment
+                .find(&name("Bool.ctorIdx._impl"))
+                .unwrap()
+                .clone()
+            else {
+                unreachable!();
+            };
+            let alt_name = name("customBoolCtorIdx");
+            alt.base.name = alt_name.clone();
+            alt.all = vec![alt_name.clone()];
+            let redirected = environment.add_decl(ConstantInfo::Defn(alt)).unwrap();
+            let redirected =
+                implemented_by::register(&redirected, &name("Bool.ctorIdx"), &alt_name).unwrap();
+            let mut prep = Preparation::new(&redirected, IngressLimits::default());
+            assert!(
+                !prep
+                    .logical_ctor_idx_implementation(&name("Bool.ctorIdx"))
+                    .unwrap()
+            );
+
+            // Mutating `Bool.ctorIdx`'s logical body so it disagrees with constructor
+            // ordinals must disqualify the logical shortcut.
+            let ConstantInfo::Defn(mut mutated_logical) =
+                environment.find(&name("Bool.ctorIdx")).unwrap().clone()
+            else {
+                panic!("Bool.ctorIdx must be a definition");
+            };
+            mutated_logical.value = Expr::lam(
+                Name::anonymous(),
+                Expr::const_(name("Bool"), vec![]),
+                nat::literal(0),
+                fln_core::expr::BinderInfo::Default,
+            );
+            let bad_logical_env = replace(environment, ConstantInfo::Defn(mutated_logical));
+            assert!(
+                !Preparation::new(&bad_logical_env, IngressLimits::default())
+                    .logical_ctor_idx_implementation(&name("Bool.ctorIdx"))
+                    .unwrap()
+            );
+
+            // A runtime initializer or extern on `Bool.ctorIdx` disqualifies it too.
+            let initializers = BTreeSet::from([name("Bool.ctorIdx")]);
+            assert!(
+                !Preparation::new(environment, IngressLimits::default())
+                    .with_runtime_initializers(&initializers)
+                    .logical_ctor_idx_implementation(&name("Bool.ctorIdx"))
+                    .unwrap()
+            );
+            let extern_env = fln_elab::externs::register(
+                environment,
+                &name("Bool.ctorIdx"),
+                vec![fln_elab::externs::ExternEntry::Standard {
+                    backend: name("all"),
+                    symbol: "custom_bool_ctor_idx".to_owned(),
+                }],
+            )
+            .unwrap();
+            assert!(
+                !Preparation::new(&extern_env, IngressLimits::default())
+                    .logical_ctor_idx_implementation(&name("Bool.ctorIdx"))
+                    .unwrap()
+            );
         });
     }
 }
