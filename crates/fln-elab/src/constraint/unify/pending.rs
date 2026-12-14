@@ -268,25 +268,19 @@ impl Engine<'_> {
         let Some(blocker) = self.reduction_blocker(neutral, locals)? else {
             return Ok(false);
         };
-        // Fast path: when `blocker` is already owned by `synthPending`, not yet
-        // declined in this generation, has a ground type (no expr mvars), and
-        // is the sole expression metavariable in `children`, defer directly to
-        // `synthPending` before running `try_congruence_equations(children)`.
-        // Otherwise record-eta on multi-field class dictionaries (e.g.
-        // `@Monad.toApplicative (ReaderT ρ m) ?inst =?= Applicative.mk ...`)
-        // recursively trials all 5 fields and nested lambdas (~33k heartbeats)
-        // only to fail with `made_assignments: false` and defer the exact same
-        // parent equation. If `synthPending` declines `blocker`, the next pass
-        // falls through to `try_congruence_equations`.
-        let blocker_ready = self
-            .pending
-            .owner
-            .as_deref()
-            .is_some_and(|owner| owner.owns_pending(&blocker))
+        // A natural receiver can be determined by matching field projections
+        // even when it is the only hole. Only skip that trial for an opaque
+        // receiver, which ordinary congruence cannot assign.
+        // This avoids recursively trying every field of a class dictionary
+        // before synthesis. A declined goal still gets the ordinary trial.
+        let blocker_ready = self.pending.owns_pending(&blocker)
             && !(self.pending.generation == Some(self.generation())
                 && self.pending.declined.contains(&blocker))
             && match self.work.mvars.get_decl(&blocker) {
-                Some(decl) if decl.depth <= self.budget.max_metavar_depth => {
+                Some(decl)
+                    if decl.kind == MetavarKind::SyntheticOpaque
+                        && decl.depth <= self.budget.max_metavar_depth =>
+                {
                     let ty = decl.type_.clone();
                     !self.instantiate(&ty)?.has_expr_mvar()
                 }

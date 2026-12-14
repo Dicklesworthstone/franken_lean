@@ -127,15 +127,25 @@ impl Engine<'_> {
                 }
             }
         }
-        let bare_mvar = matches!(value.node(), ExprNode::MVar { .. });
+        // A bare residual alias against a closed target must validate for
+        // every specialization of its holes. Only inspect nested holes here:
+        // a compound value may need their types to infer its result.
         if !needs_synthesis && value.has_expr_mvar() {
+            let mut term = &value;
+            while let ExprNode::MData { expr, .. } = term.node() {
+                self.meter.node()?;
+                term = expr;
+            }
+            if matches!(term.node(), ExprNode::MVar { .. }) {
+                return Ok(None);
+            }
             for id in self.work.mvars.collect_mvars(&value) {
                 self.meter.node()?;
                 if let Some(decl) = self.work.mvars.get_decl(&id)
-                    && (decl.type_.has_level_mvar() || (!bare_mvar && decl.type_.has_expr_mvar()))
+                    && (decl.type_.has_level_mvar() || decl.type_.has_expr_mvar())
                 {
                     let ty = self.instantiate(&decl.type_.clone())?;
-                    if ty.has_level_mvar() || (!bare_mvar && ty.has_expr_mvar()) {
+                    if ty.has_level_mvar() || ty.has_expr_mvar() {
                         needs_synthesis = true;
                         break;
                     }

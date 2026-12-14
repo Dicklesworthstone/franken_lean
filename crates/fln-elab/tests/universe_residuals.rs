@@ -128,6 +128,33 @@ fn generalization_cannot_capture_an_existing_universe_parameter() {
 }
 
 #[test]
+fn metadata_does_not_turn_residual_alias_validation_into_inference() {
+    let mut txn = txn();
+    let a = hole(
+        &mut txn,
+        "a",
+        Expr::sort(Level::param(n("p"))),
+        MetavarKind::Natural,
+    );
+    let b = hole(
+        &mut txn,
+        "b",
+        Expr::sort(Level::mvar(LMVarId(n("u")))),
+        MetavarKind::Natural,
+    );
+    let before = txn.clone();
+    let alias = Expr::mdata(KVMap::new(), Expr::mvar(b));
+    assert!(matches!(
+        txn.unify(&Expr::mvar(a), &alias, budget()),
+        Err(UnificationError::Deferred(
+            UnificationDeferred::UnresolvedAssignmentType(_)
+        ))
+    ));
+    assert_eq!(txn.mvars, before.mvars);
+    assert!(txn.universes.is_empty());
+}
+
+#[test]
 fn universally_checked_aliases_do_not_solve_opaque_residuals() {
     let mut txn = txn();
     let sort = Expr::sort(Level::mvar(LMVarId(n("u"))));
