@@ -373,9 +373,20 @@ fn class_projective_heads_keep_precise_receiver_congruence() {
 
 #[test]
 fn distinct_definitionally_equal_named_heads_reduce_before_synthesis() {
-    for transparency in [
-        UnificationTransparency::Instances,
-        UnificationTransparency::Default,
+    use fln_elab::reducibility::Reducibility;
+    for (transparency, status) in [
+        (
+            UnificationTransparency::Instances,
+            Reducibility::InstanceReducible,
+        ),
+        (
+            UnificationTransparency::Implicit,
+            Reducibility::ImplicitReducible,
+        ),
+        (
+            UnificationTransparency::Default,
+            Reducibility::Semireducible,
+        ),
     ] {
         let (mut txn, _, _, _) = fixture();
         for alias in ["fieldAliasA", "fieldAliasB"] {
@@ -403,16 +414,7 @@ fn distinct_definitionally_equal_named_heads_reduce_before_synthesis() {
                     all: vec![name(alias)],
                 }),
             );
-            txn.env = fln_elab::reducibility::register(
-                &txn.env,
-                &name(alias),
-                if transparency == UnificationTransparency::Instances {
-                    fln_elab::reducibility::Reducibility::ImplicitReducible
-                } else {
-                    fln_elab::reducibility::Reducibility::Semireducible
-                },
-            )
-            .unwrap();
+            txn.env = fln_elab::reducibility::register(&txn.env, &name(alias), status).unwrap();
         }
         let known = FVarId(name("knownCarrier"));
         txn.lctx.add_param(

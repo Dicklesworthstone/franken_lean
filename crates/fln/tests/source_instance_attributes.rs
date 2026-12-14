@@ -498,12 +498,26 @@ fn reducibility_updates_replay_through_native_source_module_imports() {
 fn late_reducibility_failures_and_oversized_lists_leave_no_prefix() {
     let base = engine();
     let before = base.logical_root(&KVMap::new());
-    for suffix in ["missing", "Nat.zero", "value"] {
+    for (suffix, reason) in [
+        ("missing", "Unknown constant `missing`"),
+        (
+            "Nat.zero",
+            "failed to set reducibility status: `Nat.zero` is not a definition",
+        ),
+        (
+            "value",
+            "failed to set reducibility status for `value`: transition from Irreducible to Irreducible is not permitted",
+        ),
+    ] {
         let source = format!("def value : Nat := 4\nattribute [irreducible] value {suffix}");
         let error = base
             .check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
             .unwrap_err();
-        assert!(error.to_string().contains("reducibility"), "{error}");
+        assert!(
+            matches!(&error, fln::SourceCheckError::Scope { command: 1, message, .. }
+                if message == reason),
+            "{error:?}"
+        );
         assert_eq!(before, base.logical_root(&KVMap::new()));
     }
     let source = format!(

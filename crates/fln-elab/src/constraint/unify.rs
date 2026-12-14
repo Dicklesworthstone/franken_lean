@@ -26,6 +26,7 @@ mod proof_irrelevance;
 mod record_eta;
 mod reduce;
 mod residual;
+mod transparency;
 
 use crate::constraint::{Constraint, ConstraintId};
 use crate::lctx::LocalContext;
@@ -45,25 +46,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) use delayed::DelayedConstraint;
 pub use pending::{PendingAnswer, PendingSynthesis};
-
-/// Native delta policy. Opaque declarations, unsafe definitions and partial
-/// definitions never unfold. Polymorphic bodies are instantiated simultaneously
-/// before reduction, under the same work and cancellation budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnificationTransparency {
-    None,
-    Abbreviations,
-    /// The pin's `instances` transparency, at which instance selection runs:
-    /// abbreviations, plus definitions whose reducibility status is `reducible`
-    /// or `implicitReducible` (instances among them; bead fln-gkhu).
-    Instances,
-    /// Ordinary term conversion at the pin's `default` transparency: safe
-    /// definitions may unfold unless their effective status is `irreducible`.
-    /// Comparison uses lazy outer delta after the quick assignment rules.
-    Default,
-    /// Unfold every safe definition, including explicitly irreducible ones.
-    SafeDefinitions,
-}
+pub use transparency::UnificationTransparency;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UnificationBudget {
@@ -694,7 +677,7 @@ struct Engine<'a> {
     pending_reserve_lctx: bool,
     pending_reserve_roots: Vec<Expr>,
     work_lctx_validated: bool,
-    // Active only inside `try_shared_head_congruence` / `try_instance_arg_congruence`
+    // Active only inside `try_shared_head_congruence` / `try_implicit_arg_congruence`
     // trials when assignments are permitted: mirrors Lean's `postponeIsLevelDefEq`
     // (`Lean/Meta/LevelDefEq.lean:167-176`) so a deferred level equation containing an
     // assignable level metavariable (e.g. `max ?a ?b =?= max u_1 u_2` before a sibling
@@ -1762,7 +1745,7 @@ impl Engine<'_> {
         if self.budget.offset_constraints && self.class_offset_step(left, right, locals, pending)? {
             return Ok(());
         }
-        // At `instances` transparency the pin's `isExprDefEqExpensive` reduces
+        // At instances and implicit transparency the pin's `isExprDefEqExpensive` reduces
         // both sides with `whnfCore` alone. A shared head's arguments are then
         // compared before it is unfolded (`isDefEqDelta`'s `tryHeuristic`, or
         // `isDefEqApp` when the head cannot unfold), and a class projection of
@@ -1773,7 +1756,7 @@ impl Engine<'_> {
         // ground non-trivial instances (`ExceptT.instMonad`), unfolding first
         // blew up the full `Monad`/`Applicative`/`Functor` diamond before
         // comparing the instance's own arguments and universe levels.
-        let (left, right) = if self.budget.transparency == UnificationTransparency::Instances {
+        let (left, right) = if self.budget.transparency.projects_instances() {
             let lazy_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
             let lazy_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
             if self.same_up_to_assignment(&lazy_left, &lazy_right)? {
@@ -1995,7 +1978,7 @@ impl Engine<'_> {
                     return Err(UnificationError::Deferred(reason));
                 }
                 if let Some(outcome) =
-                    self.try_instance_arg_congruence(&left, &right, locals, pending)?
+                    self.try_implicit_arg_congruence(&left, &right, locals, pending)?
                 {
                     return match outcome {
                         application_congruence::CongruenceResult::Solved => Ok(()),
@@ -2105,7 +2088,7 @@ impl Engine<'_> {
                 // Reducible class projections (`OfNat.ofNat`, `HMul.hMul`, `LE.le`, …)
                 // unfold to primitive `Expr::proj` at `Abbreviations` transparency, so
                 // their receivers are the class instances compared under `withImplicitConfig`
-                // (`withAtLeastTransparency .instances`, `Lean/Meta/ExprDefEq.lean:351-396`,
+                // (`withAtLeastTransparency .implicit`, `Lean/Meta/ExprDefEq.lean:323`,
                 // `Lean/Meta/WHNF.lean:820-831`).
                 let bare_assignable = |expr: &Expr| -> bool {
                     matches!(
@@ -2118,8 +2101,10 @@ impl Engine<'_> {
                                 })
                     )
                 };
-                if self.budget.transparency == UnificationTransparency::Abbreviations
-                    && self.congruence_depth < application_congruence::MAX_CONGRUENCE_DEPTH
+                if matches!(
+                    self.budget.transparency,
+                    UnificationTransparency::Abbreviations | UnificationTransparency::Instances
+                ) && self.congruence_depth < application_congruence::MAX_CONGRUENCE_DEPTH
                     && !bare_assignable(x)
                     && !bare_assignable(y)
                     && self
@@ -2132,7 +2117,7 @@ impl Engine<'_> {
                         return Ok(());
                     }
                     let saved_transparency = self.budget.transparency;
-                    self.budget.transparency = UnificationTransparency::Instances;
+                    self.budget.transparency = UnificationTransparency::Implicit;
                     let result = self.try_congruence_equations(
                         &[(x.clone(), y.clone(), locals.clone())],
                         self.fail_fast,

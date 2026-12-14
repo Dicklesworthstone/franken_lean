@@ -178,6 +178,7 @@ impl Context {
             UnificationTransparency::None
                 | UnificationTransparency::Abbreviations
                 | UnificationTransparency::Instances
+                | UnificationTransparency::Implicit
         ) {
             application = self.unfold_nested_dite(&application)?;
         }

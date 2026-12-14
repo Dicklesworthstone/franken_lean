@@ -379,8 +379,8 @@ fn closed_numerals_and_custom_instances_keep_their_transparency_and_values() {
             env = publish(&env, declaration);
         }
     }
-    // The pin leaves class fields semireducible and marks instances implicit
-    // reducible. A reducible constructor demand must not silently widen this.
+    // The pin leaves class fields semireducible and marks instances
+    // instance-reducible. A reducible constructor demand must not widen this.
     env = register(&env, &name("OfNat.ofNat"), Reducibility::Semireducible).unwrap();
     env = crate::instances::register_class(&env, &name("OfNat")).unwrap();
     env = crate::instances::register_instance(&env, &name("instOfNatNat"), 100).unwrap();
@@ -395,12 +395,42 @@ fn closed_numerals_and_custom_instances_keep_their_transparency_and_values() {
             Expr::const_(name("OfNat.mk"), vec![Level::zero()]),
             [constant("Nat"), number(0), number(1)],
         ),
-        Reducibility::ImplicitReducible,
+        Reducibility::InstanceReducible,
     );
     env = crate::instances::register_instance(&env, &name("customZero"), 1000).unwrap();
     let Some(ConstantInfo::Defn(projection)) = env.find(&name("OfNat.ofNat")).cloned() else {
         panic!("admitted OfNat field must be a definition");
     };
+    // unfoldProjInst? narrows the named field's receiver even when the
+    // same dictionary, reduced on its own at .implicit, exposes a constructor.
+    let implicit = register(&env, &name("customZero"), Reducibility::ImplicitReducible).unwrap();
+    let mut trial = Context::new(&implicit, limits());
+    let dictionary = constant("customZero");
+    let major = app(
+        Expr::const_(name("OfNat.ofNat"), vec![Level::zero()]),
+        [constant("Nat"), number(0), dictionary.clone()],
+    );
+    assert_ne!(
+        trial
+            .reduce_source_head(&dictionary, UnificationTransparency::Implicit, false)
+            .unwrap(),
+        dictionary
+    );
+    for mode in [
+        UnificationTransparency::Instances,
+        UnificationTransparency::Implicit,
+    ] {
+        assert_eq!(
+            trial.reduce_source_head(&major, mode, false).unwrap(),
+            major
+        );
+    }
+    assert_eq!(
+        trial
+            .unfold_simp_definition(&major, &projection, false)
+            .unwrap(),
+        major
+    );
     let mut ctx = Context::new(&env, limits());
     for (instance, value, answer) in [
         (

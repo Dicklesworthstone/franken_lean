@@ -453,7 +453,8 @@ mod tests {
         use crate::reducibility::Reducibility::*;
         for (status, unfolds) in [
             (Reducible, true),
-            (ImplicitReducible, true),
+            (InstanceReducible, true),
+            (ImplicitReducible, false),
             (Semireducible, false),
             (Irreducible, false),
         ] {

@@ -8,7 +8,6 @@
 //! candidate assignment, not an injectivity rule. Publish it only when the whole
 //! original equation checks, and keep every failed attempt's spent work.
 use super::*;
-use fln_env::constants::ReducibilityHints;
 
 impl Context {
     /// `processAssignmentFOApprox` (vendored `Lean/Meta/ExprDefEq.lean:1172-1212`): an attempt
@@ -65,27 +64,16 @@ impl Context {
         {
             return Ok(None);
         }
-        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
-            failure(SourceInferenceError::Unification(Box::new(
-                UnificationError::Reducibility(error),
-            )))
-        })?;
-        let abbreviation = definition.hints == ReducibilityHints::Abbrev;
-        let permitted = match self.ambient_transparency(UnificationTransparency::Default) {
-            UnificationTransparency::None => false,
-            UnificationTransparency::Abbreviations => {
-                table.get(name).map_or(abbreviation, |status| {
-                    status == crate::reducibility::Reducibility::Reducible
-                })
-            }
-            UnificationTransparency::Instances => table.get(name).map_or(
-                abbreviation,
-                crate::reducibility::Reducibility::unfolds_at_instances,
-            ),
-            UnificationTransparency::Default | UnificationTransparency::SafeDefinitions => {
-                table.status(name) != crate::reducibility::Reducibility::Irreducible
-            }
-        };
+        // Coercion hints never force an irreducible definition.
+        let permitted = self
+            .ambient_transparency(UnificationTransparency::Default)
+            .min(UnificationTransparency::Default)
+            .can_unfold(&self.txn.env, name, definition.hints)
+            .map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Reducibility(error),
+                )))
+            })?;
         if !permitted {
             return Ok(None);
         }

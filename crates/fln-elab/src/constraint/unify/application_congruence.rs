@@ -137,18 +137,33 @@ impl Engine<'_> {
             || right.has_expr_mvar()
             || left.has_level_mvar()
             || right.has_level_mvar();
-        if !has_mvar
-            && !Self::is_non_trivial_regular(definition.hints, &definition.value, &mut self.meter)?
-        {
-            return Ok(false);
-        }
+        let try_regular = has_mvar
+            || Self::is_non_trivial_regular(definition.hints, &definition.value, &mut self.meter)?;
 
         // Arguments precede universe levels, as at the pin. An early rigid
         // argument can fix the type of a later argument or universe equation.
+        // Inspect binders before delta erases them. In particular, comparing
+        // two instHAdd applications may require .implicit for their dictionaries
+        // even though the enclosing query runs at .instances.
+        let binders = if self.budget.transparency == UnificationTransparency::Instances {
+            self.congruence_binders(name, left_arguments.len())?
+        } else {
+            Vec::new()
+        };
+        // Even an abbreviation can have an implicit dictionary argument.
+        // Delta would discard the binder and compare it at the outer mode.
+        if !try_regular && binders.iter().all(|info| *info == BinderInfo::Default) {
+            return Ok(false);
+        }
         let mut equations = Vec::with_capacity(left_arguments.len() + levels.len());
-        for (left, right) in left_arguments.into_iter().zip(right_arguments) {
+        let mut implicit = Vec::new();
+        for (i, (left, right)) in left_arguments.into_iter().zip(right_arguments).enumerate() {
             self.meter.node()?;
-            equations.push((left, right, locals.clone()));
+            if self.postpone_implicit(binders.get(i), &left, &right) {
+                implicit.push((left, right, locals.clone()));
+            } else {
+                equations.push((left, right, locals.clone()));
+            }
         }
         for (left, right) in levels.iter().zip(right_levels) {
             self.meter.node()?;
@@ -161,12 +176,13 @@ impl Engine<'_> {
         // At `instances` transparency (or on ground pairs, where no assignment
         // can advance generation) this rung precedes the unfolding path it falls
         // back to; a refused trial must abort at its first unsettled argument.
-        let fail_fast = self.budget.transparency == UnificationTransparency::Instances || !has_mvar;
+        let fail_fast = self.budget.transparency.projects_instances() || !has_mvar;
         let defer_levels = self.budget.max_assignments > 0 && has_mvar;
         let mut deferred_levels = Vec::new();
         let solved = matches!(
             self.try_congruence_equations_inner(
                 &equations,
+                &implicit,
                 fail_fast,
                 true,
                 defer_levels.then_some(&mut deferred_levels),
@@ -181,21 +197,63 @@ impl Engine<'_> {
         Ok(solved)
     }
 
-    /// At `Abbreviations` (`.reducible`) transparency, `isDefEqArgs` checks
-    /// instance-implicit (`[..]`) arguments of same-head applications with
-    /// `withImplicitConfig` (`withAtLeastTransparency .instances`, vendored
-    /// `Lean/Meta/ExprDefEq.lean:351-396`) so instance diamonds resolve during
-    /// `rw` and `simp` without unfolding `[implicit_reducible]` functions in
-    /// explicit arguments.
-    pub(super) fn try_instance_arg_congruence(
+    fn congruence_binders(
+        &mut self,
+        name: &Name,
+        arity: usize,
+    ) -> Result<Vec<BinderInfo>, UnificationError> {
+        let Some(constant) = self.work.env.find(name) else {
+            return Ok(Vec::new());
+        };
+        let mut binders = Vec::with_capacity(arity);
+        let mut cursor = &constant.constant_val().type_;
+        while binders.len() < arity {
+            self.meter.node()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::ForallE {
+                    binder_info, body, ..
+                } => {
+                    binders.push(*binder_info);
+                    cursor = body;
+                }
+                _ => break,
+            }
+        }
+        Ok(binders)
+    }
+
+    fn postpone_implicit(&self, binder: Option<&BinderInfo>, lhs: &Expr, rhs: &Expr) -> bool {
+        let bare_assignable = |expr: &Expr| {
+            matches!(
+                expr.node(),
+                ExprNode::MVar { id }
+                    if !self.work.mvars.is_assigned(id)
+                        && self.work.mvars.get_decl(id).is_some_and(|decl| {
+                            decl.kind != MetavarKind::SyntheticOpaque
+                                && decl.depth <= self.budget.max_metavar_depth
+                        })
+            )
+        };
+        binder.is_some_and(|info| *info != BinderInfo::Default)
+            && !bare_assignable(lhs)
+            && !bare_assignable(rhs)
+    }
+
+    /// With the pin's default `backward.isDefEq.implicitBump`, all implicit
+    /// binder kinds get at least `.implicit` when comparing arguments.
+    /// Explicit arguments stay at the caller's transparency (ExprDefEq.lean).
+    pub(super) fn try_implicit_arg_congruence(
         &mut self,
         left: &Expr,
         right: &Expr,
         locals: &LocalContext,
         outer_pending: &mut VecDeque<Equation>,
     ) -> Result<Option<CongruenceResult>, UnificationError> {
-        if self.budget.transparency != UnificationTransparency::Abbreviations
-            || self.congruence_depth >= MAX_CONGRUENCE_DEPTH
+        if !matches!(
+            self.budget.transparency,
+            UnificationTransparency::Abbreviations | UnificationTransparency::Instances
+        ) || self.congruence_depth >= MAX_CONGRUENCE_DEPTH
         {
             return Ok(None);
         }
@@ -217,54 +275,25 @@ impl Engine<'_> {
         if name != right_name || levels.len() != right_levels.len() {
             return Ok(None);
         }
-        let Some(constant) = self.work.env.find(name) else {
-            return Ok(None);
-        };
-        let mut binder_infos = Vec::with_capacity(left_arguments.len());
-        let mut cursor = &constant.constant_val().type_;
-        while binder_infos.len() < left_arguments.len() {
-            self.meter.node()?;
-            match cursor.node() {
-                ExprNode::MData { expr, .. } => cursor = expr,
-                ExprNode::ForallE {
-                    binder_info, body, ..
-                } => {
-                    binder_infos.push(*binder_info);
-                    cursor = body;
-                }
-                _ => break,
-            }
-        }
-        if !binder_infos.contains(&BinderInfo::InstImplicit) {
+        let binder_infos = self.congruence_binders(name, left_arguments.len())?;
+        if binder_infos.iter().all(|info| *info == BinderInfo::Default) {
             return Ok(None);
         }
 
         let mut first_pass = Vec::with_capacity(left_arguments.len() + levels.len());
-        let mut inst_pass = Vec::new();
+        let mut implicit_pass = Vec::new();
         for (index, (lhs, rhs)) in left_arguments.into_iter().zip(right_arguments).enumerate() {
             self.meter.node()?;
             if self.same_up_to_assignment(&lhs, &rhs)? {
                 continue;
             }
-            let is_inst = binder_infos.get(index) == Some(&BinderInfo::InstImplicit);
-            let bare_assignable = |expr: &Expr| -> bool {
-                matches!(
-                    expr.node(),
-                    ExprNode::MVar { id }
-                        if !self.work.mvars.is_assigned(id)
-                            && self.work.mvars.get_decl(id).is_some_and(|decl| {
-                                decl.kind != MetavarKind::SyntheticOpaque
-                                    && decl.depth <= self.budget.max_metavar_depth
-                            })
-                )
-            };
-            if is_inst && !bare_assignable(&lhs) && !bare_assignable(&rhs) {
-                inst_pass.push((lhs, rhs, locals.clone()));
+            if self.postpone_implicit(binder_infos.get(index), &lhs, &rhs) {
+                implicit_pass.push((lhs, rhs, locals.clone()));
             } else {
                 first_pass.push((lhs, rhs, locals.clone()));
             }
         }
-        if inst_pass.is_empty() {
+        if implicit_pass.is_empty() {
             return Ok(None);
         }
         for (lhs, rhs) in levels.iter().zip(right_levels) {
@@ -282,6 +311,7 @@ impl Engine<'_> {
         if !first_pass.is_empty() {
             match self.try_congruence_equations_inner(
                 &first_pass,
+                &[],
                 self.fail_fast,
                 true,
                 defer_levels.then_some(&mut deferred_levels),
@@ -291,21 +321,18 @@ impl Engine<'_> {
             }
         }
         // `first_pass` already committed K1-checked assignments (e.g. carrier types
-        // and explicit arguments) into `self`, so `inst_pass` now sees them while
-        // checking `[..]` arguments at `Instances` transparency. If `inst_pass`
+        // and explicit arguments) into `self`, so `implicit_pass` now sees them
+        // while checking at `Implicit` transparency. If `implicit_pass`
         // defers (e.g. waiting on a sibling outer equation), `self` keeps those
         // checked assignments and postpones the outer application for replay.
-        let saved_budget = self.budget;
-        self.budget.transparency = UnificationTransparency::Instances;
-        enable_implicit_reductions(&mut self.budget);
-        let inst_result = self.try_congruence_equations_inner(
-            &inst_pass,
+        let implicit_result = self.try_congruence_equations_inner(
+            &[],
+            &implicit_pass,
             self.fail_fast,
             true,
             defer_levels.then_some(&mut deferred_levels),
         );
-        self.budget = saved_budget;
-        let outcome = match inst_result? {
+        let outcome = match implicit_result? {
             CongruenceResult::Solved => {
                 for equation in deferred_levels {
                     outer_pending.push_back(equation);
@@ -337,12 +364,13 @@ impl Engine<'_> {
         fail_fast: bool,
         allow_pending: bool,
     ) -> Result<CongruenceResult, UnificationError> {
-        self.try_congruence_equations_inner(equations, fail_fast, allow_pending, None)
+        self.try_congruence_equations_inner(equations, &[], fail_fast, allow_pending, None)
     }
 
     fn try_congruence_equations_inner(
         &mut self,
         equations: &[Equation],
+        implicit: &[Equation],
         fail_fast: bool,
         allow_pending: bool,
         deferred_levels_out: Option<&mut Vec<Equation>>,
@@ -391,7 +419,21 @@ impl Engine<'_> {
         self.congruence_depth += 1;
         self.fail_fast = saved_fail_fast || fail_fast;
 
-        let result = self.solve(equations, &[], &[]);
+        // A speculative same-definition comparison must roll back *both*
+        // phases if an implicit argument refuses. Restore the caller's budget
+        // before handling any result, including cancellation or exhaustion.
+        let mut result = if equations.is_empty() {
+            Ok(())
+        } else {
+            self.solve(equations, &[], &[])
+        };
+        if result.is_ok() && !implicit.is_empty() {
+            let saved_budget = self.budget;
+            self.budget.transparency = UnificationTransparency::Implicit;
+            enable_implicit_reductions(&mut self.budget);
+            result = self.solve(implicit, &[], &[]);
+            self.budget = saved_budget;
+        }
 
         self.congruence_depth -= 1;
         self.fail_fast = saved_fail_fast;

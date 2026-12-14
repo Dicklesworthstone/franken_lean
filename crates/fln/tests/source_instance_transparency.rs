@@ -1,21 +1,21 @@
 //! Instance selection unfolds what the pin's `instances` transparency unfolds
 //! (bead `fln-gkhu`). The pin's `tryResolve` is one `isDefEq` at
-//! `TransparencyMode.instances` (vendored `src/Lean/Meta/SynthInstance.lean`
-//! :356, configured at :879), which unfolds definitions whose reducibility status
-//! is `reducible` or `implicitReducible` (`src/Lean/Meta/GetUnfoldableConst.lean`).
+//! `TransparencyMode.instances` (Lean/Meta/SynthInstance.lean), which unfolds
+//! definitions whose reducibility status is `reducible` or
+//! `instanceReducible` (`src/Lean/Meta/GetUnfoldableConst.lean`).
 //! The status is decoded from the pin's `reducibilityCore` extension.
 //!
 //! A local `[OfNat α 1]` elaborates its `1` as `@OfNat.ofNat Nat 1 (instOfNatNat 1)`,
 //! while the numeral's goal is `OfNat α 1` with a raw literal. Equating them needs
-//! `instOfNatNat` unfolded, which is `implicitReducible`. A plain `def` is
-//! `semireducible` and must stay folded, so `[OfNat α myOne]` must not answer `1`.
+//! `instOfNatNat` unfolded, which is `instanceReducible`. Both a plain `def`
+//! and an `[implicit_reducible]` one must stay folded in this explicit index.
 //!
 //! The pinned Reference gives each verdict below on the identical file, after
 //! `prelude` and `import Init.Prelude`:
 //!
 //! ```text
 //! ulimit -v 40000000
-//! ~/.elan/toolchains/leanprover--lean4---v4.32.0/bin/lean file.lean
+//! ~/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean file.lean
 //! ```
 //!
 //! Typed SKIP without the pin; `FLN_REQUIRE_REFERENCE=1` makes absence fail.
@@ -35,10 +35,14 @@ const STACK: usize = 256 * 1024 * 1024;
 const ACCEPTED: &[&str] = &[
     "def z {α : Type} [OfNat α 1] : α := 1",
     "def z {α : Type} [OfNat α (OfNat.ofNat 1)] : α := 1",
+    "@[instance_reducible] def myOne : Nat := 1\ndef z {α : Type} [OfNat α myOne] : α := 1",
 ];
 
-/// The pin refuses it: "failed to synthesize instance of type class OfNat α 1".
-const REFUSED: &str = "def myOne : Nat := 1\ndef z {α : Type} [OfNat α myOne] : α := 1";
+/// Both fail with lean.synthInstanceFailed for OfNat α 1 at the pin.
+const REFUSED: &[&str] = &[
+    "def myOne : Nat := 1\ndef z {α : Type} [OfNat α myOne] : α := 1",
+    "@[implicit_reducible] def myOne : Nat := 1\ndef z {α : Type} [OfNat α myOne] : α := 1",
+];
 
 fn pinned_lib() -> Option<PathBuf> {
     let lib = std::env::var_os("FLN_REFERENCE_LIB")
@@ -96,7 +100,7 @@ fn import_prelude(lib: &Path) -> (Engine, usize) {
 }
 
 #[test]
-fn instance_selection_unfolds_implicit_reducible_definitions_and_nothing_semireducible() {
+fn instance_selection_respects_the_pinned_prelude_and_explicit_index_transparency() {
     let Some(lib) = pinned_lib() else {
         eprintln!("SKIP: pinned Reference lib/lean absent (set FLN_REQUIRE_REFERENCE=1 to fail)");
         return;
@@ -106,8 +110,14 @@ fn instance_selection_unfolds_implicit_reducible_definitions_and_nothing_semired
         .spawn(move || {
             let (engine, statuses) = import_prelude(&lib);
             assert_eq!(
-                statuses, 1061,
+                statuses, 1133,
                 "the Prelude's reducibilityCore entries are activated"
+            );
+            // Lean 4.36, reducibilityCoreExt.getModuleEntries for Init.Prelude.
+            use fln_elab::reducibility::{Reducibility, known_status};
+            assert_eq!(
+                known_status(engine.environment(), &Name::from_components(["instOfNatNat"])),
+                Ok(Some(Reducibility::InstanceReducible))
             );
             let limits =
                 SourceCheckLimits::new(EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)));
@@ -119,19 +129,28 @@ fn instance_selection_unfolds_implicit_reducible_definitions_and_nothing_semired
                     "{source} must be admitted: {checked:?}"
                 );
             }
-            // The control: a semireducible definition stays folded, so the local
-            // instance does not answer the numeral and the search itself fails.
             let before = engine.logical_root(&KVMap::new());
-            let refused = engine.check_source_files(&[REFUSED.as_bytes()], &KVMap::new(), limits);
-            let Err(error) = refused else {
-                panic!("{REFUSED} must be refused: {refused:?}");
-            };
-            let rendered = format!("{error}");
-            assert!(
-                rendered.contains("instance search"),
-                "refused by instance search, not by something earlier: {rendered}"
-            );
-            assert_eq!(engine.logical_root(&KVMap::new()), before);
+            for source in REFUSED {
+                let refused = engine.check_source_files(&[source.as_bytes()], &KVMap::new(), limits);
+                let Err(error) = refused else {
+                    panic!("{source} must be refused");
+                };
+                assert!(
+                    matches!(
+                        &error,
+                        fln::SourceCheckError::Command { command: 1, error, .. }
+                            if matches!(error.as_ref(), fln::EngineExecutionError::Frontend(
+                                fln::DefinitionFrontendError::Elaborate(
+                                    fln_elab::NatDefinitionElabError::Inference(
+                                        fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(_)
+                                    )
+                                )
+                            ))
+                    ),
+                    "{source} must fail in instance search: {error:?}"
+                );
+                assert_eq!(engine.logical_root(&KVMap::new()), before);
+            }
         })
         .expect("spawn the checking thread")
         .join()

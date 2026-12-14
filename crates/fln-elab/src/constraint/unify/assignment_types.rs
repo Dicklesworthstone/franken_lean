@@ -219,14 +219,7 @@ impl Engine<'_> {
         // still type-check during `Instances`-transparency unification, and never
         // unfolds a `Const` head before reading its declared type.
         let saved_transparency = self.budget.transparency;
-        if matches!(
-            saved_transparency,
-            UnificationTransparency::None
-                | UnificationTransparency::Abbreviations
-                | UnificationTransparency::Instances
-        ) {
-            self.budget.transparency = UnificationTransparency::Default;
-        }
+        self.budget.transparency = saved_transparency.max(UnificationTransparency::Default);
         let result = self.assignment_value_type_inner(value, locals);
         self.budget.transparency = saved_transparency;
         result

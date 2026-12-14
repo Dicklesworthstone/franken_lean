@@ -257,7 +257,7 @@ pub fn infer(
 
 /// The pin's `inferDefEqAttr` (vendored `Lean/DefEqAttrib.lean:159-190`) for a theorem this
 /// engine generates, such as an equation theorem. A structural reflexivity proof
-/// receives the backward tag; only an equality at instance transparency also
+/// receives the backward tag; only an equality at implicit transparency also
 /// receives the strict tag. Other checked proofs remain untagged: unlike
 /// [`infer`], nothing here was written as `:= rfl`. Existing realization flags
 /// are retained even when later attributes change a definition's reducibility.
@@ -284,7 +284,7 @@ pub fn infer_generated(
     if context.dsimp_generic_defeq_at(
         &theorem.base.type_,
         &theorem.base.level_params,
-        UnificationTransparency::Instances,
+        UnificationTransparency::Implicit,
     )? {
         register_imported(environment, name)
     } else {
@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_tags_respect_instance_transparency_and_structural_proof_shape() {
+    fn generated_tags_respect_implicit_transparency_and_structural_proof_shape() {
         let initial = publish(&Environment::new(), crate::seed::eq_seed_declaration());
         let checked = publish(
             &initial,
@@ -530,6 +530,20 @@ mod tests {
             BTreeSet::from([name("f.eq_1")])
         );
         assert!(read_backward(&checked, || Ok(())).unwrap().is_empty());
+
+        // The same structural proof qualifies for the strict tag when the
+        // head is implicit-reducible, even though instance search leaves it folded.
+        let implicit = crate::reducibility::register(
+            &checked,
+            &name("f"),
+            crate::reducibility::Reducibility::ImplicitReducible,
+        )
+        .unwrap();
+        let strict = infer_generated(&implicit, &name("f.eq_1"), budget()).unwrap();
+        assert_eq!(
+            read(&strict, || Ok(())).unwrap(),
+            BTreeSet::from([name("f.eq_1")])
+        );
 
         // The generated proof classifier recognizes applications of backward
         // lemmas too, without promoting their semireducible statements.

@@ -660,7 +660,7 @@ mod tests {
         let env = crate::reducibility::register(
             &env,
             &n("flag"),
-            crate::reducibility::Reducibility::ImplicitReducible,
+            crate::reducibility::Reducibility::InstanceReducible,
         )
         .unwrap();
         let call = Expr::app(c("choose"), c("flag"));
@@ -678,18 +678,18 @@ mod tests {
                 .unwrap(),
             literal(7)
         );
-        let env = crate::reducibility::register(
-            &env,
-            &n("flag"),
+        for status in [
+            crate::reducibility::Reducibility::ImplicitReducible,
             crate::reducibility::Reducibility::Semireducible,
-        )
-        .unwrap();
-        assert_eq!(
-            Context::new(&env, budget())
-                .unfold_coercion_definition(&call, &original)
-                .unwrap(),
-            call
-        );
+        ] {
+            let env = crate::reducibility::register(&env, &n("flag"), status).unwrap();
+            assert_eq!(
+                Context::new(&env, budget())
+                    .unfold_coercion_definition(&call, &original)
+                    .unwrap(),
+                call
+            );
+        }
     }
 
     #[test]

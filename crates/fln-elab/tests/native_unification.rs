@@ -1960,7 +1960,7 @@ fn class_offset_transaction() -> ElabTxn {
             txn.env = fln_elab::reducibility::register(
                 &txn.env,
                 &Name::from_components(declaration.split('.')),
-                fln_elab::reducibility::Reducibility::ImplicitReducible,
+                fln_elab::reducibility::Reducibility::InstanceReducible,
             )
             .unwrap();
         }
@@ -2024,9 +2024,77 @@ fn class_add(dictionary: Expr, base: Expr, heterogeneous: bool) -> Expr {
 }
 
 #[test]
+fn implicit_argument_comparisons_raise_transparency_only_inside_the_binder() {
+    use fln_elab::reducibility::Reducibility;
+    use fln_env::constants::{AxiomVal, ConstantVal};
+    let mut initial = class_offset_transaction();
+    let canonical = Expr::const_(name("instAddNat"), vec![]);
+    let alias = publish_add_dictionary(
+        &mut initial,
+        "alternateAdd",
+        canonical.clone(),
+        Reducibility::ImplicitReducible,
+    );
+    for binder in [
+        BinderInfo::Default,
+        BinderInfo::Implicit,
+        BinderInfo::StrictImplicit,
+        BinderInfo::InstImplicit,
+    ] {
+        let mut base = initial.clone();
+        publish_in(
+            &mut base,
+            fln_kernel::Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: name("consume"),
+                    level_params: vec![],
+                    type_: Expr::forall_e(name("a"), add_dictionary_type(), nat(), binder),
+                },
+                is_unsafe: false,
+            }),
+        );
+        let head = Expr::const_(name("consume"), vec![]);
+        let left = Expr::app(head.clone(), alias.clone());
+        let right = Expr::app(head, canonical.clone());
+        for transparency in [
+            UnificationTransparency::Abbreviations,
+            UnificationTransparency::Instances,
+            UnificationTransparency::Implicit,
+        ] {
+            let mut txn = base.clone();
+            let mut limits = budget();
+            limits.transparency = transparency;
+            let result = txn.unify(&left, &right, limits);
+            if binder == BinderInfo::Default && transparency != UnificationTransparency::Implicit {
+                assert!(matches!(result, Err(UnificationError::Deferred(_))));
+            } else {
+                result.unwrap();
+            }
+            // The next equation in this batch compares the same two arguments
+            // directly. It must see the original mode even after a successful bump.
+            let batch = [
+                (left.clone(), right.clone()),
+                (alias.clone(), canonical.clone()),
+            ];
+            let result = txn.unify_many_with(&batch, limits, &|| false);
+            if transparency == UnificationTransparency::Implicit {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(UnificationError::Deferred(_))));
+            }
+            assert_semantics_unchanged(&txn, &base);
+        }
+    }
+}
+
+#[test]
 fn class_offsets_compare_instance_aliases_at_instances_transparency() {
     use fln_elab::reducibility::Reducibility;
-    for status in [Reducibility::Reducible, Reducibility::ImplicitReducible] {
+    for status in [
+        Reducibility::Reducible,
+        Reducibility::InstanceReducible,
+        Reducibility::ImplicitReducible,
+    ] {
         let mut initial = class_offset_transaction();
         let alias = publish_add_dictionary(
             &mut initial,
@@ -2045,7 +2113,15 @@ fn class_offsets_compare_instance_aliases_at_instances_transparency() {
             let right = successor(base.clone());
             for (left, right) in [(&left, &right), (&right, &left)] {
                 let mut txn = initial.clone();
-                let report = txn.unify(left, right, class_offset_budget()).unwrap();
+                let result = txn.unify(left, right, class_offset_budget());
+                // Offset.matchesInstance compares the bare dictionary at
+                // .instances, but instHAdd's [Add Nat] argument at .implicit.
+                if status == Reducibility::ImplicitReducible && !heterogeneous {
+                    assert!(matches!(result, Err(UnificationError::Deferred(_))));
+                    assert_semantics_unchanged(&txn, &initial);
+                    continue;
+                }
+                let report = result.unwrap();
                 assert!(report.expression_assignments.is_empty());
                 assert!(report.universe_assignments.is_empty());
                 assert_semantics_unchanged(&txn, &initial);
@@ -2132,7 +2208,7 @@ fn class_offset_instance_queries_freeze_existing_expression_and_universe_holes()
         &mut initial,
         "ignoresExistingHole",
         Expr::const_(name("instAddNat"), vec![]),
-        fln_elab::reducibility::Reducibility::ImplicitReducible,
+        fln_elab::reducibility::Reducibility::InstanceReducible,
     );
     let ignored = natural(&mut initial, "ignoredArgument", nat());
     let dictionary = Expr::app(
@@ -2162,7 +2238,7 @@ fn class_offset_instance_queries_propagate_resource_stops_and_roll_back() {
             &mut initial,
             &format!("meteredAdd{index}"),
             alias,
-            fln_elab::reducibility::Reducibility::ImplicitReducible,
+            fln_elab::reducibility::Reducibility::InstanceReducible,
         );
     }
     let base = local(&mut initial, "meteredBase", nat());

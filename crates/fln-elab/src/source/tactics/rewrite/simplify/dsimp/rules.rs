@@ -182,7 +182,7 @@ impl Context {
         self.dsimp_generic_defeq_at(type_, levels, UnificationTransparency::SafeDefinitions)
     }
 
-    /// Generated-theorem inference compares the two sides at instance
+    /// Generated-theorem inference compares the two sides at implicit
     /// transparency. As the pin's `withEqLhsRhs` does, opening the type's
     /// telescope still permits safe delta to expose its final equality.
     pub(in crate::source) fn dsimp_generic_defeq_at(

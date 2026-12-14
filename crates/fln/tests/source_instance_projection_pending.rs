@@ -22,10 +22,10 @@ fn checked(base: &Engine, source: &str) -> Engine {
 }
 
 fn base() -> Engine {
-    with_receiver(true)
+    with_receiver(None)
 }
 
-fn with_receiver(registered: bool) -> Engine {
+fn with_receiver(explicit_status: Option<&str>) -> Engine {
     let seed = Engine::with_source_seed(limits().admission)
         .unwrap()
         .into_complete()
@@ -37,17 +37,12 @@ fn with_receiver(registered: bool) -> Engine {
            value : Nat
          instance marked (f : Nat -> Nat) [c : PendingCarrier f] :
            PendingMark f (@PendingCarrier.value f c) := { value := 42 }";
-    if registered {
-        checked(&seed, source)
-    } else {
-        // Keep the same checked dictionary and instances transparency, without
-        // installing its instance registration. Reducibility is set in the
-        // defining file, just as it is by the instance command above.
+    if let Some(status) = explicit_status {
+        // Set reducibility in the defining file, before separate registration.
         let source = source.replacen("instance chosen", "def chosen", 1);
-        checked(
-            &seed,
-            &format!("{source}\nattribute [instance_reducible] chosen"),
-        )
+        checked(&seed, &format!("{source}\nattribute [{status}] chosen"))
+    } else {
+        checked(&seed, source)
     }
 }
 
@@ -127,8 +122,29 @@ fn a_candidate_projection_synthesizes_its_receiver_before_application_congruence
 }
 
 #[test]
+fn registering_an_implicit_reducible_receiver_does_not_open_it_for_search() {
+    // Lean 4.36 finds chosen in either case. Only [instance_reducible] lets
+    // search unfold the receiver to compare its projected value with f 1.
+    for status in ["implicit_reducible", "instance_reducible"] {
+        let base = with_receiver(Some(status));
+        let registered = checked(
+            &base,
+            "attribute [instance] chosen
+             def found (f : Nat -> Nat) : PendingCarrier f := inferInstance
+             theorem found_chosen (f : Nat -> Nat) : found f = chosen f := by rfl
+             def explicit (f : Nat -> Nat) : PendingMark f (f 1) := @marked f (chosen f)",
+        );
+        if status == "implicit_reducible" {
+            synthesis_refused(&registered, LOCAL, 0);
+        } else {
+            checked(&registered, LOCAL);
+        }
+    }
+}
+
+#[test]
 fn failed_projection_search_keeps_the_environment_atomic_and_preserves_resource_stops() {
-    let base = with_receiver(false);
+    let base = with_receiver(Some("instance_reducible"));
     let provisional =
         "def provisional (f : Nat -> Nat) : PendingMark f (f 1) := @marked f (chosen f)";
     let rejected = "def rejected (f : Nat -> Nat) : PendingMark f (f 1) := inferInstance";

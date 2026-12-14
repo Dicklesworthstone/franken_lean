@@ -87,19 +87,23 @@ fn offsets_cancel_without_discarding_the_symbolic_base() {
 
 #[test]
 fn offsets_recognize_definitionally_equal_nat_addition_instances() {
+    let direct = "@Add.add Nat alternateAdd n 1 = Nat.succ n";
+    let through_instance = "@HAdd.hAdd Nat Nat Nat (@instHAdd Nat alternateAdd) n 1 = Nat.succ n";
+    let theorem = |declaration: &str, equation: &str| {
+        format!("{declaration}\ntheorem t (n : Nat) : {equation} := by with_reducible rfl\n")
+    };
     for declaration in [
         "abbrev alternateAdd : Add Nat := instAddNat",
-        "@[implicit_reducible] def alternateAdd : Add Nat := instAddNat",
+        "@[instance_reducible] def alternateAdd : Add Nat := instAddNat",
     ] {
-        for equation in [
-            "@Add.add Nat alternateAdd n 1 = Nat.succ n",
-            "@HAdd.hAdd Nat Nat Nat (@instHAdd Nat alternateAdd) n 1 = Nat.succ n",
-        ] {
-            accepted(&format!(
-                "{declaration}\ntheorem t (n : Nat) : {equation} := by with_reducible rfl\n"
-            ));
-        }
+        accepted(&theorem(declaration, direct));
+        accepted(&theorem(declaration, through_instance));
     }
+    // Offset.matchesInstance uses .instances. Only the nested [Add Nat]
+    // argument of instHAdd is compared with the bump to .implicit.
+    let implicit = "@[implicit_reducible] def alternateAdd : Add Nat := instAddNat";
+    refused(&theorem(implicit, direct));
+    accepted(&theorem(implicit, through_instance));
 }
 
 #[test]

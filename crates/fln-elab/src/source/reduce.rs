@@ -75,6 +75,7 @@ enum Continuation {
         head: Expr,
         arguments: Vec<Expr>,
         projection: crate::records::projection::ClassProjection,
+        demand_transparency: UnificationTransparency,
     },
     Recursor {
         head: Expr,
@@ -187,7 +188,7 @@ impl Context {
         &mut self,
         expr: &Expr,
         mut transparency: UnificationTransparency,
-        demand_transparency: UnificationTransparency,
+        mut demand_transparency: UnificationTransparency,
         zeta_delta: bool,
         structure_eta_depth: u8,
     ) -> Result<Expr, NatDefinitionElabError> {
@@ -312,56 +313,25 @@ impl Context {
                             let auxiliary = !arguments.is_empty()
                                 && ((reductions.iota && self.is_auxiliary_recursor(name)?)
                                     || self.unfolds_at_matcher(name));
-                            if definition.safety != DefinitionSafety::Safe || !auxiliary && !match transparency {
-                                UnificationTransparency::None => false,
-                                UnificationTransparency::Abbreviations => {
-                                    crate::reducibility::table(&self.txn.env)
-                                        .map_err(|error| {
-                                            failure(SourceInferenceError::Unification(Box::new(
-                                                UnificationError::Reducibility(error),
-                                            )))
-                                        })?
-                                        .get(name)
-                                        .map_or(
-                                            definition.hints == ReducibilityHints::Abbrev,
-                                            |status| {
-                                                status
-                                                    == crate::reducibility::Reducibility::Reducible
-                                            },
-                                        )
-                                }
-                                UnificationTransparency::Instances => {
-                                    crate::reducibility::table(&self.txn.env)
-                                        .map_err(|error| {
-                                            failure(SourceInferenceError::Unification(Box::new(
-                                                UnificationError::Reducibility(error),
-                                            )))
-                                        })?
-                                        .get(name)
-                                        .map_or(
-                                            definition.hints == ReducibilityHints::Abbrev,
-                                            crate::reducibility::Reducibility::unfolds_at_instances,
-                                        )
-                                }
-                                UnificationTransparency::Default => {
-                                    crate::reducibility::table(&self.txn.env)
-                                        .map_err(|error| {
-                                            failure(SourceInferenceError::Unification(Box::new(
-                                                UnificationError::Reducibility(error),
-                                            )))
-                                        })?
-                                        .status(name)
-                                        != crate::reducibility::Reducibility::Irreducible
-                                }
-                                UnificationTransparency::SafeDefinitions => true,
-                            } {
+                            if definition.safety != DefinitionSafety::Safe {
+                                break;
+                            }
+                            if !auxiliary
+                                && !transparency
+                                    .can_unfold(&self.txn.env, name, definition.hints)
+                                    .map_err(|error| {
+                                        failure(SourceInferenceError::Unification(Box::new(
+                                            UnificationError::Reducibility(error),
+                                        )))
+                                    })?
+                            {
                                 // Class fields stay semireducible in the pin,
                                 // but `unfoldProjInst?` can project a dictionary
                                 // whose constructor is exposed at instances
                                 // transparency. Do not unfold a named ordinary
                                 // definition supplying that dictionary.
                                 if !reductions.proj
-                                    || transparency != UnificationTransparency::Instances
+                                    || !transparency.projects_instances()
                                     || definition.base.level_params.len() != levels.len()
                                 {
                                     break;
@@ -396,10 +366,13 @@ impl Context {
                                         head,
                                         arguments: std::mem::take(&mut arguments),
                                         projection,
+                                        demand_transparency,
                                     },
                                     transparency,
                                     changed,
                                 });
+                                // unfoldProjInst? forces .instances even inside .implicit.
+                                demand_transparency = UnificationTransparency::Instances;
                                 transparency = demand_transparency;
                                 head = receiver;
                                 exposed_arguments = 0;
@@ -544,7 +517,9 @@ impl Context {
                         head: projection_head,
                         arguments: mut outer,
                         projection,
+                        demand_transparency: caller_demand,
                     } => {
+                        demand_transparency = caller_demand;
                         if let Some(field) = crate::records::constructor_field(
                             &self.txn.env,
                             &projection.structure,

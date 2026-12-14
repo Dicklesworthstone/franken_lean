@@ -2253,20 +2253,13 @@ impl Context {
         &self,
         requested: UnificationTransparency,
     ) -> UnificationTransparency {
-        let rank = |transparency| match transparency {
-            UnificationTransparency::None => 0,
-            UnificationTransparency::Abbreviations => 1,
-            UnificationTransparency::Instances => 2,
-            UnificationTransparency::Default => 3,
-            UnificationTransparency::SafeDefinitions => 4,
-        };
         match self.tactic_transparency {
             Some(UnificationTransparency::SafeDefinitions)
                 if requested == UnificationTransparency::Default =>
             {
                 UnificationTransparency::SafeDefinitions
             }
-            Some(cap) if rank(cap) < rank(requested) => cap,
+            Some(cap) if cap < requested => cap,
             _ => requested,
         }
     }

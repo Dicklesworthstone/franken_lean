@@ -1,9 +1,8 @@
 //! Reducibility status: the pin's `reducibilityCore` extension (vendored
 //! `src/Lean/ReducibilityAttrs.lean`). A definition's status decides which
 //! transparency modes may unfold it. At `instances` transparency the pin unfolds
-//! `reducible` and `implicitReducible` definitions (`canUnfoldDefault`, vendored
-//! `src/Lean/Meta/GetUnfoldableConst.lean`); instances carry `implicitReducible`,
-//! and instance selection runs at that mode (bead fln-gkhu).
+//! `reducible` and `instanceReducible` definitions. `implicitReducible` requires
+//! at least `implicit` (Lean/Meta/GetUnfoldableConst.lean, Lean 4.36).
 //!
 //! Statuses are activated from imported modules like the instance journals. They
 //! grant no declaration authority: a status names only a declaration the
@@ -60,10 +59,7 @@ impl Reducibility {
     /// Whether the pin's `instances` transparency may unfold a definition with
     /// this status.
     pub fn unfolds_at_instances(self) -> bool {
-        matches!(
-            self,
-            Self::Reducible | Self::ImplicitReducible | Self::InstanceReducible
-        )
+        matches!(self, Self::Reducible | Self::InstanceReducible)
     }
 }
 
@@ -458,9 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn only_reducible_and_implicit_reducible_unfold_at_instances() {
+    fn only_reducible_and_instance_reducible_unfold_at_instances() {
         assert!(Reducibility::Reducible.unfolds_at_instances());
-        assert!(Reducibility::ImplicitReducible.unfolds_at_instances());
+        assert!(Reducibility::InstanceReducible.unfolds_at_instances());
+        assert!(!Reducibility::ImplicitReducible.unfolds_at_instances());
         assert!(!Reducibility::Semireducible.unfolds_at_instances());
         assert!(!Reducibility::Irreducible.unfolds_at_instances());
     }

@@ -58,6 +58,7 @@ enum Continuation {
         head: Expr,
         arguments: Vec<Expr>,
         projection: crate::records::projection::ClassProjection,
+        transparency: UnificationTransparency,
     },
     Recursor {
         head: Expr,
@@ -117,10 +118,11 @@ impl Engine<'_> {
         let mut head = expr.clone();
         let mut args = Vec::new();
         let mut continuations = Vec::new();
-        // This invocation cannot assign holes or change locals, the environment
-        // or transparency. Completed demands therefore have one interpretation.
-        // The cache dies before the caller can mutate any of those inputs.
+        // Locals, environment and assignments stay fixed. The class projection
+        // fallback alone can narrow delta policy, so isolate its demand results.
+        let mut transparency = self.budget.transparency;
         let mut memo = memo::DemandMemo::default();
+        let mut instance_memo = memo::DemandMemo::default();
         let mut complete = false;
         'reduce: loop {
             while !complete {
@@ -217,34 +219,9 @@ impl Engine<'_> {
                                 if definition.safety == DefinitionSafety::Safe
                                     && definition.base.level_params.len() == levels.len()
                                     && (!lazy_outer_delta || !continuations.is_empty())
-                                    && match self.budget.transparency {
-                                        UnificationTransparency::None => false,
-                                        UnificationTransparency::Abbreviations => {
-                                            crate::reducibility::table(&self.work.env)
-                                                .map_err(UnificationError::Reducibility)?
-                                                .get(name)
-                                                .map_or(
-                                                    definition.hints == ReducibilityHints::Abbrev,
-                                                    |status| status == crate::reducibility::Reducibility::Reducible,
-                                                )
-                                        }
-                                        UnificationTransparency::Instances => {
-                                            crate::reducibility::table(&self.work.env)
-                                                .map_err(UnificationError::Reducibility)?
-                                                .get(name)
-                                                .map_or(
-                                                    definition.hints == ReducibilityHints::Abbrev,
-                                                    crate::reducibility::Reducibility::unfolds_at_instances,
-                                                )
-                                        }
-                                        UnificationTransparency::Default => {
-                                            crate::reducibility::table(&self.work.env)
-                                                .map_err(UnificationError::Reducibility)?
-                                                .status(name)
-                                                != crate::reducibility::Reducibility::Irreducible
-                                        }
-                                        UnificationTransparency::SafeDefinitions => true,
-                                    } =>
+                                    && transparency
+                                        .can_unfold(&self.work.env, name, definition.hints)
+                                        .map_err(UnificationError::Reducibility)? =>
                             {
                                 let value = definition.value.clone();
                                 let parameters = definition.base.level_params.clone();
@@ -266,8 +243,7 @@ impl Engine<'_> {
                             }
                             Some(ConstantInfo::Defn(definition))
                                 if self.budget.proj
-                                    && self.budget.transparency
-                                    == UnificationTransparency::Instances
+                                    && transparency.projects_instances()
                                     && definition.base.level_params.len() == levels.len()
                                     && (!lazy_outer_delta || !continuations.is_empty()) =>
                             {
@@ -297,13 +273,17 @@ impl Engine<'_> {
                                 {
                                     break;
                                 }
-                                let receiver =
-                                    args[args.len() - projection.parameters - 1].clone();
+                                let receiver = args[args.len() - projection.parameters - 1].clone();
                                 continuations.push(Continuation::ClassProjection {
                                     head,
                                     arguments: std::mem::take(&mut args),
                                     projection,
+                                    transparency,
                                 });
+                                if transparency == UnificationTransparency::Implicit {
+                                    transparency = UnificationTransparency::Instances;
+                                    std::mem::swap(&mut memo, &mut instance_memo);
+                                }
                                 (head, args, complete) =
                                     self.demand(receiver, &mut memo, &mut continuations)?;
                             }
@@ -536,7 +516,12 @@ impl Engine<'_> {
                         head: projection_head,
                         arguments: mut outer,
                         projection,
+                        transparency: caller,
                     } => {
+                        if caller != transparency {
+                            transparency = caller;
+                            std::mem::swap(&mut memo, &mut instance_memo);
+                        }
                         if let Some(field) = crate::records::constructor_field(
                             &self.work.env,
                             &projection.structure,
@@ -733,24 +718,11 @@ impl Engine<'_> {
         let Some(candidate) = self.delta_candidate(expr)? else {
             return Ok(None);
         };
-        let permitted = match self.budget.transparency {
-            UnificationTransparency::None => false,
-            UnificationTransparency::Abbreviations => crate::reducibility::table(&self.work.env)
-                .map_err(UnificationError::Reducibility)?
-                .get(&candidate.name)
-                .map_or(candidate.hints == ReducibilityHints::Abbrev, |status| {
-                    status == crate::reducibility::Reducibility::Reducible
-                }),
-            UnificationTransparency::Instances => crate::reducibility::table(&self.work.env)
-                .map_err(UnificationError::Reducibility)?
-                .get(&candidate.name)
-                .map_or(
-                    candidate.hints == ReducibilityHints::Abbrev,
-                    crate::reducibility::Reducibility::unfolds_at_instances,
-                ),
-            // `delta_candidate` has already refused an irreducible definition.
-            UnificationTransparency::Default | UnificationTransparency::SafeDefinitions => true,
-        };
+        let permitted = self
+            .budget
+            .transparency
+            .can_unfold(&self.work.env, &candidate.name, candidate.hints)
+            .map_err(UnificationError::Reducibility)?;
         if !permitted {
             return Ok(None);
         }
@@ -866,9 +838,7 @@ impl Engine<'_> {
         left: &Expr,
         right: &Expr,
     ) -> Result<Option<(Expr, Expr)>, UnificationError> {
-        if !self.budget.proj
-            || !self.budget.beta
-            || self.budget.transparency != UnificationTransparency::Instances
+        if !self.budget.proj || !self.budget.beta || !self.budget.transparency.projects_instances()
         {
             return Ok(None);
         }

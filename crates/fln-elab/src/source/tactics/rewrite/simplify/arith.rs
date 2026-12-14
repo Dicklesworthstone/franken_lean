@@ -813,7 +813,7 @@ impl Context {
         self.simp_arith_defeq(
             instance,
             &constant(canonical),
-            UnificationTransparency::Instances,
+            UnificationTransparency::Implicit,
         )
     }
 
@@ -831,7 +831,7 @@ impl Context {
             Expr::const_(name(class), vec![Level::zero()]),
             [carrier, constant(homogeneous)],
         );
-        self.simp_arith_defeq(instance, &canonical, UnificationTransparency::Instances)
+        self.simp_arith_defeq(instance, &canonical, UnificationTransparency::Implicit)
     }
 
     fn simp_arith_of_nat_instance(
@@ -845,7 +845,7 @@ impl Context {
         self.simp_arith_defeq(
             instance,
             &Expr::app(constant("instOfNatNat"), value.clone()),
-            UnificationTransparency::Instances,
+            UnificationTransparency::Implicit,
         )
     }
 
