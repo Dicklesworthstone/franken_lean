@@ -71,16 +71,13 @@ pub(super) fn universe_instance(
     params: &[Name],
     levels: &[Level],
 ) -> Result<Expr, IngressError> {
-    // These cases already avoid the universe walk. Preserve both their zero
-    // work and their malformed-arity result; a cache lookup adds no value here.
-    if params.len() != levels.len() || params.is_empty() || !source.has_level_param() {
-        return fln_elab::universe::parameters::instantiate(
-            || preparation.tick(),
-            || unsupported("runtime universe substitution"),
-            source,
-            params,
-            levels,
-        );
+    // Arity is part of the runtime call even when specialization is a no-op.
+    // An unused map costs no nodes. Only build and validate it when needed.
+    if params.len() != levels.len() {
+        return Err(unsupported("runtime universe substitution"));
+    }
+    if params.is_empty() || !source.has_level_param() {
+        return Ok(source.clone());
     }
     preparation.tick()?;
     let key = (
