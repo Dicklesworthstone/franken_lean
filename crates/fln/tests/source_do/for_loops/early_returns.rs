@@ -131,32 +131,68 @@ fn unchosen_branches_and_unused_continuations_still_require_checking() {
     );
 }
 
-#[test]
-fn early_returns_execute_lazily_on_golem() {
-    let base = checked(&state_engine(), PROGRAM);
-    for (query, expected) in [
-        ("#eval (run true 0).state", "102"),
-        ("#eval (run false 0).state", "103"),
-        ("#eval (run true 0).value", "7"),
-        ("#eval (run false 0).value", "9"),
-    ] {
+fn assert_nat_results(base: &Engine, queries: &[(&str, &str)]) -> Result<(), String> {
+    for &(query, expected) in queries {
         let result = base
             .execute_source_definitions(
                 &[query.as_bytes()],
                 &KVMap::new(),
                 EngineExecutionLimits::new(limits().admission.kernel),
             )
-            .unwrap_or_else(|e| panic!("{query}: {e:?}"))
+            .map_err(|error| format!("{query}: {error:?}"))?
             .into_complete()
-            .unwrap();
-        let VmExit::Returned(value) = &result.executions.last().unwrap().exit else {
-            panic!("early return did not return")
+            .map_err(|error| format!("{query}: {error:?}"))?;
+        let Some(execution) = result.executions.last() else {
+            return Err(format!("missing execution for {query}"));
+        };
+        let VmExit::Returned(value) = &execution.exit else {
+            return Err(format!("{query} exited with {:?}", execution.exit));
         };
         assert_eq!(
             fln_vm::interpreter::nat_decimal(&value.value).as_deref(),
-            Some(expected)
+            Some(expected),
+            "{query}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn early_returns_execute_lazily_on_golem() -> Result<(), String> {
+    let base = checked(&state_engine(), PROGRAM);
+    assert_nat_results(
+        &base,
+        &[
+            ("#eval (run true 0).state", "102"),
+            ("#eval (run false 0).state", "103"),
+            ("#eval (run true 0).value", "7"),
+            ("#eval (run false 0).value", "9"),
+        ],
+    )
+}
+
+#[test]
+fn postponed_guard_uses_the_inferred_bind_value_on_golem() -> Result<(), String> {
+    let base = checked(
+        &state_engine(),
+        r#"
+def choose (flag : Bool) : State Nat := do
+  let n <- (do
+    if flag then return 7
+    return 8)
+  if n == 7 then return 3
+  return 4
+theorem first : (choose true 0).value = 3 := by rfl
+theorem second : (choose false 0).value = 4 := by rfl
+"#,
+    );
+    assert_nat_results(
+        &base,
+        &[
+            ("#eval (choose true 0).value", "3"),
+            ("#eval (choose false 0).value", "4"),
+        ],
+    )
 }
 
 #[test]
@@ -201,7 +237,7 @@ theorem functionNo : functionResult false 7 2 = 9 := by rfl
 }
 
 #[test]
-fn both_returning_branches_keep_an_unused_well_typed_suffix_lazy() {
+fn both_returning_branches_keep_an_unused_well_typed_suffix_lazy() -> Result<(), String> {
     let base = checked(
         &state_engine(),
         r#"
@@ -219,25 +255,11 @@ theorem firstBranch : (bothReturn true 0).state = 102 := by rfl
 theorem secondBranch : (bothReturn false 0).state = 103 := by rfl
 "#,
     );
-    for (query, expected) in [
-        ("#eval (bothReturn true 0).state", "102"),
-        ("#eval (bothReturn false 0).state", "103"),
-    ] {
-        let result = base
-            .execute_source_definitions(
-                &[query.as_bytes()],
-                &KVMap::new(),
-                EngineExecutionLimits::new(limits().admission.kernel),
-            )
-            .unwrap_or_else(|e| panic!("{query}: {e:?}"))
-            .into_complete()
-            .unwrap();
-        let VmExit::Returned(value) = &result.executions.last().unwrap().exit else {
-            panic!("returning branch did not return")
-        };
-        assert_eq!(
-            fln_vm::interpreter::nat_decimal(&value.value).as_deref(),
-            Some(expected)
-        );
-    }
+    assert_nat_results(
+        &base,
+        &[
+            ("#eval (bothReturn true 0).state", "102"),
+            ("#eval (bothReturn false 0).state", "103"),
+        ],
+    )
 }

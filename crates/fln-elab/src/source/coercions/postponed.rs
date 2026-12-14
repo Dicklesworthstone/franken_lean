@@ -146,14 +146,19 @@ impl Context {
         for record in pending {
             self.tick()?;
             let saved = std::mem::replace(&mut self.txn.lctx, record.lctx.clone());
-            let completed = self.complete_coercion(&record.term, &record.expected);
+            // After a binder closes, the placeholder can be a pattern like
+            // `?p n`. Its equation needs the same locals as the coercion:
+            // restoring the outer scope first loses the pattern variable n.
+            let completed = match self.complete_coercion(&record.term, &record.expected) {
+                Ok(Some(value)) => self.constrain(&record.hole, &value).map(|()| true),
+                Ok(None) => Ok(false),
+                Err(error) => Err(error),
+            };
             self.txn.lctx = saved;
-            match completed? {
-                Some(value) => {
-                    self.constrain(&record.hole, &value)?;
-                    progressed = true;
-                }
-                None => waiting.push(record),
+            if completed? {
+                progressed = true;
+            } else {
+                waiting.push(record);
             }
         }
         let added = std::mem::replace(&mut self.postponed_coercions, waiting);
