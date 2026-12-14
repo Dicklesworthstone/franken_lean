@@ -489,3 +489,118 @@ fn typed_lambda_equation_capture_does_not_bypass_written_domain_checks() {
     );
     assert!(refused.starts_with("elaboration"), "{refused}");
 }
+
+#[test]
+fn implicit_lambda_equations_preserve_inference_and_binder_styles() {
+    use fln_core::expr::{BinderInfo, ExprNode};
+
+    let base = check(
+        &engine(),
+        r#"
+def hiddenPair : {a b : Nat} → Nat → Nat :=
+  fun {a b : Nat} (n : Nat) => match n with
+  | 0 => a
+  | k+1 => b + k
+def implicitChoice : {α : Type} → α → Nat → α :=
+  fun {α} (x : α) (n : Nat) => match n with
+  | 0 => x
+  | k+1 => x
+def strictChoice : ⦃α : Type⦄ → α → Nat → α :=
+  fun ⦃α⦄ (x : α) (n : Nat) => match n with
+  | 0 => x
+  | k+1 => x
+class EquationValue (α : Type) where
+  value : α
+def classChoice : {α : Type} → [inst : EquationValue α] → Nat → α :=
+  fun {α} [inst : EquationValue α] (n : Nat) => match n with
+  | 0 => EquationValue.value
+  | k+1 => EquationValue.value
+def anonymousChoice : {α : Type} → [EquationValue α] → Nat → α :=
+  fun {α} [EquationValue α] (n : Nat) => match n with
+  | 0 => EquationValue.value
+  | k+1 => EquationValue.value
+"#,
+    );
+    for (generated, source, expected) in [
+        (
+            "hiddenPair.eq_2",
+            "theorem result (a b k : Nat) : hiddenPair (a := a) (b := b) (k + 1) = b + k := hiddenPair.eq_2 (a := a) (b := b) k",
+            vec![
+                BinderInfo::Implicit,
+                BinderInfo::Implicit,
+                BinderInfo::Default,
+            ],
+        ),
+        (
+            "implicitChoice.eq_2",
+            "theorem result {α : Type} (x : α) (k : Nat) : implicitChoice x (k + 1) = x := implicitChoice.eq_2 x k",
+            vec![
+                BinderInfo::Implicit,
+                BinderInfo::Default,
+                BinderInfo::Default,
+            ],
+        ),
+        (
+            "strictChoice.eq_2",
+            "theorem result {α : Type} (x : α) (k : Nat) : strictChoice x (k + 1) = x := strictChoice.eq_2 x k",
+            vec![
+                BinderInfo::StrictImplicit,
+                BinderInfo::Default,
+                BinderInfo::Default,
+            ],
+        ),
+        (
+            "classChoice.eq_2",
+            "theorem result {α : Type} [inst : EquationValue α] (k : Nat) : classChoice (α := α) (k + 1) = EquationValue.value := classChoice.eq_2 k",
+            vec![
+                BinderInfo::Implicit,
+                BinderInfo::InstImplicit,
+                BinderInfo::Default,
+            ],
+        ),
+        (
+            "anonymousChoice.eq_2",
+            "theorem result {α : Type} [inst : EquationValue α] (k : Nat) : anonymousChoice (α := α) (k + 1) = EquationValue.value := anonymousChoice.eq_2 k",
+            vec![
+                BinderInfo::Implicit,
+                BinderInfo::InstImplicit,
+                BinderInfo::Default,
+            ],
+        ),
+    ] {
+        assert!(!base.environment().contains(&name(generated)));
+        let after = check(&base, source);
+        let Some(ConstantInfo::Thm(theorem)) = after.environment().find(&name(generated)) else {
+            panic!("{generated} is not an admitted theorem");
+        };
+        let mut type_ = &theorem.base.type_;
+        let mut actual = Vec::new();
+        while let ExprNode::ForallE {
+            binder_info, body, ..
+        } = type_.node()
+        {
+            actual.push(*binder_info);
+            type_ = body;
+        }
+        assert_eq!(actual, expected, "{generated}");
+    }
+    for function in ["classChoice", "anonymousChoice"] {
+        for proof in [
+            format!("by rw [{function}]"),
+            format!("by simp only [{function}]"),
+        ] {
+            check(
+                &base,
+                &format!("theorem result {{α : Type}} [inst : EquationValue α] (k : Nat) : {function} (α := α) (k + 1) = EquationValue.value := {proof}"),
+            );
+        }
+    }
+    for source in [
+        "def wrong : {n : Nat} → Nat → Nat := fun {n : Bool} (m : Nat) => match m with | 0 => 0 | k+1 => k",
+        "def wrong := fun [inst : Nat] (n : Nat) => match n with | 0 => 0 | k+1 => k",
+        "def wrong := fun [Nat] (n : Nat) => match n with | 0 => 0 | k+1 => k",
+    ] {
+        let refused = reject(&base, source);
+        assert!(refused.starts_with("elaboration"), "{refused}");
+    }
+}

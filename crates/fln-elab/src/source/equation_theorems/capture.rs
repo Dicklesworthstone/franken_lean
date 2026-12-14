@@ -14,8 +14,8 @@
 //!
 //! Modelled: discriminants that are the definition's own parameters (section variables and
 //! named lambda binders, including typed groups, and a recursive call naming the definition
-//! with or without its namespace), patterns that are variables, `_`, constructor applications (by name, `.c`,
-//! `⟨…⟩`, a tuple), `Nat` literals and `n + k`, list literals and `::`, and `x@p`, over
+//! with or without its namespace), patterns that are variables, `_`, constructor applications
+//! (by name, `.c`, `⟨…⟩`, a tuple), `Nat` literals and `n + k`, list literals and `::`, and `x@p`, over
 //! inductive types without indices.
 //!
 //! The pin shares a matcher between matches of the same shape (`mkMatcherAuxDefinition` keys
@@ -1472,10 +1472,49 @@ pub(in crate::source) type WrittenAlternative<'a> = (Vec<&'a Syntax>, &'a Syntax
 /// An inductive type, or a constructor's type, at the levels and parameters of an instance.
 type Instance<T> = (T, Vec<Level>, Vec<Expr>);
 
-/// A plain identifier or a typed group of identifiers, as funBinder parses it.
+/// Bracketed implicit binders are telescope entries, never lambda patterns.
+fn implicit_lambda_binder(syntax: &Syntax) -> bool {
+    for (kind, left, right) in [
+        ("implicitBinder", "{", "}"),
+        ("strictImplicitBinder", "⦃", "⦄"),
+    ] {
+        let Some(parts) = node_args(syntax, &parser_kind(&["Term", kind])) else {
+            continue;
+        };
+        let [open, names, annotation, close] = parts else {
+            return false;
+        };
+        let named = null_args(names).is_some_and(|names| {
+            !names.is_empty() && names.iter().all(|name| matches!(name, Syntax::Ident { .. }))
+        });
+        let annotated = match null_args(annotation) {
+            Some([]) => true,
+            Some([Syntax::Atom { val, .. }, _]) => val == ":",
+            _ => false,
+        };
+        return named
+            && annotated
+            && binders::expect_delimiter(open, left, "lambda binder opener").is_ok()
+            && binders::expect_delimiter(close, right, "lambda binder closer").is_ok();
+    }
+    let Some([open, named, _, close]) = node_args(syntax, &parser_kind(&["Term", "instBinder"]))
+    else {
+        return false;
+    };
+    let valid_name = match null_args(named) {
+        Some([]) => true,
+        Some([Syntax::Ident { .. }, Syntax::Atom { val, .. }]) => val == ":",
+        _ => false,
+    };
+    valid_name
+        && binders::expect_delimiter(open, "[", "instance binder opener").is_ok()
+        && binders::expect_delimiter(close, "]", "instance binder closer").is_ok()
+}
+
+/// An ordinary lambda binder whose checked parameter can be captured directly.
 /// Other ascribed terms are patterns, whose destructuring changes the telescope.
 fn named_lambda_binder(syntax: &Syntax) -> bool {
-    if matches!(syntax, Syntax::Ident { .. }) {
+    if matches!(syntax, Syntax::Ident { .. }) || implicit_lambda_binder(syntax) {
         return true;
     }
     let Some([open, names, colon, type_, close]) =
@@ -1511,7 +1550,7 @@ fn named_lambda_binder(syntax: &Syntax) -> bool {
         })
 }
 
-/// The written body under ordinary named lambdas, including typed groups.
+/// The written body under ordinary lambdas, including typed and implicit groups.
 /// Capture opens the checked value's lambdas, retaining every checked domain
 /// and binder name. The ordinary elaborator validates all written annotations.
 pub(in crate::source) fn under_lambdas(mut body: &Syntax) -> &Syntax {
