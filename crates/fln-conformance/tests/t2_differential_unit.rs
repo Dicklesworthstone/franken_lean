@@ -618,6 +618,18 @@ source_ladder\texamples/id.lean\taccept\taccept\tidentical\tidentical\tidentical
         T2RatchetLedger::parse(&bad_pop),
         Err(LedgerParseError::PopulationDigestMismatch { .. })
     ));
+
+    // Empty family or empty file column is refused at parse time.
+    let empty_family = valid.replace("source_ladder\texamples/id.lean", "\texamples/id.lean");
+    assert!(matches!(
+        T2RatchetLedger::parse(&empty_family),
+        Err(LedgerParseError::MalformedRow { .. })
+    ));
+    let empty_file = valid.replace("source_ladder\texamples/id.lean", "source_ladder\t");
+    assert!(matches!(
+        T2RatchetLedger::parse(&empty_file),
+        Err(LedgerParseError::MalformedRow { .. })
+    ));
 }
 
 #[test]
@@ -934,7 +946,18 @@ source_ladder\texamples/b.lean\taccept\taccept\tidentical\tidentical\tidentical\
         },
     ];
 
-    // 1. Dropping a file is refused before touching disk.
+    // 1. Duplicate observed file is refused (cannot double-count family floors).
+    let dup_obs = vec![observed[0].clone(), observed[0].clone()];
+    let dup_err = plan_epoch_migration(&old_ledger, &new_id, &dup_obs, &BTreeMap::new(), |_| {
+        "verified".to_owned()
+    })
+    .unwrap_err();
+    assert!(matches!(
+        dup_err,
+        MigrationError::DuplicateObservedFile { .. }
+    ));
+
+    // 2. Dropping a file is refused before touching disk.
     let dropped_err = plan_epoch_migration(
         &old_ledger,
         &new_id,
@@ -1004,6 +1027,42 @@ source_ladder\texamples/b.lean\taccept\taccept\tidentical\tidentical\tidentical\
             }
         })
         .unwrap();
+    // Colliding backup/output or report/old paths are refused while preserving baseline bytes.
+    assert!(matches!(
+        execute_epoch_migration(
+            &explained_plan,
+            &observed,
+            &old_path,
+            &old_path,
+            &old_path,
+            &report_path,
+            "controls=PASS",
+            true,
+        ),
+        Err(MigrationError::Io {
+            stage: "validate backup path",
+            ..
+        })
+    ));
+    assert_eq!(fs::read(&old_path).unwrap(), legacy_v1.as_bytes());
+    assert!(matches!(
+        execute_epoch_migration(
+            &explained_plan,
+            &observed,
+            &old_path,
+            &old_path,
+            &backup_path,
+            &old_path,
+            "controls=PASS",
+            false,
+        ),
+        Err(MigrationError::Io {
+            stage: "validate report path",
+            ..
+        })
+    ));
+    assert_eq!(fs::read(&old_path).unwrap(), legacy_v1.as_bytes());
+
     execute_epoch_migration(
         &explained_plan,
         &observed,

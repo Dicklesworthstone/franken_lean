@@ -401,13 +401,15 @@ impl Preparation<'_> {
         let has_tag_extern = externs
             .and_then(|table| table.get(&get_tag_name))
             .is_some_and(|entries| {
-                entries.iter().any(|entry| {
-                    matches!(
-                        entry,
-                        fln_elab::externs::ExternEntry::Standard { symbol, .. }
-                            if symbol == "lean_obj_tag_nat"
-                    )
-                })
+                !entries.is_empty()
+                    && entries.iter().all(|entry| {
+                        matches!(
+                            entry,
+                            fln_elab::externs::ExternEntry::Standard { backend, symbol }
+                                if (backend == &name("all") || backend == &name("c"))
+                                    && symbol == "lean_obj_tag_nat"
+                        )
+                    })
             });
         if !has_tag_extern {
             return Ok(false);
@@ -1025,6 +1027,28 @@ mod tests {
             .unwrap();
             assert!(
                 !Preparation::new(&extern_env, IngressLimits::default())
+                    .logical_ctor_idx_implementation(&name("Bool.ctorIdx"))
+                    .unwrap()
+            );
+
+            // A mixed/poisoned extern table on `getObjTagNat` disqualifies the shortcut too.
+            let poisoned_tag_env = fln_elab::externs::register(
+                environment,
+                &name("getObjTagNat"),
+                vec![
+                    fln_elab::externs::ExternEntry::Standard {
+                        backend: name("c"),
+                        symbol: "lean_obj_tag_nat".to_owned(),
+                    },
+                    fln_elab::externs::ExternEntry::Standard {
+                        backend: name("all"),
+                        symbol: "custom_tag_override".to_owned(),
+                    },
+                ],
+            )
+            .unwrap();
+            assert!(
+                !Preparation::new(&poisoned_tag_env, IngressLimits::default())
                     .logical_ctor_idx_implementation(&name("Bool.ctorIdx"))
                     .unwrap()
             );

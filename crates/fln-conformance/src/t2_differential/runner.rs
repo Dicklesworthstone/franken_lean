@@ -1054,10 +1054,31 @@ pub fn run_file_scale_differential(
     }
 
     if let Some(log_path) = &options.log_path {
-        let mut log_journal = CheckpointJournal::load(log_path).map_err(RunError::Runtime)?;
-        for row in &observed {
-            log_journal.record(row.clone()).map_err(RunError::Runtime)?;
+        if let Some(parent) = log_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                RunError::Runtime(format!("create log dir {}: {e}", parent.display()))
+            })?;
         }
+        // Emit deterministic, deduplicated, single-epoch machine-readable JSONL
+        // via sibling staging + atomic rename so re-running with the same `--log`
+        // path never appends duplicate or cross-epoch records.
+        let mut sorted: Vec<&ObservedFileRow> = observed.iter().collect();
+        sorted.sort_by(|a, b| a.file.cmp(&b.file));
+        let mut rendered = String::new();
+        for row in sorted {
+            rendered.push_str(&row.to_jsonl_line());
+            rendered.push('\n');
+        }
+        let mut staged = log_path.as_os_str().to_os_string();
+        staged.push(format!(".staging.{}", std::process::id()));
+        let staged_path = PathBuf::from(staged);
+        fs::write(&staged_path, rendered.as_bytes()).map_err(|e| {
+            RunError::Runtime(format!("write staged log {}: {e}", staged_path.display()))
+        })?;
+        fs::rename(&staged_path, log_path)
+            .map_err(|e| RunError::Runtime(format!("publish log {}: {e}", log_path.display())))?;
     }
 
     let mut per_family: BTreeMap<String, FamilySummary> = BTreeMap::new();

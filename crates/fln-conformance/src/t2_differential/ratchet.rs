@@ -663,6 +663,18 @@ impl T2RatchetLedger {
         source_digest: &str,
         rest: &[&str],
     ) -> Result<T2LedgerRow, LedgerParseError> {
+        if family.trim().is_empty() {
+            return Err(LedgerParseError::MalformedRow {
+                line: line_no,
+                detail: "empty family column".to_owned(),
+            });
+        }
+        if file.trim().is_empty() {
+            return Err(LedgerParseError::MalformedRow {
+                line: line_no,
+                detail: "empty file column".to_owned(),
+            });
+        }
         let pin_verdict =
             SideVerdict::parse(rest[0]).ok_or_else(|| LedgerParseError::MalformedRow {
                 line: line_no,
@@ -1398,6 +1410,7 @@ impl EpochMigrationDiff {
 /// MUST retain its exact prior bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrationError {
+    DuplicateObservedFile { files: Vec<String> },
     FalseAccept { files: Vec<String> },
     Inconclusive { files: Vec<String> },
     DroppedFiles { files: Vec<String> },
@@ -1411,6 +1424,7 @@ pub enum MigrationError {
 impl MigrationError {
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::DuplicateObservedFile { .. } => "MIGRATION_DUPLICATE_OBSERVED_FILE",
             Self::FalseAccept { .. } => "MIGRATION_FALSE_ACCEPT",
             Self::Inconclusive { .. } => "MIGRATION_INCONCLUSIVE",
             Self::DroppedFiles { .. } => "MIGRATION_DROPPED_FILES",
@@ -1426,6 +1440,11 @@ impl MigrationError {
 impl fmt::Display for MigrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateObservedFile { files } => write!(
+                f,
+                "[{}] refusing migration with duplicate observed file(s): {files:?}",
+                self.code()
+            ),
             Self::FalseAccept { files } => write!(
                 f,
                 "[{}] refusing migration with false accept(s): {files:?}",
@@ -1497,6 +1516,7 @@ pub fn plan_epoch_migration<F>(
 where
     F: Fn(&ObservedFileRow) -> String,
 {
+    let mut duplicates = Vec::new();
     let mut row_identity_problems = Vec::new();
     let mut false_accepts = Vec::new();
     let mut inconclusives = Vec::new();
@@ -1504,6 +1524,19 @@ where
     let mut by_file: BTreeMap<String, &ObservedFileRow> = BTreeMap::new();
 
     for row in observed {
+        if by_file.contains_key(&row.file) {
+            duplicates.push(row.file.clone());
+            continue;
+        }
+        if row.source_digest.trim().is_empty() {
+            row_identity_problems.push(RatchetProblem::new(
+                RatchetProblemKind::RowSourceDigestMismatch,
+                Some(row.file.clone()),
+                Some("non-empty source_digest".to_owned()),
+                Some(row.source_digest.clone()),
+                format!("{}: empty source_digest in migration observation", row.file),
+            ));
+        }
         if row.pin_tag != new_identity.pin_tag {
             row_identity_problems.push(RatchetProblem::new(
                 RatchetProblemKind::RowPinTagMismatch,
@@ -1554,6 +1587,9 @@ where
         by_file.insert(row.file.clone(), row);
     }
 
+    if !duplicates.is_empty() {
+        return Err(MigrationError::DuplicateObservedFile { files: duplicates });
+    }
     if !row_identity_problems.is_empty() {
         return Err(MigrationError::RowIdentityMismatch {
             problems: row_identity_problems,
@@ -1705,6 +1741,20 @@ where
         old.family_floors.clone(),
         new_rows,
     );
+    if candidate_ledger.population_digest != new_identity.population_digest {
+        return Err(MigrationError::RowIdentityMismatch {
+            problems: vec![RatchetProblem::new(
+                RatchetProblemKind::LedgerPopulationDigestMismatch,
+                None,
+                Some(new_identity.population_digest.clone()),
+                Some(candidate_ledger.population_digest.clone()),
+                format!(
+                    "candidate migration population_digest mismatch: expected active run population_digest={:?}, observed rows hashed to {:?}",
+                    new_identity.population_digest, candidate_ledger.population_digest
+                ),
+            )],
+        });
+    }
     let diff = EpochMigrationDiff {
         old_schema: old.schema.clone(),
         old_pin_tag: old.pin_tag.clone(),
@@ -1727,14 +1777,32 @@ where
     })
 }
 
+fn normalized_path_identity(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent_dir) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Execute a deliberate epoch migration atomically.
 ///
 /// * Writes the comparison report to `report_path`.
 /// * If `publish` is `false`, leaves `output_ledger_path` untouched (dry-run review mode).
 /// * If `publish` is `true`, refuses when any Reference verdict change or lost T2 identity
-///   lacks a reviewed explanation, backs up `old_ledger_path` verbatim to `backup_ledger_path`,
-///   re-parses and self-verifies the rendered new ledger against `observed`, and publishes via
-///   sibling staging file + atomic rename so any failure preserves prior baseline bytes verbatim.
+///   lacks a reviewed explanation, refuses colliding report/backup/output paths, backs up
+///   `old_ledger_path` verbatim to `backup_ledger_path`, re-parses and self-verifies the
+///   rendered new ledger against `observed`, and publishes via sibling staging file + atomic
+///   rename so any failure preserves prior baseline bytes verbatim.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_epoch_migration(
     plan: &EpochMigrationPlan,
@@ -1746,6 +1814,26 @@ pub fn execute_epoch_migration(
     control_summary: &str,
     publish: bool,
 ) -> Result<(), MigrationError> {
+    let old_id = normalized_path_identity(old_ledger_path);
+    let out_id = normalized_path_identity(output_ledger_path);
+    let backup_id = normalized_path_identity(backup_ledger_path);
+    let report_id = normalized_path_identity(report_path);
+
+    if report_id == old_id || report_id == out_id || report_id == backup_id {
+        return Err(MigrationError::Io {
+            stage: "validate report path",
+            detail: "report_path must be distinct from old, output, and backup ledger paths"
+                .to_owned(),
+        });
+    }
+    if publish && backup_id == out_id {
+        return Err(MigrationError::Io {
+            stage: "validate backup path",
+            detail: "backup_ledger_path must be distinct from output_ledger_path so the old baseline is retained"
+                .to_owned(),
+        });
+    }
+
     if let Some(parent) = report_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1786,7 +1874,7 @@ pub fn execute_epoch_migration(
         stage: "read old baseline for backup",
         detail: format!("{}: {e}", old_ledger_path.display()),
     })?;
-    if backup_ledger_path != old_ledger_path {
+    if backup_id != old_id {
         if let Some(parent) = backup_ledger_path.parent()
             && !parent.as_os_str().is_empty()
         {
