@@ -1092,6 +1092,16 @@ fn driver_cli_validates_arguments_before_configuration_and_reserves_lake_options
         assert!(help.stderr.is_empty(), "{help:?}");
     }
     let builtin = package.run(&["lint", "--builtin-only"], None);
-    assert_eq!(builtin.status.code(), Some(1), "{builtin:?}");
+    assert_eq!(builtin.status.code(), Some(5), "{builtin:?}");
     assert!(text(&builtin.stderr).contains("unavailable"), "{builtin:?}");
+    let builtin_json = package.run(&["--json", "lint", "--builtin-only"], None);
+    assert_eq!(builtin_json.status.code(), Some(5), "{builtin_json:?}");
+    assert!(
+        text(&builtin_json.stderr).contains("\"status\":\"unsupported\""),
+        "{builtin_json:?}"
+    );
+    assert!(
+        text(&builtin_json.stderr).contains("unavailable"),
+        "{builtin_json:?}"
+    );
 }
