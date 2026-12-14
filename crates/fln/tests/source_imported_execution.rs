@@ -132,8 +132,10 @@ fn real_imports_execute_in_exact_module_worlds_and_keep_query_candidates_private
         assert_eq!(values(&run(&imported, &decisions, "Main")), [vec![42]]);
 
         // The real word families are checked records, while the isolated
-        // numeric seed uses opaque native scalars with a different ABI.
-        let words = [("Main", "prelude\nimport Init.Prelude\n#eval UInt32.toNat (UInt32.ofNatLT 42 (by decide))\n#eval BitVec.toNat (UInt32.toBitVec (UInt32.ofNatLT 65 (by decide)))\n#eval BitVec.toNat (UInt64.toBitVec (UInt64.ofNatLT 42 (by decide)))\n#eval UInt32.toNat (Char.val (Char.ofNat 65))\n#eval UInt32.toNat (Char.val (Char.ofNat 55296))")];
+        // numeric seed uses opaque native scalars with a different ABI. The
+        // bounds are Prelude term proofs: `Init.Prelude` declares no `decide`
+        // tactic, and the pin refuses `by decide` there ("unknown tactic").
+        let words = [("Main", "prelude\nimport Init.Prelude\n#eval UInt32.toNat (UInt32.ofNatLT 42 (Nat.le_of_ble_eq_true rfl))\n#eval BitVec.toNat (UInt32.toBitVec (UInt32.ofNatLT 65 (Nat.le_of_ble_eq_true rfl)))\n#eval BitVec.toNat (UInt64.toBitVec (UInt64.ofNatLT 42 (Nat.le_of_ble_eq_true rfl)))\n#eval UInt32.toNat (Char.val (Char.ofNat 65))\n#eval UInt32.toNat (Char.val (Char.ofNat 55296))")];
         assert_eq!(values(&run(&imported, &words, "Main")), [vec![42, 65, 42, 65, 0]]);
 
         // Both siblings allocate an evaluation candidate at command zero in
