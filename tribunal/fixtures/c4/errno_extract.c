@@ -43,10 +43,17 @@ int main(void) {
            offsetof(struct stat, st_nlink));
     printf("pub(crate) const STAT_ST_SIZE_OFFSET: usize = %zu;\n",
            offsetof(struct stat, st_size));
+#ifdef __APPLE__
+    printf("pub(crate) const STAT_ST_ATIM_OFFSET: usize = %zu;\n",
+           offsetof(struct stat, st_atimespec));
+    printf("pub(crate) const STAT_ST_MTIM_OFFSET: usize = %zu;\n",
+           offsetof(struct stat, st_mtimespec));
+#else
     printf("pub(crate) const STAT_ST_ATIM_OFFSET: usize = %zu;\n",
            offsetof(struct stat, st_atim));
     printf("pub(crate) const STAT_ST_MTIM_OFFSET: usize = %zu;\n",
            offsetof(struct stat, st_mtim));
+#endif
     printf("pub(crate) const S_IFMT_MASK: u32 = %u;\n", (unsigned)S_IFMT);
     printf("pub(crate) const S_IFDIR_BITS: u32 = %u;\n", (unsigned)S_IFDIR);
     printf("pub(crate) const S_IFREG_BITS: u32 = %u;\n", (unsigned)S_IFREG);

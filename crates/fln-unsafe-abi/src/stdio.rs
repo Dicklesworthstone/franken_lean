@@ -29,11 +29,11 @@
 //!   spawning thread's current set (`MK_THREAD_LOCAL_GET`, io.cpp:115-117),
 //!   so a `get_set` on one thread is invisible to every other.
 //!
-//! Platform posture: Linux/glibc only, exactly like the loader door
-//! (`door.rs`) and the layout mirrors' target gate in `lib.rs`. Every
-//! platform constant below is MEASURED from this platform's own headers by
-//! `tribunal/fixtures/c4/errno_extract.c` rather than transcribed — rerun it
-//! to re-derive the table.
+//! Platform posture: Linux (glibc) and macOS (Darwin `libSystem`), matching
+//! the loader door (`door.rs`) and the 64-bit little-endian target gate in
+//! `lib.rs`. Every platform constant below is MEASURED from each platform's own
+//! headers by `tribunal/fixtures/c4/errno_extract.c` rather than transcribed —
+//! rerun it to re-derive the table.
 
 use core::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;
@@ -46,9 +46,22 @@ use crate::{object, rc, tagged};
 // UNSAFE-LEDGER: FLN-UL-0267
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    /// glibc's `FILE *stdin/stdout/stderr` data symbols.
+    /// Process `FILE *` standard stream globals: glibc `stdin`/`stdout`/`stderr`
+    /// on Linux, Darwin `libSystem` `__stdinp`/`__stdoutp`/`__stderrp` on macOS.
+    #[cfg(target_os = "linux")]
     static stdin: *mut c_void;
+    #[cfg(target_os = "linux")]
     static stdout: *mut c_void;
+    #[cfg(target_os = "linux")]
+    static stderr: *mut c_void;
+    #[cfg(target_os = "macos")]
+    #[link_name = "__stdinp"]
+    static stdin: *mut c_void;
+    #[cfg(target_os = "macos")]
+    #[link_name = "__stdoutp"]
+    static stdout: *mut c_void;
+    #[cfg(target_os = "macos")]
+    #[link_name = "__stderrp"]
     static stderr: *mut c_void;
     // C's `open` is variadic (the mode is present only with O_CREAT); the
     // pinned nightly's `invalid_runtime_symbol_definitions` denies a fixed
@@ -81,91 +94,186 @@ unsafe extern "C" {
     /// C11 `_Exit` — what `std::_Exit` is specified as (immediate
     /// termination, no atexit handlers, no stdio flush).
     fn _Exit(code: c_int) -> !;
-    /// glibc's thread-local `errno` accessor (what the `errno` macro reads).
+    /// Thread-local `errno` accessor: glibc `__errno_location` on Linux,
+    /// Darwin `libSystem` `__error` on macOS.
+    #[cfg(target_os = "linux")]
+    fn __errno_location() -> *mut c_int;
+    #[cfg(target_os = "macos")]
+    #[link_name = "__error"]
     fn __errno_location() -> *mut c_int;
 }
 
-// Measured constants (errno_extract.c on this platform's headers; Linux
-// asm-generic values, arch-uniform for x86-64/aarch64).
-pub(crate) const EINTR: c_int = 4;
-pub(crate) const ELOOP: c_int = 40;
-pub(crate) const ENAMETOOLONG: c_int = 36;
-pub(crate) const EDESTADDRREQ: c_int = 89;
-pub(crate) const EBADF: c_int = 9;
-pub(crate) const EDOM: c_int = 33;
-pub(crate) const EINVAL: c_int = 22;
-pub(crate) const EILSEQ: c_int = 84;
-pub(crate) const ENOEXEC: c_int = 8;
-pub(crate) const ENOSTR: c_int = 60;
-pub(crate) const ENOTCONN: c_int = 107;
-pub(crate) const ENOTSOCK: c_int = 88;
-pub(crate) const ENOENT: c_int = 2;
-pub(crate) const EACCES: c_int = 13;
-pub(crate) const EROFS: c_int = 30;
-pub(crate) const ECONNABORTED: c_int = 103;
-pub(crate) const EFBIG: c_int = 27;
-pub(crate) const EPERM: c_int = 1;
-pub(crate) const EMFILE: c_int = 24;
-pub(crate) const ENFILE: c_int = 23;
-pub(crate) const ENOSPC: c_int = 28;
-pub(crate) const E2BIG: c_int = 7;
-pub(crate) const EAGAIN: c_int = 11;
-pub(crate) const EMLINK: c_int = 31;
-pub(crate) const EMSGSIZE: c_int = 90;
-pub(crate) const ENOBUFS: c_int = 105;
-pub(crate) const ENOLCK: c_int = 37;
-pub(crate) const ENOMEM: c_int = 12;
-pub(crate) const ENOSR: c_int = 63;
-pub(crate) const EISDIR: c_int = 21;
-pub(crate) const EBADMSG: c_int = 74;
-pub(crate) const ENOTDIR: c_int = 20;
-pub(crate) const ENXIO: c_int = 6;
-pub(crate) const EHOSTUNREACH: c_int = 113;
-pub(crate) const ENETUNREACH: c_int = 101;
-pub(crate) const ECHILD: c_int = 10;
-pub(crate) const ECONNREFUSED: c_int = 111;
-pub(crate) const ENODATA: c_int = 61;
-pub(crate) const ENOMSG: c_int = 42;
-pub(crate) const ESRCH: c_int = 3;
-pub(crate) const EEXIST: c_int = 17;
-pub(crate) const EINPROGRESS: c_int = 115;
-pub(crate) const EISCONN: c_int = 106;
-pub(crate) const EIO: c_int = 5;
-pub(crate) const ENOTEMPTY: c_int = 39;
-pub(crate) const ENOTTY: c_int = 25;
-pub(crate) const ECONNRESET: c_int = 104;
-pub(crate) const EIDRM: c_int = 43;
-pub(crate) const ENETDOWN: c_int = 100;
-pub(crate) const ENETRESET: c_int = 102;
-pub(crate) const ENOLINK: c_int = 67;
-pub(crate) const EPIPE: c_int = 32;
-pub(crate) const EPROTO: c_int = 71;
-pub(crate) const EPROTONOSUPPORT: c_int = 93;
-pub(crate) const EPROTOTYPE: c_int = 91;
-pub(crate) const ETIME: c_int = 62;
-pub(crate) const ETIMEDOUT: c_int = 110;
-pub(crate) const EADDRINUSE: c_int = 98;
-pub(crate) const EBUSY: c_int = 16;
-pub(crate) const EDEADLK: c_int = 35;
-pub(crate) const ETXTBSY: c_int = 26;
-pub(crate) const EADDRNOTAVAIL: c_int = 99;
-pub(crate) const EAFNOSUPPORT: c_int = 97;
-pub(crate) const ENODEV: c_int = 19;
-pub(crate) const ENOPROTOOPT: c_int = 92;
-pub(crate) const ENOSYS: c_int = 38;
-pub(crate) const EOPNOTSUPP: c_int = 95;
-pub(crate) const ERANGE: c_int = 34;
-pub(crate) const ESPIPE: c_int = 29;
-pub(crate) const EXDEV: c_int = 18;
-pub(crate) const EFAULT: c_int = 14;
+// Measured constants (tribunal/fixtures/c4/errno_extract.c on each target's
+// native headers: Linux asm-generic x86-64/aarch64 vs Darwin x86-64/arm64).
+#[cfg(target_os = "linux")]
+mod platform_consts {
+    use core::ffi::c_int;
+
+    pub(crate) const EINTR: c_int = 4;
+    pub(crate) const ELOOP: c_int = 40;
+    pub(crate) const ENAMETOOLONG: c_int = 36;
+    pub(crate) const EDESTADDRREQ: c_int = 89;
+    pub(crate) const EBADF: c_int = 9;
+    pub(crate) const EDOM: c_int = 33;
+    pub(crate) const EINVAL: c_int = 22;
+    pub(crate) const EILSEQ: c_int = 84;
+    pub(crate) const ENOEXEC: c_int = 8;
+    pub(crate) const ENOSTR: c_int = 60;
+    pub(crate) const ENOTCONN: c_int = 107;
+    pub(crate) const ENOTSOCK: c_int = 88;
+    pub(crate) const ENOENT: c_int = 2;
+    pub(crate) const EACCES: c_int = 13;
+    pub(crate) const EROFS: c_int = 30;
+    pub(crate) const ECONNABORTED: c_int = 103;
+    pub(crate) const EFBIG: c_int = 27;
+    pub(crate) const EPERM: c_int = 1;
+    pub(crate) const EMFILE: c_int = 24;
+    pub(crate) const ENFILE: c_int = 23;
+    pub(crate) const ENOSPC: c_int = 28;
+    pub(crate) const E2BIG: c_int = 7;
+    pub(crate) const EAGAIN: c_int = 11;
+    pub(crate) const EMLINK: c_int = 31;
+    pub(crate) const EMSGSIZE: c_int = 90;
+    pub(crate) const ENOBUFS: c_int = 105;
+    pub(crate) const ENOLCK: c_int = 37;
+    pub(crate) const ENOMEM: c_int = 12;
+    pub(crate) const ENOSR: c_int = 63;
+    pub(crate) const EISDIR: c_int = 21;
+    pub(crate) const EBADMSG: c_int = 74;
+    pub(crate) const ENOTDIR: c_int = 20;
+    pub(crate) const ENXIO: c_int = 6;
+    pub(crate) const EHOSTUNREACH: c_int = 113;
+    pub(crate) const ENETUNREACH: c_int = 101;
+    pub(crate) const ECHILD: c_int = 10;
+    pub(crate) const ECONNREFUSED: c_int = 111;
+    pub(crate) const ENODATA: c_int = 61;
+    pub(crate) const ENOMSG: c_int = 42;
+    pub(crate) const ESRCH: c_int = 3;
+    pub(crate) const EEXIST: c_int = 17;
+    pub(crate) const EINPROGRESS: c_int = 115;
+    pub(crate) const EISCONN: c_int = 106;
+    pub(crate) const EIO: c_int = 5;
+    pub(crate) const ENOTEMPTY: c_int = 39;
+    pub(crate) const ENOTTY: c_int = 25;
+    pub(crate) const ECONNRESET: c_int = 104;
+    pub(crate) const EIDRM: c_int = 43;
+    pub(crate) const ENETDOWN: c_int = 100;
+    pub(crate) const ENETRESET: c_int = 102;
+    pub(crate) const ENOLINK: c_int = 67;
+    pub(crate) const EPIPE: c_int = 32;
+    pub(crate) const EPROTO: c_int = 71;
+    pub(crate) const EPROTONOSUPPORT: c_int = 93;
+    pub(crate) const EPROTOTYPE: c_int = 91;
+    pub(crate) const ETIME: c_int = 62;
+    pub(crate) const ETIMEDOUT: c_int = 110;
+    pub(crate) const EADDRINUSE: c_int = 98;
+    pub(crate) const EBUSY: c_int = 16;
+    pub(crate) const EDEADLK: c_int = 35;
+    pub(crate) const ETXTBSY: c_int = 26;
+    pub(crate) const EADDRNOTAVAIL: c_int = 99;
+    pub(crate) const EAFNOSUPPORT: c_int = 97;
+    pub(crate) const ENODEV: c_int = 19;
+    pub(crate) const ENOPROTOOPT: c_int = 92;
+    pub(crate) const ENOSYS: c_int = 38;
+    pub(crate) const EOPNOTSUPP: c_int = 95;
+    pub(crate) const ERANGE: c_int = 34;
+    pub(crate) const ESPIPE: c_int = 29;
+    pub(crate) const EXDEV: c_int = 18;
+    pub(crate) const EFAULT: c_int = 14;
+    pub(super) const O_CREAT: c_int = 0x0040;
+    pub(super) const O_TRUNC: c_int = 0x0200;
+    pub(super) const O_EXCL: c_int = 0x0080;
+    pub(super) const O_APPEND: c_int = 0x0400;
+    pub(crate) const O_CLOEXEC: c_int = 0x0008_0000;
+}
+
+#[cfg(target_os = "macos")]
+mod platform_consts {
+    use core::ffi::c_int;
+
+    pub(crate) const EINTR: c_int = 4;
+    pub(crate) const ELOOP: c_int = 62;
+    pub(crate) const ENAMETOOLONG: c_int = 63;
+    pub(crate) const EDESTADDRREQ: c_int = 39;
+    pub(crate) const EBADF: c_int = 9;
+    pub(crate) const EDOM: c_int = 33;
+    pub(crate) const EINVAL: c_int = 22;
+    pub(crate) const EILSEQ: c_int = 92;
+    pub(crate) const ENOEXEC: c_int = 8;
+    pub(crate) const ENOSTR: c_int = 99;
+    pub(crate) const ENOTCONN: c_int = 57;
+    pub(crate) const ENOTSOCK: c_int = 38;
+    pub(crate) const ENOENT: c_int = 2;
+    pub(crate) const EACCES: c_int = 13;
+    pub(crate) const EROFS: c_int = 30;
+    pub(crate) const ECONNABORTED: c_int = 53;
+    pub(crate) const EFBIG: c_int = 27;
+    pub(crate) const EPERM: c_int = 1;
+    pub(crate) const EMFILE: c_int = 24;
+    pub(crate) const ENFILE: c_int = 23;
+    pub(crate) const ENOSPC: c_int = 28;
+    pub(crate) const E2BIG: c_int = 7;
+    pub(crate) const EAGAIN: c_int = 35;
+    pub(crate) const EMLINK: c_int = 31;
+    pub(crate) const EMSGSIZE: c_int = 40;
+    pub(crate) const ENOBUFS: c_int = 55;
+    pub(crate) const ENOLCK: c_int = 77;
+    pub(crate) const ENOMEM: c_int = 12;
+    pub(crate) const ENOSR: c_int = 98;
+    pub(crate) const EISDIR: c_int = 21;
+    pub(crate) const EBADMSG: c_int = 94;
+    pub(crate) const ENOTDIR: c_int = 20;
+    pub(crate) const ENXIO: c_int = 6;
+    pub(crate) const EHOSTUNREACH: c_int = 65;
+    pub(crate) const ENETUNREACH: c_int = 51;
+    pub(crate) const ECHILD: c_int = 10;
+    pub(crate) const ECONNREFUSED: c_int = 61;
+    pub(crate) const ENODATA: c_int = 96;
+    pub(crate) const ENOMSG: c_int = 91;
+    pub(crate) const ESRCH: c_int = 3;
+    pub(crate) const EEXIST: c_int = 17;
+    pub(crate) const EINPROGRESS: c_int = 36;
+    pub(crate) const EISCONN: c_int = 56;
+    pub(crate) const EIO: c_int = 5;
+    pub(crate) const ENOTEMPTY: c_int = 66;
+    pub(crate) const ENOTTY: c_int = 25;
+    pub(crate) const ECONNRESET: c_int = 54;
+    pub(crate) const EIDRM: c_int = 90;
+    pub(crate) const ENETDOWN: c_int = 50;
+    pub(crate) const ENETRESET: c_int = 52;
+    pub(crate) const ENOLINK: c_int = 97;
+    pub(crate) const EPIPE: c_int = 32;
+    pub(crate) const EPROTO: c_int = 100;
+    pub(crate) const EPROTONOSUPPORT: c_int = 43;
+    pub(crate) const EPROTOTYPE: c_int = 41;
+    pub(crate) const ETIME: c_int = 101;
+    pub(crate) const ETIMEDOUT: c_int = 60;
+    pub(crate) const EADDRINUSE: c_int = 48;
+    pub(crate) const EBUSY: c_int = 16;
+    pub(crate) const EDEADLK: c_int = 11;
+    pub(crate) const ETXTBSY: c_int = 26;
+    pub(crate) const EADDRNOTAVAIL: c_int = 49;
+    pub(crate) const EAFNOSUPPORT: c_int = 47;
+    pub(crate) const ENODEV: c_int = 19;
+    pub(crate) const ENOPROTOOPT: c_int = 42;
+    pub(crate) const ENOSYS: c_int = 78;
+    pub(crate) const EOPNOTSUPP: c_int = 102;
+    pub(crate) const ERANGE: c_int = 34;
+    pub(crate) const ESPIPE: c_int = 29;
+    pub(crate) const EXDEV: c_int = 18;
+    pub(crate) const EFAULT: c_int = 14;
+    pub(super) const O_CREAT: c_int = 0x0200;
+    pub(super) const O_TRUNC: c_int = 0x0400;
+    pub(super) const O_EXCL: c_int = 0x0800;
+    pub(super) const O_APPEND: c_int = 0x0008;
+    pub(crate) const O_CLOEXEC: c_int = 0x0100_0000;
+}
+
+pub(crate) use self::platform_consts::*;
+
 const O_RDONLY: c_int = 0;
 const O_WRONLY: c_int = 1;
 const O_RDWR: c_int = 2;
-const O_CREAT: c_int = 64;
-const O_TRUNC: c_int = 512;
-const O_EXCL: c_int = 128;
-const O_APPEND: c_int = 1024;
-pub(crate) const O_CLOEXEC: c_int = 524288;
 const SIGPIPE: c_int = 13;
 const SIG_IGN: usize = 1;
 const SEEK_SET: c_int = 0;
@@ -173,11 +281,12 @@ const LOCK_SH: c_int = 1;
 const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 const LOCK_UN: c_int = 8;
-// EWOULDBLOCK == EAGAIN on Linux (asm-generic); the try_lock arm keys on it.
+// EWOULDBLOCK == EAGAIN on both Linux (asm-generic) and Darwin; try_lock keys on it.
 const EWOULDBLOCK: c_int = EAGAIN;
 
 pub(crate) fn errno() -> c_int {
-    // SAFETY: glibc guarantees a valid thread-local location.
+    // SAFETY: Linux glibc (`__errno_location`) and macOS libSystem (`__error`)
+    // each guarantee a valid, non-null thread-local `c_int` pointer.
     // UNSAFE-LEDGER: FLN-UL-0268
     #[allow(unsafe_code)]
     unsafe {
@@ -194,9 +303,10 @@ pub(crate) fn errno() -> c_int {
 /// constructing a logical `IO.Result` or retrying an already completed action.
 pub(crate) fn flush_native_stdout() -> std::io::Result<()> {
     initialize_io_signals();
-    // SAFETY: glibc's process stdout is live for the process lifetime. fflush
-    // acquires its FILE lock internally; no borrowed object or raw pointer
-    // escapes, and errno is read before another native operation can change it.
+    // SAFETY: process stdout (`stdout` on Linux glibc, `__stdoutp` on macOS
+    // libSystem) is live for the process lifetime. fflush acquires its FILE
+    // lock internally; no borrowed object or raw pointer escapes, and errno is
+    // read before another native operation can change it.
     // UNSAFE-LEDGER: FLN-UL-0659
     #[allow(unsafe_code)]
     unsafe {
@@ -2129,4 +2239,91 @@ pub(crate) fn get_set_stdout(h: *mut LeanObject) -> *mut LeanObject {
 }
 pub(crate) fn get_set_stderr(h: *mut LeanObject) -> *mut LeanObject {
     get_set_current(IX_STDERR, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn stdio_platform_constants_and_bindings() {
+        assert_eq!(EWOULDBLOCK, EAGAIN);
+        assert_eq!(O_RDONLY, 0);
+        assert_eq!(O_WRONLY, 1);
+        assert_eq!(O_RDWR, 2);
+        assert_eq!(SIGPIPE, 13);
+        assert_eq!(SIG_IGN, 1);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(EAGAIN, 11);
+            assert_eq!(EDEADLK, 35);
+            assert_eq!(ELOOP, 40);
+            assert_eq!(ENAMETOOLONG, 36);
+            assert_eq!(ENOTEMPTY, 39);
+            assert_eq!(ETIMEDOUT, 110);
+            assert_eq!(ENOSYS, 38);
+            assert_eq!(EOPNOTSUPP, 95);
+            assert_eq!(O_CREAT, 0x0040);
+            assert_eq!(O_TRUNC, 0x0200);
+            assert_eq!(O_EXCL, 0x0080);
+            assert_eq!(O_APPEND, 0x0400);
+            assert_eq!(O_CLOEXEC, 0x0008_0000);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(EAGAIN, 35);
+            assert_eq!(EDEADLK, 11);
+            assert_eq!(ELOOP, 62);
+            assert_eq!(ENAMETOOLONG, 63);
+            assert_eq!(ENOTEMPTY, 66);
+            assert_eq!(ETIMEDOUT, 60);
+            assert_eq!(ENOSYS, 78);
+            assert_eq!(EOPNOTSUPP, 102);
+            assert_eq!(O_CREAT, 0x0200);
+            assert_eq!(O_TRUNC, 0x0400);
+            assert_eq!(O_EXCL, 0x0800);
+            assert_eq!(O_APPEND, 0x0008);
+            assert_eq!(O_CLOEXEC, 0x0100_0000);
+        }
+
+        // Cross-check extracted OS errno constants against Rust std's own
+        // platform errno-to-ErrorKind mapping on the live target OS.
+        let expected_kinds = [
+            (ENOENT, ErrorKind::NotFound),
+            (EACCES, ErrorKind::PermissionDenied),
+            (EPERM, ErrorKind::PermissionDenied),
+            (EEXIST, ErrorKind::AlreadyExists),
+            (EAGAIN, ErrorKind::WouldBlock),
+            (EINTR, ErrorKind::Interrupted),
+            (EINVAL, ErrorKind::InvalidInput),
+            (EPIPE, ErrorKind::BrokenPipe),
+            (ETIMEDOUT, ErrorKind::TimedOut),
+            (ECONNREFUSED, ErrorKind::ConnectionRefused),
+            (ECONNRESET, ErrorKind::ConnectionReset),
+            (ECONNABORTED, ErrorKind::ConnectionAborted),
+            (ENOTCONN, ErrorKind::NotConnected),
+            (EADDRINUSE, ErrorKind::AddrInUse),
+            (EADDRNOTAVAIL, ErrorKind::AddrNotAvailable),
+            (ENOTEMPTY, ErrorKind::DirectoryNotEmpty),
+            (EISDIR, ErrorKind::IsADirectory),
+            (ENOTDIR, ErrorKind::NotADirectory),
+            (ENOSYS, ErrorKind::Unsupported),
+            (EOPNOTSUPP, ErrorKind::Unsupported),
+        ];
+        for (code, kind) in expected_kinds {
+            assert_eq!(
+                std::io::Error::from_raw_os_error(code).kind(),
+                kind,
+                "errno constant {code} did not match host ErrorKind::{kind:?}"
+            );
+        }
+
+        // Exercise live platform bindings (`__errno_location`/`__error` and
+        // `stdout`/`__stdoutp`).
+        let _ = errno();
+        flush_native_stdout().expect("native stdout flush should succeed");
+    }
 }
