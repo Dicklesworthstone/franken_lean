@@ -54,6 +54,8 @@ fn default_statuses_survive_cache_and_physical_import_without_inventing_attribut
     let rows = metadata(&warm.artifacts[0].bytes);
     for default in [
         "Choice.value",
+        "Choice.mk._flat_ctor",
+        "WithDefault.mk._flat_ctor",
         "WithDefault.value._default",
         "proofLaw",
         "attributed",
@@ -84,6 +86,8 @@ fn default_statuses_survive_cache_and_physical_import_without_inventing_attribut
         let statuses = table(engine.environment()).unwrap();
         for declaration in [
             "Choice.value",
+            "Choice.mk._flat_ctor",
+            "WithDefault.mk._flat_ctor",
             "WithDefault.value._default",
             "proofLaw",
             "attributed",
@@ -95,7 +99,12 @@ fn default_statuses_survive_cache_and_physical_import_without_inventing_attribut
                 Reducibility::Semireducible
             );
         }
-        for declaration in ["Choice.value", "WithDefault.value._default"] {
+        for declaration in [
+            "Choice.value",
+            "Choice.mk._flat_ctor",
+            "WithDefault.mk._flat_ctor",
+            "WithDefault.value._default",
+        ] {
             assert_eq!(
                 known_status(engine.environment(), &name(declaration)).unwrap(),
                 Some(Reducibility::Semireducible),

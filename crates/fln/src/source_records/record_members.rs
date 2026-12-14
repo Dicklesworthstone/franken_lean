@@ -478,11 +478,15 @@ impl Engine {
                         || class_subobject_projections.contains(&definition.base.name)
                     {
                         fln_elab::reducibility::Reducibility::InstanceReducible
-                    } else if definition.base.name == record.flat_constructor {
-                        fln_elab::reducibility::Reducibility::Reducible
-                    } else if record.is_class
+                    } else if definition.base.name == record.flat_constructor
+                        || record.is_class
                         || record.default_helpers.contains(&definition.base.name)
                     {
+                        // `mkFlatCtor` (`Lean/Elab/Structure.lean:1241`) adds
+                        // `._flat_ctor` with `ReducibilityHints.abbrev` and
+                        // never calls `setReducibleAttribute`, so it stays at
+                        // default semireducible (no `reducibilityCore` row),
+                        // just like class projections and `_default` helpers.
                         fln_elab::reducibility::Reducibility::Semireducible
                     } else {
                         fln_elab::reducibility::Reducibility::Reducible

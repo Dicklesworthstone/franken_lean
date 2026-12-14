@@ -238,8 +238,8 @@ fn structure_theorem_and_execution_share_one_atomic_source_stream() {
             "Point.x",
             "Point.y",
             "Point.mk._flat_ctor",
-            "Point.recOn",
             "Point.casesOn",
+            "Point.recOn",
             "Point.ctorIdx"
         ]
     );
