@@ -239,6 +239,31 @@ fn argument_count(recursor: &RecursorVal) -> Result<usize, AuxiliaryError> {
     .ok_or(AuxiliaryError::ResourceLimit)
 }
 
+/// Whether `casesOn` for `inductive` is built from structure projections rather
+/// than the recursor (`Lean/Meta/Constructions/CasesOn.lean::isCasesOnViaProjs`).
+///
+/// Single-constructor, non-indexed, non-recursive `Prop` families with large
+/// elimination have all proof fields, so structure projections are kernel-valid
+/// and avoid getting stuck on opaque proof terms.
+fn is_cases_on_via_projs(
+    work: &mut Builder,
+    inductive: &InductiveVal,
+    recursor: &RecursorVal,
+) -> Result<bool, AuxiliaryError> {
+    if inductive.ctors.len() != 1
+        || inductive.num_indices != 0
+        || inductive.is_rec
+        || recursor.base.level_params.len() <= inductive.base.level_params.len()
+        || recursor.rules.len() != 1
+        || recursor.num_motives != 1
+        || recursor.num_minors != 1
+    {
+        return Ok(false);
+    }
+    work.scan(&inductive.base.type_, &HashSet::new(), &Name::anonymous())?;
+    ctor_idx::is_prop_former(work, &inductive.base.type_)
+}
+
 /// Reorder a recursor's arguments to parameters, motives, indices, major
 /// premise, minor premises. Every binder's name and annotation is preserved.
 pub fn rec_on_declaration(
@@ -277,6 +302,62 @@ pub fn rec_on_declaration(
         locals.iter().map(fv),
     );
     build.finish(recursor, Name::str(family, "recOn"), &params, result, value)
+}
+
+/// Construct `<T>.recOn`, reusing `<T>.casesOn` directly when `casesOn` already
+/// exists and was built via structure projections
+/// (`Lean/Meta/Constructions/RecOn.lean::mkRecOnViaCasesOn?`).
+pub fn rec_on_declaration_for(
+    inductive: &InductiveVal,
+    recursor: &RecursorVal,
+    cases_on: Option<&DefinitionVal>,
+    budget: RecordBudget,
+) -> Result<DefinitionVal, AuxiliaryError> {
+    let family = family_name(recursor)?;
+    if family != inductive.base.name {
+        return Err(AuxiliaryError::InconsistentFamily);
+    }
+    if let Some(cases_on) = cases_on {
+        if cases_on.base.name != Name::str(family.clone(), "casesOn") {
+            return Err(AuxiliaryError::InconsistentFamily);
+        }
+        let mut work = Builder {
+            remaining: budget.max_nodes,
+        };
+        if is_cases_on_via_projs(&mut work, inductive, recursor)? {
+            work.scan(&cases_on.base.type_, &HashSet::new(), &Name::anonymous())?;
+            if cases_on.base.level_params.len() > budget.max_binders {
+                return Err(AuxiliaryError::ResourceLimit);
+            }
+            let rec_on_name = Name::str(family, "recOn");
+            let value = Expr::const_(
+                cases_on.base.name.clone(),
+                cases_on
+                    .base
+                    .level_params
+                    .iter()
+                    .cloned()
+                    .map(Level::param)
+                    .collect(),
+            );
+            return Ok(DefinitionVal {
+                base: ConstantVal {
+                    name: rec_on_name.clone(),
+                    level_params: cases_on.base.level_params.clone(),
+                    type_: cases_on.base.type_.clone(),
+                },
+                value,
+                hints: ReducibilityHints::Abbrev,
+                safety: if recursor.is_unsafe {
+                    DefinitionSafety::Unsafe
+                } else {
+                    DefinitionSafety::Safe
+                },
+                all: vec![rec_on_name],
+            });
+        }
+    }
+    rec_on_declaration(recursor, budget)
 }
 
 /// Construct case analysis from an inductive recursor. `families` supplies
@@ -341,6 +422,35 @@ pub(crate) fn cases_on_declaration_with_work(
     let (locals, result) = build.telescope(&recursor.base.type_)?;
     if locals.len() != expected {
         return Err(AuxiliaryError::InvalidTelescope);
+    }
+    if is_cases_on_via_projs(&mut build.work, inductive, recursor)? {
+        let num_params = recursor.num_params as usize;
+        let num_fields = recursor.rules[0].nfields as usize;
+        if num_fields > budget.max_binders {
+            return Err(AuxiliaryError::ResourceLimit);
+        }
+        let motive = &locals[num_params];
+        let minor = &locals[num_params + 1];
+        let major = &locals[num_params + 2];
+        let mut params = locals[..num_params].to_vec();
+        params.push(motive.clone());
+        params.push(major.clone());
+        params.push(minor.clone());
+        let mut fields = Vec::with_capacity(num_fields);
+        for index in 0..num_fields {
+            build.work.tick()?;
+            fields.push(Expr::proj(family.clone(), index as u64, fv(major)));
+        }
+        let value = app(fv(minor), fields);
+        let declaration = build.finish(
+            recursor,
+            Name::str(family, "casesOn"),
+            &params,
+            result,
+            value,
+        )?;
+        let work = budget.max_nodes.saturating_sub(build.work.remaining);
+        return Ok((declaration, work));
     }
     let level_count = recursor.base.level_params.len();
     let elimination = if level_count == inductive.base.level_params.len() {

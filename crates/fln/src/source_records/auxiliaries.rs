@@ -5,7 +5,7 @@ use super::*;
 use fln_elab::inductive::auxiliaries::{
     AuxiliaryError, CtorIdxConstMeta, below_declaration, brec_on_declarations,
     cases_on_declaration, ctor_elim_declarations, ctor_idx_declarations, no_confusion_declarations,
-    rec_on_declaration,
+    rec_on_declaration_for,
 };
 use fln_elab::source::SourceInferenceError;
 use fln_env::constants::{DefinitionVal, InductiveVal, RecursorVal};
@@ -200,14 +200,19 @@ impl Engine {
                         detail: "an admitted source inductive has no checked recursor",
                     });
                 };
-                let rec_on = rec_on_declaration(recursor, budget)
-                    .map_err(|error| frontend(SourceInferenceError::Auxiliary(error)))?;
-                candidates.push(rec_on, true, true, true);
-                if has_unit {
+                // Pin `MutualInductive.lean:1554-1556`: build `casesOn` before
+                // `recOn` so large-eliminating Prop structures reuse `casesOn`.
+                let cases_on = if has_unit {
                     let cases_on = cases_on_declaration(inductive, recursor, &block.types, budget)
                         .map_err(|error| frontend(SourceInferenceError::Auxiliary(error)))?;
-                    candidates.push(cases_on, true, true, false);
-                }
+                    candidates.push(cases_on.clone(), true, true, false);
+                    Some(cases_on)
+                } else {
+                    None
+                };
+                let rec_on = rec_on_declaration_for(inductive, recursor, cases_on.as_ref(), budget)
+                    .map_err(|error| frontend(SourceInferenceError::Auxiliary(error)))?;
+                candidates.push(rec_on, true, true, true);
                 // The pin's mkBelow/mkBRecOn guard excludes nonrecursive and
                 // Prop-valued families, even those with large elimination.
                 if !has_unit

@@ -6,7 +6,9 @@ use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};
 use fln_core::expr::{BinderInfo, Expr, FVarId};
 use fln_core::level::Level;
 use fln_core::name::{LeafView, Name};
-use fln_elab::inductive::auxiliaries::{AuxiliaryError, cases_on_declaration, rec_on_declaration};
+use fln_elab::inductive::auxiliaries::{
+    AuxiliaryError, cases_on_declaration, rec_on_declaration, rec_on_declaration_for,
+};
 use fln_elab::inductive::{ConstructorSpec, InductiveSpec, inductive_declaration};
 use fln_elab::lctx::LocalDecl;
 use fln_elab::records::RecordBudget;
@@ -120,7 +122,11 @@ fn compare_module(constants: &BTreeMap<Name, ConstantInfo>) -> (usize, usize, Ve
             continue;
         };
         let actual = if suffix == "recOn" {
-            rec_on_declaration(rec, generation_budget())
+            let cases_on = match constants.get(&Name::str(n.clone(), "casesOn")) {
+                Some(ConstantInfo::Defn(def)) => Some(def),
+                _ => None,
+            };
+            rec_on_declaration_for(inductive, rec, cases_on, generation_budget())
         } else {
             cases_on_declaration(inductive, rec, &families, generation_budget())
         };
@@ -217,10 +223,10 @@ fn install_auxiliaries(mut engine: Engine, names: &[&str]) -> Engine {
             Some(ConstantInfo::Rec(rec)) => rec.clone(),
             _ => panic!("missing admitted recursor"),
         };
-        let candidates = [
-            rec_on_declaration(&rec, generation_budget()).unwrap(),
-            cases_on_declaration(ind, &rec, &families, generation_budget()).unwrap(),
-        ];
+        let cases_on = cases_on_declaration(ind, &rec, &families, generation_budget()).unwrap();
+        let rec_on =
+            rec_on_declaration_for(ind, &rec, Some(&cases_on), generation_budget()).unwrap();
+        let candidates = [cases_on, rec_on];
         for candidate in candidates {
             if let Some(existing) = engine.environment().find(&candidate.base.name) {
                 let ConstantInfo::Defn(existing) = existing else {

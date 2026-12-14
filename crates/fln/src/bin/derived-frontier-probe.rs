@@ -13,7 +13,8 @@ use fln_core::level::{Level, LevelView};
 use fln_core::name::{LeafView, Name};
 use fln_elab::inductive::auxiliaries::{
     CtorIdxConstMeta, below_declaration, brec_on_declarations, cases_on_declaration,
-    ctor_elim_declarations, ctor_idx_declarations, no_confusion_declarations, rec_on_declaration,
+    ctor_elim_declarations, ctor_idx_declarations, no_confusion_declarations,
+    rec_on_declaration_for,
 };
 use fln_elab::records::RecordBudget;
 use fln_env::constants::{ConstantInfo, ConstructorVal, DefinitionVal, InductiveVal, RecursorVal};
@@ -898,21 +899,25 @@ fn main() -> ExitCode {
             })
             .collect();
 
-        // recOn & casesOn
+        // casesOn & recOn (`MutualInductive.lean:1554-1556`)
         let rec_name = Name::str(ind_name.clone(), "rec");
         if let Some(ConstantInfo::Rec(recursor)) = constants.get(&rec_name) {
+            let cases_on_name = Name::str(ind_name.clone(), "casesOn");
+            let cases_on_def = match constants.get(&cases_on_name) {
+                Some(ConstantInfo::Defn(exp)) => {
+                    match cases_on_declaration(inductive, recursor, &block, budget) {
+                        Ok(act) => cases_on_tally.record_def(&act, exp),
+                        Err(e) => cases_on_tally.record_error(&cases_on_name, e.to_string()),
+                    }
+                    Some(exp)
+                }
+                _ => None,
+            };
             let rec_on_name = Name::str(ind_name.clone(), "recOn");
             if let Some(ConstantInfo::Defn(exp)) = constants.get(&rec_on_name) {
-                match rec_on_declaration(recursor, budget) {
+                match rec_on_declaration_for(inductive, recursor, cases_on_def, budget) {
                     Ok(act) => rec_on_tally.record_def(&act, exp),
                     Err(e) => rec_on_tally.record_error(&rec_on_name, e.to_string()),
-                }
-            }
-            let cases_on_name = Name::str(ind_name.clone(), "casesOn");
-            if let Some(ConstantInfo::Defn(exp)) = constants.get(&cases_on_name) {
-                match cases_on_declaration(inductive, recursor, &block, budget) {
-                    Ok(act) => cases_on_tally.record_def(&act, exp),
-                    Err(e) => cases_on_tally.record_error(&cases_on_name, e.to_string()),
                 }
             }
         }
