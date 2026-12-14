@@ -437,6 +437,7 @@ fn pinned_native_primitive_prototypes_match_boxed_and_unboxed_contracts() {
 fn native_prototypes_from_library(library: &Path) -> IrModule {
     let wanted: BTreeSet<_> = names()
         .into_iter()
+        .chain(["Nat.powMod".to_owned()])
         .chain(STRING_PREDICATES.into_iter().map(str::to_owned))
         .chain(STRING_CURSORS.into_iter().map(str::to_owned))
         .chain(super::signed_words::names())
@@ -452,6 +453,7 @@ fn native_prototypes_from_library(library: &Path) -> IrModule {
     for relative in [
         "Init/Prelude.ir",
         "Init/Data/Nat/Gcd.ir",
+        "Init/Data/Nat/PowMod.ir",
         "Init/Data/Nat/Bitwise/Basic.ir",
         "Init/Data/Nat/Log2.ir",
         "Init/Data/Nat/Div/Basic.ir",
@@ -1046,5 +1048,190 @@ public section
             observed.contains(&format!("extern:{target}")),
             "{target} not linked"
         );
+    }
+}
+
+#[test]
+fn live_pinned_nat_pow_mod_matches_direct_and_reused_boxed_execution() {
+    let reference = std::env::var_os("FLN_REFERENCE_LEAN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let library = PathBuf::from(std::env::var_os("FLN_REFERENCE_LIB")?);
+            Some(library.parent()?.parent()?.join("bin/lean"))
+        });
+    let Some(reference) = reference else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "pinned Reference required for live Nat.powMod"
+        );
+        eprintln!("SKIP: live Nat.powMod requires FLN_REFERENCE_LEAN");
+        return;
+    };
+    let pin = include_str!("../../../../../../SUITE.lock")
+        .lines()
+        .find(|line| line.starts_with("reference "))
+        .and_then(|line| {
+            line.split_whitespace()
+                .find_map(|part| part.strip_prefix("commit="))
+        })
+        .unwrap();
+    let version = Command::new(&reference).arg("--githash").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), pin);
+    let root = std::env::var_os("FLN_IR_REFERENCE_ARTIFACTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = root.join(format!("powmod-reference-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"import Init.Data.Nat.PowMod
+
+@[noinline, nospecialize] def powModUse (f : Nat → Nat) (m : Nat) : Nat :=
+  f m + f (m + 1)
+
+@[noinline] def powModDirect (b e m : Nat) : Nat :=
+  Nat.powMod b e m
+
+@[noinline] def powModBoxed (b e m : Nat) : Nat :=
+  powModUse (Nat.powMod b e) m + b
+"#;
+    std::fs::write(dir.join("NativePowMod.lean"), source).unwrap();
+    let generated = Command::new(&reference)
+        .current_dir(&dir)
+        .args(["-j1", "-o", "NativePowMod.olean", "NativePowMod.lean"])
+        .output()
+        .unwrap();
+    std::fs::write(dir.join("compile.stdout"), &generated.stdout).unwrap();
+    std::fs::write(dir.join("compile.stderr"), &generated.stderr).unwrap();
+    assert!(
+        generated.status.success(),
+        "{dir:?}: {}{}",
+        String::from_utf8_lossy(&generated.stdout),
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let path = dir.join("NativePowMod.ir");
+    let bytes = std::fs::read(&path).unwrap();
+    let module = crate::imported_ir::decode_test_ir(&path, &bytes, 32 * 1024 * 1024).unwrap();
+    assert!(
+        module.decls.iter().any(|declaration| {
+            let IrDecl::Function { body, .. } = declaration else {
+                return false;
+            };
+            body.bodies().into_iter().any(|body| {
+                body.stmts.iter().any(|statement| {
+                    matches!(
+                        statement,
+                        IrStmt::VDecl {
+                            expr: IrExpr::Pap { function, .. },
+                            ..
+                        } if function == &name("Nat.powMod._boxed")
+                    )
+                })
+            })
+        }),
+        "the pinned compiler must retain the native partial application"
+    );
+    let cases = [
+        (
+            [IrNat::Small(3), IrNat::Small(4), IrNat::Small(5)],
+            "3 4 5",
+            "1",
+        ),
+        (
+            [IrNat::Small(0), IrNat::Small(0), IrNat::Small(0)],
+            "0 0 0",
+            "1",
+        ),
+        (
+            [IrNat::Small(0), IrNat::Small(0), IrNat::Small(1)],
+            "0 0 1",
+            "0",
+        ),
+        (
+            [IrNat::Small(3), IrNat::Small(80), IrNat::Small(0)],
+            "3 80 0",
+            "147808829414345923316083210206383297601",
+        ),
+        (
+            [IrNat::Small(3), IrNat::Big(vec![0, 0, 1]), IrNat::Small(97)],
+            "3 340282366920938463463374607431768211456 97",
+            "61",
+        ),
+        (
+            [IrNat::Small(3), IrNat::Big(vec![5, 1]), IrNat::Small(7)],
+            "3 18446744073709551621 7",
+            "6",
+        ),
+        (
+            [
+                IrNat::Big(vec![3, 1 << 16]),
+                IrNat::Big(vec![5, 0, 1]),
+                IrNat::Big(vec![7, 1 << 16]),
+            ],
+            "1208925819614629174706179 340282366920938463463374607431768211461 1208925819614629174706183",
+            "160897274181880242727099",
+        ),
+    ];
+    let entries = ["powModDirect", "powModBoxed"];
+    let mut oracle_source = source.to_owned();
+    for (_, arguments, _) in &cases {
+        for entry in entries {
+            oracle_source.push_str(&format!("\n#eval {entry} {arguments}\n"));
+        }
+    }
+    std::fs::write(dir.join("Oracle.lean"), oracle_source).unwrap();
+    let oracle = Command::new(&reference)
+        .current_dir(&dir)
+        .args(["-j1", "Oracle.lean"])
+        .output()
+        .unwrap();
+    std::fs::write(dir.join("oracle.stdout"), &oracle.stdout).unwrap();
+    std::fs::write(dir.join("oracle.stderr"), &oracle.stderr).unwrap();
+    assert!(
+        oracle.status.success(),
+        "{dir:?}: {}{}",
+        String::from_utf8_lossy(&oracle.stdout),
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let output = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = output.lines().collect();
+    assert_eq!(expected.len(), cases.len() * entries.len(), "{output}");
+    let users: BTreeSet<_> = module
+        .decls
+        .iter()
+        .filter(|declaration| matches!(declaration, IrDecl::Function { .. }))
+        .map(|declaration| declaration.name().clone())
+        .collect();
+    let modules = [module, native_prototypes(&reference)];
+    let partition = VerifiedPartition::user_fixture();
+    for (case_index, (arguments, _, exact)) in cases.into_iter().enumerate() {
+        assert_eq!(expected[case_index * entries.len()], exact);
+        let arguments: Vec<_> = arguments.into_iter().map(EntryArgument::Nat).collect();
+        for (entry_index, entry) in entries.into_iter().enumerate() {
+            let compiled = compile(
+                &modules,
+                &name(entry),
+                &arguments,
+                &partition,
+                &users,
+                IrExecutionLimits::default(),
+            )
+            .unwrap_or_else(|error| panic!("{entry} {arguments:?}: {error}; {dir:?}"));
+            assert_nat_replay(
+                &compiled,
+                expected[case_index * entries.len() + entry_index],
+            );
+            assert!(
+                compiled
+                    .native_externs()
+                    .contains(&"extern:Nat.powMod".to_owned())
+            );
+            assert!(compiled.reference_functions().iter().all(|function| {
+                function.producer() == "reference" && users.contains(&function.name)
+            }));
+        }
     }
 }

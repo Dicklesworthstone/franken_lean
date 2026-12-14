@@ -75,6 +75,7 @@ mod floats;
 mod level_native;
 mod macro_native;
 mod name_native;
+mod nat_pow_mod;
 mod packed_constructors;
 mod string_fold;
 mod strings;
@@ -83,10 +84,10 @@ mod tail_calls;
 #[cfg(test)]
 mod string_from_bytes_tests;
 
-/// Caller-supplied execution limits. `max_steps` is a FrankenLean-owned FLBC
-/// instruction allowance, not the Reference's allocation-linked heartbeat
-/// option. A value of zero permits no work in that dimension; the first
-/// attempted unit reports `observed = 1`.
+/// Caller-supplied execution limits. `max_steps` is a FrankenLean-owned work
+/// allowance: FLBC instructions and arithmetic steps within Nat.powMod. It is
+/// separate from the Reference's allocation-linked heartbeat option. A value
+/// of zero permits no work; the first attempted unit reports `observed = 1`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecutionLimits {
     pub max_steps: u64,
@@ -121,7 +122,7 @@ impl ExecutionLimits {
     /// The limits a front door applies to a user's own program (`lean FILE`,
     /// `fln run`).
     ///
-    /// [`ExecutionLimits::default`] is a probe budget: one million instructions
+    /// [`ExecutionLimits::default`] is a probe budget: one million work steps
     /// and a thousand frames, sized for internal checks and tests. Applied to a
     /// user's program it turned a ten-thousand-iteration loop into a typed
     /// non-answer the Reference never gives (bead
@@ -225,14 +226,13 @@ impl CommandExecutionContext {
 /// Logical resource use of a terminal, authoritative execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecutionUsage {
-    /// Successfully executed FLBC instructions.
+    /// Successfully executed FLBC instructions and Nat.powMod arithmetic steps.
     pub steps: u64,
-    /// Cooperative system polls issued for successfully executed instructions.
+    /// Cooperative system polls issued for successfully completed work.
     ///
-    /// The current policy polls once immediately before each instruction, so a
-    /// completed result has `system_polls == steps`. This is a separate field
-    /// because the policy can evolve without relabeling instruction work or
-    /// allocator heartbeats.
+    /// The current policy polls before each instruction and each Nat.powMod
+    /// arithmetic step, so a completed result has `system_polls == steps`.
+    /// This remains separate from allocator heartbeats.
     pub system_polls: u64,
     pub peak_stack_depth: u64,
 }
@@ -622,6 +622,7 @@ enum IntrinsicImplementation {
     NatLor,
     NatMod,
     NatPow,
+    NatPowMod,
     NatPred,
     NatShiftLeft,
     NatShiftRight,
@@ -1007,6 +1008,7 @@ impl IntrinsicImplementation {
             "extern:Nat.lor" => Self::NatLor,
             "extern:Nat.mod" => Self::NatMod,
             "extern:Nat.pow" => Self::NatPow,
+            "extern:Nat.powMod" => Self::NatPowMod,
             "extern:Nat.pred" => Self::NatPred,
             "extern:Nat.shiftLeft" => Self::NatShiftLeft,
             "extern:Nat.shiftRight" => Self::NatShiftRight,
@@ -3352,6 +3354,42 @@ fn run(
                     }
                 } else {
                     let invoked = match plan.implementation {
+                        IntrinsicImplementation::NatPowMod => {
+                            let poll_location = location.to_string();
+                            let result = nat_pow_mod::invoke(
+                                plan.row,
+                                &values,
+                                limits.max_nat_magnitude_bytes,
+                                || {
+                                    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                                        return Err(Stop::Inconclusive(
+                                            Inconclusive::cancelled(&poll_location)
+                                                .with_progress(&poll_location),
+                                        ));
+                                    }
+                                    let observed = steps.checked_add(1).ok_or_else(|| {
+                                        Stop::InternalFault(InternalFault::new(
+                                            "FLBC-RESOURCE-ACCOUNTING",
+                                            "step counter overflowed",
+                                        ))
+                                    })?;
+                                    if observed > limits.max_steps {
+                                        return Err(execution_steps_exhausted(
+                                            limits.max_steps,
+                                            observed,
+                                            &poll_location,
+                                        ));
+                                    }
+                                    steps = observed;
+                                    Ok(())
+                                },
+                            );
+                            match result {
+                                Ok(value) => Ok(value),
+                                Err(nat_pow_mod::Failure::Intrinsic(failure)) => Err(failure),
+                                Err(nat_pow_mod::Failure::Stopped(stop)) => return Err(stop),
+                            }
+                        }
                         IntrinsicImplementation::MacroNative(
                             macro_native::Intrinsic::ExpandMacro,
                         ) if macro_methods.is_some_and(|methods| methods.expansion.is_some()) => {
@@ -6190,6 +6228,9 @@ fn dispatch_intrinsic(
                 max_nat_magnitude_bytes,
             )
         }
+        IntrinsicImplementation::NatPowMod => {
+            unreachable!("Nat.powMod requires the interpreter's work and cancellation budget")
+        }
         IntrinsicImplementation::NatPow => {
             expect_arity(row, args, 2)?;
             let short_circuit = with_nat_views(
@@ -8875,6 +8916,7 @@ fn closure_intrinsic_application(
         | IntrinsicImplementation::NatLor
         | IntrinsicImplementation::NatMod
         | IntrinsicImplementation::NatPow
+        | IntrinsicImplementation::NatPowMod
         | IntrinsicImplementation::NatPred
         | IntrinsicImplementation::NatShiftLeft
         | IntrinsicImplementation::NatShiftRight

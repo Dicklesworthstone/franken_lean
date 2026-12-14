@@ -646,6 +646,20 @@ fn floating_math(row: &GeneratedExternRow) -> Option<Review> {
 }
 
 fn natural(row: &GeneratedExternRow) -> Option<Review> {
+    if row.id == "extern:Nat.powMod" {
+        return Some(Review {
+            name: "Nat.powMod",
+            symbol: "lean_nat_powmod",
+            module: "Init.Data.Nat.PowMod",
+            kind: "defn",
+            ownership: "abi((b: borrowed_arg, e: borrowed_arg, m: borrowed_arg) -> owned_res)",
+            signature: PrimitiveSignature {
+                parameters: &[IrType::TObject, IrType::TObject, IrType::TObject],
+                result: &IrType::TObject,
+                exact_borrowed: None,
+            },
+        });
+    }
     let (name, symbol, comparison, unary) = match row.id {
         "extern:Nat.add" => ("Nat.add", "lean_nat_add", false, false),
         "extern:Nat.sub" => ("Nat.sub", "lean_nat_sub", false, false),

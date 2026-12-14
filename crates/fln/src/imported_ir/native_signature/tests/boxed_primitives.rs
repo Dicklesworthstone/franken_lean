@@ -100,6 +100,7 @@ fn row(target: &str) -> &'static GeneratedExternRow {
 fn reviewed_boxed_primitives_bind_the_generated_row_before_admitting_a_wrapper() {
     for target in names()
         .into_iter()
+        .chain(["Nat.powMod".to_owned()])
         .chain(STRING_PREDICATES.into_iter().map(str::to_owned))
         .chain(STRING_CURSORS.into_iter().map(str::to_owned))
         .chain(STRING_TRAVERSALS.into_iter().map(str::to_owned))
@@ -184,8 +185,14 @@ fn reviewed_boxed_primitives_bind_the_generated_row_before_admitting_a_wrapper()
         }
     }
     // modCore is noncomputable and has no compiler-emitted boxed wrapper.
-    // The auxiliary unary gcd census row has no reviewed native telescope.
-    for target in ["Nat.modCore", "Nat.gcd._unary", "Int.divExact"] {
+    // The auxiliary unary rows have aggregate source telescopes, not the
+    // executable operands of the corresponding C ABI.
+    for target in [
+        "Nat.modCore",
+        "Nat.gcd._unary",
+        "Nat.powMod._unary",
+        "Int.divExact",
+    ] {
         assert!(BoxedNative::from_row(row(target)).unwrap().is_none());
     }
 }
@@ -198,6 +205,17 @@ fn primitive_prototypes_distinguish_borrowing_and_boxed_scalar_representations()
             vec![(IrType::TObject, true), (IrType::TObject, true)],
             IrType::TObject,
             vec![IrType::TObject, IrType::TObject],
+            IrType::TObject,
+        ),
+        (
+            "Nat.powMod",
+            vec![
+                (IrType::TObject, true),
+                (IrType::TObject, true),
+                (IrType::TObject, true),
+            ],
+            IrType::TObject,
+            vec![IrType::TObject, IrType::TObject, IrType::TObject],
             IrType::TObject,
         ),
         (
@@ -1412,4 +1430,92 @@ fn natural_closures_keep_resource_stops_type_refusals_and_clean_retry() {
         &compile_declarations(vec![make()]).unwrap(),
         "680564733841876926926749214863536422913",
     );
+}
+
+#[test]
+fn natural_pow_mod_closures_preserve_large_exponents_and_reused_captures() {
+    let cases = [
+        (vec![IrNat::Small(3), IrNat::Small(4), IrNat::Small(5)], "5"),
+        (
+            vec![IrNat::Small(3), IrNat::Small(80), IrNat::Small(0)],
+            "295617658828691846632166420412766595205",
+        ),
+        (vec![IrNat::Small(0), IrNat::Small(0), IrNat::Small(0)], "2"),
+        (vec![IrNat::Small(0), IrNat::Small(0), IrNat::Small(1)], "0"),
+        (
+            vec![IrNat::Small(3), IrNat::Big(vec![0, 0, 1]), IrNat::Small(97)],
+            "125",
+        ),
+        (
+            vec![
+                IrNat::Big(vec![3, 1 << 16]),
+                IrNat::Big(vec![5, 0, 1]),
+                IrNat::Big(vec![7, 1 << 16]),
+            ],
+            "1530720367978389660160377",
+        ),
+    ];
+    for (arguments, expected) in cases {
+        for captured in 0..3 {
+            let compiled = compile_declarations(vec![natural_closure_program(
+                "Nat.powMod",
+                &arguments,
+                captured,
+            )])
+            .unwrap_or_else(|error| panic!("Nat.powMod capture {captured}: {error}"));
+            assert_nat(&compiled, expected);
+            assert!(
+                compiled
+                    .native_externs()
+                    .contains(&"extern:Nat.powMod".to_owned())
+            );
+        }
+    }
+}
+
+#[test]
+fn natural_pow_mod_direct_calls_and_boxed_calls_keep_typed_failures() {
+    let compiled = compile_declarations(vec![entry(
+        vec![
+            num(1, 3),
+            num(2, 80),
+            num(3, 0),
+            call(4, "Nat.powMod", &[1, 2, 3]),
+        ],
+        4,
+    )])
+    .unwrap();
+    assert!(matches!(
+        compiled
+            .execute(
+                ExecutionLimits {
+                    max_nat_magnitude_bytes: 8,
+                    ..ExecutionLimits::default()
+                },
+                None,
+            )
+            .outcome,
+        Outcome::Inconclusive(_)
+    ));
+    assert_nat(&compiled, "147808829414345923316083210206383297601");
+
+    let arguments = [IrNat::Small(0), IrNat::Small(0), IrNat::Small(1)];
+    for index in 0..3 {
+        let mut invalid = natural_closure_program("Nat.powMod", &arguments, 2);
+        let IrDecl::Function { body, .. } = &mut invalid else {
+            unreachable!()
+        };
+        body.stmts[index] = bind(
+            index as u64 + 1,
+            IrExpr::Lit(IrLit::Str("not a natural".to_owned())),
+        );
+        let invalid = compile_declarations(vec![invalid]).unwrap();
+        assert!(matches!(
+            invalid.execute(ExecutionLimits::default(), None).outcome,
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::TypeMismatch { argument, .. },
+                ..
+            }) if argument == index
+        ));
+    }
 }

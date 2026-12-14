@@ -109,6 +109,17 @@ jobs:
           cargo test --locked -p fln-olean --lib callback_ \
             -- --nocapture --test-threads=1 \
             2>&1 | tee target/imported-ir-reference/callback-metadata.log
+      - name: Verify modular powers through the VM and pinned imported IR
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln-vm --test flbc_interpreter nat_pow_mod \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/nat-pow-mod-vm.log
+          cargo test --locked -p fln --lib pow_mod \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/nat-pow-mod-reference.log
       - name: Verify native slice equality and erased proof closures
         shell: bash
         run: |

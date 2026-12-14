@@ -184,6 +184,7 @@ fn fixture_register_result(
                     | "extern:Nat.lor"
                     | "extern:Nat.mod"
                     | "extern:Nat.pow"
+                    | "extern:Nat.powMod"
                     | "extern:Nat.pred"
                     | "extern:Nat.log2"
                     | "extern:Nat.shiftLeft"
@@ -14063,5 +14064,258 @@ fn array_construction_empty_hints_validate_nats_without_unbounded_allocation() {
             }) => {}
             other => panic!("{row}: bad hint was not refused: {other:?}"),
         }
+    }
+}
+
+fn nat_pow_mod_program(arguments: [&[u64]; 3]) -> ValidatedProgram {
+    let mut code = Vec::new();
+    for (index, limbs) in arguments.into_iter().enumerate() {
+        let dst = r(index as u16);
+        code.push(match limbs {
+            [] => Instruction::Nat { dst, value: 0 },
+            [value] if *value <= (usize::MAX >> 1) as u64 => {
+                Instruction::Nat { dst, value: *value }
+            }
+            _ => Instruction::NatBig {
+                dst,
+                limbs_le: limbs.to_vec(),
+            },
+        });
+    }
+    code.push(intrinsic(r(3), "extern:Nat.powMod", vec![r(0), r(1), r(2)]));
+    code.push(Instruction::Return { src: r(3) });
+    validated(vec![function(0, 0, 4, code)])
+}
+
+#[test]
+fn nat_pow_mod_executes_zero_moduli_and_arbitrary_width_operands_through_replay() {
+    let _guard = lock();
+    let cases: &[([&[u64]; 3], &[u64])] = &[
+        ([&[3], &[4], &[5]], &[1]),
+        ([&[2], &[10], &[1000]], &[24]),
+        ([&[3], &[4], &[]], &[81]),
+        ([&[], &[], &[]], &[1]),
+        ([&[], &[], &[1]], &[]),
+        ([&[7], &[], &[5]], &[1]),
+        ([&[], &[0, 0, 1], &[]], &[]),
+        ([&[1], &[0, 0, 1], &[]], &[1]),
+        ([&[3], &[0, 0, 1], &[1]], &[]),
+        ([&[2], &[0, 1], &[97]], &[61]),
+        ([&[3], &[5, 1], &[7]], &[6]),
+        ([&[3], &[0, 0, 1], &[97]], &[61]),
+        ([&[5, 1], &[2], &[3, 1]], &[4]),
+        (
+            [&[3, 1 << 16], &[5, 0, 1], &[7, 1 << 16]],
+            &[0x423a_de20_511b_68bb, 0x2212],
+        ),
+        (
+            [&[3], &[80], &[]],
+            &[0x3cea_5978_9c79_d441, 0x6f32_f1ef_8b18_a2bc],
+        ),
+    ];
+    for &(arguments, expected) in cases {
+        let program = nat_pow_mod_program(arguments);
+        let encoded = encode_canonical(&program, CodecLimits::default()).unwrap();
+        let replay = decode_canonical(&encoded, CodecLimits::default()).unwrap();
+        assert_eq!(
+            encode_canonical(&replay, CodecLimits::default()).unwrap(),
+            encoded
+        );
+        for program in [&program, &replay] {
+            // All intermediate powers remain small even for a 129-bit exponent.
+            let completed = returned(execute(
+                program,
+                ExecutionLimits {
+                    max_nat_magnitude_bytes: 32,
+                    ..ExecutionLimits::default()
+                },
+                None,
+            ));
+            assert_eq!(nat_limbs(&completed.value), expected, "{arguments:?}");
+            assert_eq!(completed.usage.steps, completed.usage.system_polls);
+        }
+    }
+}
+
+#[test]
+fn nat_pow_mod_charges_intermediate_magnitude_and_reclaims_failed_powers() {
+    let _guard = lock();
+    shadow::enable();
+    let growing = nat_pow_mod_program([&[3], &[80], &[]]);
+    let square = nat_pow_mod_program([&[3, 1 << 16], &[2], &[7, 1 << 16]]);
+    for (program, allowed, observed) in [(&growing, 8, 16), (&square, 16, 24)] {
+        let stopped = execute(
+            program,
+            ExecutionLimits {
+                max_nat_magnitude_bytes: allowed,
+                ..ExecutionLimits::default()
+            },
+            None,
+        );
+        assert_eq!(stopped.authority(), Authority::NonAuthoritative);
+        assert!(matches!(
+            stopped,
+            Outcome::Inconclusive(ref reason)
+                if matches!(
+                    reason.cause,
+                    InconclusiveCause::ResourceExhausted { ref usage }
+                        if usage.allowed == allowed && usage.observed == observed
+                            && usage.reason == ResourceReason::Memory { limit_bytes: allowed }
+                )
+        ));
+    }
+    let impossible = nat_pow_mod_program([&[2], &[0, 1], &[]]);
+    let stopped = execute(
+        &impossible,
+        ExecutionLimits {
+            max_steps: 4,
+            max_nat_magnitude_bytes: 16,
+            ..ExecutionLimits::default()
+        },
+        None,
+    );
+    assert!(
+        matches!(
+            stopped,
+            Outcome::Inconclusive(ref reason)
+                if matches!(
+                    reason.cause,
+                    InconclusiveCause::ResourceExhausted { ref usage }
+                        if usage.reason == ResourceReason::Memory { limit_bytes: 16 }
+                            && usage.allowed == 16 && usage.observed > 16
+                )
+        ),
+        "a provably oversized zero-modulus power stops before its first multiply"
+    );
+    let recovered = returned(execute(&growing, ExecutionLimits::default(), None));
+    assert_eq!(
+        nat_limbs(&recovered.value),
+        vec![0x3cea_5978_9c79_d441, 0x6f32_f1ef_8b18_a2bc]
+    );
+    drop(recovered);
+    // A huge ordinary power is never constructed on the positive-modulus path.
+    let bounded = nat_pow_mod_program([&[3], &[1_000_000], &[5]]);
+    let completed = returned(execute(
+        &bounded,
+        ExecutionLimits {
+            max_nat_magnitude_bytes: 0,
+            ..ExecutionLimits::default()
+        },
+        None,
+    ));
+    assert_eq!(completed.value.unbox(), 1);
+    drop(completed);
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0, "failed and recovered modular powers retain no mpz");
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
+fn nat_pow_mod_polls_and_charges_work_inside_the_intrinsic_with_cached_retry() {
+    let _guard = lock();
+    shadow::enable();
+    let program = nat_pow_mod_program([&[2], &[0, 1], &[97]]);
+    let stopped = execute(
+        &program,
+        ExecutionLimits {
+            max_steps: 8,
+            ..ExecutionLimits::default()
+        },
+        None,
+    );
+    assert_eq!(stopped.authority(), Authority::NonAuthoritative);
+    assert!(matches!(
+        stopped,
+        Outcome::Inconclusive(ref reason)
+            if matches!(
+                reason.cause,
+                InconclusiveCause::ResourceExhausted { ref usage }
+                    if usage.reason == ResourceReason::ExecutionSteps
+                        && usage.allowed == 8 && usage.observed == 9
+            )
+    ));
+    let polls = Cell::new(0);
+    let cancel = || {
+        polls.set(polls.get() + 1);
+        polls.get() == 9
+    };
+    let stopped = execute(&program, ExecutionLimits::default(), Some(&cancel));
+    assert_eq!(stopped.authority(), Authority::NonAuthoritative);
+    assert!(matches!(
+        stopped,
+        Outcome::Inconclusive(ref reason)
+            if matches!(
+                &reason.cause,
+                InconclusiveCause::Cancelled { at } if at.text().contains("pc 3")
+            )
+    ));
+    assert_eq!(
+        polls.get(),
+        9,
+        "cancellation happens within the one native call"
+    );
+    let completed = returned(execute(&program, ExecutionLimits::default(), None));
+    let expected_usage = completed.usage;
+    assert_eq!(completed.value.unbox(), 61);
+    assert!(expected_usage.steps > 5, "native arithmetic consumes work");
+    drop(completed);
+    let mut caches = InlineCaches::try_new(8).unwrap();
+    for _ in 0..2 {
+        let completed = returned(execute_cached(
+            &program,
+            ExecutionLimits::default(),
+            None,
+            cache_context(7, 11, Mode::Faithful),
+            &mut caches,
+        ));
+        assert_eq!(completed.value.unbox(), 61);
+        assert_eq!(completed.usage, expected_usage);
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "interrupting native work releases unpublished values"
+    );
+    assert!(events.iter().all(|event| {
+        event.kind != shadow::EventKind::DoubleRelease
+            && event.kind != shadow::EventKind::ForeignPointer
+    }));
+}
+
+#[test]
+fn nat_pow_mod_validates_all_operands_before_zero_and_unit_shortcuts() {
+    let _guard = lock();
+    for invalid in 0..3 {
+        let mut code = vec![
+            Instruction::Nat {
+                dst: r(0),
+                value: 0,
+            },
+            Instruction::Nat {
+                dst: r(1),
+                value: 0,
+            },
+            Instruction::Nat {
+                dst: r(2),
+                value: 1,
+            },
+        ];
+        code[invalid] = Instruction::String {
+            dst: r(invalid as u16),
+            value: "not a natural".to_owned(),
+        };
+        code.push(intrinsic(r(3), "extern:Nat.powMod", vec![r(0), r(1), r(2)]));
+        code.push(Instruction::Return { src: r(3) });
+        let program = validated(vec![function(0, 0, 4, code)]);
+        assert!(matches!(
+            execute(&program, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::TypeMismatch { argument, .. },
+                ..
+            }) if argument == invalid
+        ));
     }
 }
