@@ -34,6 +34,28 @@ fn checked(base: &Engine, source: &str) -> Engine {
         .engine
 }
 
+// Ordinary source definitions carry the semireducible default locally. A
+// default-instance registration must neither promote them to instance
+// transparency nor turn that default into an explicit artifact attribute.
+fn assert_ordinary_definition(before: &Engine, after: &Engine, name: &str) {
+    use fln_elab::reducibility::{Reducibility, export, known_status};
+
+    let declaration = n(name);
+    assert_eq!(
+        known_status(after.environment(), &declaration),
+        Ok(Some(Reducibility::Semireducible))
+    );
+    let delta = export::statuses(before.environment(), after.environment(), usize::MAX).unwrap();
+    assert!(delta.default_semireducible.contains(&declaration));
+    assert!(
+        delta
+            .owned
+            .iter()
+            .chain(&delta.imported)
+            .all(|row| row.declaration != declaration)
+    );
+}
+
 fn owned_defaults(before: &Engine, after: &Engine) -> Vec<defaults::DefaultInstance> {
     let prior = defaults::read(before.environment()).unwrap();
     let rows = defaults::read(after.environment()).unwrap();
@@ -100,10 +122,7 @@ fn inline_and_standalone_defaults_resume_real_unknown_callable_applications() {
                 .is_empty()
         );
         assert_eq!(owned_defaults(&provider, &base)[0].candidate.priority, 1000);
-        assert_eq!(
-            fln_elab::reducibility::known_status(base.environment(), &n("callable")),
-            Ok(None)
-        );
+        assert_ordinary_definition(&provider, &base, "callable");
         for call in ["f 20", "f (n := 20)"] {
             let source = format!("def answer : Nat := let f : _ := supplied; {call}");
             checked(
@@ -223,10 +242,7 @@ fn ordinary_search_precedes_defaults_and_anonymous_instance_attributes_keep_admi
     };
     assert_eq!(normal.declaration, n("normal"));
     assert_eq!(normal.priority, 1);
-    assert_eq!(
-        fln_elab::reducibility::known_status(ordinary.environment(), &n("fallback")),
-        Ok(None)
-    );
+    assert_ordinary_definition(&seed, &ordinary, "fallback");
 
     let anonymous = checked(
         &seed,

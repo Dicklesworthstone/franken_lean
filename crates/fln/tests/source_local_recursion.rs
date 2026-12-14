@@ -739,6 +739,70 @@ theorem computed : (collect (Chain.cons 2 (Chain.cons 3 Chain.nil))).count = 5 :
 }
 
 #[test]
+fn pending_accumulator_keeps_the_intervening_let_scope() {
+    execute(
+        &format!(
+            r#"{INFERRED_EQUATION_DATA}
+def collect (xs : Chain Nat) (start : Nat) : Buffer :=
+  let rec loop
+    | Chain.nil, r => r
+    | Chain.cons n tail, r => loop tail (r.push n)
+  let seed := start + 1
+  let initial := seed + 2
+  loop xs ⟨initial⟩
+theorem computed : (collect (Chain.cons 2 Chain.nil) 7).count = 12 := by rfl
+#eval (collect (Chain.cons 2 Chain.nil) 7).count
+"#
+        ),
+        "12",
+    );
+}
+
+#[test]
+fn an_invalid_delayed_accumulator_cannot_select_another_tactic() {
+    let base = checked(&engine(), INFERRED_EQUATION_DATA);
+    let before = base.logical_root(&KVMap::new());
+    let source = |field| {
+        format!(
+            r#"
+def collect (xs : Chain Nat) (start : Nat) : Buffer := by
+  first
+  | exact (
+      let rec loop
+        | Chain.nil, r => r
+        | Chain.cons n tail, r => loop tail (r.push n)
+      let seed := start + 1
+      loop xs ⟨{field}⟩)
+  | exact ⟨99⟩
+"#
+        )
+    };
+    // The field is checked after the recursive body has supplied its type.
+    // No choice of the unknown parameter of Chain.nil can turn it into Nat.
+    let problem = base
+        .check_source_files(
+            &[source("Chain.nil").as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .expect_err("a delayed field error must survive first");
+    assert_eq!(problem.disposition(), ("elaboration", false, 1));
+    assert_eq!(base.logical_root(&KVMap::new()), before);
+    assert!(
+        !base
+            .environment()
+            .contains(&Name::from_components(["collect"]))
+    );
+    checked(
+        &base,
+        &format!(
+            "{}\ntheorem computed : (collect (Chain.cons 2 Chain.nil) 7).count = 10 := by rfl",
+            source("seed")
+        ),
+    );
+}
+
+#[test]
 fn inferred_equation_local_recursion_preserves_polymorphic_record_accumulators() {
     // List in the original Prelude is universe polymorphic. A fixed Type
     // family does not expose the delayed application failure at toByteArray.
