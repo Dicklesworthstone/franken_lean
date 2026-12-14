@@ -15,7 +15,7 @@ use super::{
 };
 use crate::lctx::LocalContext;
 use crate::mvar::{AssignmentJustification, MetavarDecl, MetavarKind, MetavarStore};
-use fln_core::expr::{BinderInfo, Expr, FVarId, MVarId};
+use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId, MVarId};
 use fln_core::name::Name;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +38,8 @@ enum Task {
     Enter(Binding),
     Exit(PreparedBinding),
 }
+
+type PreparedValue = (Expr, Expr, Vec<MVarId>);
 
 fn name_order(left: &Name, right: &Name) -> Ordering {
     if left == right {
@@ -364,20 +366,14 @@ impl Engine<'_> {
         Ok(true)
     }
 
-    fn index_local_context(
+    pub(super) fn index_local_context<'a>(
         &mut self,
-        locals: &LocalContext,
-    ) -> Result<HashMap<FVarId, usize>, UnificationError> {
-        let mut local_positions = HashMap::with_capacity(locals.decls().len());
-        for (index, local) in locals.decls().iter().enumerate() {
-            self.meter.tick()?;
-            if local.index != index || local_positions.insert(local.id.clone(), index).is_some() {
-                return Err(UnificationError::Deferred(
-                    UnificationDeferred::InvalidLocalContext,
-                ));
-            }
-        }
-        Ok(local_positions)
+        locals: &'a LocalContext,
+    ) -> Result<&'a HashMap<FVarId, usize>, UnificationError> {
+        self.meter.tick()?;
+        locals.unique_positions().ok_or(UnificationError::Deferred(
+            UnificationDeferred::InvalidLocalContext,
+        ))
     }
 
     /// Check latent scope before choosing an assignment orientation. A residual
@@ -413,7 +409,7 @@ impl Engine<'_> {
                 binding,
                 &validation_target,
                 allowed,
-                &local_positions,
+                local_positions,
                 target_depth,
             )?;
             pending.extend(dependencies);
@@ -426,6 +422,12 @@ impl Engine<'_> {
         expr: &Expr,
         store: &MetavarStore,
     ) -> Result<Expr, UnificationError> {
+        // No substitution can affect a ground field. The dependency walk and
+        // final closure checks still visit its free variables and parameters.
+        if !expr.has_expr_mvar() && !expr.has_level_mvar() {
+            self.meter.tick()?;
+            return Ok(expr.clone());
+        }
         self.scan(expr)?;
         let expanded = store.instantiate(expr);
         self.scan(&expanded)?;
@@ -446,13 +448,15 @@ impl Engine<'_> {
         let expanded = self.instantiate(expr)?;
         let facts = self.scan(&expanded)?;
         let mut reads: Vec<_> = facts.fvars.into_iter().map(Binding::Local).collect();
-        reads.extend(
-            self.work
-                .mvars
-                .collect_mvars(&expanded)
-                .into_iter()
-                .map(Binding::Residual),
-        );
+        if expanded.has_expr_mvar() {
+            reads.extend(
+                self.work
+                    .mvars
+                    .collect_mvars(&expanded)
+                    .into_iter()
+                    .map(Binding::Residual),
+            );
+        }
         reads.sort_by(binding_order);
         reads.dedup();
         Ok(reads)
@@ -532,7 +536,7 @@ impl Engine<'_> {
     pub(super) fn prepare_assignment_check(
         &mut self,
         target: &MVarId,
-    ) -> Result<(Expr, Expr, Vec<MVarId>), UnificationError> {
+    ) -> Result<(PreparedValue, usize), UnificationError> {
         let declaration = self
             .work
             .mvars
@@ -554,6 +558,47 @@ impl Engine<'_> {
         )
     }
 
+    /// An unused parameter still has a type-formation obligation. For simple
+    /// arrows over earlier sort-typed locals it follows from the checks of
+    /// those locals and Pi formation alone. No bound variable, let value,
+    /// constant, metavariable or application can be discharged this way.
+    /// Cache successes only, in increasing prefix order over the live context.
+    fn formed_by_arrows(
+        &mut self,
+        domain: &Expr,
+        prefix: usize,
+        locals: &LocalContext,
+        positions: &HashMap<FVarId, usize>,
+        formed: &mut HashSet<usize>,
+    ) -> Result<bool, UnificationError> {
+        let mut todo = vec![(domain, false)];
+        while let Some((expr, visited)) = todo.pop() {
+            self.meter.node()?;
+            let key = expr.allocation_identity();
+            if formed.contains(&key) {
+                continue;
+            }
+            match expr.node() {
+                ExprNode::FVar { id }
+                    if positions.get(id).is_some_and(|&index| {
+                        index < prefix
+                            && matches!(locals.decls()[index].type_.node(), ExprNode::Sort { .. })
+                    }) => {}
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    if !visited {
+                        todo.extend([(expr, true), (body, false), (binder_type, false)]);
+                        continue;
+                    }
+                }
+                _ => return Ok(false),
+            }
+            formed.insert(key);
+        }
+        Ok(true)
+    }
+
     /// Shared closure construction for assignments and queued HasType rows.
     /// No artificial metavariable is declared to check a term's type: only the
     /// private validation copy replaces existing residuals with bound locals.
@@ -564,11 +609,31 @@ impl Engine<'_> {
         raw_type: &Expr,
         locals: &LocalContext,
         depth: u32,
-    ) -> Result<(Expr, Expr, Vec<MVarId>), UnificationError> {
+    ) -> Result<(PreparedValue, usize), UnificationError> {
         let mut roots = self.binding_reads(raw_value)?;
         roots.extend(self.binding_reads(raw_type)?);
         let local_positions = self.index_local_context(locals)?;
-        roots.sort_by(|left, right| binding_order_in_context(left, right, &local_positions));
+        // A captured context can be built by callers without type checking.
+        // Validate even unused fields. Referenced locals always enter via the
+        // dependency walk, regardless of how their type was formed.
+        let checked = self.checked_prefix(locals)?;
+        if checked < locals.len() {
+            let mut formed = HashSet::new();
+            for local in &locals.decls()[checked..] {
+                if local.is_let()
+                    || !self.formed_by_arrows(
+                        &local.type_,
+                        local.index,
+                        locals,
+                        local_positions,
+                        &mut formed,
+                    )?
+                {
+                    roots.push(Binding::Local(local.id.clone()));
+                }
+            }
+        }
+        roots.sort_by(|left, right| binding_order_in_context(left, right, local_positions));
         roots.dedup();
         let mut tasks: Vec<_> = roots.into_iter().rev().map(Task::Enter).collect();
         let mut visiting = HashSet::new();
@@ -587,7 +652,7 @@ impl Engine<'_> {
                         return Err(UnificationError::Deferred(target.unresolved()));
                     }
                     let (prepared, dependencies) =
-                        self.prepare_binding(binding, target, locals, &local_positions, depth)?;
+                        self.prepare_binding(binding, target, locals, local_positions, depth)?;
                     tasks.push(Task::Exit(prepared));
                     tasks.extend(dependencies.into_iter().rev().map(Task::Enter));
                 }
@@ -654,7 +719,7 @@ impl Engine<'_> {
         let value = self.validation_instantiate(raw_value, &validation_store)?;
         let type_ = self.validation_instantiate(raw_type, &validation_store)?;
         let (value, type_) = closure::close(value, type_, &telescope, &mut self.meter)?;
-        Ok((value, type_, residuals))
+        Ok(((value, type_, residuals), checked))
     }
 }
 
@@ -1054,6 +1119,96 @@ mod tests {
             ))
         ));
         assert_eq!(txn.mvars, before_mvars);
+    }
+
+    #[test]
+    fn a_checked_prefix_cannot_outlive_its_universe_assignment() {
+        let mut txn = transaction();
+        let u = fln_core::level::LMVarId(name("u"));
+        txn.universes.assign(u.clone(), Level::one());
+        txn.lctx.add_let(
+            FVarId(name("p")),
+            name("p"),
+            Expr::sort(Level::mvar(u.clone())),
+            Expr::sort(Level::zero()),
+        );
+        let first = declare(&mut txn, "first", nat(), MetavarKind::Natural);
+        txn.unify(&Expr::mvar(first), &number(1), budget()).unwrap();
+        local(&mut txn, "suffix", nat());
+        let mut engine = txn.engine(budget(), &|| false, None);
+        assert_eq!(engine.checked_prefix(&txn.lctx).unwrap(), 1);
+        engine.budget.transparency = super::super::UnificationTransparency::SafeDefinitions;
+        assert_eq!(engine.checked_prefix(&txn.lctx).unwrap(), 0);
+        engine.budget = budget();
+        engine.work.allow_unsafe = true;
+        assert_eq!(engine.checked_prefix(&txn.lctx).unwrap(), 0);
+
+        // The raw syntax is unchanged, but Prop no longer has the claimed sort.
+        txn.universes.assign(u, Level::zero());
+        let second = declare(&mut txn, "second", nat(), MetavarKind::Natural);
+        let before = txn.mvars.clone();
+        assert!(matches!(
+            txn.unify(&Expr::mvar(second), &number(2), budget()),
+            Err(UnificationError::AssignmentCheck { outcome, .. })
+                if matches!(*outcome, fln_core::outcome::Outcome::Complete(
+                    fln_kernel::verdict::Verdict::Rejected { .. }
+                ))
+        ));
+        assert_eq!(txn.mvars, before);
+    }
+
+    #[test]
+    fn reusing_a_checked_context_requires_the_same_let_value() {
+        let mut txn = transaction();
+        let id = FVarId(name("cached"));
+        let ty = nat();
+        txn.lctx
+            .add_let(id.clone(), name("cached"), ty.clone(), number(1));
+        let first = declare(&mut txn, "first", nat(), MetavarKind::Natural);
+        let second = declare(&mut txn, "second", nat(), MetavarKind::Natural);
+        let cold = txn.unify(&Expr::mvar(first), &number(2), budget()).unwrap();
+        let warm = txn
+            .unify(&Expr::mvar(second), &number(3), budget())
+            .unwrap();
+        assert_eq!(cold.kernel_checks, warm.kernel_checks);
+        assert!(warm.unifier_steps < cold.unifier_steps);
+
+        txn.lctx.truncate(0);
+        txn.lctx
+            .add_let(id, name("cached"), ty, Expr::sort(Level::one()));
+        let target = declare(&mut txn, "third", nat(), MetavarKind::Natural);
+        let before = txn.mvars.clone();
+        assert!(matches!(
+            txn.unify(&Expr::mvar(target), &number(4), budget()),
+            Err(UnificationError::AssignmentCheck { outcome, .. })
+                if matches!(*outcome, fln_core::outcome::Outcome::Complete(
+                    fln_kernel::verdict::Verdict::Rejected { .. }
+                ))
+        ));
+        assert_eq!(txn.mvars, before);
+    }
+
+    #[test]
+    fn a_shared_well_formed_domain_does_not_hide_an_ill_typed_codomain() {
+        let mut txn = transaction();
+        let carrier = Expr::fvar(local(&mut txn, "carrier", Expr::sort(Level::one())));
+        let element = Expr::fvar(local(&mut txn, "element", carrier.clone()));
+        let arrow = Expr::forall_e(name("_"), carrier.clone(), carrier, BinderInfo::Default);
+        local(&mut txn, "valid", arrow.clone());
+        // The domain is already known to be a type. The codomain is a
+        // term of that type's carrier, not itself a type.
+        let bad = Expr::forall_e(name("_"), arrow, element, BinderInfo::Default);
+        local(&mut txn, "invalid", bad);
+        let target = declare(&mut txn, "target", nat(), MetavarKind::Natural);
+        let before = txn.mvars.clone();
+        assert!(matches!(
+            txn.unify(&Expr::mvar(target), &number(42), budget()),
+            Err(UnificationError::AssignmentCheck { outcome, .. })
+                if matches!(*outcome, fln_core::outcome::Outcome::Complete(
+                    fln_kernel::verdict::Verdict::Rejected { .. }
+                ))
+        ));
+        assert_eq!(txn.mvars, before);
     }
 
     #[test]

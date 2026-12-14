@@ -57,12 +57,18 @@ pub(in super::super) fn close(
 /// prefix; binder depth remains part of its key because a shared DAG node may
 /// appear both outside and underneath a lambda. Existing bound variables and
 /// free variables outside the prefix are unchanged, just as in `abstract_fvar`.
-fn abstract_prefix(
-    expr: &Expr,
+fn abstract_prefix<'a>(
+    expr: &'a Expr,
     positions: &HashMap<FVarId, usize>,
     prefix: usize,
     meter: &mut Meter<'_>,
 ) -> Result<Expr, UnificationError> {
+    // A closed subtree is unchanged at every binder depth. Share it directly
+    // instead of allocating continuation frames and memo entries for it.
+    if !expr.has_fvar() {
+        meter.tick()?;
+        return Ok(expr.clone());
+    }
     let mut done: HashMap<(usize, u32), Expr> = HashMap::new();
     let mut pending = vec![(expr, 0_u32, false)];
     while let Some((current, depth, exit)) = pending.pop() {
@@ -73,15 +79,16 @@ fn abstract_prefix(
         }
         if !exit {
             meter.node()?;
-            if !current.has_fvar() {
-                done.insert(key, current.clone());
-                continue;
-            }
             pending.push((current, depth, true));
+            let mut visit = |child: &'a Expr, at| {
+                if child.has_fvar() {
+                    pending.push((child, at, false));
+                }
+            };
             match current.node() {
                 ExprNode::App { f, a } => {
-                    pending.push((a, depth, false));
-                    pending.push((f, depth, false));
+                    visit(a, depth);
+                    visit(f, depth);
                 }
                 ExprNode::Lam {
                     binder_type, body, ..
@@ -92,8 +99,8 @@ fn abstract_prefix(
                     let inner = depth
                         .checked_add(1)
                         .ok_or(UnificationError::ExpressionScope)?;
-                    pending.push((body, inner, false));
-                    pending.push((binder_type, depth, false));
+                    visit(body, inner);
+                    visit(binder_type, depth);
                 }
                 ExprNode::LetE {
                     type_, value, body, ..
@@ -101,12 +108,12 @@ fn abstract_prefix(
                     let inner = depth
                         .checked_add(1)
                         .ok_or(UnificationError::ExpressionScope)?;
-                    pending.push((body, inner, false));
-                    pending.push((value, depth, false));
-                    pending.push((type_, depth, false));
+                    visit(body, inner);
+                    visit(value, depth);
+                    visit(type_, depth);
                 }
                 ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
-                    pending.push((expr, depth, false));
+                    visit(expr, depth);
                 }
                 ExprNode::BVar { .. }
                 | ExprNode::FVar { .. }
@@ -118,6 +125,9 @@ fn abstract_prefix(
             continue;
         }
         let child = |expr: &Expr, depth| {
+            if !expr.has_fvar() {
+                return Ok(expr.clone());
+            }
             done.get(&(expr.allocation_identity(), depth))
                 .cloned()
                 .ok_or(UnificationError::ExpressionScope)

@@ -16,6 +16,7 @@ mod application_congruence;
 mod application_head;
 mod assignment_types;
 mod assignment_universes;
+mod checked_locals;
 mod delayed;
 mod flex_flex;
 mod local_facts;
@@ -44,6 +45,7 @@ use fln_kernel::verdict::{Budget, Verdict};
 use fln_kernel::{Declaration, check};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub(crate) use checked_locals::CheckedLocals;
 pub(super) use delayed::DelayedConstraint;
 pub use pending::{PendingAnswer, PendingSynthesis};
 pub use transparency::UnificationTransparency;
@@ -799,28 +801,25 @@ impl Engine<'_> {
             return Ok(());
         }
         let reserve_lctx = self.pending_reserve_lctx && !self.lctx_reserved;
-        let saved_roots = std::mem::take(&mut self.pending_reserve_roots);
-        let mut roots = saved_roots.clone();
+        let mut roots = self.pending_reserve_roots.clone();
         if reserve_lctx {
-            let lctx_decls: Vec<_> = self.work.lctx.decls().to_vec();
-            for local in lctx_decls {
-                self.reserved.insert(local.id);
+            for local in self.work.lctx.decls() {
+                self.meter.node()?;
+                self.reserved.insert(local.id.clone());
                 if local.type_.has_fvar() || local.type_.has_expr_mvar() {
-                    roots.push(local.type_);
+                    roots.push(local.type_.clone());
                 }
-                if let Some(value) = local.value
+                if let Some(value) = &local.value
                     && (value.has_fvar() || value.has_expr_mvar())
                 {
-                    roots.push(value);
+                    roots.push(value.clone());
                 }
             }
         }
-        if !roots.is_empty()
-            && let Err(error) = self.reserve_reachable(roots)
-        {
-            self.pending_reserve_roots = saved_roots;
-            return Err(error);
+        if !roots.is_empty() {
+            self.reserve_reachable(roots)?;
         }
+        self.pending_reserve_roots.clear();
         if reserve_lctx {
             self.lctx_reserved = true;
             self.pending_reserve_lctx = false;
@@ -2535,7 +2534,7 @@ impl Engine<'_> {
         for typing in typings {
             self.meter.node()?;
             let target = ValidationTarget::Constraint(typing.id);
-            let prepared = self.prepare_value_check(
+            let (prepared, _) = self.prepare_value_check(
                 &target,
                 &typing.expr,
                 &typing.expected_type,
@@ -2618,33 +2617,30 @@ impl Engine<'_> {
     /// metavariable declaration. Validate structure, reserve their identities,
     /// and queue non-ambient type/value roots for lazy reservation on `fresh()`.
     fn reserve_context(&mut self, locals: &LocalContext) -> Result<(), UnificationError> {
-        let queue_roots = locals != &self.work.lctx;
-        let mut seen = HashSet::new();
-        for (index, local) in locals.decls().iter().enumerate() {
+        self.meter.tick()?;
+        if locals.unique_positions().is_none() {
+            return Err(UnificationError::Deferred(
+                UnificationDeferred::InvalidLocalContext,
+            ));
+        }
+        // The ambient context is already queued by solve. Only fresh() needs
+        // its names and their transitive dependencies, via ensure_reserved.
+        if locals == &self.work.lctx {
+            return Ok(());
+        }
+        for local in locals.decls() {
             self.meter.node()?;
-            if local.index != index || !seen.insert(local.id.clone()) {
-                return Err(UnificationError::Deferred(
-                    UnificationDeferred::InvalidLocalContext,
-                ));
-            }
             self.reserve_id(local.id.clone());
-            if queue_roots {
-                if local.type_.has_fvar() || local.type_.has_expr_mvar() {
-                    self.pending_reserve_roots.push(local.type_.clone());
-                }
-                if let Some(value) = &local.value
-                    && (value.has_fvar() || value.has_expr_mvar())
-                {
-                    self.pending_reserve_roots.push(value.clone());
-                }
+            if local.type_.has_fvar() || local.type_.has_expr_mvar() {
+                self.pending_reserve_roots.push(local.type_.clone());
+            }
+            if let Some(value) = &local.value
+                && (value.has_fvar() || value.has_expr_mvar())
+            {
+                self.pending_reserve_roots.push(value.clone());
             }
         }
         Ok(())
-    }
-
-    fn check_assignment(&mut self, id: &MVarId) -> Result<(), UnificationError> {
-        let prepared = self.prepare_assignment_check(id)?;
-        self.check_prepared_value(&ValidationTarget::Assignment(id.clone()), prepared)
     }
 
     fn check_prepared_value(
@@ -2937,6 +2933,7 @@ impl ElabTxn {
             return Err(UnificationError::Cancelled);
         }
         engine.work.mvars.advance_unify_locals(engine.next_local);
+        self.checked_locals = engine.work.checked_locals;
         self.mvars = engine.work.mvars;
         self.universes = engine.work.universes;
         self.constraints = engine.work.constraints;

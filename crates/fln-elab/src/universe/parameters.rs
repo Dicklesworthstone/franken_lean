@@ -19,26 +19,25 @@ pub fn instantiate<E>(
     if params.len() != levels.len() {
         return Err(scope());
     }
-    if !expr.has_level_param() || params.is_empty() {
+    if params.is_empty() {
         return Ok(expr.clone());
     }
-    let substitutions: HashMap<_, _> = params.iter().zip(levels).collect();
-    if substitutions.len() != params.len() {
-        return Err(scope());
-    }
+    let mut substitutions = HashMap::new();
     let mut is_identity = true;
     for (param, level) in params.iter().zip(levels) {
         tick()?;
-        if !matches!(level.view(), LevelView::Param(found) if found == param) {
-            is_identity = false;
-            break;
+        if substitutions.insert(param, level).is_some() {
+            return Err(scope());
         }
+        is_identity &= matches!(level.view(), LevelView::Param(found) if found == param);
     }
-    if is_identity {
+    if is_identity || !expr.has_level_param() {
         return Ok(expr.clone());
     }
     let mut done = HashMap::<usize, Expr>::new();
-    let mut level_done = HashMap::<*const Level, Level>::new();
+    // The borrowed expression pins the entire input DAG. Separate sort and
+    // constant fields may hold different handles to the same level node.
+    let mut level_done = HashMap::<usize, Level>::new();
     let mut pending = vec![(expr, false)];
     while let Some((current, exit)) = pending.pop() {
         tick()?;
@@ -50,7 +49,12 @@ pub fn instantiate<E>(
             done.insert(id, current.clone());
             continue;
         }
-        if !exit {
+        if !exit
+            && !matches!(
+                current.node(),
+                ExprNode::Sort { .. } | ExprNode::Const { .. }
+            )
+        {
             pending.push((current, true));
             match current.node() {
                 ExprNode::App { f, a } => {
@@ -156,12 +160,12 @@ fn instantiate_param_level<E>(
     scope: &impl Fn() -> E,
     level: &Level,
     substitutions: &HashMap<&Name, &Level>,
-    done: &mut HashMap<*const Level, Level>,
+    done: &mut HashMap<usize, Level>,
 ) -> Result<Level, E> {
     let mut pending = vec![(level, false)];
     while let Some((current, exit)) = pending.pop() {
         tick()?;
-        let id = std::ptr::from_ref(current);
+        let id = current.allocation_identity();
         if done.contains_key(&id) {
             continue;
         }
@@ -169,7 +173,7 @@ fn instantiate_param_level<E>(
             done.insert(id, current.clone());
             continue;
         }
-        if !exit {
+        if !exit && !matches!(current.view(), LevelView::Param(_)) {
             pending.push((current, true));
             match current.view() {
                 LevelView::Succ(inner) => pending.push((inner, false)),
@@ -181,7 +185,7 @@ fn instantiate_param_level<E>(
             }
             continue;
         }
-        let child = |level: &Level| done[&std::ptr::from_ref(level)].clone();
+        let child = |level: &Level| done[&level.allocation_identity()].clone();
         let result = match current.view() {
             LevelView::Param(name) => substitutions
                 .get(name)
@@ -197,5 +201,71 @@ fn instantiate_param_level<E>(
         };
         done.insert(id, result);
     }
-    Ok(done[&std::ptr::from_ref(level)].clone())
+    Ok(done[&level.allocation_identity()].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_level_substitution_is_simultaneous() -> Result<(), &'static str> {
+        let u = Name::from_components(["u"]);
+        let v = Name::from_components(["v"]);
+        let shared = Level::param(u.clone()).succ().unwrap();
+        let expr = Expr::app(
+            Expr::sort(shared.clone()),
+            Expr::const_(
+                Name::from_components(["C"]),
+                vec![shared, Level::param(v.clone())],
+            ),
+        );
+        let params = [u, v.clone()];
+        let levels = [Level::param(v.clone()), Level::zero()];
+        let run = |left: &mut usize| {
+            instantiate(
+                || {
+                    *left = left.checked_sub(1).ok_or("limit")?;
+                    Ok(())
+                },
+                || "scope",
+                &expr,
+                &params,
+                &levels,
+            )
+        };
+        let mut remaining = 100;
+        let result = run(&mut remaining)?;
+        let mut cost = 100 - remaining;
+        let ExprNode::App { f, a } = result.node() else {
+            return Err("expected application");
+        };
+        let ExprNode::Sort { level } = f.node() else {
+            return Err("expected sort");
+        };
+        let ExprNode::Const { levels, .. } = a.node() else {
+            return Err("expected constant");
+        };
+        assert_eq!(level, &Level::param(v).succ().unwrap());
+        assert_eq!(levels[0].allocation_identity(), level.allocation_identity());
+        assert_eq!(levels[1], Level::zero());
+        assert_eq!(run(&mut (cost - 1)), Err("limit"));
+        assert_eq!(run(&mut cost), Ok(result));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_parameters_fail_even_on_a_closed_body() {
+        let u = Name::from_components(["u"]);
+        assert_eq!(
+            instantiate(
+                || Ok(()),
+                || "scope",
+                &Expr::sort(Level::zero()),
+                &[u.clone(), u],
+                &[Level::zero(), Level::one()],
+            ),
+            Err("scope")
+        );
+    }
 }

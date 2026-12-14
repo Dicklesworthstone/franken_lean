@@ -276,11 +276,12 @@ pub struct ElabTxn {
     /// checks exact safety independently through both `fln-kernel` and
     /// `fln-checker`.
     pub allow_unsafe: bool,
+    pub(crate) checked_locals: Option<std::sync::Arc<crate::constraint::unify::CheckedLocals>>,
     pub(crate) nat_sub_model_cache: crate::constraint::unify::NatSubModelCache,
     pub(crate) registry_cache: crate::instances::RegistryCache,
 }
 
-// The model and registry memos are operational state, like an already encoded
+// The validation and registry memos are operational state, like an already encoded
 // digest. They cannot change transaction meaning; each cache binds the exact
 // environment snapshot. Exhaustive destructuring forces every future state
 // field to be considered.
@@ -301,6 +302,7 @@ impl PartialEq for ElabTxn {
             exposed_candidate,
             quasi_pattern_approx,
             allow_unsafe,
+            checked_locals: _,
             nat_sub_model_cache: _,
             registry_cache: _,
         } = self;
@@ -338,6 +340,7 @@ impl ElabTxn {
             exposed_candidate: None,
             quasi_pattern_approx: false,
             allow_unsafe: false,
+            checked_locals: None,
             nat_sub_model_cache: crate::constraint::unify::NatSubModelCache::default(),
             registry_cache: crate::instances::RegistryCache::default(),
         }
