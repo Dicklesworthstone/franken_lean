@@ -874,11 +874,13 @@ impl Engine<'_> {
         }
         if let Some((structure, idx)) = self.proj_application_head(left)?
             && let Some(rewritten) = self.lower_matching_class_proj(right, &structure, idx)?
+            && !self.preserve_eta_receiver(left)
         {
             return Ok(Some((left.clone(), rewritten)));
         }
         if let Some((structure, idx)) = self.proj_application_head(right)?
             && let Some(rewritten) = self.lower_matching_class_proj(left, &structure, idx)?
+            && !self.preserve_eta_receiver(right)
         {
             return Ok(Some((rewritten, right.clone())));
         }

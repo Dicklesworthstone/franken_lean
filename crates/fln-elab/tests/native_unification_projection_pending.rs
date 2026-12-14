@@ -1075,29 +1075,34 @@ fn record_eta_exposes_owned_dictionaries_in_receiver_inputs_and_types() {
     struct InputOwner {
         receiver: MVarId,
         input: MVarId,
-        receiver_value: Option<Expr>,
+        receiver_value: Result<Option<Expr>, UnificationError>,
+        owns_receiver: bool,
         asked: Vec<MVarId>,
     }
     impl PendingSynthesis for InputOwner {
+        fn owns_pending(&self, goal: &MVarId) -> bool {
+            goal == &self.input || (self.owns_receiver && goal == &self.receiver)
+        }
+
         fn synthesize(&mut self, state: &ElabTxn, goal: &MVarId, _: u64) -> PendingAnswer {
             self.asked.push(goal.clone());
             let answer = if goal == &self.input {
-                Some((
+                Ok(Some((
                     Expr::app(constant("Carrier.mk"), numeral(0)),
                     name("Carrier"),
-                ))
+                )))
             } else {
                 assert_eq!(goal, &self.receiver);
                 if state.mvars.is_assigned(&self.input) {
                     self.receiver_value
                         .clone()
-                        .map(|value| (value, name("CarrierAt")))
+                        .map(|answer| answer.map(|value| (value, name("CarrierAt"))))
                 } else {
-                    None
+                    Ok(None)
                 }
             };
             PendingAnswer {
-                result: Ok(answer),
+                result: answer,
                 spent: 17,
             }
         }
@@ -1174,6 +1179,7 @@ fn record_eta_exposes_owned_dictionaries_in_receiver_inputs_and_types() {
                 None,
             )
         };
+        let aligned = Expr::app(known.clone(), numeral(0));
         let expected_receiver = receiver_value.clone().unwrap_or(known);
         let equations = if reversed {
             [(right, left)]
@@ -1183,9 +1189,11 @@ fn record_eta_exposes_owned_dictionaries_in_receiver_inputs_and_types() {
         let mut owner = InputOwner {
             receiver: receiver.clone(),
             input: input.clone(),
-            receiver_value,
+            receiver_value: Ok(receiver_value),
+            owns_receiver: true,
             asked: vec![],
         };
+        let before = txn.clone();
         txn.unify_many_with_pending(&equations, budget(), &|| false, &mut owner)
             .unwrap();
         assert_eq!(owner.asked.iter().filter(|goal| *goal == &input).count(), 1);
@@ -1197,6 +1205,50 @@ fn record_eta_exposes_owned_dictionaries_in_receiver_inputs_and_types() {
             txn.mvars.get_assigned_expr(&input),
             Some(&Expr::app(constant("Carrier.mk"), numeral(0)))
         );
+        if !in_type {
+            continue;
+        }
+        assert_eq!(owner.asked, [input.clone(), receiver.clone()]);
+
+        // Declining after the input is solved releases mixed projection
+        // alignment exactly once. The original equation must still succeed.
+        let mut declined = before.clone();
+        owner.receiver_value = Ok(None);
+        owner.asked.clear();
+        declined
+            .unify_many_with_pending(&equations, budget(), &|| false, &mut owner)
+            .unwrap();
+        assert_eq!(owner.asked, [input.clone(), receiver.clone()]);
+        assert_eq!(declined.mvars.get_assigned_expr(&receiver), Some(&aligned));
+
+        // Cancellation is terminal, including after assigning the prerequisite.
+        let mut cancelled = before.clone();
+        owner.receiver_value = Err(UnificationError::Cancelled);
+        owner.asked.clear();
+        assert!(matches!(
+            cancelled.unify_many_with_pending(&equations, budget(), &|| false, &mut owner),
+            Err(UnificationError::Cancelled)
+        ));
+        assert_eq!(owner.asked, [input.clone(), receiver.clone()]);
+        unchanged(&cancelled, &before);
+        assert!(cancelled.budget.heartbeats_consumed >= before.budget.heartbeats_consumed + 34);
+
+        // A direct outer constraint or a receiver outside the owner's scope
+        // still gets precise inference, even with the same blocked type.
+        for direct in [true, false] {
+            let mut inferred = before.clone();
+            let mut batch = equations.to_vec();
+            if direct {
+                batch.push((Expr::mvar(receiver.clone()), aligned.clone()));
+            }
+            owner.owns_receiver = direct;
+            owner.asked.clear();
+            inferred
+                .unify_many_with_pending(&batch, budget(), &|| false, &mut owner)
+                .unwrap();
+            assert_eq!(owner.asked, std::slice::from_ref(&input));
+            assert_eq!(inferred.mvars.get_assigned_expr(&receiver), Some(&aligned));
+        }
     }
 }
 

@@ -46,6 +46,9 @@ pub(super) struct PendingState<'a> {
     spent: u64,
     generation: Option<usize>,
     declined: HashSet<MVarId>,
+    /// Receivers whose speculative eta solution still needed a class input.
+    /// Keep this local to the trial that discovered the dependency.
+    blocked_eta: HashSet<MVarId>,
 }
 
 impl<'a> PendingState<'a> {
@@ -56,17 +59,12 @@ impl<'a> PendingState<'a> {
             spent: 0,
             generation: None,
             declined: HashSet::new(),
+            blocked_eta: HashSet::new(),
         }
     }
 
     pub(super) fn take_for_subtrial(&mut self) -> Self {
-        Self {
-            owner: self.owner.take(),
-            remaining: self.remaining.saturating_sub(self.spent),
-            spent: 0,
-            generation: None,
-            declined: HashSet::new(),
-        }
+        Self::new(self.owner.take(), self.remaining.saturating_sub(self.spent))
     }
 
     pub(super) fn restore_from_subtrial(&mut self, subtrial: &mut Self) {
@@ -268,7 +266,26 @@ impl Engine<'_> {
             super::application_congruence::CongruenceResult::Solved => Ok(true),
             super::application_congruence::CongruenceResult::Refused {
                 made_assignments: true,
-            } => Ok(false),
+            } => {
+                // A mixed named/kernel projection can tentatively assign the
+                // receiver even when its type equation is stuck on another
+                // dictionary. Replay the eta children to expose that input,
+                // but keep the receiver available for synthesis afterwards.
+                if let ExprNode::Proj { expr, .. } = neutral.node()
+                    && matches!(expr.node(), ExprNode::MVar { id } if id == &blocker)
+                    && let Some(decl) = self.work.mvars.get_decl(&blocker)
+                    && decl.type_.has_expr_mvar()
+                    && self
+                        .pending
+                        .owner
+                        .as_deref()
+                        .is_some_and(|owner| owner.owns_pending(&blocker))
+                    && self.instantiate(&decl.type_.clone())?.has_expr_mvar()
+                {
+                    self.pending.blocked_eta.insert(blocker);
+                }
+                Ok(false)
+            }
             super::application_congruence::CongruenceResult::Refused {
                 made_assignments: false,
             } => {
@@ -284,6 +301,16 @@ impl Engine<'_> {
                 ))
             }
         }
+    }
+
+    /// Delay only the mixed-projection shortcut. Direct receiver equations
+    /// and matching projection heads still get first choice.
+    pub(super) fn preserve_eta_receiver(&self, projected: &Expr) -> bool {
+        matches!(projected.node(), ExprNode::Proj { expr, .. }
+            if matches!(expr.node(), ExprNode::MVar { id }
+                if self.pending.blocked_eta.contains(id)
+                    && !(self.pending.generation == Some(self.generation())
+                        && self.pending.declined.contains(id))))
     }
 
     fn eta_has_only_receiver_hole(
@@ -363,7 +390,8 @@ impl Engine<'_> {
 
     /// One `synthPending` step at a fixed point: ask for the first owned opaque
     /// hole or ordinary reduction blocker that the owner can solve now, in
-    /// deterministic equation order. Returns whether one was assigned.
+    /// deterministic equation order. Replay after an assignment or when a
+    /// declined receiver makes a previously held alignment available.
     pub(super) fn synthesize_pending(
         &mut self,
         postponed: &VecDeque<Equation>,
@@ -390,11 +418,15 @@ impl Engine<'_> {
                 }
             }
         }
+        let mut retry_alignment = false;
         for goal in goals {
             self.meter.tick()?;
             if !self.pending.declined.insert(goal.clone()) {
                 continue;
             }
+            // On refusal, replay the postponed equations once with alignment
+            // enabled. The declined set prevents a retry loop in this generation.
+            retry_alignment |= self.pending.blocked_eta.contains(&goal);
             let Some(declaration) = self.work.mvars.get_decl(&goal).cloned() else {
                 continue;
             };
@@ -420,7 +452,7 @@ impl Engine<'_> {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Ok(retry_alignment)
     }
 
     /// Unassigned opaque holes of `expr`, first occurrence first.
