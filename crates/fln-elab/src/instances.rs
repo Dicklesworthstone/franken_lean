@@ -176,56 +176,119 @@ pub fn result_head(expr: &Expr) -> Option<Name> {
 /// `(a b : α) → Decidable (a = b)` (Prelude.lean:1011). A regular definition
 /// is not unfolded, so an instance keyed through one stays a typed refusal.
 pub fn instance_telescope(env: &Environment, type_: &Expr) -> Option<(Vec<BinderInfo>, Name)> {
-    let mut current = type_.clone();
-    let mut binders = Vec::new();
-    for _ in 0..MAX_ENTRY_BYTES {
-        let next = match current.node() {
-            ExprNode::ForallE {
-                binder_info, body, ..
-            } => {
-                binders.push(*binder_info);
-                body.clone()
-            }
-            ExprNode::LetE { value, body, .. } => {
-                // Lean's `forallMetaTelescopeReducing` / `computeSynthOrder`
-                // zeta-reduces `let` bindings without recording a `ForallE`
-                // binder (e.g. `instSMulDistribClassAlgEquiv`).
-                body.subst_loose(0, std::slice::from_ref(value)).ok()?
-            }
-            ExprNode::MData { expr, .. } => expr.clone(),
-            _ => {
-                let mut head = &current;
-                let mut args = Vec::new();
-                while let ExprNode::App { f, a } = head.node() {
-                    args.push(a.clone());
-                    head = f;
-                }
-                args.reverse();
-                match head.node() {
-                    ExprNode::Const { name, levels } => match env.find(name) {
-                        Some(ConstantInfo::Defn(definition))
-                            if definition.safety == DefinitionSafety::Safe
-                                && definition.hints == ReducibilityHints::Abbrev
-                                && definition.base.level_params.len() == levels.len() =>
-                        {
-                            // Universe instantiation cannot change a head
-                            // constant, so only the value's lambdas are applied.
-                            beta(&definition.value, &args)?
-                        }
-                        _ => return Some((binders, name.clone())),
-                    },
-                    ExprNode::Lam { .. } if !args.is_empty() => beta(head, &args)?,
-                    ExprNode::LetE { value, body, .. } => {
-                        let reduced = body.subst_loose(0, std::slice::from_ref(value)).ok()?;
-                        args.into_iter().fold(reduced, Expr::app)
-                    }
-                    _ => return None,
-                }
-            }
-        };
-        current = next;
+    let mut remaining = MAX_ENTRY_BYTES;
+    metered_instance_telescope(env, type_, &mut remaining).ok()
+}
+
+/// Registration, captured-index validation and default export must agree on
+/// the binder positions even when a class is hidden under a let or abbreviation.
+/// Delay substitutions until a bound variable is demanded at the head. Scope
+/// links are arena indices so neither traversal nor drop recurses with depth.
+fn metered_instance_telescope(
+    env: &Environment,
+    type_: &Expr,
+    remaining: &mut usize,
+) -> Result<(Vec<BinderInfo>, Name), InstanceRegistryError> {
+    #[derive(Clone)]
+    struct Closure {
+        expr: Expr,
+        scope: Option<usize>,
     }
-    None
+    struct Binding {
+        value: Option<Closure>,
+        outer: Option<usize>,
+    }
+
+    let mut current = Closure {
+        expr: type_.clone(),
+        scope: None,
+    };
+    let mut arguments = Vec::new();
+    let mut bindings = Vec::<Binding>::new();
+    let mut binders = Vec::new();
+    loop {
+        spend(remaining)?;
+        match current.expr.node() {
+            ExprNode::App { f, a } => {
+                arguments.push(Closure {
+                    expr: a.clone(),
+                    scope: current.scope,
+                });
+                current.expr = f.clone();
+            }
+            ExprNode::MData { expr, .. } => current.expr = expr.clone(),
+            ExprNode::Const { name, levels } => match env.find(name) {
+                Some(ConstantInfo::Defn(definition))
+                    if definition.safety == DefinitionSafety::Safe
+                        && definition.hints == ReducibilityHints::Abbrev
+                        && definition.base.level_params.len() == levels.len() =>
+                {
+                    // Universe instantiation cannot change a head constant.
+                    current = Closure {
+                        expr: definition.value.clone(),
+                        scope: None,
+                    };
+                }
+                _ => return Ok((binders, name.clone())),
+            },
+            ExprNode::BVar { idx } => {
+                let mut scope = current.scope;
+                for index in 0..=*idx {
+                    spend(remaining)?;
+                    let binding = scope
+                        .and_then(|slot| bindings.get(slot))
+                        .ok_or(InstanceRegistryError::Malformed)?;
+                    if index == *idx {
+                        current = binding
+                            .value
+                            .clone()
+                            .ok_or(InstanceRegistryError::Malformed)?;
+                        break;
+                    }
+                    scope = binding.outer;
+                }
+            }
+            node => {
+                let (body, value) = match node {
+                    ExprNode::ForallE {
+                        body, binder_info, ..
+                    } if arguments.is_empty() => {
+                        binders.push(*binder_info);
+                        (body, None)
+                    }
+                    ExprNode::Lam { body, .. } => (
+                        body,
+                        Some(arguments.pop().ok_or(InstanceRegistryError::Malformed)?),
+                    ),
+                    // A let captures its outer scope. It consumes no argument
+                    // and contributes no position to the synthesis order.
+                    ExprNode::LetE { value, body, .. } => (
+                        body,
+                        Some(Closure {
+                            expr: value.clone(),
+                            scope: current.scope,
+                        }),
+                    ),
+                    _ => return Err(InstanceRegistryError::Malformed),
+                };
+                bindings.push(Binding {
+                    value,
+                    outer: current.scope,
+                });
+                current = Closure {
+                    expr: body.clone(),
+                    scope: Some(bindings.len() - 1),
+                };
+            }
+        }
+    }
+}
+
+fn spend(remaining: &mut usize) -> Result<(), InstanceRegistryError> {
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or(InstanceRegistryError::Limit)?;
+    Ok(())
 }
 
 /// Apply `args` to `function`, substituting through as many leading lambdas as
@@ -588,9 +651,15 @@ fn validate_instance(env: &Environment, name: &Name) -> Result<Name, InstanceReg
     if !instance_declaration_is_supported(info) {
         return Err(InstanceRegistryError::InvalidInstance(name.clone()));
     }
-    instance_telescope(env, &info.constant_val().type_)
+    let mut remaining = MAX_ENTRY_BYTES;
+    metered_instance_telescope(env, &info.constant_val().type_, &mut remaining)
         .map(|(_, class)| class)
-        .ok_or_else(|| InstanceRegistryError::InvalidInstance(name.clone()))
+        .map_err(|error| match error {
+            InstanceRegistryError::Malformed => {
+                InstanceRegistryError::InvalidInstance(name.clone())
+            }
+            other => other,
+        })
 }
 
 /// Shared by registration, journal replay and native/export index derivation.

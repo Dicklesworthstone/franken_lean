@@ -201,22 +201,6 @@ fn class_memberships(
     Ok(classes)
 }
 
-#[derive(Clone)]
-struct Closure {
-    expr: Expr,
-    scope: Option<usize>,
-}
-
-struct Binding {
-    value: Option<Closure>,
-    outer: Option<usize>,
-}
-
-/// The abbreviation-transparent telescope head, evaluated by a small closure
-/// machine. Only demanded nodes are visited. Every application, binder,
-/// unfolding and variable lookup consumes work before allocation; there is no
-/// unmetered substitution into a potentially large shared expression DAG.
-/// Scope links live in an arena, so deep telescopes do not recurse on drop.
 fn candidate_class(
     env: &Environment,
     declaration: &Name,
@@ -238,81 +222,12 @@ fn candidate_class(
     if !safe {
         return Err(invalid());
     }
-    let mut current = Closure {
-        expr: info.constant_val().type_.clone(),
-        scope: None,
-    };
-    let mut arguments = Vec::<Closure>::new();
-    let mut bindings = Vec::<Binding>::new();
-    loop {
-        meter.charge(1)?;
-        match current.expr.node() {
-            ExprNode::App { f, a } => {
-                arguments.push(Closure {
-                    expr: a.clone(),
-                    scope: current.scope,
-                });
-                current.expr = f.clone();
-            }
-            ExprNode::MData { expr, .. } => current.expr = expr.clone(),
-            ExprNode::ForallE { body, .. } if arguments.is_empty() => {
-                let scope = bindings.len();
-                bindings.push(Binding {
-                    value: None,
-                    outer: current.scope,
-                });
-                current = Closure {
-                    expr: body.clone(),
-                    scope: Some(scope),
-                };
-            }
-            ExprNode::Lam { body, .. } => {
-                let argument = arguments.pop().ok_or_else(invalid)?;
-                let scope = bindings.len();
-                bindings.push(Binding {
-                    value: Some(argument),
-                    outer: current.scope,
-                });
-                current = Closure {
-                    expr: body.clone(),
-                    scope: Some(scope),
-                };
-            }
-            ExprNode::Const { name, levels } => {
-                match env.find(name) {
-                    Some(ConstantInfo::Defn(definition))
-                        if definition.safety == DefinitionSafety::Safe
-                            && definition.hints == ReducibilityHints::Abbrev
-                            && definition.base.level_params.len() == levels.len() =>
-                    {
-                        // Universe substitution cannot change the class head.
-                        current = Closure {
-                            expr: definition.value.clone(),
-                            scope: None,
-                        };
-                    }
-                    _ => return Ok(name.clone()),
-                }
-            }
-            ExprNode::BVar { idx } => {
-                let mut index = *idx;
-                let mut scope = current.scope;
-                loop {
-                    meter.charge(1)?;
-                    let binding = scope
-                        .and_then(|slot| bindings.get(slot))
-                        .ok_or_else(invalid)?;
-                    if index == 0 {
-                        current = binding.value.as_ref().cloned().ok_or_else(invalid)?;
-                        break;
-                    }
-                    index -= 1;
-                    scope = binding.outer;
-                }
-            }
-            _ => return Err(invalid()),
-        }
-    }
+    metered_instance_telescope(env, &info.constant_val().type_, &mut meter.remaining)
+        .map(|(_, class)| class)
+        .map_err(|error| match error {
+            InstanceRegistryError::Malformed => invalid(),
+            other => other,
+        })
 }
 
 #[cfg(test)]

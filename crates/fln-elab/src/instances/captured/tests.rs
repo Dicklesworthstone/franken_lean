@@ -61,6 +61,52 @@ fn model(carrier: &str) -> export::DerivedIndex {
 }
 
 #[test]
+fn captured_let_bound_class_heads_preserve_arguments_and_synthesis_order() {
+    let env = fixture();
+    let family = pi("A", ty(), ty(), BinderInfo::Default);
+    // [d : Pick Nat] -> let F := Pick; (let G := F; G) Carrier
+    let inner = Expr::let_e(
+        n("G"),
+        family.clone(),
+        Expr::bvar(0).unwrap(),
+        Expr::bvar(0).unwrap(),
+        false,
+    );
+    let result = Expr::let_e(
+        n("F"),
+        family,
+        c("Pick"),
+        Expr::app(inner, c("Carrier")),
+        false,
+    );
+    let target = pi(
+        "d",
+        Expr::app(c("Pick"), c("Nat")),
+        result,
+        BinderInfo::InstImplicit,
+    );
+    let base = axiom(&env, "letCandidate", target);
+    let env = register_instance(&base, &n("letCandidate"), 1000).unwrap();
+    let registry = InstanceRegistry::read(&env).unwrap();
+    let mut expected = model("Carrier");
+    expected.synth_order.push(0);
+    assert_eq!(
+        registry.captured_instance_index(&n("letCandidate")),
+        Some(Some(&expected))
+    );
+    let (rows, work) = export::registrations(&base, &env, usize::MAX)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.instances.len(), 1);
+    assert_eq!(rows.instances[0].keys, expected.keys);
+    assert_eq!(rows.instances[0].synth_order, expected.synth_order);
+    assert_eq!(
+        export::registrations(&base, &env, work - 1),
+        Err(InstanceRegistryError::Limit)
+    );
+}
+
+#[test]
 fn captured_models_preserve_attribute_epochs_search_slots_and_export_work() {
     let initial = fixture();
     let before = register_instance(&initial, &n("before"), 1000).unwrap();

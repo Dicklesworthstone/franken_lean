@@ -121,6 +121,54 @@ fn suffix_ownership_preserves_repeated_imported_candidates_and_exact_work() {
 }
 
 #[test]
+fn default_export_preserves_a_let_bound_class_across_a_telescope() {
+    let env = fixture();
+    // let R := C; ∀ x : C, let T := R; T
+    // T has to look past x to the defining scope of R.
+    let type_ = Expr::let_e(
+        n("R"),
+        ty(),
+        c("C"),
+        Expr::forall_e(
+            n("x"),
+            c("C"),
+            Expr::let_e(n("T"), ty(), b(1), b(0), false),
+            BinderInfo::Default,
+        ),
+        false,
+    );
+    let base = axiom(&env, "letDefault", type_);
+    let env = super::super::register(&base, &n("letDefault"), 1000).unwrap();
+    let read = super::super::read(&env).unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].class, n("C"));
+    let exported = registrations(&base, &env, 1000).unwrap();
+    assert_eq!(exported.entries, read);
+    assert_eq!(registrations(&base, &env, exported.work).unwrap(), exported);
+    assert_eq!(
+        registrations(&base, &env, exported.work - 1),
+        Err(InstanceRegistryError::Limit)
+    );
+}
+
+#[test]
+fn a_rigid_parameter_cannot_take_the_place_of_an_outer_let() {
+    // let R := C; ∀ x : Type, x. The innermost binder has no value to force.
+    let type_ = Expr::let_e(
+        n("R"),
+        ty(),
+        c("C"),
+        Expr::forall_e(n("x"), ty(), b(0), BinderInfo::Default),
+        false,
+    );
+    let base = axiom(&fixture(), "rigid", type_);
+    let invalid = InstanceRegistryError::InvalidInstance(n("rigid"));
+    assert_eq!(validate_instance(&base, &n("rigid")), Err(invalid.clone()));
+    let journal = super::super::append(&base, &n("rigid"), 1000).unwrap();
+    assert_eq!(registrations(&base, &journal, 1000), Err(invalid));
+}
+
+#[test]
 fn metered_heads_reduce_class_abbreviations_and_beta_under_forall_binders() {
     let env = fixture();
     let env = axiom(&env, "A", ty());

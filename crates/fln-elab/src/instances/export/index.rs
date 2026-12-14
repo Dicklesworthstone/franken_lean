@@ -791,7 +791,7 @@ impl Indexer<'_> {
         })
     }
 
-    /// The reducible delta/beta fragment used only while capturing a new
+    /// The reducible delta/beta/zeta fragment used only while capturing a new
     /// registration. Hints alone never authorize unfolding: class projections
     /// have Abbrev hints too, but stay folded at their semireducible status.
     /// Recursors, projections, smart unfolding and eta reduction are not
@@ -817,6 +817,10 @@ impl Indexer<'_> {
             }
             let (head, args) = self.spine(&current)?;
             let value = match head.node() {
+                ExprNode::LetE { value, body, .. } => {
+                    self.walk(value)?;
+                    self.substitute(body, value)?
+                }
                 ExprNode::Lam { .. } if !args.is_empty() => head,
                 ExprNode::Const { name, levels } => {
                     let Some(ConstantInfo::Defn(definition)) = self.env.find(name) else {

@@ -112,7 +112,7 @@ pub(super) fn validate_with_budget(
         .find(declaration)
         .ok_or(InstanceRegistryError::Malformed)?;
     let (binders, observed_class) =
-        immutable_telescope(env, &info.constant_val().type_, remaining)?;
+        metered_instance_telescope(env, &info.constant_val().type_, remaining)?;
     let mut expected = BTreeSet::new();
     for (index, binder) in binders.iter().enumerate() {
         spend(remaining)?;
@@ -129,86 +129,6 @@ pub(super) fn validate_with_budget(
         return Err(InstanceRegistryError::Malformed);
     }
     Ok(())
-}
-
-fn spend(remaining: &mut usize) -> Result<(), InstanceRegistryError> {
-    *remaining = remaining
-        .checked_sub(1)
-        .ok_or(InstanceRegistryError::Limit)?;
-    Ok(())
-}
-
-/// The same attribute-independent telescope as `instance_telescope`, with
-/// caller work charged before binder allocation and capture-preserving beta.
-fn immutable_telescope(
-    env: &Environment,
-    type_: &Expr,
-    remaining: &mut usize,
-) -> Result<(Vec<BinderInfo>, Name), InstanceRegistryError> {
-    let mut current = type_.clone();
-    let mut binders = Vec::new();
-    loop {
-        spend(remaining)?;
-        match current.node() {
-            ExprNode::ForallE {
-                binder_info, body, ..
-            } => {
-                binders.push(*binder_info);
-                current = body.clone();
-            }
-            ExprNode::MData { expr, .. } => current = expr.clone(),
-            _ => {
-                let mut head = &current;
-                let mut args = Vec::new();
-                while let ExprNode::App { f, a } = head.node() {
-                    spend(remaining)?;
-                    args.push(a.clone());
-                    head = f;
-                }
-                args.reverse();
-                let function = match head.node() {
-                    ExprNode::Const { name, levels } => match env.find(name) {
-                        Some(ConstantInfo::Defn(value))
-                            if value.safety == DefinitionSafety::Safe
-                                && value.hints == ReducibilityHints::Abbrev
-                                && value.base.level_params.len() == levels.len() =>
-                        {
-                            &value.value
-                        }
-                        _ => return Ok((binders, name.clone())),
-                    },
-                    ExprNode::Lam { .. } if !args.is_empty() => head,
-                    _ => return Err(InstanceRegistryError::Malformed),
-                };
-                let mut todo = vec![function];
-                todo.extend(args.iter());
-                let mut seen = std::collections::HashSet::new();
-                while let Some(expr) = todo.pop() {
-                    spend(remaining)?;
-                    if !seen.insert(expr.allocation_identity()) {
-                        continue;
-                    }
-                    match expr.node() {
-                        ExprNode::App { f, a } => todo.extend([f, a]),
-                        ExprNode::ForallE {
-                            binder_type, body, ..
-                        }
-                        | ExprNode::Lam {
-                            binder_type, body, ..
-                        } => todo.extend([binder_type, body]),
-                        ExprNode::LetE {
-                            type_, value, body, ..
-                        } => todo.extend([type_, value, body]),
-                        ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => {
-                            todo.push(expr)
-                        }
-                        _ => {}
-                    }
-                }
-                current = beta(function, &args).ok_or(InstanceRegistryError::Malformed)?;
-            }
-        }
-    }
 }
 
 /// Compute once at a validated registration snapshot. A new priority cannot
