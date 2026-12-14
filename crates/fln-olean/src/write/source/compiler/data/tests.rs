@@ -997,6 +997,37 @@ fn callback_fields_keep_their_mono_types_without_widening_runtime_layouts() {
         assert_eq!(data.trivial.as_ref().unwrap().index, 0);
     }
 
+    // Quantifying over Type makes this closed record live in Type 1.
+    let polymorphic = Expr::forall_e(
+        name("α"),
+        Expr::sort(Level::one()),
+        arrow(Expr::bvar(0).unwrap(), Expr::bvar(1).unwrap()),
+        BinderInfo::Implicit,
+    );
+    let (mut family, constants) =
+        closed_family("WriterPolyCallback", false, vec![vec![polymorphic]]);
+    family.base.type_ = Expr::sort(Level::one().succ().unwrap());
+    let find = |n: &Name| constants.iter().find(|c| c.name() == n);
+    assert!(
+        CompilerData::from_inductive(&family, find, |_| Ok::<_, ()>(()))
+            .unwrap()
+            .is_none()
+    );
+    let data = CompilerData::from_inductive_metadata(&family, find, |_| Ok::<_, ()>(()))
+        .unwrap()
+        .expect("closed Type 1 callback metadata");
+    assert_eq!(data.carrier, IrType::TObject);
+    assert_eq!(data.constructors[0].fields, [IrType::TObject]);
+    assert_eq!(
+        data.trivial.as_ref().unwrap().mono_type,
+        Expr::forall_e(
+            name("α"),
+            constant("lcErased"),
+            arrow(constant("lcAny"), constant("lcAny")),
+            BinderInfo::Implicit,
+        )
+    );
+
     let nested = arrow(arrow(constant("Nat"), constant("String")), constant("Bool"));
     let (family, constants) = closed_family(
         "WriterCallbackChoice",

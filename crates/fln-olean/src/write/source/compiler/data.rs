@@ -742,7 +742,9 @@ impl CompilerData {
         let ExprNode::Sort { level } = result.node() else {
             return Ok(None);
         };
-        if !(singleton || level == &Level::one() || (parametric && level.is_never_zero())) {
+        // A closed record with a polymorphic callback can live above Type 0.
+        // Its universe erases in metadata; the runtime ABI stays monomorphic.
+        if !(singleton || level == &Level::one() || (metadata && level.is_never_zero())) {
             return Ok(None);
         }
         charge(inductive.ctors.len())?;
