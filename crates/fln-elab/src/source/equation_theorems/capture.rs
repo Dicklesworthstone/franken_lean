@@ -13,8 +13,8 @@
 //! and its equations are refused when asked for.
 //!
 //! Modelled: discriminants that are the definition's own parameters (section variables and
-//! `fun x =>` binders included, a recursive call naming the definition with or without its
-//! namespace), patterns that are variables, `_`, constructor applications (by name, `.c`,
+//! named lambda binders, including typed groups, and a recursive call naming the definition
+//! with or without its namespace), patterns that are variables, `_`, constructor applications (by name, `.c`,
 //! `⟨…⟩`, a tuple), `Nat` literals and `n + k`, list literals and `::`, and `x@p`, over
 //! inductive types without indices.
 //!
@@ -1472,8 +1472,48 @@ pub(in crate::source) type WrittenAlternative<'a> = (Vec<&'a Syntax>, &'a Syntax
 /// An inductive type, or a constructor's type, at the levels and parameters of an instance.
 type Instance<T> = (T, Vec<Level>, Vec<Expr>);
 
-/// `body` under `fun x y =>` binders that are plain identifiers: the definition's value
-/// lambdas, which [`Context::capture`] opens with the parameters.
+/// A plain identifier or a typed group of identifiers, as funBinder parses it.
+/// Other ascribed terms are patterns, whose destructuring changes the telescope.
+fn named_lambda_binder(syntax: &Syntax) -> bool {
+    if matches!(syntax, Syntax::Ident { .. }) {
+        return true;
+    }
+    let Some([open, names, colon, type_, close]) =
+        node_args(syntax, &parser_kind(&["Term", "typeAscription"]))
+    else {
+        return false;
+    };
+    if !matches!(colon, Syntax::Atom { val, .. } if val == ":")
+        || !matches!(null_args(type_), Some([_]))
+    {
+        return false;
+    }
+    // Validate the same hygienic parentheses as the ordinary lambda elaborator.
+    let paren = Syntax::node(
+        parser_kind(&["Term", "paren"]),
+        vec![open.clone(), names.clone(), close.clone()],
+    );
+    if !matches!(parenthesized_inner(&paren), Ok(Some(_))) {
+        return false;
+    }
+    if matches!(names, Syntax::Ident { .. }) {
+        return true;
+    }
+    let Some([head, arguments]) = node_args(names, &parser_kind(&["Term", "app"])) else {
+        return false;
+    };
+    matches!(head, Syntax::Ident { .. })
+        && null_args(arguments).is_some_and(|arguments| {
+            !arguments.is_empty()
+                && arguments
+                    .iter()
+                    .all(|argument| matches!(argument, Syntax::Ident { .. }))
+        })
+}
+
+/// The written body under ordinary named lambdas, including typed groups.
+/// Capture opens the checked value's lambdas, retaining every checked domain
+/// and binder name. The ordinary elaborator validates all written annotations.
 pub(in crate::source) fn under_lambdas(mut body: &Syntax) -> &Syntax {
     while let Some([keyword, basic]) = node_args(body, &parser_kind(&["Term", "fun"])) {
         let Some([binders, type_, arrow, inner]) =
@@ -1481,12 +1521,12 @@ pub(in crate::source) fn under_lambdas(mut body: &Syntax) -> &Syntax {
         else {
             break;
         };
-        let plain = null_args(binders)
-            .is_some_and(|binders| binders.iter().all(|b| matches!(b, Syntax::Ident { .. })));
+        let named = null_args(binders)
+            .is_some_and(|binders| !binders.is_empty() && binders.iter().all(named_lambda_binder));
         if !matches!(keyword, Syntax::Atom { val, .. } if val == "fun")
             || !matches!(arrow, Syntax::Atom { val, .. } if val == "=>")
             || !null_args(type_).is_some_and(<[Syntax]>::is_empty)
-            || !plain
+            || !named
         {
             break;
         }

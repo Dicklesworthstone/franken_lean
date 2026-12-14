@@ -391,3 +391,102 @@ theorem simp_copy (n : Nat) : copy n = n := by
         Some(ConstantInfo::Thm(_))
     ));
 }
+
+
+#[test]
+fn typed_lambda_matches_generate_checked_equations_for_the_complete_telescope() {
+    let base = check(
+        &engine(),
+        r#"
+def typedPred : Nat → Nat := fun (n : Nat) => match n with
+  | 0 => 1
+  | k+1 => k
+def typedGrouped : Nat → Nat → Nat := fun (n m : Nat) => match n with
+  | 0 => m
+  | k+1 => k + m
+def typedCurried : Nat → Nat → Nat := fun (n : Nat) => fun (m : Nat) =>
+  match n with
+  | 0 => m
+  | k+1 => k + m
+def typedShadow : (α : Type) → α → Nat → α :=
+  fun (α : Type) (x : α) (α : Nat) => match α with
+  | 0 => x
+  | k+1 => x
+section
+variable (offset : Nat)
+def typedSection : Nat → Nat := fun (n : Nat) => match n with
+  | 0 => offset
+  | k+1 => k + offset
+end
+"#,
+    );
+    for (generated, source) in [
+        (
+            "typedPred.eq_1",
+            "theorem result : typedPred 0 = 1 := typedPred.eq_1",
+        ),
+        (
+            "typedPred.eq_2",
+            "theorem result (k : Nat) : typedPred (k + 1) = k := typedPred.eq_2 k",
+        ),
+        (
+            "typedGrouped.eq_2",
+            "theorem result (k m : Nat) : typedGrouped (k + 1) m = k + m := typedGrouped.eq_2 m k",
+        ),
+        (
+            "typedCurried.eq_2",
+            "theorem result (k m : Nat) : typedCurried (k + 1) m = k + m := typedCurried.eq_2 m k",
+        ),
+        (
+            "typedShadow.eq_1",
+            "theorem result (α : Type) (x : α) : typedShadow α x 0 = x := typedShadow.eq_1 α x",
+        ),
+        (
+            "typedShadow.eq_2",
+            "theorem result (α : Type) (x : α) (k : Nat) : typedShadow α x (k + 1) = x := typedShadow.eq_2 α x k",
+        ),
+        (
+            "typedSection.eq_2",
+            "theorem result (offset k : Nat) : typedSection offset (k + 1) = k + offset := typedSection.eq_2 offset k",
+        ),
+    ] {
+        assert!(!base.environment().contains(&name(generated)));
+        let after = check(&base, source);
+        assert!(
+            matches!(
+                after.environment().find(&name(generated)),
+                Some(ConstantInfo::Thm(_))
+            ),
+            "{generated}"
+        );
+    }
+    for proof in ["by rw [typedPred]", "by simp only [typedPred]"] {
+        let after = check(
+            &base,
+            &format!("theorem result (k : Nat) : typedPred (k + 1) = k := {proof}"),
+        );
+        assert!(matches!(
+            after.environment().find(&name("typedPred.eq_2")),
+            Some(ConstantInfo::Thm(_))
+        ));
+    }
+    reject(
+        &base,
+        "theorem wrong (k : Nat) : typedPred (k + 1) = k + 1 := typedPred.eq_2 k",
+    );
+    let refused = reject(
+        &base,
+        "theorem absent : True := (fun _ => True.intro) typedPred.eq_3",
+    );
+    assert!(refused.contains("UnknownConstant"), "{refused}");
+}
+
+#[test]
+fn typed_lambda_equation_capture_does_not_bypass_written_domain_checks() {
+    let base = engine();
+    let refused = reject(
+        &base,
+        "def wrong : Nat → Nat := fun (n : Bool) => match n with | false => 0 | true => 1",
+    );
+    assert!(refused.starts_with("elaboration"), "{refused}");
+}
