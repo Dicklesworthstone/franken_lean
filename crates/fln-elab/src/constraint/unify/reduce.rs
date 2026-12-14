@@ -800,14 +800,24 @@ impl Engine<'_> {
         self.rebuild_application(value, arguments)
     }
 
+    fn is_generated_projection(&mut self, name: &Name) -> Result<bool, UnificationError> {
+        let Some(ConstantInfo::Defn(definition)) = self.work.env.find(name) else {
+            return Ok(false);
+        };
+        let projection =
+            crate::records::projection::generated_projection(&self.work.env, definition, || {
+                self.meter.node()
+            })?;
+        Ok(projection.is_some())
+    }
+
     /// The ordinary conversion rung from the pin's `isDefEqDelta` and
     /// `unfoldDefEq` (Meta/ExprDefEq.lean). Quick metavariable assignments have
-    /// already run. Unfold one permitted side, preferring reducible definitions
-    /// and then greater definitional height for ground terms. Each resulting
+    /// already run. Prefer keeping a projection folded, then unfolding reducible
+    /// definitions and then greater definitional height for ground terms. Each resulting
     /// equation returns to the metered worklist; we never force both complete
     /// normal forms before comparing them. Metavariable argument congruence
-    /// has already had its reversible trial before this rung. The pin's further
-    /// projection and matcher heuristics are not claimed here.
+    /// has already had its reversible trial before this rung.
     pub(super) fn lazy_delta(
         &mut self,
         left: &Expr,
@@ -842,7 +852,18 @@ impl Engine<'_> {
                 return Ok(Some((left.clone(), unpacked_right)));
             }
         }
-        let preference = if !same_name && left_candidate.reducible != right_candidate.reducible {
+        // unfoldNonProjFnDefEq: in p.x =?= wrap (Foo.mk a h).x, opening
+        // both heads can erase the receiver before congruence can infer p.
+        // The non-projection sorts first and is unfolded alone.
+        let projection_order = if !same_name && self.budget.proj {
+            self.is_generated_projection(&left_candidate.name)?
+                .cmp(&self.is_generated_projection(&right_candidate.name)?)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        let preference = if !projection_order.is_eq() {
+            projection_order
+        } else if !same_name && left_candidate.reducible != right_candidate.reducible {
             if left_candidate.reducible {
                 std::cmp::Ordering::Less
             } else {

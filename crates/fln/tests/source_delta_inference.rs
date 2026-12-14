@@ -653,6 +653,39 @@ fn source_irreducibility_preserves_symbolic_nat_computation() {
 }
 
 #[test]
+fn delta_preserves_a_projection_until_the_other_side_exposes_its_receiver() {
+    let declarations = r#"
+axiom P : Nat → Prop
+axiom Q : Nat → Prop
+structure Foo where
+  x : Nat
+  h : Q x
+def wrap (n : Nat) : Nat := n
+axiom projected (p : Foo) : P p.x
+axiom wrapped (p : Foo) : P (wrap p.x)
+"#;
+    let base = check(&engine(), declarations).engine;
+    // Unfolding Foo.x too early loses the record (including its proof field).
+    let forward = "theorem forward (x : Nat) (h : Q x) : P (wrap { x, h : Foo }.x) := projected _";
+    check(&base, forward);
+    check(
+        &base,
+        "theorem backward (x : Nat) (h : Q x) : P ({ x, h : Foo }.x) := wrapped _",
+    );
+    refuses_source_conversion(
+        &base,
+        "theorem missing (x : Nat) (h : Q x) : P x := projected _",
+        "missing",
+    );
+    let opaque = check(
+        &engine(),
+        &format!("{declarations}attribute [irreducible] wrap"),
+    )
+    .engine;
+    refuses_source_conversion(&opaque, forward, "forward");
+}
+
+#[test]
 fn source_projection_reducibility_overrides_abbreviation_hints() {
     let class = "class Choice where\n  value : Nat\n";
     let proofs = [
