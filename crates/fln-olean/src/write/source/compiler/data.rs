@@ -13,8 +13,9 @@
 //! field domains, aliases, dependencies and mutual families are excluded.
 //! The metadata path additionally covers Nat, String, uniform parameters and
 //! wrappers with provably erased fields. It also projects dictionaries over
-//! unary type constructors, including their methods and checked parents.
-//! These do not authorize FIR lowering.
+//! unary type constructors, including their methods and checked parents. Ordinary
+//! records and sums can also contain nondependent callbacks over builtin data,
+//! type parameters and nested function arguments. These do not authorize FIR lowering.
 //! Object fields precede Bool scalar bytes; each group preserves source order.
 //! The layout records are extracted from `ToImpureType.lean` and `Irrelevant.lean`.
 //! A separate metadata-only projection covers computed implementations with
@@ -361,7 +362,16 @@ fn method_mono<'a, E>(
             Ok(Some(Expr::const_(Name::from_components(["lcAny"]), vec![])))
         }
         ExprNode::Const { name, levels } if levels.is_empty() => {
-            if name == &Name::from_components(["Nat"]) || name == &Name::from_components(["Bool"]) {
+            // These builtin carriers survive mono-type conversion unchanged.
+            // A scalar returned by a callback is not stored inline in the
+            // enclosing constructor: the field itself is still a closure.
+            if [
+                "Nat", "String", "Bool", "Int", "UInt8", "UInt16", "UInt32", "UInt64", "USize",
+                "Float", "Float32",
+            ]
+            .into_iter()
+            .any(|builtin| name == &Name::from_components([builtin]))
+            {
                 return Ok(Some(ty.clone()));
             }
             Ok(unit_mono(name, find))
@@ -520,8 +530,8 @@ impl CompilerData {
     /// including structures and sums whose fields are other closed monomorphic
     /// inductives. Also handles Nat and uniform families built from direct
     /// type-parameter fields, recursive calls, and trivial wrappers with
-    /// checked proof fields. Does not widen FIR lowering
-    /// (`from_inductive`).
+    /// checked proof fields, together with nondependent callback fields. Does
+    /// not widen FIR lowering (`from_inductive`).
     pub fn from_inductive_metadata<'a, E>(
         inductive: &InductiveVal,
         mut find: impl FnMut(&Name) -> Option<&'a ConstantInfo>,
@@ -842,7 +852,7 @@ impl CompilerData {
                             Expr::const_(Name::from_components(["lcErased"]), vec![]),
                         )
                     }
-                    ExprNode::ForallE { .. } if dictionary => {
+                    ExprNode::ForallE { .. } if metadata => {
                         let Some(mono) = method_mono(field_type, &mut scope, 0, find, charge)?
                         else {
                             return Ok(None);

@@ -102,6 +102,13 @@ jobs:
           test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
           printf 'FLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\n' \
             "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+      - name: Verify callback metadata and pinned downstream execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln-olean --lib callback_ \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/callback-metadata.log
       - name: Verify native slice equality and erased proof closures
         shell: bash
         run: |

@@ -971,6 +971,297 @@ fn method_projection_distinguishes_types_values_and_saturated_parameters() {
 }
 
 #[test]
+fn callback_fields_keep_their_mono_types_without_widening_runtime_layouts() {
+    let constant = |n| Expr::const_(name(n), vec![]);
+    let arrow = |domain, body| Expr::forall_e(name("x"), domain, body, BinderInfo::Default);
+    for scalar in [
+        "Nat", "String", "Bool", "Int", "UInt8", "UInt16", "UInt32", "UInt64", "USize", "Float",
+        "Float32",
+    ] {
+        let callback = arrow(constant(scalar), constant(scalar));
+        let (family, constants) =
+            closed_family("WriterCallback", false, vec![vec![callback.clone()]]);
+        let find = |n: &Name| constants.iter().find(|c| c.name() == n);
+        assert!(
+            CompilerData::from_inductive(&family, find, |_| Ok::<_, ()>(()))
+                .unwrap()
+                .is_none(),
+            "{scalar}: metadata cannot authorize the native runtime ABI"
+        );
+        let data = CompilerData::from_inductive_metadata(&family, find, |_| Ok::<_, ()>(()))
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing callback metadata for {scalar}"));
+        assert_eq!(data.carrier, IrType::Object);
+        assert_eq!(data.constructors[0].fields, [IrType::Object]);
+        assert_eq!(data.trivial.as_ref().unwrap().mono_type, callback);
+        assert_eq!(data.trivial.as_ref().unwrap().index, 0);
+    }
+
+    let nested = arrow(arrow(constant("Nat"), constant("String")), constant("Bool"));
+    let (family, constants) = closed_family(
+        "WriterCallbackChoice",
+        false,
+        vec![
+            vec![],
+            vec![constant("Bool"), nested.clone(), constant("Nat")],
+        ],
+    );
+    let data = CompilerData::from_inductive_metadata(
+        &family,
+        |n| constants.iter().find(|c| c.name() == n),
+        |_| Ok::<_, ()>(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(data.carrier, IrType::TObject);
+    assert!(data.trivial.is_none());
+    assert_eq!(
+        data.constructors[1].fields,
+        [IrType::UInt8, IrType::Object, IrType::TObject]
+    );
+    let ExprNode::ForallE { body, .. } = data.constructors[1].mono_type.node() else {
+        panic!("missing flag binder");
+    };
+    let ExprNode::ForallE { binder_type, .. } = body.node() else {
+        panic!("missing callback binder");
+    };
+    assert_eq!(binder_type, &nested);
+
+    // An ordinary callback must not turn dependent or recursive function
+    // payloads into an invented layout. Those need a separate projection.
+    for callback in [
+        arrow(constant("Nat"), Expr::bvar(0).unwrap()),
+        arrow(constant("Nat"), constant("WriterUnsupportedCallback")),
+        arrow(constant("Nat"), Expr::sort(Level::one())),
+    ] {
+        let (family, constants) =
+            closed_family("WriterUnsupportedCallback", true, vec![vec![callback]]);
+        assert!(
+            CompilerData::from_inductive_metadata(
+                &family,
+                |n| constants.iter().find(|c| c.name() == n),
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn callback_metadata_matches_pin_and_compiles_fresh_downstream_calls() {
+    let source = r#"import Init.Core
+structure WriterNatCallback where
+  run : Nat → Nat
+structure WriterTextCallback where
+  run : String → String
+structure WriterBoolCallback where
+  run : Bool → Bool
+structure WriterIntCallback where
+  run : Int → Int
+structure WriterU8Callback where
+  run : UInt8 → UInt8
+structure WriterU16Callback where
+  run : UInt16 → UInt16
+structure WriterU32Callback where
+  run : UInt32 → UInt32
+structure WriterU64Callback where
+  run : UInt64 → UInt64
+structure WriterUSizeCallback where
+  run : USize → USize
+structure WriterFloatCallback where
+  run : Float → Float
+structure WriterFloat32Callback where
+  run : Float32 → Float32
+structure WriterMixedCallback where
+  enabled : Bool
+  run : Nat → Nat
+  accepts : String → Bool
+  count : Nat
+inductive WriterCallbackChoice where
+  | empty
+  | call (run : Nat → String)
+structure WriterPolyCallback where
+  run : {α : Type} → α → α
+class WriterRender (α : Type) where
+  render : α → String
+structure WriterDependentCallback where
+  Carrier : Type
+  run : Carrier → Carrier
+inductive WriterRecursiveCallback where
+  | node (children : Nat → WriterRecursiveCallback)
+"#;
+    let Some((lean, directory, bytes)) = fixture_for(source) else {
+        return;
+    };
+    let view = OleanView::parse(&bytes).unwrap();
+    let constants = DeclDecoder::new(&view, WalkBudget::default())
+        .decode_module_constants()
+        .unwrap();
+    let find = |n: &Name| constants.iter().find(|info| info.name() == n);
+    let mut data = Vec::new();
+    let mut keep = BTreeSet::new();
+    for family in [
+        "WriterNatCallback",
+        "WriterTextCallback",
+        "WriterBoolCallback",
+        "WriterIntCallback",
+        "WriterU8Callback",
+        "WriterU16Callback",
+        "WriterU32Callback",
+        "WriterU64Callback",
+        "WriterUSizeCallback",
+        "WriterFloatCallback",
+        "WriterFloat32Callback",
+        "WriterMixedCallback",
+        "WriterCallbackChoice",
+        "WriterPolyCallback",
+        "WriterRender",
+    ] {
+        let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
+            panic!("missing pin callback family {family}");
+        };
+        assert!(
+            CompilerData::from_inductive(ind, find, |_| Ok::<_, ()>(()))
+                .unwrap()
+                .is_none(),
+            "{family}: callback metadata must not widen native FIR layouts"
+        );
+        let row = CompilerData::from_inductive_metadata(ind, find, |_| Ok::<_, ()>(()))
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing callback compiler caches for {family}"));
+        keep.insert(ind.base.name.clone());
+        keep.extend(ind.ctors.iter().cloned());
+        data.push(row);
+    }
+    for family in ["WriterDependentCallback", "WriterRecursiveCallback"] {
+        let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
+            panic!("missing pin control {family}");
+        };
+        assert!(
+            CompilerData::from_inductive_metadata(ind, find, |_| Ok::<_, ()>(()))
+                .unwrap()
+                .is_none(),
+            "{family}: dependent and recursive callback layouts remain unsupported"
+        );
+    }
+
+    let native = encode(
+        &SourceMetadata {
+            compiler_data: data.clone(),
+            ..SourceMetadata::default()
+        },
+        WriteBudget::default(),
+    )
+    .unwrap();
+    let native = OleanView::parse(&native.bytes)
+        .unwrap()
+        .extension_payloads(WalkBudget::default(), 16 << 20)
+        .unwrap();
+    let actual = view
+        .extension_payloads(WalkBudget::default(), 16 << 20)
+        .unwrap();
+    let expected = maps(&actual, &keep);
+    assert_eq!(
+        expected.iter().map(BTreeMap::len).collect::<Vec<_>>(),
+        [15, 15, 31, 15, 16]
+    );
+    assert_eq!(maps(&native, &keep), expected);
+
+    let module = view.module_data(WalkBudget::default()).unwrap();
+    let auxiliary_tags = actual
+        .iter()
+        .find(|block| block.name == name(layout::AUX_RECURSOR_EXTENSION))
+        .unwrap();
+    let auxiliary = crate::source_extensions::decode(
+        std::slice::from_ref(auxiliary_tags),
+        crate::source_extensions::DecodeLimits::default(),
+    )
+    .unwrap()
+    .aux_recursors;
+    let consumer = r#"import WriterData
+@[noinline] def useNat (value : WriterNatCallback) : Nat :=
+  match value with | .mk f => f 41
+@[noinline] def useText (value : WriterTextCallback) : String :=
+  match value with | .mk f => f "callback"
+@[noinline] def useChoice (value : WriterCallbackChoice) : String :=
+  match value with
+  | .empty => "empty"
+  | .call f => f 7
+@[noinline] def useMixed (value : WriterMixedCallback) : Nat :=
+  match value with
+  | .mk enabled run accepts count =>
+    if enabled then run count else if accepts "x" then 1 else 0
+@[noinline] def usePoly (value : WriterPolyCallback) : Nat :=
+  match value with | .mk f => f (37 : Nat)
+@[noinline] def useRender (value : WriterRender Nat) : String :=
+  match value with | .mk f => f 9
+
+#eval useNat (.mk (fun n => n + 1))
+#eval useText (.mk (fun s => s ++ "!"))
+#eval useChoice (.call (fun n => toString n))
+#eval useChoice .empty
+#eval useMixed (.mk true (fun n => n + 5) (fun _ => true) 7)
+#eval usePoly (.mk (fun {_} x => x))
+#eval useRender (.mk (fun n => toString n))
+"#;
+    std::fs::write(directory.join("CallbackConsumer.lean"), consumer).unwrap();
+    assert!(
+        !directory.join("WriterData.ir").exists(),
+        "the consumer must use newly constructed metadata, not producer code"
+    );
+    let run = || {
+        Command::new(&lean)
+            .current_dir(&directory)
+            .env("LEAN_PATH", &directory)
+            .args(["-j", "1", "CallbackConsumer.lean"])
+            .output()
+            .unwrap()
+    };
+    let reference = run();
+    assert!(
+        reference.status.success(),
+        "pin callback consumer: {}\n{}",
+        String::from_utf8_lossy(&reference.stdout),
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&reference.stdout).trim(),
+        "42\n\"callback!\"\n\"7\"\n\"empty\"\n12\n37\n\"9\""
+    );
+    std::fs::write(
+        directory.join("WriterData.olean"),
+        native_module(&constants, &module.imports, &data, &auxiliary),
+    )
+    .unwrap();
+    let native = run();
+    assert!(
+        native.status.success(),
+        "native callback compiler-data consumer: {}\n{}",
+        String::from_utf8_lossy(&native.stdout),
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(native.stdout, reference.stdout);
+
+    // An otherwise identical native artifact without the callback's caches
+    // must reproduce the strict imported-inductive refusal.
+    data.retain(|row| row.name != name("WriterNatCallback"));
+    std::fs::write(
+        directory.join("WriterData.olean"),
+        native_module(&constants, &module.imports, &data, &auxiliary),
+    )
+    .unwrap();
+    let missing = run();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stdout).contains("was not compiled"),
+        "missing callback caches must fail for their own reason: {}\n{}",
+        String::from_utf8_lossy(&missing.stdout),
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
 fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
     let Some(root) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from) else {
         assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
