@@ -855,8 +855,7 @@ fn main() -> ExitCode {
             }
         } else if ctor_names.contains(&parent) {
             match leaf {
-                "elim" | "inj" | "injEq" => {}
-                "noConfusion" => record_not_impl("ctor.noConfusion", name, info),
+                "elim" | "inj" | "injEq" | "noConfusion" => {}
                 "_flat_ctor" => record_not_impl("ctor._flat_ctor", name, info),
                 "sizeOf_spec" => record_not_impl("ctor.sizeOf_spec", name, info),
                 other => *ctor_unclassified.entry(other.to_owned()).or_default() += 1,
@@ -877,9 +876,10 @@ fn main() -> ExitCode {
     let mut constructor_elim_tally = FamilyTally::default();
     let mut no_confusion_type_tally = FamilyTally::default();
     let mut no_confusion_tally = FamilyTally::default();
+    let mut constructor_no_confusion_tally = FamilyTally::default();
     let mut ctor_inj_tally = FamilyTally::default();
     let mut ctor_inj_eq_tally = FamilyTally::default();
-    // Per-shape (single / mutual / nested) parity totals across all 14 implemented generators.
+    // Per-shape (single / mutual / nested) parity totals across all 15 implemented generators.
     let mut shape_totals: [(usize, usize, usize); 3] = [(0, 0, 0); 3];
 
     for ind_name in &ind_names {
@@ -893,7 +893,7 @@ fn main() -> ExitCode {
         } else {
             0
         };
-        let snap_totals = |tallies: [&FamilyTally; 14]| -> (usize, usize, usize) {
+        let snap_totals = |tallies: [&FamilyTally; 15]| -> (usize, usize, usize) {
             let pop = tallies.iter().map(|t| t.population).sum();
             let id = tallies.iter().map(|t| t.identical).sum();
             let mm = tallies.iter().map(|t| t.mismatches).sum();
@@ -912,6 +912,7 @@ fn main() -> ExitCode {
             &constructor_elim_tally,
             &no_confusion_type_tally,
             &no_confusion_tally,
+            &constructor_no_confusion_tally,
             &ctor_inj_tally,
             &ctor_inj_eq_tally,
         ]);
@@ -1173,6 +1174,28 @@ fn main() -> ExitCode {
                             cands.is_enum_construction,
                         );
                     }
+                    let generated_ctor_nc: BTreeMap<&Name, &DefinitionVal> = cands
+                        .constructors
+                        .iter()
+                        .map(|def| (&def.base.name, def))
+                        .collect();
+                    for ctor in &ctors {
+                        let ctor_nc_name = Name::str(ctor.base.name.clone(), "noConfusion");
+                        if let Some(ConstantInfo::Defn(exp_c)) = constants.get(&ctor_nc_name) {
+                            match generated_ctor_nc.get(&ctor_nc_name) {
+                                Some(act_c) => constructor_no_confusion_tally
+                                    .record_def_with_alpha_levels(
+                                        act_c,
+                                        exp_c,
+                                        cands.is_enum_construction,
+                                    ),
+                                None => constructor_no_confusion_tally.record_error(
+                                    &ctor_nc_name,
+                                    "generator omitted pin ctor.noConfusion".to_owned(),
+                                ),
+                            }
+                        }
+                    }
                 }
                 Ok(None) => {
                     if exp_nct.is_some() {
@@ -1251,6 +1274,7 @@ fn main() -> ExitCode {
             &constructor_elim_tally,
             &no_confusion_type_tally,
             &no_confusion_tally,
+            &constructor_no_confusion_tally,
             &ctor_inj_tally,
             &ctor_inj_eq_tally,
         ]);
@@ -1284,10 +1308,11 @@ fn main() -> ExitCode {
     constructor_elim_tally.print("ctor.elim");
     no_confusion_type_tally.print("noConfusionType");
     no_confusion_tally.print("noConfusion");
+    constructor_no_confusion_tally.print("ctor.noConfusion");
     ctor_inj_tally.print("ctor.inj");
     ctor_inj_eq_tally.print("ctor.injEq");
 
-    println!("=== PARITY BY INDUCTIVE SHAPE (14 IMPLEMENTED GENERATORS) ===");
+    println!("=== PARITY BY INDUCTIVE SHAPE (15 IMPLEMENTED GENERATORS) ===");
     for (label, (pop, id, mm)) in [
         ("single", shape_totals[0]),
         ("mutual", shape_totals[1]),
@@ -1347,6 +1372,11 @@ fn main() -> ExitCode {
         ("ctor.elim", constructor_elim_tally.population, 2000),
         ("noConfusionType", no_confusion_type_tally.population, 2500),
         ("noConfusion", no_confusion_tally.population, 2500),
+        (
+            "ctor.noConfusion",
+            constructor_no_confusion_tally.population,
+            3000,
+        ),
         ("ctor.inj", ctor_inj_tally.population, 3000),
         ("ctor.injEq", ctor_inj_eq_tally.population, 3000),
     ];
@@ -1372,6 +1402,7 @@ fn main() -> ExitCode {
         + constructor_elim_tally.mismatches
         + no_confusion_type_tally.mismatches
         + no_confusion_tally.mismatches
+        + constructor_no_confusion_tally.mismatches
         + ctor_inj_tally.mismatches
         + ctor_inj_eq_tally.mismatches;
     if (total_mismatches == 0 && floor_failures.is_empty()) || report_only {
