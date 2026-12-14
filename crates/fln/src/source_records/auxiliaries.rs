@@ -4,8 +4,8 @@
 use super::*;
 use fln_elab::inductive::auxiliaries::{
     AuxiliaryError, CtorIdxConstMeta, below_declaration, brec_on_declarations,
-    cases_on_declaration, ctor_elim_declarations, ctor_idx_declarations, no_confusion_declarations,
-    rec_on_declaration_for,
+    cases_on_declaration, ctor_elim_declarations, ctor_idx_declarations, injective_declarations,
+    no_confusion_declarations, rec_on_declaration_for,
 };
 use fln_elab::source::SourceInferenceError;
 use fln_env::constants::{DefinitionVal, InductiveVal, RecursorVal};
@@ -87,6 +87,25 @@ fn has_no_confusion_enum_deps(env: &fln_env::environment::Environment) -> bool {
     ]
     .into_iter()
     .all(|parts| env.contains(&Name::from_components(parts.iter().copied())))
+}
+
+fn has_injective_deps(env: &fln_env::environment::Environment) -> bool {
+    [
+        ["Eq", "propIntro"].as_slice(),
+        &["Eq"],
+        &["Eq", "refl"],
+        &["Eq", "rec"],
+        &["HEq"],
+        &["HEq", "refl"],
+        &["eq_of_heq"],
+        &["heq_of_eq"],
+        &["And"],
+        &["And", "intro"],
+    ]
+    .into_iter()
+    .all(|parts| env.contains(&Name::from_components(parts.iter().copied())))
+        && (env.contains(&Name::from_components(["Lean", "injEq_helper"]))
+            || env.contains(&Name::from_components(["And", "rec"])))
 }
 
 fn is_prop_former(inductive: &InductiveVal, mut remaining: usize) -> Result<bool, AuxiliaryError> {
@@ -320,6 +339,13 @@ impl Engine {
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
         }
+        // Vendored `Lean/Elab/MutualInductive.lean:1583`:
+        // `mkInjectiveTheorems e.view.declName` runs for both inductives and classes.
+        batch = match self.finish_source_inductive_injective(batch, options, limits, scope)? {
+            Outcome::Complete(batch) => batch,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
         batch.result_logical_root = batch.engine.logical_root(options);
         Ok(Outcome::Complete(batch))
     }
@@ -1003,6 +1029,89 @@ impl Engine {
             }
             batch.engine = spec_batch.engine;
         }
+        Ok(Outcome::Complete(batch))
+    }
+
+    /// Generate and admit `<ctor>.inj` and `@[simp] <ctor>.injEq` for newly
+    /// admitted safe non-Prop inductive families once `Eq.propIntro` and its
+    /// logical dependencies exist in the environment (`Lean/Meta/Injective.lean:187-204`).
+    fn finish_source_inductive_injective(
+        &self,
+        mut batch: DeclarationBatchAdmission,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        let gen_injectivity = Name::from_components(["genInjectivity"]);
+        let enabled = scope
+            .options
+            .get_bool(&gen_injectivity, options.get_bool(&gen_injectivity, true));
+        if !enabled || !has_injective_deps(batch.engine.environment()) {
+            return Ok(Outcome::Complete(batch));
+        }
+        let budget = fln_elab::records::RecordBudget::default();
+        let inductives: Vec<InductiveVal> = batch
+            .admissions
+            .iter()
+            .filter_map(|admission| match &admission.declaration {
+                Declaration::Inductive(block) => Some(block.types.iter().cloned()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut declarations = Vec::new();
+        let mut simp_theorems = Vec::new();
+        for inductive in &inductives {
+            let mut ctors = Vec::with_capacity(inductive.ctors.len());
+            for ctor_name in &inductive.ctors {
+                let Some(ConstantInfo::Ctor(ctor)) = batch.engine.environment().find(ctor_name)
+                else {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "an admitted source inductive is missing a checked constructor",
+                    });
+                };
+                ctors.push(ctor.clone());
+            }
+            let generated = injective_declarations(inductive, &ctors, budget, |n| {
+                batch.engine.environment().find(n)
+            })
+            .map_err(|error| frontend(SourceInferenceError::Auxiliary(error)))?;
+            for cands in generated {
+                simp_theorems.push(cands.inj_eq.base.name.clone());
+                declarations.push(Declaration::Thm(cands.inj));
+                declarations.push(Declaration::Thm(cands.inj_eq));
+            }
+        }
+        if declarations.is_empty() {
+            return Ok(Outcome::Complete(batch));
+        }
+        let mut inj_batch = match batch
+            .engine
+            .admit_declarations(&declarations, options, limits)
+            .map_err(EngineExecutionError::from)?
+        {
+            Outcome::Complete(successor) => successor,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        batch.admissions.extend(inj_batch.admissions);
+        for thm_name in &simp_theorems {
+            let checked = match inj_batch.engine.apply_checked_source_simp(
+                thm_name,
+                Some((1000, false, true)),
+                true,
+                true,
+                options,
+                limits,
+            )? {
+                Outcome::Complete(checked) => checked,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            batch.admissions.extend(checked.admissions);
+            inj_batch.engine = checked.engine;
+        }
+        batch.engine = inj_batch.engine;
         Ok(Outcome::Complete(batch))
     }
 }

@@ -154,7 +154,7 @@ fn expr_alpha_eq(work: &mut Builder, left: &Expr, right: &Expr) -> Result<bool, 
 /// Bounded definitional equality sufficient to decide `Eq` vs `HEq` between
 /// abstract constructor field types in `mkNoConfusionCtorArg` and
 /// `withEqTelescope`.
-fn is_def_eq_types<'a, F>(
+pub(super) fn is_def_eq_types<'a, F>(
     build: &mut Build,
     left: &Expr,
     right: &Expr,
@@ -251,7 +251,7 @@ where
 }
 
 /// Open every leading `ForallE` (without delta-unfolding).
-fn forall_telescope_plain(
+pub(super) fn forall_telescope_plain(
     build: &mut Build,
     type_: &Expr,
 ) -> Result<(Vec<LocalDecl>, Expr), AuxiliaryError> {
@@ -279,7 +279,7 @@ fn forall_telescope_plain(
 }
 
 /// Open every leading `ForallE` reducing through WHNF (`forallTelescopeReducing`).
-fn forall_telescope_reducing<'a, F>(
+pub(super) fn forall_telescope_reducing<'a, F>(
     build: &mut Build,
     type_: &Expr,
     lookup_const: &F,
@@ -338,7 +338,7 @@ fn arrow_domains_n(
 }
 
 /// Substitute a map of FVars inside an `Expr` (DAG-memoized, iterative).
-fn subst_fvars(
+pub(super) fn subst_fvars(
     work: &mut Builder,
     expr: &Expr,
     replacements: &HashMap<FVarId, Expr>,
@@ -443,7 +443,7 @@ fn subst_fvars(
     Ok(done[&expr.allocation_identity()].clone())
 }
 
-fn contains_any_fvar(
+pub(super) fn contains_any_fvar(
     work: &mut Builder,
     expr: &Expr,
     targets: &HashSet<FVarId>,
@@ -837,7 +837,7 @@ where
     Ok((motive, instantiated))
 }
 
-fn decompose_eq_or_heq(expr: &Expr) -> Option<(&'static str, Vec<Level>, Vec<Expr>)> {
+pub(super) fn decompose_eq_or_heq(expr: &Expr) -> Option<(&'static str, Vec<Level>, Vec<Expr>)> {
     let mut head = expr;
     let mut args = Vec::new();
     while let ExprNode::App { f, a } = head.node() {

@@ -137,6 +137,12 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "genInjectivity",
+        Bool(true),
+        "Lean/Meta/Injective.lean:180",
+        Honored,
+    ),
+    row(
         "genSizeOf",
         Bool(true),
         "Lean/Meta/SizeOf.lean:482",
@@ -1179,6 +1185,7 @@ mod tests {
             honored,
             [
                 "genCtorIdx",
+                "genInjectivity",
                 "genSizeOf",
                 "genSizeOfSpec",
                 "bootstrap.inductiveCheckResultingUniverse",
