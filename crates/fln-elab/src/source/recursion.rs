@@ -1010,8 +1010,8 @@ pub(super) struct OmittedResult {
 }
 
 /// A header is private candidate data, never a temporary environment axiom.
-/// Keep its auxiliary local anonymous so source spellings use normal name
-/// resolution and implicit proof search cannot select the definition itself.
+/// The ordinary body uses an anonymous local. Equation replay also needs
+/// the source spellings of the recursive function in its local context.
 #[derive(Clone)]
 pub(super) struct Predefinition {
     name: Name,
@@ -1528,10 +1528,21 @@ impl Context {
                 parameter.binder_info,
             );
         }
+        self.bind_typed_predefinition(name, Name::anonymous(), type_)
+    }
+
+    /// Field notation resolves the qualified name through this binding even
+    /// before the definition is admitted. Keep self out of implicit search.
+    pub(in crate::source) fn bind_typed_predefinition(
+        &mut self,
+        name: &Name,
+        local_name: Name,
+        type_: Expr,
+    ) -> Result<FVarId, NatDefinitionElabError> {
         let marker = FVarId(self.fresh_name()?);
         self.txn.lctx.add_param(
             marker.clone(),
-            Name::anonymous(),
+            local_name,
             type_.clone(),
             BinderInfo::Default,
         );

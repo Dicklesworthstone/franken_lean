@@ -157,6 +157,39 @@ fn the_equations_of_a_definition_by_matching_are_proved_and_admitted() {
 }
 
 #[test]
+fn recursive_method_equations_support_direct_proofs_and_rewriting() {
+    let base = check(
+        &engine(),
+        "inductive Chain where
+  | leaf
+  | next (t : Chain)
+def Chain.depth : Chain → Nat
+  | .leaf => 0
+  | .next t => t.depth + 1",
+    );
+    let root = base.logical_root(&KVMap::new());
+    assert!(!base.environment().contains(&name("Chain.depth.eq_2")));
+    for proof in ["Chain.depth.eq_2 t", "by rw [Chain.depth]"] {
+        let after = check(
+            &base,
+            &format!("theorem step (t : Chain) : (Chain.next t).depth = t.depth + 1 := {proof}"),
+        );
+        for theorem in ["Chain.depth.eq_1", "Chain.depth.eq_2", "step"] {
+            assert!(matches!(
+                after.environment().find(&name(theorem)),
+                Some(ConstantInfo::Thm(_))
+            ));
+        }
+    }
+    let refused = reject(
+        &base,
+        "theorem bad (t : Chain) : (Chain.next t).depth = t.depth := Chain.depth.eq_2 t",
+    );
+    assert!(refused.starts_with("elaboration"), "{refused}");
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+}
+
+#[test]
 fn previously_realized_pattern_equations_keep_source_simp_fallback() {
     use fln_elab::source::scope::simp;
 
@@ -203,35 +236,38 @@ fn previously_realized_pattern_equations_keep_source_simp_fallback() {
     }
 }
 
+// Admit a genuine checked theorem, bypassing only source reserved-name
+// syntax. Reusing it as an equation must require the re-derived statement.
+fn unrelated_theorem(base: &Engine, reserved: &str) -> Engine {
+    use fln_env::constants::{ConstantVal, TheoremVal};
+
+    base.admit_declaration(
+        fln::Declaration::Thm(TheoremVal {
+            base: ConstantVal {
+                name: name(reserved),
+                level_params: Vec::new(),
+                type_: fln::Expr::const_(name("True"), Vec::new()),
+            },
+            value: fln::Expr::const_(name("True.intro"), Vec::new()),
+            all: vec![name(reserved)],
+        }),
+        &KVMap::new(),
+        limits().admission,
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap()
+    .engine
+}
+
 #[test]
 fn pattern_simp_does_not_adopt_an_existing_theorem_with_an_unrelated_type() {
     use fln_elab::NatDefinitionElabError;
     use fln_elab::source::SourceInferenceError;
     use fln_elab::source::scope::simp;
-    use fln_env::constants::{ConstantVal, TheoremVal};
 
     let base = check(&engine(), "def pred' : Nat → Nat\n  | 0 => 0\n  | n+1 => n");
-    // This is a genuine kernel-checked theorem, but not pred's first equation.
-    // Bypass only source reserved-name syntax to exercise the candidate reuse
-    // boundary directly; its type must be re-derived from the recorded match.
-    let after = base
-        .admit_declaration(
-            fln::Declaration::Thm(TheoremVal {
-                base: ConstantVal {
-                    name: name("pred'.eq_1"),
-                    level_params: Vec::new(),
-                    type_: fln::Expr::const_(name("True"), Vec::new()),
-                },
-                value: fln::Expr::const_(name("True.intro"), Vec::new()),
-                all: vec![name("pred'.eq_1")],
-            }),
-            &KVMap::new(),
-            limits().admission,
-        )
-        .unwrap()
-        .into_complete()
-        .unwrap()
-        .engine;
+    let after = unrelated_theorem(&base, "pred'.eq_1");
     let root = after.logical_root(&KVMap::new());
     assert!(matches!(
         simp::equations::prepare_pattern_owned(
@@ -247,8 +283,48 @@ fn pattern_simp_does_not_adopt_an_existing_theorem_with_an_unrelated_type() {
 }
 
 #[test]
-fn an_equation_the_pin_states_with_its_matcher_is_refused_typed() {
+fn structural_unfolding_equations_are_checked_and_realized_on_demand() {
+    // As in source_matchers, the seed needs the Prelude's Unit abbreviations
+    // for branches compiled to thunks.
+    let prelude = check(
+        &engine(),
+        "abbrev Unit : Type := PUnit\nabbrev Unit.unit : Unit := PUnit.unit",
+    );
+    let base = check(&prelude, MATCHING);
+    let pointwise = check(&base, "theorem zero : fib 0 = 0 := fib.eq_def 0");
+    assert!(!pointwise.environment().contains(&name("fib.eq_unfold")));
+    for start in [&base, &pointwise] {
+        let after = check(start, "theorem one : fib 1 = 1 := by rw [fib.eq_unfold]");
+        for theorem in ["fib.eq_def", "fib.eq_unfold", "one"] {
+            assert!(matches!(
+                after.environment().find(&name(theorem)),
+                Some(ConstantInfo::Thm(_))
+            ));
+        }
+        assert!(!after.environment().contains(&name("fib.eq_1")));
+    }
+    let refused = reject(&base, "theorem wrong : fib 0 = 1 := fib.eq_def 0");
+    assert!(refused.starts_with("elaboration"), "{refused}");
+    let collision = unrelated_theorem(&base, "fib.eq_def");
+    let refused = reject(
+        &collision,
+        "theorem bad : True := (fun _ => True.intro) fib.eq_unfold",
+    );
+    assert!(refused.contains("Unproved"), "{refused}");
+    let multi = check(
+        &base,
+        "theorem twice (m : Nat) : pr 0 m = 0 := by rw [pr.eq_unfold]",
+    );
+    assert!(matches!(
+        multi.environment().find(&name("pr.eq_unfold")),
+        Some(ConstantInfo::Thm(_))
+    ));
+}
+
+#[test]
+fn an_equation_without_a_representable_matcher_is_refused_typed() {
     let base = check(&engine(), MATCHING);
+    // No Unit in this seed, so the recursive companion has no matcher.
     for source in [
         "theorem bad : True := (fun _ => True.intro) fib.eq_def",
         "theorem bad : True := (fun _ => True.intro) fib.eq_unfold",

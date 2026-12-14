@@ -19,6 +19,18 @@ const MATCHED_HEADER: &str = "prelude\nimport Init.Data.List.Basic\n";
 /// Programs the pin accepts, and its stdout.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        "recursive_field_on_function_child",
+        "inductive RTree (α : Type u) : Type u
+ | node : α → (Bool → RTree α) → List (RTree α) → RTree α
+def RTree.simple_size : RTree α → Nat
+  | .node _x t _ts => 1 + (t true).simple_size + (t false).simple_size
+#check @RTree.simple_size.eq_1
+",
+        "@RTree.simple_size.eq_1 : ∀ {α : Type u_1} (_x : α) (t : Bool → RTree α) (_ts : List (RTree α)),
+  (RTree.node _x t _ts).simple_size = 1 + (t true).simple_size + (t false).simple_size
+",
+    ),
+    (
         "nonrecursive_statements",
         "def dist (n m : Nat) := n - m + (m - n)
 #check @dist.eq_1
@@ -422,9 +434,8 @@ N.rec2.eq_2 (k m n : Nat) : rec2 k m n.succ = rec2 k m n
     ),
 ];
 
-/// Programs the pin accepts whose equations this engine does not generate yet: each is
-/// refused with the capability exit, naming the theorem.
-const NOT_GENERATED: &[(&str, &str, &str)] = &[
+/// Both the pointwise and constant requests can be the first use of a matcher.
+const STRUCTURAL_UNFOLD: &[(&str, &str, &str)] = &[
     (
         "unfolding_a_definition_by_matching",
         "def fib : Nat → Nat
@@ -433,8 +444,13 @@ const NOT_GENERATED: &[(&str, &str, &str)] = &[
   | n+2 => fib n + fib (n+1)
 #check @fib.eq_def
 ",
-        "the equation theorem `fib.eq_def` of `fib` is not generated here: the statement \
-         contains a `match`",
+        "fib.eq_def : ∀ (x : Nat),
+  fib x =
+    match x with
+    | 0 => 0
+    | 1 => 1
+    | n.succ.succ => fib n + fib (n + 1)
+",
     ),
     (
         "unfolding_constant_of_a_definition_by_matching",
@@ -444,9 +460,18 @@ const NOT_GENERATED: &[(&str, &str, &str)] = &[
   | n+2 => fib n + fib (n+1)
 #check @fib.eq_unfold
 ",
-        "the equation theorem `fib.eq_unfold` of `fib` is not generated here: the statement \
-         contains a `match`",
+        "fib.eq_unfold : fib = fun x =>
+  match x with
+  | 0 => 0
+  | 1 => 1
+  | n.succ.succ => fib n + fib (n + 1)
+",
     ),
+];
+
+/// Programs the pin accepts whose equations this engine does not generate yet: each is
+/// refused with the capability exit, naming the theorem.
+const NOT_GENERATED: &[(&str, &str, &str)] = &[
     (
         "a_match_in_an_alternative",
         "def nested : Nat → Nat → Nat
@@ -629,6 +654,7 @@ fn equation_theorems_are_the_pins_and_rewrite_as_the_pin_does() {
         .map(|(name, program, expected)| (MATCHED_HEADER, name, program, expected));
     let accepted = ACCEPTED
         .iter()
+        .chain(STRUCTURAL_UNFOLD)
         .map(|(name, program, expected)| (HEADER, name, program, expected));
     for (header, name, program, expected) in accepted.chain(matched) {
         let (ours, pinned) = run(&lib, &root, header, name, program);

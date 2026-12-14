@@ -247,23 +247,25 @@ impl Context {
             Expr::const_(definition.base.name.clone(), levels),
             |head, id| Expr::app(head, Expr::fvar(id.clone())),
         );
-        // The pin's auxiliary declaration answers to the full name too
-        // (`auxDeclToFullName`, Lean/Elab/Term.lean).
-        let mut names = Vec::new();
-        if let LeafView::Str(short) = definition.base.name.leaf_view() {
-            names.push(Name::from_components([short]));
-        }
-        if names.first() != Some(&definition.base.name) {
-            names.push(definition.base.name.clone());
-        }
+        // Direct calls can use either spelling. Field notation resolves
+        // through the same qualified predefinition as the original body,
+        // so `child.depth` and `Tree.depth child` record the same application.
+        let name = &definition.base.name;
         let mut recursion = Vec::new();
-        for name in names {
+        if let LeafView::Str(short) = name.leaf_view()
+            && !name.parent().is_anonymous()
+        {
             let id = FVarId(self.fresh_name()?);
-            self.txn
-                .lctx
-                .add_param(id.clone(), name, applied.clone(), BinderInfo::Default);
+            self.txn.lctx.add_param(
+                id.clone(),
+                Name::from_components([short]),
+                applied.clone(),
+                BinderInfo::Default,
+            );
+            self.private_self_ids.insert(id.clone());
             recursion.push(id);
         }
+        recursion.push(self.bind_typed_predefinition(name, name.clone(), applied)?);
         let mut positions = Vec::new();
         let mut all_param_discrs = true;
         for term in discriminants {

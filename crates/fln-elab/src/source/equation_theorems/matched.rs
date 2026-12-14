@@ -375,7 +375,10 @@ impl Context {
         ))
     }
 
-    fn sort_level_of(&mut self, type_: &Expr) -> Result<Level, NatDefinitionElabError> {
+    pub(in crate::source) fn sort_level_of(
+        &mut self,
+        type_: &Expr,
+    ) -> Result<Level, NatDefinitionElabError> {
         let Some(sort) = self.known_type(type_)? else {
             return Err(failure(SourceInferenceError::ExpectedType));
         };

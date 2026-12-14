@@ -166,6 +166,44 @@ impl Context {
         Ok((value, child))
     }
 
+    /// Close a proved pointwise equality under a dependent telescope. Each
+    /// inner equality is the witness at the next outer binder, so the
+    /// resulting proof has no tactic goals or assumed extensionality axiom.
+    pub(in crate::source) fn abstract_pointwise_equality(
+        &mut self,
+        locals: &[FVarId],
+        mut codomain: Expr,
+        mut left: Expr,
+        mut right: Expr,
+        mut witness: Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut result_level = self.sort_level_of(&codomain)?;
+        for id in locals.iter().rev() {
+            let argument = self
+                .txn
+                .lctx
+                .find(id)
+                .cloned()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            let function_type = self.close_equality_binder(&argument, codomain.clone(), false)?;
+            let universe = self.sort_level_of(&function_type)?;
+            left = self.close_equality_binder(&argument, left, true)?;
+            right = self.close_equality_binder(&argument, right, true)?;
+            witness = self.close_equality_binder(&argument, witness, true)?;
+            let equation = FunctionEquation {
+                function_type: function_type.clone(),
+                universe: universe.clone(),
+                left: left.clone(),
+                right: right.clone(),
+            };
+            witness =
+                self.quotient_funext(&equation, &argument, &codomain, &result_level, witness)?;
+            codomain = function_type;
+            result_level = universe;
+        }
+        Ok(witness)
+    }
+
     fn quotient_funext(
         &mut self,
         equation: &FunctionEquation,

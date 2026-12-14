@@ -16,10 +16,10 @@
 //!
 //! Each is proved by `Eq.refl`, which the kernel checks by unfolding `f`; nothing is trusted.
 //!
-//! Not generated, and refused typed where a name asks for them: a recursive definition
-//! (structural, well-founded) and a definition whose value applies a recursor. This engine
-//! compiles a `match` to recursor applications, and the pin's statements for those split the
-//! definition's matcher (`splitMatch?`) and print `match` in `eq_def`; neither exists here.
+//! Recorded matches supply per-alternative equations. For structural recursion, a checked
+//! smart-unfolding companion can supply the matcher for the statement, but the proof must
+//! establish equality with the original compiled definition. Well-founded recursion and
+//! unsupported match shapes still yield typed refusals.
 use super::*;
 use fln_env::constants::{ConstantInfo, ConstantVal, DefinitionVal, TheoremVal};
 pub(in crate::source) mod capture;
@@ -208,6 +208,36 @@ fn applies_local_matcher(env: &Environment, value: &Expr) -> bool {
         }
     }
     false
+}
+
+/// Only a saturated, recorded matcher can supply the source-level statement.
+/// A raw recursor in the companion would expose the compiler's lowering.
+fn structural_matcher(
+    env: &Environment,
+    definition: &DefinitionVal,
+) -> Result<Option<Expr>, NatDefinitionElabError> {
+    let name = Name::str(definition.base.name.clone(), "_sunfold");
+    let Some(companion) = safe_definition(env, &name) else {
+        return Ok(None);
+    };
+    if companion.base.type_ != definition.base.type_
+        || companion.base.level_params != definition.base.level_params
+    {
+        return Ok(None);
+    }
+    let mut body = &companion.value;
+    while let ExprNode::Lam { body: inner, .. } | ExprNode::MData { expr: inner, .. } = body.node()
+    {
+        body = inner;
+    }
+    let (head, args) = spine_args(body);
+    let ExprNode::Const { name, .. } = head.node() else {
+        return Ok(None);
+    };
+    let Some(row) = super::matcher::journal::find(env, name)? else {
+        return Ok(None);
+    };
+    Ok((args.len() == row.arity()).then(|| companion.value.clone()))
 }
 
 /// A constant the value applies that makes it unsupported here.
@@ -458,6 +488,7 @@ impl Context {
     fn equation_telescope(
         &mut self,
         definition: &DefinitionVal,
+        mut value: Expr,
     ) -> Result<Telescope, NatDefinitionElabError> {
         let levels: Vec<Level> = definition
             .base
@@ -466,7 +497,6 @@ impl Context {
             .cloned()
             .map(Level::param)
             .collect();
-        let mut value = definition.value.clone();
         let mut type_ = definition.base.type_.clone();
         let mut locals = Vec::new();
         while let ExprNode::Lam {
@@ -847,7 +877,7 @@ impl Context {
     ) -> Result<Declaration, NatDefinitionElabError> {
         let saved = self.txn.lctx.clone();
         let result = (|| {
-            let telescope = self.equation_telescope(definition)?;
+            let telescope = self.equation_telescope(definition, definition.value.clone())?;
             let rhs = expand_head(telescope.body.clone())?;
             let statement = self.equality(&telescope, rhs);
             let type_ = self.close_locals(&telescope.locals, statement, true)?;
@@ -871,7 +901,7 @@ impl Context {
     ) -> Result<Declaration, NatDefinitionElabError> {
         let saved = self.txn.lctx.clone();
         let result = (|| {
-            let telescope = self.equation_telescope(definition)?;
+            let telescope = self.equation_telescope(definition, definition.value.clone())?;
             let statement = self.equality(&telescope, telescope.body.clone());
             let type_ = self.close_locals(&telescope.locals, statement, true)?;
             let type_ = self.let_to_have(&type_, &definition.base.level_params)?;
@@ -888,12 +918,66 @@ impl Context {
         result
     }
 
+    /// The source matcher supplies only the right-hand side. Split the
+    /// compiled left-hand side until the kernel can check each branch.
+    fn structural_unfold(
+        &mut self,
+        definition: &DefinitionVal,
+        companion: Expr,
+        suffix: Suffix,
+    ) -> Result<Vec<Declaration>, NatDefinitionElabError> {
+        let saved = self.txn.lctx.clone();
+        let result = (|| {
+            let telescope = self.equation_telescope(definition, companion)?;
+            let name = Name::str(definition.base.name.clone(), "eq_def");
+            let rhs = cleanup_annotations(telescope.body.clone());
+            let statement = self.equality(&telescope, rhs.clone());
+            let type_ = self.close_locals(&telescope.locals, statement, true)?;
+            let type_ = self.let_to_have(&type_, &definition.base.level_params)?;
+            let unproved = || {
+                failure(SourceInferenceError::EquationTheorem(Box::new(
+                    NotGenerated {
+                        name: name.clone(),
+                        declaration: definition.base.name.clone(),
+                        reason: Unsupported::Unproved,
+                    },
+                )))
+            };
+            let mut declarations = Vec::new();
+            match self.txn.env.find(&name) {
+                Some(ConstantInfo::Thm(previous))
+                    if previous.base.level_params == definition.base.level_params
+                        && previous.base.type_ == type_ => {}
+                Some(_) => return Err(unproved()),
+                None => {
+                    let proof = self
+                        .prove_match_equation(
+                            &telescope.lhs,
+                            &rhs,
+                            &[],
+                            &definition.base.level_params,
+                        )?
+                        .ok_or_else(unproved)?;
+                    let value = self.close_locals(&telescope.locals, proof, false)?;
+                    declarations.push(self.theorem(name.clone(), definition, type_.clone(), value));
+                }
+            }
+            if suffix == Suffix::Unfold {
+                declarations.push(self.const_unfold(definition, &type_, Some(name))?);
+            }
+            Ok(declarations)
+        })();
+        self.txn.lctx = saved;
+        result
+    }
+
     /// `f.eq_unfold : f = fun xs => rhs`, from the unfolding theorem's statement
-    /// (`getConstUnfoldEqnFor?`), proved by `Eq.refl f`.
+    /// (`getConstUnfoldEqnFor?`). Simple definitions need only reflexivity.
     fn const_unfold(
         &mut self,
         definition: &DefinitionVal,
         unfold: &Expr,
+        pointwise: Option<Name>,
     ) -> Result<Declaration, NatDefinitionElabError> {
         let saved = self.txn.lctx.clone();
         let result = (|| {
@@ -918,7 +1002,9 @@ impl Context {
                 locals.push(id);
             }
             let (head, args) = spine_args(&statement);
-            let (ExprNode::Const { name, .. }, [_, _, rhs]) = (head.node(), args.as_slice()) else {
+            let (ExprNode::Const { name, .. }, [carrier, lhs, rhs]) =
+                (head.node(), args.as_slice())
+            else {
                 return Err(failure(SourceInferenceError::Scope));
             };
             if name != &Name::from_components(["Eq"]) {
@@ -932,21 +1018,30 @@ impl Context {
                 .cloned()
                 .map(Level::param)
                 .collect();
-            let constant = Expr::const_(definition.base.name.clone(), levels);
-            let Some(sort) = self.known_type(&definition.base.type_)? else {
-                return Err(failure(SourceInferenceError::ExpectedType));
-            };
-            let sort = self.whnf(&sort)?;
-            let ExprNode::Sort { level } = sort.node() else {
-                return Err(failure(SourceInferenceError::ExpectedType));
-            };
+            let constant = Expr::const_(definition.base.name.clone(), levels.clone());
+            let arguments = || locals.iter().cloned().map(Expr::fvar);
+            if lhs != &app_n(constant.clone(), arguments()) {
+                return Err(failure(SourceInferenceError::Scope));
+            }
+            let level = self.sort_level_of(&definition.base.type_)?;
             let eq = Expr::const_(Name::from_components(["Eq"]), vec![level.clone()]);
             let type_ = app_n(
                 eq,
                 [definition.base.type_.clone(), constant.clone(), function],
             );
-            let refl = Expr::const_(Name::from_components(["Eq", "refl"]), vec![level.clone()]);
-            let value = app_n(refl, [definition.base.type_.clone(), constant]);
+            let value = if let Some(name) = pointwise {
+                let witness = app_n(Expr::const_(name, levels), arguments());
+                self.abstract_pointwise_equality(
+                    &locals,
+                    carrier.clone(),
+                    lhs.clone(),
+                    rhs.clone(),
+                    witness,
+                )?
+            } else {
+                let refl = Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]);
+                app_n(refl, [definition.base.type_.clone(), constant])
+            };
             Ok(self.theorem(
                 Name::str(definition.base.name.clone(), "eq_unfold"),
                 definition,
@@ -1256,6 +1351,12 @@ pub fn realize(
                 Some(record) if suffix == Suffix::Equation => {
                     return context.matched_equations(&definition, &record);
                 }
+                Some(_) if super::scope::structurally_recursive(env, &declaration) => {
+                    if let Some(companion) = structural_matcher(env, &definition)? {
+                        return context.structural_unfold(&definition, companion, suffix);
+                    }
+                    reason = Unsupported::MatchInStatement;
+                }
                 Some(_) => reason = Unsupported::MatchInStatement,
                 None if reason == Unsupported::CompiledMatch => {
                     reason = Unsupported::UnrecordedMatch;
@@ -1302,7 +1403,7 @@ pub fn realize(
                     type_
                 }
             };
-            declarations.push(context.const_unfold(&definition, &unfold)?);
+            declarations.push(context.const_unfold(&definition, &unfold, None)?);
             declarations
         }
     })
