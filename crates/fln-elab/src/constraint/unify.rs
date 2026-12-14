@@ -2399,6 +2399,9 @@ impl Engine<'_> {
         } else {
             true
         };
+        if self.compare_projection_delta(&left, &right, locals, pending)? {
+            return Ok(());
+        }
         if let Some((left, right)) = self.nat_offset_equation(&left, &right, locals)? {
             pending.push_front((left, right, locals.clone()));
             return Ok(());

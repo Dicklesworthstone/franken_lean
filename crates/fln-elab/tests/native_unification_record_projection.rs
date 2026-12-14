@@ -245,6 +245,411 @@ fn projection_transaction(status: fln_elab::reducibility::Reducibility) -> ElabT
     txn
 }
 
+fn receiver_identity(
+    txn: &mut ElabTxn,
+    text: &str,
+    record: &str,
+    status: fln_elab::reducibility::Reducibility,
+) -> Expr {
+    let declaration = Declaration::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: name(text),
+            level_params: vec![],
+            type_: Expr::forall_e(
+                name("record"),
+                constant(record),
+                constant(record),
+                BinderInfo::Default,
+            ),
+        },
+        value: Expr::lam(
+            name("record"),
+            constant(record),
+            Expr::bvar(0).unwrap(),
+            BinderInfo::Default,
+        ),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![name(text)],
+    });
+    let admitted = admit(&txn.env, declaration, budget().kernel)
+        .into_complete()
+        .expect("receiver identity admission must answer");
+    let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted) else {
+        panic!("receiver identity must pass kernel admission");
+    };
+    let Outcome::Complete(Published::Committed(DeclarationCommitted::Published(result))) = checked
+        .publish(
+            DeclarationBudget::default(),
+            CollisionBudget::default(),
+            None,
+        )
+    else {
+        panic!("receiver identity must publish");
+    };
+    txn.env = fln_elab::reducibility::register(&result.environment, &name(text), status).unwrap();
+    constant(text)
+}
+
+fn default_budget() -> UnificationBudget {
+    let mut limits = budget();
+    limits.transparency = UnificationTransparency::Default;
+    limits
+}
+
+#[test]
+fn primitive_projection_inference_retains_the_whole_folded_receiver() {
+    use fln_elab::reducibility::Reducibility;
+
+    for (status, retained) in [
+        (Reducibility::Semireducible, true),
+        (Reducibility::ImplicitReducible, true),
+        (Reducibility::Irreducible, true),
+        (Reducibility::Reducible, false),
+        (Reducibility::InstanceReducible, false),
+    ] {
+        for index in [0, 1] {
+            for reversed in [false, true] {
+                let mut txn = transaction();
+                let identity = receiver_identity(&mut txn, "holdPair", "PairN", status);
+                let receiver = goal(&mut txn, "receiver", constant("PairN"));
+                let known = Expr::app(identity, mk("PairN", [numeral(7), numeral(9)]));
+                let left = proj("PairN", index, &Expr::mvar(receiver.clone()));
+                let right = proj("PairN", index, &known);
+                let (left, right) = if reversed {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+                let before = txn.clone();
+                let result = txn.unify(&left, &right, default_budget());
+                if retained {
+                    let report = result.unwrap_or_else(|error| {
+                        panic!("{status:?}, index={index}, reversed={reversed}: {error:?}")
+                    });
+                    assert_eq!(txn.mvars.get_assigned_expr(&receiver), Some(&known));
+                    assert_eq!(report.expression_assignments, vec![receiver]);
+                    assert!(report.kernel_checks > 0);
+                    assert!(report.residual_metavariables.is_empty());
+                } else {
+                    // The pin reduces constructors and instance-reducible receivers
+                    // before its projection rule; one value cannot invent a record.
+                    assert!(matches!(result, Err(UnificationError::Deferred(_))));
+                    unchanged(&txn, &before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn projection_receiver_inference_keeps_dependent_proof_fields() {
+    let mut txn = transaction();
+    let field = binder("x", constant("Nat"));
+    let equality = |x: Expr| {
+        apply(
+            Expr::const_(name("Eq"), vec![Level::one()]),
+            [constant("Nat"), x.clone(), x],
+        )
+    };
+    add_record(
+        &mut txn,
+        spec(
+            "Proven",
+            vec![],
+            vec![
+                field.clone(),
+                binder("proof", equality(Expr::fvar(field.id))),
+            ],
+        ),
+    );
+    let identity = receiver_identity(
+        &mut txn,
+        "holdProven",
+        "Proven",
+        fln_elab::reducibility::Reducibility::Semireducible,
+    );
+    let x = local(&mut txn, "n", constant("Nat"));
+    let proof = local(&mut txn, "h", equality(x.clone()));
+    let receiver = goal(&mut txn, "receiver", constant("Proven"));
+    let known = Expr::app(identity, mk("Proven", [x, proof]));
+    let report = txn
+        .unify(
+            &proj("Proven", 0, &Expr::mvar(receiver.clone())),
+            &proj("Proven", 0, &known),
+            default_budget(),
+        )
+        .unwrap();
+    assert_eq!(txn.mvars.get_assigned_expr(&receiver), Some(&known));
+    assert_eq!(report.expression_assignments, vec![receiver]);
+    assert!(report.kernel_checks > 0);
+    assert!(report.residual_metavariables.is_empty());
+}
+
+#[test]
+fn lazy_projection_delta_compares_only_the_selected_constructor_fields() {
+    let mut txn = transaction();
+    let left_identity = receiver_identity(
+        &mut txn,
+        "holdLeft",
+        "PairN",
+        fln_elab::reducibility::Reducibility::Semireducible,
+    );
+    let right_identity = receiver_identity(
+        &mut txn,
+        "holdRight",
+        "PairN",
+        fln_elab::reducibility::Reducibility::Semireducible,
+    );
+    let unused = goal(&mut txn, "unused", constant("Nat"));
+    let left = Expr::app(
+        left_identity,
+        mk("PairN", [numeral(7), Expr::mvar(unused.clone())]),
+    );
+    let right = Expr::app(right_identity, mk("PairN", [numeral(7), numeral(9)]));
+    let report = txn
+        .unify(
+            &proj("PairN", 0, &left),
+            &proj("PairN", 0, &right),
+            default_budget(),
+        )
+        .unwrap();
+    assert!(!txn.mvars.is_assigned(&unused));
+    assert!(report.expression_assignments.is_empty());
+    assert!(
+        txn.unify(
+            &proj("PairN", 0, &left),
+            &proj("PairN", 1, &right),
+            default_budget(),
+        )
+        .is_err()
+    );
+    assert!(!txn.mvars.is_assigned(&unused));
+}
+
+#[test]
+fn projection_delta_fallback_respects_opacity_and_preserves_eager_whnf() {
+    use fln_elab::reducibility::Reducibility;
+
+    for status in [Reducibility::Semireducible, Reducibility::Irreducible] {
+        let mut txn = transaction();
+        let identity = receiver_identity(&mut txn, "holdPair", "PairN", status);
+        let receiver = Expr::app(identity, mk("PairN", [numeral(7), numeral(9)]));
+        let projection = proj("PairN", 0, &receiver);
+        let before = txn.clone();
+        let result = txn.unify(&projection, &numeral(7), default_budget());
+        if status == Reducibility::Semireducible {
+            result.unwrap();
+            let locals = txn.lctx.clone();
+            assert_eq!(
+                txn.whnf_with(&projection, &locals, default_budget())
+                    .unwrap(),
+                numeral(7)
+            );
+        } else {
+            assert!(matches!(result, Err(UnificationError::Deferred(_))));
+        }
+        unchanged(&txn, &before);
+    }
+}
+
+#[test]
+fn projection_delta_fallback_reduces_an_applied_function_field() {
+    let mut txn = transaction();
+    let nat_function = Expr::forall_e(
+        name("n"),
+        constant("Nat"),
+        constant("Nat"),
+        BinderInfo::Default,
+    );
+    add_record(
+        &mut txn,
+        spec(
+            "Callable",
+            vec![],
+            vec![binder("run", nat_function), binder("tag", constant("Nat"))],
+        ),
+    );
+    let identity = receiver_identity(
+        &mut txn,
+        "holdCallable",
+        "Callable",
+        fln_elab::reducibility::Reducibility::Semireducible,
+    );
+    let function = Expr::lam(
+        name("n"),
+        constant("Nat"),
+        Expr::app(constant("Nat.succ"), Expr::bvar(0).unwrap()),
+        BinderInfo::Default,
+    );
+    let receiver = Expr::app(identity, mk("Callable", [function, numeral(9)]));
+    txn.unify(
+        &Expr::app(proj("Callable", 0, &receiver), numeral(4)),
+        &numeral(5),
+        default_budget(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn projection_delta_fallback_reduces_a_recursor_major() {
+    let mut txn = transaction();
+    let identity = receiver_identity(
+        &mut txn,
+        "holdPair",
+        "PairN",
+        fln_elab::reducibility::Reducibility::Semireducible,
+    );
+    let receiver = Expr::app(identity, mk("PairN", [numeral(7), numeral(9)]));
+    let motive = Expr::lam(
+        name("n"),
+        constant("Nat"),
+        constant("Nat"),
+        BinderInfo::Default,
+    );
+    let step = Expr::lam(
+        name("n"),
+        constant("Nat"),
+        Expr::lam(
+            name("ih"),
+            constant("Nat"),
+            Expr::app(constant("Nat.succ"), Expr::bvar(0).unwrap()),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let recursor = apply(
+        Expr::const_(name("Nat.rec"), vec![Level::one()]),
+        [motive, numeral(0), step, proj("PairN", 0, &receiver)],
+    );
+    txn.unify(&recursor, &numeral(7), default_budget()).unwrap();
+}
+
+#[test]
+fn a_later_mismatch_rolls_back_the_folded_projection_receiver() {
+    let mut txn = transaction();
+    let identity = receiver_identity(
+        &mut txn,
+        "holdPair",
+        "PairN",
+        fln_elab::reducibility::Reducibility::Semireducible,
+    );
+    let receiver = goal(&mut txn, "receiver", constant("PairN"));
+    let unknown = Expr::mvar(receiver);
+    let known = Expr::app(identity, mk("PairN", [numeral(7), numeral(9)]));
+    let before = txn.clone();
+    assert!(
+        txn.unify_many_with(
+            &[
+                (proj("PairN", 0, &unknown), proj("PairN", 0, &known)),
+                (proj("PairN", 1, &unknown), numeral(8)),
+            ],
+            default_budget(),
+            &|| false,
+        )
+        .is_err()
+    );
+    unchanged(&txn, &before);
+}
+
+#[test]
+fn projection_receiver_trials_preserve_scope_type_and_metavariable_permissions() {
+    for case in 0..4 {
+        let mut txn = transaction();
+        let identity = receiver_identity(
+            &mut txn,
+            "holdPair",
+            "PairN",
+            fln_elab::reducibility::Reducibility::Semireducible,
+        );
+        let receiver = MVarId(name("receiver"));
+        txn.mvars.declare(
+            receiver.clone(),
+            receiver.0.clone(),
+            constant(if case == 0 { "Bool" } else { "PairN" }),
+            txn.lctx.clone(),
+            if case == 2 {
+                MetavarKind::SyntheticOpaque
+            } else {
+                MetavarKind::Natural
+            },
+            u32::from(case == 3),
+            None,
+        );
+        let field = if case == 1 {
+            local(&mut txn, "late", constant("Nat"))
+        } else {
+            numeral(7)
+        };
+        let known = Expr::app(identity, mk("PairN", [field, numeral(9)]));
+        let before = txn.clone();
+        assert!(
+            txn.unify(
+                &proj("PairN", 0, &Expr::mvar(receiver)),
+                &proj("PairN", 0, &known),
+                default_budget(),
+            )
+            .is_err(),
+            "case {case} must not publish a receiver assignment",
+        );
+        unchanged(&txn, &before);
+    }
+}
+
+#[test]
+fn projection_receiver_trials_roll_back_on_resource_stops_and_cancellation() {
+    use std::cell::Cell;
+
+    let mut initial = transaction();
+    let identity = receiver_identity(
+        &mut initial,
+        "holdPair",
+        "PairN",
+        fln_elab::reducibility::Reducibility::Semireducible,
+    );
+    let receiver = goal(&mut initial, "receiver", constant("PairN"));
+    let known = Expr::app(identity, mk("PairN", [numeral(7), numeral(9)]));
+    let equations = [(
+        proj("PairN", 0, &Expr::mvar(receiver)),
+        proj("PairN", 0, &known),
+    )];
+    let polls = Cell::new(0_u64);
+    let mut control = initial.clone();
+    let report = control
+        .unify_many_with(&equations, default_budget(), &|| {
+            polls.set(polls.get() + 1);
+            false
+        })
+        .unwrap();
+    let mut steps = default_budget();
+    steps.max_steps = report.unifier_steps - 1;
+    let mut nodes = default_budget();
+    nodes.max_visited_nodes = report.visited_nodes - 1;
+    let mut assignments = default_budget();
+    assignments.max_assignments = 0;
+    for limits in [steps, nodes, assignments] {
+        let mut txn = initial.clone();
+        assert!(matches!(
+            txn.unify_many_with(&equations, limits, &|| false),
+            Err(UnificationError::StepLimit { .. }
+                | UnificationError::NodeLimit { .. }
+                | UnificationError::AssignmentLimit { .. })
+        ));
+        unchanged(&txn, &initial);
+    }
+    let stop = polls.get();
+    let calls = Cell::new(0_u64);
+    let mut txn = initial.clone();
+    assert!(matches!(
+        txn.unify_many_with(&equations, default_budget(), &|| {
+            calls.set(calls.get() + 1);
+            calls.get() >= stop
+        }),
+        Err(UnificationError::Cancelled)
+    ));
+    unchanged(&txn, &initial);
+}
+
 #[test]
 fn projection_inference_opens_wrappers_at_their_own_transparency() {
     use fln_elab::reducibility::Reducibility;

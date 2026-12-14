@@ -53,6 +53,7 @@ enum Continuation {
         index: u64,
         arguments: Vec<Expr>,
         expanded_literal: bool,
+        transparency: UnificationTransparency,
     },
     ClassProjection {
         head: Expr,
@@ -103,11 +104,8 @@ impl Engine<'_> {
         expr: &Expr,
         locals: &LocalContext,
     ) -> Result<Expr, UnificationError> {
-        self.whnf_with_lazy_outer_delta(
-            expr,
-            locals,
-            self.budget.transparency == UnificationTransparency::Default,
-        )
+        let lazy_delta = self.budget.transparency == UnificationTransparency::Default;
+        self.whnf_with_delta_policies(expr, locals, lazy_delta, lazy_delta)
     }
 
     pub(super) fn whnf_with_lazy_outer_delta(
@@ -116,11 +114,21 @@ impl Engine<'_> {
         locals: &LocalContext,
         lazy_outer_delta: bool,
     ) -> Result<Expr, UnificationError> {
+        self.whnf_with_delta_policies(expr, locals, lazy_outer_delta, false)
+    }
+
+    fn whnf_with_delta_policies(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+        lazy_outer_delta: bool,
+        lazy_projection_delta: bool,
+    ) -> Result<Expr, UnificationError> {
         let mut head = expr.clone();
         let mut args = Vec::new();
         let mut continuations = Vec::new();
-        // Locals, environment and assignments stay fixed. The class projection
-        // fallback alone can narrow delta policy, so isolate its demand results.
+        // Locals, environment and assignments stay fixed. Projection receivers
+        // can use instances transparency, so isolate demands at that policy.
         let mut transparency = self.budget.transparency;
         let mut memo = memo::DemandMemo::default();
         let mut instance_memo = memo::DemandMemo::default();
@@ -139,7 +147,17 @@ impl Engine<'_> {
                             index: *idx,
                             arguments: std::mem::take(&mut args),
                             expanded_literal: false,
+                            transparency,
                         });
+                        // `whnfCoreAtDefEq` uses `yesWithDeltaI`: preserve
+                        // ordinary receiver definitions until projection comparison
+                        // can infer an unknown record from the whole receiver.
+                        if lazy_projection_delta
+                            && transparency > UnificationTransparency::Instances
+                        {
+                            transparency = UnificationTransparency::Instances;
+                            std::mem::swap(&mut memo, &mut instance_memo);
+                        }
                         (head, args, complete) =
                             self.demand(expr.clone(), &mut memo, &mut continuations)?;
                     }
@@ -520,6 +538,7 @@ impl Engine<'_> {
                         index,
                         arguments: outer,
                         expanded_literal,
+                        transparency: caller,
                     } => {
                         if !expanded_literal
                             && args.is_empty()
@@ -530,9 +549,14 @@ impl Engine<'_> {
                                 index,
                                 arguments: outer,
                                 expanded_literal: true,
+                                transparency: caller,
                             });
                             head = expanded;
                             continue 'reduce;
+                        }
+                        if caller != transparency {
+                            transparency = caller;
+                            std::mem::swap(&mut memo, &mut instance_memo);
                         }
                         if let Some(field) = crate::records::constructor_field(
                             &self.work.env,
@@ -933,6 +957,55 @@ impl Engine<'_> {
             }
         } else {
             std::cmp::Ordering::Equal
+        };
+        match preference {
+            std::cmp::Ordering::Less => Ok(Some((
+                self.unfold_delta(left_candidate, locals)?,
+                right.clone(),
+            ))),
+            std::cmp::Ordering::Greater => Ok(Some((
+                left.clone(),
+                self.unfold_delta(right_candidate, locals)?,
+            ))),
+            std::cmp::Ordering::Equal => Ok(Some((
+                self.unfold_delta(left_candidate, locals)?,
+                self.unfold_delta(right_candidate, locals)?,
+            ))),
+        }
+    }
+
+    /// The pin's `isDefEqDeltaStep` for matching primitive projections.
+    /// Unlike ordinary delta ordering, this uses definitional height even when
+    /// receivers contain holes, and never gives generated projections priority.
+    pub(super) fn projection_delta_step(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<(Expr, Expr)>, UnificationError> {
+        let (left_candidate, right_candidate) =
+            match (self.delta_candidate(left)?, self.delta_candidate(right)?) {
+                (None, None) => return Ok(None),
+                (Some(candidate), None) => {
+                    return Ok(Some((self.unfold_delta(candidate, locals)?, right.clone())));
+                }
+                (None, Some(candidate)) => {
+                    return Ok(Some((left.clone(), self.unfold_delta(candidate, locals)?)));
+                }
+                (Some(left), Some(right)) => (left, right),
+            };
+        let preference = match (left_candidate.hints, right_candidate.hints) {
+            (ReducibilityHints::Abbrev, ReducibilityHints::Abbrev)
+            | (ReducibilityHints::Opaque, ReducibilityHints::Opaque) => std::cmp::Ordering::Equal,
+            (ReducibilityHints::Abbrev, _) | (_, ReducibilityHints::Opaque) => {
+                std::cmp::Ordering::Less
+            }
+            (_, ReducibilityHints::Abbrev) | (ReducibilityHints::Opaque, _) => {
+                std::cmp::Ordering::Greater
+            }
+            (ReducibilityHints::Regular(left), ReducibilityHints::Regular(right)) => {
+                right.cmp(&left)
+            }
         };
         match preference {
             std::cmp::Ordering::Less => Ok(Some((

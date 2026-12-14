@@ -1,4 +1,4 @@
-//! Singleton projection inversion (Athanor, plan §10.2).
+//! Lazy receiver comparison and singleton projection inversion (plan §10.2).
 //!
 //! The pinned `Lean/Meta/ExprDefEq.lean::isDefEqProj.isDefEqSingleton`
 //! solves `(?m ...).field = value` as `?m ... = Constructor ... value`
@@ -9,6 +9,112 @@
 use super::*;
 
 impl Engine<'_> {
+    /// Preserve the receiver of a stuck primitive projection until the pin's
+    /// `isDefEqProjDelta` has tried quick assignment and lazy receiver delta.
+    /// Once both constructors are exposed, compare only the selected fields:
+    /// unrelated data (and holes in that data) must not constrain this equation.
+    pub(super) fn compare_projection_delta(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+        pending: &mut VecDeque<Equation>,
+    ) -> Result<bool, UnificationError> {
+        if !self.budget.proj || self.budget.transparency != UnificationTransparency::Default {
+            return Ok(false);
+        }
+        if let (
+            ExprNode::Proj {
+                struct_name: a,
+                idx: i,
+                expr: x,
+            },
+            ExprNode::Proj {
+                struct_name: b,
+                idx: j,
+                expr: y,
+            },
+        ) = (left.node(), right.node())
+            && a == b
+            && i == j
+        {
+            let mut x = self.whnf_with_lazy_outer_delta(x, locals, true)?;
+            let mut y = self.whnf_with_lazy_outer_delta(y, locals, true)?;
+            loop {
+                self.meter.tick()?;
+                if self.same_up_to_assignment(&x, &y)? {
+                    return Ok(true);
+                }
+                if self.congruence_depth < application_congruence::MAX_CONGRUENCE_DEPTH
+                    && (self.flexible_head(&x)? || self.flexible_head(&y)?)
+                    && matches!(
+                        self.try_congruence_equations(
+                            &[(x.clone(), y.clone(), locals.clone())],
+                            self.fail_fast,
+                            true,
+                        )?,
+                        application_congruence::CongruenceResult::Solved
+                    )
+                {
+                    return Ok(true);
+                }
+                // As in isDefEqDeltaStep, a shared definition gets its reversible
+                // argument trial before delta. Constructor arguments do not.
+                if self.try_shared_head_congruence(&x, &y, locals, pending)? {
+                    return Ok(true);
+                }
+                if let Some((next_x, next_y)) = self.projection_delta_step(&x, &y, locals)? {
+                    x = self.whnf_with_lazy_outer_delta(&next_x, locals, true)?;
+                    y = self.whnf_with_lazy_outer_delta(&next_y, locals, true)?;
+                    continue;
+                }
+                let x_field = self.projection_constructor_field(a, *i, &x)?;
+                let y_field = self.projection_constructor_field(a, *i, &y)?;
+                let equation = match (x_field, y_field) {
+                    (Some(x), Some(y)) => (x, y, locals.clone()),
+                    _ => (x, y, locals.clone()),
+                };
+                self.meter.node()?;
+                pending.push_front(equation);
+                return Ok(true);
+            }
+        }
+
+        // Initial comparison intentionally leaves ordinary receiver definitions
+        // folded. Like isExprDefEqExpensive's second whnfCore pass, resume
+        // unrestricted projection reduction without unfolding outer definitions.
+        // This also reaches projected functions and eliminator majors, whose
+        // head is not itself an Expr::Proj.
+        let reduced_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
+        let reduced_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
+        if !same_terms(left, &reduced_left, &mut self.meter)?
+            || !same_terms(right, &reduced_right, &mut self.meter)?
+        {
+            self.meter.node()?;
+            pending.push_front((reduced_left, reduced_right, locals.clone()));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn projection_constructor_field(
+        &mut self,
+        structure: &Name,
+        index: u64,
+        expr: &Expr,
+    ) -> Result<Option<Expr>, UnificationError> {
+        let (head, mut arguments) = self.eta_spine(expr)?;
+        // constructor_field consumes the reducer's reversed application spine.
+        arguments.reverse();
+        Ok(crate::records::constructor_field(
+            &self.work.env,
+            structure,
+            index,
+            &head,
+            &arguments,
+        ))
+    }
+
     pub(super) fn invert_singleton_projection(
         &mut self,
         projected: &Expr,
