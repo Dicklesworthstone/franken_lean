@@ -93,9 +93,10 @@ impl ByteSpan {
 /// Why a source text was refused.
 ///
 /// Decoding is total: arbitrary bytes get a typed answer, never a panic (FL-INV-07's
-/// family). Invalid UTF-8 is a *rejection* — a real verdict about those bytes — and is
-/// reported as such rather than being repaired, because repairing it would change the
-/// program, and lossless is the one thing this module promises.
+/// family). Invalid UTF-8 is refused rather than repaired, because repairing it would
+/// change the program, and lossless is the one thing this module promises. The refusal
+/// is this module's, not the pin's verdict: the pin accepts invalid UTF-8 inside a
+/// comment or a string literal and rejects it only where a token is expected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
     /// The bytes are not valid UTF-8. `at` is the offset of the first invalid sequence.

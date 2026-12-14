@@ -797,9 +797,14 @@ fn lake_lean_refuses_invalid_utf8_and_missing_source_files() {
     let workspace = artifact_workspace();
     workspace.write("outside/Invalid.lean", b"prelude\n\xff");
     let invalid = workspace.run(&["--json", "lean", "outside/Invalid.lean"], None);
-    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    // The pin rejects this file, `2:0: error: expected token` with exit 1 (measured at v4.36.0): the
+    // byte stands where a token is expected. This engine refuses invalid UTF-8 before it lexes, so it
+    // cannot tell that position from one inside a comment or a string literal, where the pin accepts
+    // the byte. Since 7258ff865 the refusal is a capability stop, exit 5, not a rejection.
+    assert_eq!(invalid.status.code(), Some(5), "{invalid:?}");
     assert!(invalid.stdout.is_empty(), "{invalid:?}");
     let error = std::str::from_utf8(&invalid.stderr).unwrap();
+    assert!(error.contains("\"class\":\"capability\""), "{error}");
     assert!(
         error.contains("UTF-8") || error.contains("UTF8") || error.contains("Utf8"),
         "{error}"

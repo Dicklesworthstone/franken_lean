@@ -177,6 +177,12 @@ fn stratum(kind: &str, imports: &[String]) -> &'static str {
 
 /// The first-refusal class of a FrankenLean `lean` run, from a closed set. The patterns are
 /// the drop-in's own message shapes (measured 2026-10-07 over a sample of `tests/elab`).
+///
+/// A stop of the bounded parser's own token table or grammar is a nonanswer, so its line starts
+/// `lean: capability: `; it is still classed by its kind, because these classes are the source
+/// lane's work queue and one `capability` bucket would hide which construct to build.
+/// A refusal printed the pin's way, positioned on stdout with nothing on stderr, is
+/// `positioned`.
 fn refusal_class(run: &Run) -> String {
     if run.accepts() {
         return "accept".to_owned();
@@ -185,13 +191,19 @@ fn refusal_class(run: &Run) -> String {
         return "timeout".to_owned();
     };
     let first = run.stderr.lines().next().unwrap_or_default();
+    if first.is_empty()
+        && run
+            .stdout
+            .lines()
+            .any(|line| line.contains(": error: ") || line.contains(": error("))
+    {
+        return "positioned".to_owned();
+    }
     if first.contains("could not read source import closure")
         || first.contains("cannot resolve import")
         || first.contains("nor an .olean on the search path")
     {
         "import".to_owned()
-    } else if first.starts_with("lean: capability: ") {
-        "capability".to_owned()
     } else if first.contains("lexical analysis reported") {
         "lexer".to_owned()
     } else if let Some((_, rest)) = first.split_once("outside the bounded source grammar") {
@@ -206,6 +218,8 @@ fn refusal_class(run: &Run) -> String {
             .filter(|token| !token.is_empty())
             .unwrap_or_else(|| "other".to_owned());
         format!("parser:{expected}")
+    } else if first.starts_with("lean: capability: ") {
+        "capability".to_owned()
     } else if first.contains("parse refused source") {
         "parser:other".to_owned()
     } else if first.contains("Unknown identifier")
@@ -1407,6 +1421,45 @@ fn first_refusals_fall_into_the_closed_classes() {
         refused(&format!("{batch}parse refused source: something else")),
         "parser:other"
     );
+    // The bounded parser's own stops are nonanswers, and keep their kind.
+    let stop =
+        "lean: capability: module _stdin: file 0, command 2, byte 40: frontend refused source: ";
+    assert_eq!(
+        refused(&format!(
+            "{stop}parse refused source: lexical analysis reported 1 diagnostic(s); first byte 41: token"
+        )),
+        "lexer"
+    );
+    assert_eq!(
+        refused(&format!(
+            "{stop}parse refused source: source is outside the bounded source grammar at byte 40; expected MatchAlternative"
+        )),
+        "parser:MatchAlternative"
+    );
+    assert_eq!(
+        refused(&format!(
+            "{stop}parse refused source: unresolved parser declaration \"Lean.Parser.Term.x\" at byte 40"
+        )),
+        "capability"
+    );
+    // The pin's shape: positioned on stdout, nothing on stderr. Stdout alone is not a refusal.
+    assert_eq!(
+        refusal_class(&ran(
+            Some(1),
+            "a.lean:4:0: error: unexpected token; expected command\n",
+            ""
+        )),
+        "positioned"
+    );
+    assert_eq!(
+        refusal_class(&ran(
+            Some(1),
+            "a.lean:3:14: error(lean.unknownIdentifier): Unknown constant `X`\n",
+            ""
+        )),
+        "positioned"
+    );
+    assert_eq!(refusal_class(&ran(Some(1), "42\n", "")), "other");
     assert_eq!(
         refused(&format!(
             "{batch}elaboration refused source: Unknown identifier `IO`"
