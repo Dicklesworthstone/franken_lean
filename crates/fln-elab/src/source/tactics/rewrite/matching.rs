@@ -661,9 +661,113 @@ impl Context {
         )
     }
 
-    /// Simplification's instantiation: in its selected phase, trying `rule` only at the nodes
-    /// its rewrite key admits (`simp_rule_node_key`), as the pin's discrimination
-    /// tree retrieves it.
+    /// Mirror `SimpTheorems.preprocess`'s `And`-splitting
+    /// (`Lean/Meta/Tactic/Simp/SimpTheorems.lean:380`): a rule of type
+    /// `∀ xs, P ∧ Q` splits into `(fun xs => (e xs).1 : ∀ xs, P)` and
+    /// `(fun xs => (e xs).2 : ∀ xs, Q)` recursively (up to a bounded limit).
+    /// Returns `None` if the conclusion is not a conjunction.
+    pub(super) fn split_simp_conjunction(
+        &mut self,
+        rule: &Typed,
+    ) -> Result<Option<Vec<Typed>>, NatDefinitionElabError> {
+        const MAX_CONJUNCTS: usize = 32;
+        if rule.value.has_loose_bvars() {
+            return Ok(None);
+        }
+        let and_name = Name::from_components(["And"]);
+        type Conjunction = (Vec<(Name, Expr, BinderInfo)>, Expr, Expr);
+        let peel_and = |type_: &Expr| -> Option<Conjunction> {
+            let mut binders = Vec::new();
+            let mut body = type_;
+            loop {
+                match body.node() {
+                    ExprNode::MData { expr, .. } => body = expr,
+                    ExprNode::ForallE {
+                        binder_name,
+                        binder_type,
+                        body: next,
+                        binder_info,
+                    } => {
+                        binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
+                        body = next;
+                    }
+                    _ => break,
+                }
+            }
+            let ExprNode::App { f, a: right } = body.node() else {
+                return None;
+            };
+            let mut f_clean = f;
+            while let ExprNode::MData { expr, .. } = f_clean.node() {
+                f_clean = expr;
+            }
+            let ExprNode::App { f: head, a: left } = f_clean.node() else {
+                return None;
+            };
+            let mut head_clean = head;
+            while let ExprNode::MData { expr, .. } = head_clean.node() {
+                head_clean = expr;
+            }
+            if matches!(head_clean.node(), ExprNode::Const { name, .. } if name == &and_name) {
+                Some((binders, left.clone(), right.clone()))
+            } else {
+                None
+            }
+        };
+        let root_type = if rule.type_.has_expr_mvar() {
+            self.instantiate(&rule.type_)?
+        } else {
+            rule.type_.clone()
+        };
+        let Some((binders, left_ty, right_ty)) = peel_and(&root_type) else {
+            return Ok(None);
+        };
+        let make_proj = |value: &Expr,
+                         binders: &[(Name, Expr, BinderInfo)],
+                         idx: u64,
+                         proj_ty: Expr|
+         -> Result<Typed, NatDefinitionElabError> {
+            let k = binders.len();
+            let mut applied = value.clone();
+            for i in 0..k {
+                let bvar_idx =
+                    u32::try_from(k - 1 - i).map_err(|_| failure(SourceInferenceError::Scope))?;
+                let bvar =
+                    Expr::bvar(bvar_idx).map_err(|_| failure(SourceInferenceError::Scope))?;
+                applied = Expr::app(applied, bvar);
+            }
+            let mut proj_val = Expr::proj(and_name.clone(), idx, applied);
+            let mut full_ty = proj_ty;
+            for (name, ty, info) in binders.iter().rev() {
+                proj_val = Expr::lam(name.clone(), ty.clone(), proj_val, *info);
+                full_ty = Expr::forall_e(name.clone(), ty.clone(), full_ty, *info);
+            }
+            Ok(Typed {
+                value: proj_val,
+                type_: full_ty,
+            })
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![
+            make_proj(&rule.value, &binders, 1, right_ty)?,
+            make_proj(&rule.value, &binders, 0, left_ty)?,
+        ];
+        while let Some(current) = stack.pop() {
+            self.tick()?;
+            if out.len() + stack.len() < MAX_CONJUNCTS
+                && let Some((sub_binders, sub_left, sub_right)) = peel_and(&current.type_)
+            {
+                stack.push(make_proj(&current.value, &sub_binders, 1, sub_right)?);
+                stack.push(make_proj(&current.value, &sub_binders, 0, sub_left)?);
+            } else {
+                out.push(current);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Try `rule` in the selected simplification phase at nodes admitted by
+    /// its rewrite key (`simp_rule_node_key`), as in the pin's discrimination tree.
     pub(super) fn instantiate_simp_rule(
         &mut self,
         rule: Typed,
@@ -673,6 +777,56 @@ impl Context {
         selected_rules: &[SimpRule<'_>],
         node_key: Option<&super::simplify::SimpKey>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
+        if let Some(conjuncts) = self.split_simp_conjunction(&rule)? {
+            let saved_limit = self.simp_reach_limit;
+            let mut best: Option<(Self, RewriteMatch)> = None;
+            for conjunct in conjuncts {
+                self.tick()?;
+                let mut trial = self.rewrite_trial();
+                trial.simp_reach_limit = saved_limit;
+                if !post {
+                    trial.require_unconditional_pre_rule(&conjunct.type_, reverse)?;
+                }
+                let found = trial.instantiate_rewrite_rule_with_scope(
+                    conjunct,
+                    target,
+                    reverse,
+                    true,
+                    selected_rules,
+                    if post {
+                        Occurrences::Every
+                    } else {
+                        Occurrences::Pre(None)
+                    },
+                    &RewriteOccs::All,
+                )?;
+                self.charge_rewrite_trial(&trial);
+                if let Some(matched) = found {
+                    if !post {
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        *self = trial;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        self.simp_reach_limit = None;
+                        return Ok(Some(matched));
+                    }
+                    let replace = match &best {
+                        None => true,
+                        Some((_, current)) => matched.position < current.position,
+                    };
+                    if replace {
+                        best = Some((trial, matched));
+                    }
+                }
+            }
+            self.simp_reach_limit = None;
+            if let Some((winner, matched)) = best {
+                let spent = self.txn.budget.heartbeats_consumed;
+                *self = winner;
+                self.txn.budget.heartbeats_consumed = spent;
+                return Ok(Some(matched));
+            }
+            return Ok(None);
+        }
         if !post {
             self.require_unconditional_pre_rule(&rule.type_, reverse)?;
         }
@@ -754,6 +908,26 @@ impl Context {
         target: &Expr,
         reverse: bool,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
+        if let Some(conjuncts) = self.split_simp_conjunction(&rule)? {
+            for conjunct in conjuncts {
+                self.tick()?;
+                let mut trial = self.rewrite_trial();
+                if let Some(matched) = trial.instantiate_rewrite_rule_with_scope(
+                    conjunct,
+                    target,
+                    reverse,
+                    true,
+                    &[],
+                    Occurrences::RootDeferred,
+                    &RewriteOccs::All,
+                )? {
+                    *self = trial;
+                    return Ok(Some(matched));
+                }
+                self.charge_rewrite_trial(&trial);
+            }
+            return Ok(None);
+        }
         self.instantiate_rewrite_rule_with_scope(
             rule,
             target,

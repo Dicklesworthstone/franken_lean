@@ -1003,11 +1003,13 @@ pub(super) fn run_collecting(
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
-                public_environment = public
-                    .as_ref()
-                    .map(|world| world.engine().environment().clone());
                 public_scope = public.as_ref().map(|world| world.scope().clone());
                 let public_base = public.as_ref().map(|world| world.file_base().clone());
+                let public_export;
+                (public_export, public_environment) = public
+                    .map(|world| world.finish(checked.engine.environment()))
+                    .transpose()?
+                    .unzip();
                 module_declarations = Arc::from(
                     checked
                         .engine
@@ -1027,8 +1029,7 @@ pub(super) fn run_collecting(
                                 .collect::<Vec<_>>(),
                         )
                     });
-                let export = if let Some(public) = public {
-                    let export = public.finish()?;
+                let export = if let Some(export) = public_export {
                     replayed_declarations += export.declarations.len();
                     export.with_private(replay::Export::capture(
                         module.name,

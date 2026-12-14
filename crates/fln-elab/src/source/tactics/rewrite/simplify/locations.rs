@@ -30,8 +30,13 @@ impl Context {
                 else {
                     return Ok(None);
                 };
-                self.rewrite_hypothesis_value(local, term, &occurrence, reverse, false)
-                    .map(|replacement| Some(((replacement, false), place)))
+                match self.rewrite_hypothesis_value(local, term, &occurrence, reverse, false) {
+                    Ok(replacement) => Ok(Some(((replacement, false), place))),
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch,
+                    ))) => Ok(None),
+                    Err(error) => Err(error),
+                }
             }
         }
     }

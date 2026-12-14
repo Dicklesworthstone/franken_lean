@@ -642,6 +642,16 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Retain one checked module's original declaration kinds behind exported
+    /// `Axiom` headers (`Lean.privateConstKindsExt`).
+    pub fn register_original_const_kinds(
+        mut self,
+        entries: &[crate::original_const_kinds::OriginalConstKindEntry],
+    ) -> Result<Self, crate::original_const_kinds::OriginalConstKindError> {
+        self.env = crate::original_const_kinds::register_module(&self.env, entries)?;
+        Ok(self)
+    }
+
     /// Record one imported module's delaborator tags. This journal, which the printer
     /// reads, does not affect the kept class or instance state.
     pub fn register_delaborator_tags(

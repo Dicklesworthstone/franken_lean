@@ -181,7 +181,7 @@ pub(crate) struct AliasCache {
 impl AliasCache {
     pub(crate) fn read(&self, env: &Environment) -> Result<std::sync::Arc<AliasTable>, AliasError> {
         if let Some((cached, table)) = self.last.borrow().as_ref()
-            && cached == env
+            && cached.has_same_snapshot(env)
         {
             return Ok(std::sync::Arc::clone(table));
         }

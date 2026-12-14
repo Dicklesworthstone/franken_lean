@@ -1113,6 +1113,8 @@ struct Context {
     // Coercions whose value was still open (`mkCoe`'s `.undef`), resumed by
     // instance synthesis and refused, as they were found, on its final pass.
     postponed_coercions: Vec<coercions::PostponedCoercion>,
+    // `h ▸ e` substitutions whose expected type still held metavariables.
+    postponed_substs: Vec<subst::PostponedSubst>,
     // Declaration binder types awaiting a later constraint on an auto-bound
     // head's type (e.g. `(x : m (Except ε α)) : ... ExceptT ε m α`).
     postponed_binder_types: Vec<PostponedBinderType>,
@@ -1326,6 +1328,7 @@ impl Context {
             postponed_eliminators: Vec::new(),
             postponed_fields: Vec::new(),
             postponed_coercions: Vec::new(),
+            postponed_substs: Vec::new(),
             postponed_binder_types: Vec::new(),
             in_auto_bound_header: false,
             allow_binder_postpone: false,
@@ -2152,6 +2155,17 @@ impl Context {
         } else {
             self.whnf(&expected)?
         };
+        // An unknown argument cannot change a rigid type head. Deferring
+        // `List ?α = Nat` here can turn a postponed field error into an
+        // unrelated unsolved hole and let a tactic choose another branch.
+        if (actual.has_expr_mvar() || expected.has_expr_mvar())
+            && let Some((actual, expected)) = self.distinct_rigid_shapes(&actual, &expected)
+        {
+            return Err(failure(SourceInferenceError::TypeMismatch {
+                actual,
+                expected,
+            }));
+        }
         self.constrain(&actual, &expected)
     }
 
@@ -2326,6 +2340,7 @@ impl Context {
     ) -> Result<Result<(), UnificationError>, NatDefinitionElabError> {
         let mut budget = UnificationBudget::new(self.kernel);
         budget.solve_self_max = true;
+        budget.infer_alias_levels = true;
         if rewrite {
             // A `rw` occurrence query is the pin's `kabstract` `isDefEq` under
             // `Rewrite.Config`: reducible transparency, offset constraints on.
@@ -3483,7 +3498,7 @@ impl Context {
             LocalInferenceContinuation(Box<local_functions::inference::Replay<'a>>),
             LocalInferenceFinish(Box<local_functions::inference::Replay<'a>>, Typed, usize),
             LocalRecInferenceReplay(Box<local_functions::RecursiveReplay<'a>>),
-            LocalRecInferenceFinish(MVarId, Expr, Typed),
+            LocalRecInferenceFinish(MVarId, Expr, Typed, LocalContext),
             LocalCourseOriginal(
                 Box<local_functions::Build<'a>>,
                 Box<recursion::OriginalBody>,
@@ -3714,6 +3729,28 @@ impl Context {
                                 self.flush(false)?;
                                 ready = pending.take_ready(self)?;
                                 if ready.is_none() {
+                                    // A call like `loop xs ⟨seed⟩` can need the body
+                                    // to infer an argument type. Replay before defaulting
+                                    // or closing the let, keeping any intervening plain
+                                    // lets (such as `let seed := n`) in their original
+                                    // order. Never cross another computation or binder.
+                                    let mut outer = tasks.as_slice();
+                                    while let [rest @ .., Task::LetBody(.., LetKind::Let)] = outer {
+                                        self.tick()?;
+                                        outer = rest;
+                                    }
+                                    if matches!(
+                                        outer,
+                                        [
+                                            ..,
+                                            Task::LocalRecInferenceReplay(_),
+                                            Task::LetBody(.., LetKind::LetRec)
+                                        ]
+                                    ) {
+                                        let replay = outer.len() - 2;
+                                        tasks[replay..].rotate_left(1);
+                                        continue;
+                                    }
                                     let blockers = pending.scope_blockers(self)?;
                                     if !blockers.is_empty() {
                                         for (index, attempt) in attempts.iter().enumerate().rev() {
@@ -7068,11 +7105,13 @@ impl Context {
                             Task::LocalRecInferenceReplay(replay) => {
                                 let continuation =
                                     values.pop().expect("local rec continuation visit");
+                                let locals = self.txn.lctx.clone();
                                 let build = self.begin_recursive_local_replay(replay.build)?;
                                 tasks.push(Task::LocalRecInferenceFinish(
                                     replay.placeholder,
                                     replay.type_,
                                     continuation,
+                                    locals,
                                 ));
                                 let mut checkpoint = local_functions::Checkpoint::new(
                                     self,
@@ -7087,8 +7126,14 @@ impl Context {
                                 ));
                                 tasks.push(Task::LocalFunctionStart(Box::new(build), column));
                             }
-                            Task::LocalRecInferenceFinish(placeholder, type_, continuation) => {
+                            Task::LocalRecInferenceFinish(
+                                placeholder,
+                                type_,
+                                continuation,
+                                locals,
+                            ) => {
                                 let value = values.pop().expect("replayed recursive local value");
+                                self.txn.lctx = locals;
                                 let continuation = self.finish_recursive_local_replay(
                                     placeholder,
                                     &type_,
@@ -8940,7 +8985,7 @@ fn definition_scoped(
     scope: &SourceScope,
 ) -> Result<Declaration, NatDefinitionElabError> {
     // The declaration alone is returned, so no auxiliary effect may be added.
-    definition_scoped_elaboration(syntax, environment, kernel, scope, false, None)
+    definition_scoped_elaboration(syntax, environment, kernel, scope, false, None, None)
         .map(|elaborated| elaborated.declaration)
 }
 
@@ -8951,7 +8996,19 @@ fn definition_scoped_with_effects(
     scope: &SourceScope,
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     // The result carries every auxiliary candidate on to ordinary admission.
-    definition_scoped_elaboration(syntax, environment, kernel, scope, true, None)
+    definition_scoped_elaboration(syntax, environment, kernel, scope, true, None, None)
+}
+
+/// Elaborate an exported declaration in the public predecessor. The complete
+/// predecessor can only veto an implicit binder for an inaccessible name.
+pub fn elaborate_definition_with_private_names(
+    syntax: &Syntax,
+    public: &Environment,
+    private: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
+    definition_scoped_elaboration(syntax, public, kernel, scope, true, Some(private), None)
 }
 
 /// Elaborate a guarded declaration, returning its recovered body diagnostic
@@ -8975,6 +9032,7 @@ pub fn elaborate_guarded_recovery_definition(
         kernel,
         scope,
         true,
+        None,
         Some((site, &mut recovered)),
     )?;
     Ok((elaborated, recovered))
@@ -9000,6 +9058,7 @@ pub fn elaborate_definition_with_body_recovery(
         kernel,
         scope,
         true,
+        None,
         Some((GuardedRecoverySite::AnyBody(&can_recover), &mut recovered)),
     ) {
         Ok(elaborated) => Ok((elaborated, recovered)),
@@ -9013,10 +9072,12 @@ fn definition_scoped_elaboration(
     kernel: Budget,
     scope: &SourceScope,
     native: bool,
+    private_names: Option<&Environment>,
     recovery: Option<(GuardedRecoverySite<'_>, &mut Option<NatDefinitionElabError>)>,
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
+    context.auto_bound_private_names = private_names.cloned();
     context.allow_auxiliary_declarations = native;
     context.allow_inline_matchers = native
         && !(context.source_scope.exports_declaration()

@@ -1188,6 +1188,20 @@ impl ImportContexts {
             let owner_parent = owner.parent();
             !owner_parent.is_anonymous() && candidate.parent() == Name::str(owner_parent, "_unary")
         }
+        fn is_realized_eq_theorem_name(candidate: &Name) -> bool {
+            if candidate.parent().is_anonymous() {
+                return false;
+            }
+            matches!(
+                candidate.leaf_view(),
+                fln_core::name::LeafView::Str(leaf)
+                    if leaf == "eq_def"
+                        || leaf == "eq_unfold"
+                        || leaf.strip_prefix("eq_").is_some_and(|rest| {
+                            !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+            )
+        }
         let private_root = Name::from_components(["_private"]);
         let private_prefix = Name::num(private_root.append_core(name), 0);
         let module_entries: BTreeMap<&Name, &ConstantInfo> = module
@@ -1649,6 +1663,8 @@ impl ImportContexts {
                 Some(entry) => entry,
                 None => exact_entry()?,
             };
+            let is_realized_eq_thm = matches!(constant, ConstantInfo::Thm(_))
+                && is_realized_eq_theorem_name(constant.name());
             let mut visited = BTreeSet::new();
             while let Some(dependency) = worklist.pop() {
                 if !visited.insert(dependency.clone()) {
@@ -1659,7 +1675,7 @@ impl ImportContexts {
                     .copied()
                     .or_else(|| self.foreign_private_entry(name, &mut foreign, &dependency))
                     .or_else(|| {
-                        if is_private_decl {
+                        if is_private_decl || is_realized_eq_thm {
                             self.foreign_imported_entry(name, &mut foreign, &dependency)
                         } else {
                             None
@@ -1672,8 +1688,10 @@ impl ImportContexts {
                 // A public theorem's proof may unfold checked private definitions of
                 // this module, never private axioms or hidden theorems; a `_private`
                 // theorem or definition emitted into the primary `.olean`
-                // (`Nat.repeatTR.loop.eq_*`, a matcher's `splitter`) may also cite
-                // checked private theorems of this module, never axioms.
+                // (`Nat.repeatTR.loop.eq_*`, a matcher's `splitter`) or a realized
+                // public equation theorem (`Array.foldlM.loop.eq_1` citing checked
+                // private-import `Array.foldlM.loop.eq_def`) may also cite checked
+                // non-axiom theorems from its module closure, never axioms.
                 let mut inner = BTreeSet::new();
                 match info {
                     ConstantInfo::Axiom(_) => {
@@ -1682,6 +1700,7 @@ impl ImportContexts {
                     }
                     ConstantInfo::Thm(thm)
                         if !is_private_decl
+                            && !is_realized_eq_thm
                             && !(module_entries.contains_key(&dependency)
                                 && is_unary_fun_induction_helper(constant.name(), &dependency)
                                 && {

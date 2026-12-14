@@ -295,7 +295,7 @@ impl ElabAsElimCache {
             .last
             .borrow()
             .as_ref()
-            .is_some_and(|(cached, _)| cached == env);
+            .is_some_and(|(cached, _)| cached.has_same_snapshot(env));
         if !unchanged {
             let names = Arc::new(read(env, TagKind::ElabAsElim)?);
             *self.last.borrow_mut() = Some((env.clone(), names));

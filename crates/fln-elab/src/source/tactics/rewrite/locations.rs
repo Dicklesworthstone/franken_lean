@@ -276,7 +276,7 @@ impl Context {
         {
             return Err(error(TacticError::ExpectedEquality));
         }
-        let (marker, template, matched) = match pre_abstracted {
+        let (marker, witness, template, matched, used_witness) = match pre_abstracted {
             Some((id, template)) => (
                 LocalDecl {
                     user_name: id.0.clone(),
@@ -286,28 +286,66 @@ impl Context {
                     binder_info: BinderInfo::Default,
                     index: 0,
                 },
+                None,
                 template,
                 true,
+                false,
             ),
             None => {
                 let marker = self.equality_local(alpha.clone())?;
-                let (template, matched) = if kabstract {
-                    self.rewrite_kabstract(&original, occurrence, &Expr::fvar(marker.id.clone()))?
+                if kabstract {
+                    let (template, matched) = self.rewrite_kabstract(
+                        &original,
+                        occurrence,
+                        &Expr::fvar(marker.id.clone()),
+                    )?;
+                    (marker, None, template, matched, false)
                 } else {
                     let orig_sort = self
                         .known_type(&original)?
                         .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
-                    self.select_simp_template(
-                        &original, occurrence, &marker.id, &alpha, &orig_sort,
-                    )?
-                };
-                (marker, template, matched)
+                    let witness = self.equality_local(equality::equation(
+                        u.clone(),
+                        alpha.clone(),
+                        start.clone(),
+                        Expr::fvar(marker.id.clone()),
+                    ))?;
+                    let cast_ctx = Some(SimpCastContext {
+                        u: &u,
+                        alpha: &alpha,
+                        start: &start,
+                        witness: &witness.id,
+                    });
+                    let (template, matched, used_witness) = self.select_simp_template_with_cast(
+                        &original, occurrence, &marker.id, &alpha, &orig_sort, cast_ctx,
+                    )?;
+                    (marker, Some(witness), template, matched, used_witness)
+                }
             }
         };
         if !matched {
             return Err(error(TacticError::RewriteNoMatch));
         }
-        let target = self.specialize_locals(&template, &[(marker.id.clone(), end.clone())])?;
+        let witness = match witness {
+            Some(witness) => witness,
+            None => self.equality_local(equality::equation(
+                u.clone(),
+                alpha.clone(),
+                start.clone(),
+                Expr::fvar(marker.id.clone()),
+            ))?,
+        };
+        let target = if used_witness {
+            self.specialize_locals(
+                &template,
+                &[
+                    (witness.id.clone(), evidence.clone()),
+                    (marker.id.clone(), end.clone()),
+                ],
+            )?
+        } else {
+            self.specialize_locals(&template, &[(marker.id.clone(), end.clone())])?
+        };
         let sort = self
             .known_type(&original)?
             .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
@@ -315,12 +353,6 @@ impl Context {
             value: original,
             type_: sort,
         })?;
-        let witness = self.equality_local(equality::equation(
-            u.clone(),
-            alpha.clone(),
-            start.clone(),
-            Expr::fvar(marker.id.clone()),
-        ))?;
         let motive = self.close_equality_binder(&witness, template, true)?;
         let motive = self.close_equality_binder(&marker, motive, true)?;
         if !kabstract && self.simp_single_pass {

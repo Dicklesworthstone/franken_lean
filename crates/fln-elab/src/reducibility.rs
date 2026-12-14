@@ -385,7 +385,7 @@ pub fn table(env: &Environment) -> Result<Arc<ReducibilityTable>, ReducibilityEr
     if let Some(table) = LAST.with(|last| {
         last.borrow()
             .as_ref()
-            .filter(|(cached, _)| cached == env)
+            .filter(|(cached, _)| cached.has_same_snapshot(env))
             .map(|(_, table)| Arc::clone(table))
     }) {
         return Ok(table);

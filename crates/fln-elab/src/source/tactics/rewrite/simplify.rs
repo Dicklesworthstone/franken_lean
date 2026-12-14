@@ -18,6 +18,7 @@ mod simpa;
 mod simproc;
 mod suggest;
 mod unfold;
+pub(super) use arith::SimpArgKind;
 pub(in crate::source::tactics) use arith::expr_lt as ac_expr_lt;
 
 use super::matching::RigidTypeHead;
@@ -418,6 +419,12 @@ impl Context {
         let Some(type_) = self.registered_simp_type(rule)? else {
             return Ok(true);
         };
+        if matches!(
+            self.rigid_rewrite_type_head(&type_)?,
+            Some(RigidTypeHead::Inductive(ref name)) if name == &Name::from_components(["And"])
+        ) {
+            return Ok(true);
+        }
         Ok(!self.rewrite_types_have_distinct_heads(&type_, target)?)
     }
 
@@ -459,7 +466,8 @@ impl Context {
         };
         if matches!(&head, RigidTypeHead::Inductive(name)
             if name == &Name::from_components(["Eq"])
-                || name == &Name::from_components(["Iff"]))
+                || name == &Name::from_components(["Iff"])
+                || name == &Name::from_components(["And"]))
         {
             return Ok(true);
         }
@@ -590,7 +598,11 @@ impl Context {
     ) -> R {
         let cache = Arc::clone(&self.simp_key_cache.0);
         let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if memo.environment.as_ref() != Some(environment) {
+        if memo
+            .environment
+            .as_ref()
+            .is_none_or(|cached| !cached.has_same_snapshot(environment))
+        {
             *memo = SimpKeyMemo {
                 environment: Some(environment.clone()),
                 ..SimpKeyMemo::default()
@@ -1408,6 +1420,9 @@ impl Context {
                 }
             }
             rules.retain(|rule| !suppressed.contains(&(rule.declaration.clone(), rule.reverse)));
+            let original_kinds = self.cached_original_const_kinds();
+            rules
+                .retain(|rule| !is_unexposed_simp_definition(&self.txn.env, &original_kinds, rule));
             rules.into_iter().map(SimpRule::Global).collect()
         } else if dsimp {
             Vec::new()
@@ -1584,8 +1599,16 @@ impl Context {
                     }
                     _ => return Err(error(TacticError::MalformedScript)),
                 }
+                let original_kinds = self.cached_original_const_kinds();
                 extensions.push(SimpRule::SetBoundary(Arc::new(tombstones)));
-                extensions.extend(entries.into_iter().map(SimpRule::Global));
+                extensions.extend(
+                    entries
+                        .into_iter()
+                        .filter(|entry| {
+                            !is_unexposed_simp_definition(&self.txn.env, &original_kinds, entry)
+                        })
+                        .map(SimpRule::Global),
+                );
                 continue;
             }
             let mut post = scope::simp::post_phase(&parts[0])?;
@@ -1804,7 +1827,10 @@ impl Context {
         let cache = Arc::clone(&self.simp_key_cache.0);
         {
             let memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if memo.environment.as_ref() == Some(&environment)
+            if memo
+                .environment
+                .as_ref()
+                .is_some_and(|cached| cached.has_same_snapshot(&environment))
                 && let Some(defaults) = &memo.defaults
             {
                 return Ok(defaults.clone());
@@ -1813,7 +1839,11 @@ impl Context {
         let decoded = scope::simp::read_with_erased(&self.txn.env)
             .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
         let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if memo.environment.as_ref() != Some(&environment) {
+        if memo
+            .environment
+            .as_ref()
+            .is_none_or(|cached| !cached.has_same_snapshot(&environment))
+        {
             *memo = SimpKeyMemo {
                 environment: Some(environment),
                 ..SimpKeyMemo::default()
@@ -1821,6 +1851,41 @@ impl Context {
         }
         memo.defaults = Some(decoded.clone());
         Ok(decoded)
+    }
+
+    pub(super) fn cached_original_const_kinds(
+        &self,
+    ) -> Arc<crate::original_const_kinds::OriginalConstKinds> {
+        let environment = simp_key_environment(&self.txn.env);
+        let cache = Arc::clone(&self.simp_key_cache.0);
+        {
+            let memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if memo
+                .environment
+                .as_ref()
+                .is_some_and(|cached| cached.has_same_snapshot(&environment))
+                && let Some(kinds) = &memo.original_kinds
+            {
+                return Arc::clone(kinds);
+            }
+        }
+        let decoded = Arc::new(
+            crate::original_const_kinds::OriginalConstKinds::read(&self.txn.env)
+                .unwrap_or_default(),
+        );
+        let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if memo
+            .environment
+            .as_ref()
+            .is_none_or(|cached| !cached.has_same_snapshot(&environment))
+        {
+            *memo = SimpKeyMemo {
+                environment: Some(environment),
+                ..SimpKeyMemo::default()
+            };
+        }
+        memo.original_kinds = Some(Arc::clone(&decoded));
+        decoded
     }
 
     fn simp_selected_proof(
@@ -1855,35 +1920,44 @@ impl Context {
                 continue;
             }
             let selected = self.selected_simp_term(rule)?;
-            let type_ = self.simp_premise_target(&selected.type_, rules)?;
-            let reduced =
-                self.whnf_with_transparency(&type_, UnificationTransparency::Abbreviations, false)?;
-            // `SimpTheorems.preprocess` telescopes leading `∀`/implication binders into rule
-            // parameters or side-condition premises and rewrites negated propositions to `False`,
-            // never registering the unstripped statement as `statement = True`.
-            if matches!(reduced.node(), ExprNode::ForallE { .. })
-                || self.simp_negated_proposition(&reduced)?.is_some()
-            {
-                continue;
-            }
-            if self.simp_uses_global_index(&selected.value)?
-                && !self.simp_global_index_proves(&reduced, target, rule.reverse())?
-            {
-                continue;
-            }
-            let Some(universe) = self.known_type(&type_)? else {
-                continue;
-            };
-            let universe = self.whnf(&universe)?;
-            if !matches!(universe.node(), ExprNode::Sort { level } if level.is_always_zero()) {
-                continue;
-            }
-            let mut budget = UnificationBudget::new(self.kernel);
-            budget.zeta_delta = false;
-            if self.proof_types_match_with_budget(&type_, target, budget)? {
-                let value = self.instantiate(&selected.value)?;
-                if !value.has_expr_mvar() && !value.has_level_mvar() {
-                    return Ok(Some(value));
+            let candidates = self
+                .split_simp_conjunction(&selected)?
+                .unwrap_or_else(|| vec![selected]);
+            for selected in candidates {
+                self.tick()?;
+                let type_ = self.simp_premise_target(&selected.type_, rules)?;
+                let reduced = self.whnf_with_transparency(
+                    &type_,
+                    UnificationTransparency::Abbreviations,
+                    false,
+                )?;
+                // `SimpTheorems.preprocess` telescopes leading `∀`/implication binders into rule
+                // parameters or side-condition premises and rewrites negated propositions to `False`,
+                // never registering the unstripped statement as `statement = True`.
+                if matches!(reduced.node(), ExprNode::ForallE { .. })
+                    || self.simp_negated_proposition(&reduced)?.is_some()
+                {
+                    continue;
+                }
+                if self.simp_uses_global_index(&selected.value)?
+                    && !self.simp_global_index_proves(&reduced, target, rule.reverse())?
+                {
+                    continue;
+                }
+                let Some(universe) = self.known_type(&type_)? else {
+                    continue;
+                };
+                let universe = self.whnf(&universe)?;
+                if !matches!(universe.node(), ExprNode::Sort { level } if level.is_always_zero()) {
+                    continue;
+                }
+                let mut budget = UnificationBudget::new(self.kernel);
+                budget.zeta_delta = false;
+                if self.proof_types_match_with_budget(&type_, target, budget)? {
+                    let value = self.instantiate(&selected.value)?;
+                    if !value.has_expr_mvar() && !value.has_level_mvar() {
+                        return Ok(Some(value));
+                    }
                 }
             }
         }
@@ -1943,6 +2017,7 @@ impl Context {
         self.postponed_eliminators.clear();
         self.postponed_fields.clear();
         self.postponed_coercions.clear();
+        self.postponed_substs.clear();
         self.postponed_application_errors.clear();
         self.pending_source_arguments = false;
     }
@@ -2155,8 +2230,13 @@ impl Context {
                 else {
                     return Ok(None);
                 };
-                self.rewrite_transport(goal, term, &occurrence, reverse, false)
-                    .map(|step| Some((step, place)))
+                match self.rewrite_transport(goal, term, &occurrence, reverse, false) {
+                    Ok(step) => Ok(Some((step, place))),
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch,
+                    ))) => Ok(None),
+                    Err(error) => Err(error),
+                }
             }
         }
     }
@@ -2700,9 +2780,28 @@ struct SimpKeyMemo {
     environment: Option<SimpKeyEnvironment>,
     /// Decoded default rules, erased names and converse masks for `environment`.
     defaults: Option<scope::simp::SimpSelection>,
+    /// Decoded `Lean.privateConstKindsExt` table for `environment`.
+    original_kinds: Option<Arc<crate::original_const_kinds::OriginalConstKinds>>,
     rules: HashMap<(Name, Option<Name>, bool), [Option<SimpKey>; 2]>,
     /// Whether a registered theorem's statement is a permutation (`aclt.rs`).
     perms: HashMap<Name, bool>,
+}
+
+pub(super) fn is_unexposed_simp_definition(
+    env: &Environment,
+    original_kinds: &crate::original_const_kinds::OriginalConstKinds,
+    entry: &scope::simp::SimpEntry,
+) -> bool {
+    entry.proof.is_none()
+        && !entry.reverse
+        && matches!(env.find(&entry.declaration), Some(ConstantInfo::Axiom(_)))
+        && matches!(
+            original_kinds.get(&entry.declaration),
+            Some(
+                crate::original_const_kinds::OriginalConstKind::Defn
+                    | crate::original_const_kinds::OriginalConstKind::Opaque
+            )
+        )
 }
 
 /// A registered rule's `[rewrite, prove]` keys, read from its admitted type: the
@@ -2762,6 +2861,9 @@ fn simp_type_keys(
         ExprNode::Const { name, .. } if *name == named(&["Not"]) && args.len() == 1 => {
             (Some(args[0]), None)
         }
+        // Conjunctive simp theorems and hypotheses (`P ∧ Q`) split into their conjuncts
+        // during rule matching, matching `SimpTheorems.preprocess`; keep them unkeyed.
+        ExprNode::Const { name, .. } if *name == named(&["And"]) && args.len() == 2 => (None, None),
         // A refutation `p → False` loses its premise binder above; keep it unkeyed.
         ExprNode::Const { name, .. } if *name == named(&["False"]) => (None, None),
         // A reducible conclusion may expose Eq/Iff instead of a proposition

@@ -1673,6 +1673,7 @@ impl Context {
                 self.postponed_eliminators.clear();
                 self.postponed_fields.clear();
                 self.postponed_coercions.clear();
+                self.postponed_substs.clear();
                 self.postponed_application_errors.clear();
                 self.txn.mvars.declare(
                     active_goal.id.clone(),
@@ -2411,6 +2412,7 @@ impl Context {
                 self.postponed_eliminators.clear();
                 self.postponed_fields.clear();
                 self.postponed_coercions.clear();
+                self.postponed_substs.clear();
                 self.postponed_application_errors.clear();
             }
             let name = self.fresh_name()?;

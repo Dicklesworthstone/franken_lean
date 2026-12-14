@@ -170,6 +170,8 @@ pub struct SourceMetadataReport {
     /// Internal auxiliary-recursion tags (the pin's `auxRecExt`), activated
     /// only for this module's own admitted definitions.
     pub aux_recursors: usize,
+    /// Original declaration kinds behind exported `Axiom` headers (`Lean.privateConstKindsExt`).
+    pub original_const_kinds: usize,
     /// Expected-type elimination tags, separate from auxiliary recursion.
     pub elab_as_elim: usize,
     /// Constructor-specific and sparse cases-on helpers under the pin's private tag.
@@ -1285,6 +1287,7 @@ fn prepare_source_metadata_view<'artifact>(
             Name::from_components(metadata::MATCHER_INFO_EXTENSION.split('.')),
             Name::from_components(metadata::CUSTOM_ELIMINATOR_EXTENSION.split('.')),
             Name::from_components(metadata::EXT_EXTENSION.split('.')),
+            metadata::original_const_kind_extension_name(),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1321,6 +1324,7 @@ fn prepare_source_metadata_view<'artifact>(
     } = budget;
     let mut defeq_tags = ReflexivityTags::default();
     let mut backward_defeq_tags = ReflexivityTags::default();
+    let mut original_const_kinds_decoded = Vec::new();
     // Keep only one wave of captures live. Uninterpreted entries are still
     // walked and charged exactly, but their bytes need not be copied just to
     // discard them. Replay and the aggregate allowance remain in import order.
@@ -1353,6 +1357,7 @@ fn prepare_source_metadata_view<'artifact>(
             namespaces: 0,
             protected: 0,
             aux_recursors: 0,
+            original_const_kinds: 0,
             elab_as_elim: 0,
             sparse_cases_on: 0,
             noncomputable: 0,
@@ -1413,6 +1418,24 @@ fn prepare_source_metadata_view<'artifact>(
                 continue;
             };
             if let Some(kind) = selected.iter().position(|name| name == &block.name) {
+                if kind == 40 {
+                    // `Lean.privateConstKindsExt` is sorted per module; decode
+                    // each module's block individually so strict per-module order
+                    // is validated without cross-module collisions.
+                    let before = metadata_decoder.remaining_limits().max_entries;
+                    let decoded_kinds = metadata_decoder
+                        .decode(&[OpaqueExtensionBlock {
+                            name: block.name,
+                            entries,
+                        }])
+                        .map_err(SourceOleanImportError::Decode)?;
+                    *entries_left = entries_left
+                        .checked_sub(before - metadata_decoder.remaining_limits().max_entries)
+                        .ok_or(SourceOleanImportError::Limit("metadata entries"))?;
+                    report.original_const_kinds += decoded_kinds.original_const_kinds.len();
+                    original_const_kinds_decoded.extend(decoded_kinds.original_const_kinds);
+                    continue;
+                }
                 if kind == 14 || kind == 21 {
                     // A realized equation can carry the same tag in several
                     // modules with different compacted object layouts. Compare
@@ -1521,6 +1544,7 @@ fn prepare_source_metadata_view<'artifact>(
         .map_err(SourceOleanImportError::Decode)?;
     decoded.defeq = defeq_tags.declarations;
     decoded.backward_defeq = backward_defeq_tags.declarations;
+    decoded.original_const_kinds = original_const_kinds_decoded;
     // One decoded slot corresponds to each physical row, even when that row's
     // kind or scope is unsupported. Otherwise a deferred entry in one module
     // could shift a later module's registration into the wrong import closure.
@@ -1687,6 +1711,7 @@ impl Engine {
         let mut namespaces = decoded.namespaces.into_iter();
         let mut protected = decoded.protected.into_iter();
         let mut aux_recursors = decoded.aux_recursors.into_iter();
+        let mut original_const_kinds = decoded.original_const_kinds.into_iter();
         let mut elab_as_elim = decoded.elab_as_elim.into_iter();
         let mut sparse_cases_on = decoded.sparse_cases_on.into_iter();
         let mut noncomputable = decoded.noncomputable.into_iter();
@@ -1971,6 +1996,40 @@ impl Engine {
                 activation = activation
                     .register_aux_recursors(&tagged)
                     .map_err(|error| auxiliary_error(&report.module, error))?;
+            }
+            if report.original_const_kinds != 0 {
+                cancelled!("source-olean/original-const-kinds");
+                let rows: Vec<_> = original_const_kinds
+                    .by_ref()
+                    .take(report.original_const_kinds)
+                    .collect();
+                if rows.len() != report.original_const_kinds {
+                    return Err(SourceOleanImportError::Internal(
+                        "original-const-kind count changed during decode",
+                    ));
+                }
+                let mut owners = AttributeOwners::new(
+                    &checked.modules[index].decoded.constants,
+                    report.original_const_kinds,
+                    limits.check.max_declarations,
+                    limits.metadata.max_entries,
+                )?;
+                let mut mapped = Vec::with_capacity(rows.len());
+                for row in rows {
+                    cancelled!("source-olean/original-const-kind-owner");
+                    owners.validate_constant_val(
+                        activation.environment(),
+                        &report.module,
+                        &row.declaration,
+                    )?;
+                    mapped.push(fln_elab::original_const_kinds::OriginalConstKindEntry {
+                        declaration: row.declaration,
+                        kind: map_original_const_kind(row.kind),
+                    });
+                }
+                activation = activation
+                    .register_original_const_kinds(&mapped)
+                    .map_err(|error| original_const_kind_error(&report.module, error))?;
             }
             if report.pp_anonymous_constructor + report.pp_nodot + report.app_unexpanders != 0 {
                 cancelled!("source-olean/delaborator-tags");
@@ -2846,6 +2905,9 @@ impl Engine {
         implemented_by::validate_journal(&engine.environment)?;
         fln_elab::aux_recursors::AuxRecursors::read(&engine.environment)
             .map_err(|error| auxiliary_error(&roots.first().cloned().unwrap_or_default(), error))?;
+        fln_elab::original_const_kinds::OriginalConstKinds::read(&engine.environment).map_err(
+            |error| original_const_kind_error(&roots.first().cloned().unwrap_or_default(), error),
+        )?;
         fln_elab::noncomputable::read(&engine.environment).map_err(|error| {
             noncomputable_error(&roots.first().cloned().unwrap_or_default(), error)
         })?;
@@ -2918,6 +2980,7 @@ impl Engine {
             || namespaces.next().is_some()
             || protected.next().is_some()
             || aux_recursors.next().is_some()
+            || original_const_kinds.next().is_some()
             || elab_as_elim.next().is_some()
             || sparse_cases_on.next().is_some()
             || noncomputable.next().is_some()
@@ -3294,6 +3357,10 @@ trait Registrar: Sized {
         self,
         declarations: &[Name],
     ) -> std::result::Result<Self, fln_elab::aux_recursors::AuxRecursorError>;
+    fn register_original_const_kinds(
+        self,
+        entries: &[fln_elab::original_const_kinds::OriginalConstKindEntry],
+    ) -> std::result::Result<Self, fln_elab::original_const_kinds::OriginalConstKindError>;
     fn register_delaborator_tags(
         self,
         tags: &[fln_elab::delaborator_tags::DelaboratorTag],
@@ -3461,6 +3528,12 @@ impl Registrar for instances::imported::ImportActivation {
         declarations: &[Name],
     ) -> std::result::Result<Self, fln_elab::aux_recursors::AuxRecursorError> {
         self.register_aux_recursors(declarations)
+    }
+    fn register_original_const_kinds(
+        self,
+        entries: &[fln_elab::original_const_kinds::OriginalConstKindEntry],
+    ) -> std::result::Result<Self, fln_elab::original_const_kinds::OriginalConstKindError> {
+        self.register_original_const_kinds(entries)
     }
     fn register_delaborator_tags(
         self,
@@ -3752,6 +3825,44 @@ impl<'a> AttributeOwners<'a> {
         }
         Ok(())
     }
+
+    /// Variant of [`Self::validate`] for metadata (such as
+    /// `Lean.privateConstKindsExt`) recorded on public `Axiom` headers whose
+    /// active admitted constant in `env` may be upgraded to the full private
+    /// `Thm`/`Defn` (or realized in an earlier module with identical
+    /// `ConstantVal`: name, level parameters, and type).
+    fn validate_constant_val(
+        &mut self,
+        env: &Environment,
+        module: &Name,
+        declaration: &Name,
+    ) -> Result<()> {
+        let error = |reason| SourceOleanImportError::Metadata {
+            module: module.clone(),
+            declaration: declaration.clone(),
+            reason,
+        };
+        let position = self
+            .declarations
+            .binary_search_by(|info| info.constant_val().name.cmp(declaration))
+            .map_err(|_| {
+                error("an attribute does not belong to this module's checked declarations")
+            })?;
+        let Some(active) = env.find(declaration) else {
+            return Err(error(
+                "an attribute owner differs from its active admitted declaration",
+            ));
+        };
+        if active.constant_val() != self.declarations[position].constant_val() {
+            return Err(error(
+                "an attribute owner differs from its active admitted declaration",
+            ));
+        }
+        if !self.seen.insert(declaration.clone()) {
+            return Err(error("duplicate attribute for one module declaration"));
+        }
+        Ok(())
+    }
 }
 
 /// Match the pin's exact `IO T` / `IO Unit` attribute contract without reducing
@@ -3844,6 +3955,55 @@ fn auxiliary_error(
             "a definition is tagged as an auxiliary recursor twice",
         ),
         AuxRecursorError::Malformed => (module.clone(), "malformed auxiliary-recursor journal"),
+    };
+    SourceOleanImportError::Metadata {
+        module: module.clone(),
+        declaration,
+        reason,
+    }
+}
+
+fn map_original_const_kind(
+    kind: fln_olean::source_extensions::OriginalConstKind,
+) -> fln_elab::original_const_kinds::OriginalConstKind {
+    use fln_elab::original_const_kinds::OriginalConstKind as ElabKind;
+    use fln_olean::source_extensions::OriginalConstKind as OleanKind;
+    match kind {
+        OleanKind::Defn => ElabKind::Defn,
+        OleanKind::Thm => ElabKind::Thm,
+        OleanKind::Axiom => ElabKind::Axiom,
+        OleanKind::Opaque => ElabKind::Opaque,
+        OleanKind::Quot => ElabKind::Quot,
+        OleanKind::Induct => ElabKind::Induct,
+        OleanKind::Ctor => ElabKind::Ctor,
+        OleanKind::Recursor => ElabKind::Recursor,
+    }
+}
+
+fn original_const_kind_error(
+    module: &Name,
+    error: fln_elab::original_const_kinds::OriginalConstKindError,
+) -> SourceOleanImportError {
+    use fln_elab::original_const_kinds::OriginalConstKindError;
+    let (declaration, reason) = match error {
+        OriginalConstKindError::Limit => {
+            return SourceOleanImportError::Limit("original-const-kind journal");
+        }
+        OriginalConstKindError::UnknownDeclaration(name) => (
+            name,
+            "an original-const-kind entry names no admitted declaration",
+        ),
+        OriginalConstKindError::Duplicate(name) => (
+            name,
+            "a declaration has duplicate original-const-kind entries",
+        ),
+        OriginalConstKindError::ConflictingKind(name) => (
+            name,
+            "a declaration has conflicting original-const-kind entries across modules",
+        ),
+        OriginalConstKindError::Malformed => {
+            (module.clone(), "malformed original-const-kind journal")
+        }
     };
     SourceOleanImportError::Metadata {
         module: module.clone(),
@@ -5676,6 +5836,13 @@ pub(super) mod tests {
             declarations: &[Name],
         ) -> std::result::Result<Self, fln_elab::aux_recursors::AuxRecursorError> {
             fln_elab::aux_recursors::register_module(&self.0, declarations).map(Sequential)
+        }
+        fn register_original_const_kinds(
+            self,
+            entries: &[fln_elab::original_const_kinds::OriginalConstKindEntry],
+        ) -> std::result::Result<Self, fln_elab::original_const_kinds::OriginalConstKindError>
+        {
+            fln_elab::original_const_kinds::register_module(&self.0, entries).map(Sequential)
         }
         fn register_delaborator_tags(
             self,

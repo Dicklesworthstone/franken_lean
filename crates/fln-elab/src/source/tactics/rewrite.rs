@@ -23,6 +23,18 @@ pub(in crate::source) struct RewriteMatch {
     pre_abstracted: Option<(FVarId, Expr)>,
 }
 
+/// Equality context passed to [`Context::select_simp_template_with_cast`] so
+/// dependent `Kind::Cast` proof arguments (such as `Option.get o h` or
+/// `Array.getElem xs i h`) can be transported along `Eq.rec.{0, u}` when an
+/// earlier argument is rewritten.
+#[derive(Clone, Copy)]
+pub(super) struct SimpCastContext<'a> {
+    u: &'a Level,
+    alpha: &'a Expr,
+    start: &'a Expr,
+    witness: &'a FVarId,
+}
+
 use super::*;
 use fln_core::level::{LMVarId, Level, LevelView};
 use fln_env::constants::ConstantInfo;
@@ -735,31 +747,62 @@ impl Context {
         {
             return Err(error(TacticError::ExpectedEquality));
         }
-        let (marker, template, matched) = match pre_abstracted {
-            Some((marker, template)) => (marker, template, true),
+        let (marker, witness, template, matched, used_witness) = match pre_abstracted {
+            Some((marker, template)) => (marker, None, template, true, false),
             None => {
                 let marker = FVarId(self.fresh_name()?);
                 if kabstract {
                     let (template, matched) =
                         self.rewrite_kabstract(&target, pattern, &Expr::fvar(marker.clone()))?;
-                    (marker, template, matched)
+                    (marker, None, template, matched, false)
                 } else {
                     let target_sort = self
                         .known_type(&target)?
                         .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
-                    let (template, matched) =
-                        self.select_simp_template(&target, pattern, &marker, &alpha, &target_sort)?;
-                    (marker, template, matched)
+                    let witness = if !reverse {
+                        Some(FVarId(self.fresh_name()?))
+                    } else {
+                        None
+                    };
+                    let cast_ctx = witness.as_ref().map(|witness| SimpCastContext {
+                        u: &u,
+                        alpha: &alpha,
+                        start: &from,
+                        witness,
+                    });
+                    let (template, matched, used_witness) = self.select_simp_template_with_cast(
+                        &target,
+                        pattern,
+                        &marker,
+                        &alpha,
+                        &target_sort,
+                        cast_ctx,
+                    )?;
+                    (marker, witness, template, matched, used_witness)
                 }
             }
         };
         if !matched {
             return Err(error(TacticError::RewriteNoMatch));
         }
-        let abstracted = template
-            .abstract_fvar(&marker, 0)
-            .map_err(|_| failure(SourceInferenceError::Scope))?;
-        let next_target = self.substitute(&abstracted, replacement)?;
+        let next_target = if used_witness {
+            let witness_id = witness
+                .as_ref()
+                .expect("used_witness requires a fresh witness fvar");
+            let with_witness = template
+                .abstract_fvar(witness_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let with_witness = self.substitute(&with_witness, &rule_value)?;
+            let abstracted = with_witness
+                .abstract_fvar(&marker, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            self.substitute(&abstracted, replacement)?
+        } else {
+            let abstracted = template
+                .abstract_fvar(&marker, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            self.substitute(&abstracted, replacement)?
+        };
         let universe = self
             .known_type(&target)?
             .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
@@ -795,6 +838,16 @@ impl Context {
                     BinderInfo::Default,
                 ),
             )
+        };
+        let motive_body = if used_witness {
+            let witness_id = witness
+                .as_ref()
+                .expect("used_witness requires a fresh witness fvar");
+            motive_body
+                .abstract_fvar(witness_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?
+        } else {
+            motive_body
         };
         let motive_body = Expr::lam(
             Name::from_components(["t"]),
@@ -959,55 +1012,140 @@ impl Context {
         alpha: &Expr,
         result_type: &Expr,
     ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        let (template, matched, _) =
+            self.select_simp_template_with_cast(target, pattern, marker, alpha, result_type, None)?;
+        Ok((template, matched))
+    }
+
+    pub(super) fn select_simp_template_with_cast(
+        &mut self,
+        target: &Expr,
+        pattern: &Expr,
+        marker: &FVarId,
+        alpha: &Expr,
+        result_type: &Expr,
+        cast_ctx: Option<SimpCastContext<'_>>,
+    ) -> Result<(Expr, bool, bool), NatDefinitionElabError> {
         let replacement = Expr::fvar(marker.clone());
-        let (template, matched, skipped_non_visitable, skipped_frozen) =
-            self.rewrite_simp_template(target, pattern, &replacement)?;
-        if matched && skipped_non_visitable {
-            let abstracted = template
+        let (
+            template,
+            matched,
+            skipped_non_visitable,
+            skipped_frozen,
+            needs_motive_check,
+            used_witness,
+        ) = self.rewrite_simp_template(target, pattern, marker, &replacement, cast_ctx)?;
+        let plain_motive_ok =
+            |this: &mut Self, candidate: &Expr| -> Result<bool, NatDefinitionElabError> {
+                let abstracted = candidate
+                    .abstract_fvar(marker, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                let motive = Expr::lam(
+                    Name::from_components(["_a"]),
+                    alpha.clone(),
+                    abstracted,
+                    BinderInfo::Default,
+                );
+                let expected_motive = Expr::forall_e(
+                    Name::anonymous(),
+                    alpha.clone(),
+                    result_type.clone(),
+                    BinderInfo::Default,
+                );
+                this.motive_well_typed(&motive, &expected_motive)
+            };
+        if matched && (skipped_non_visitable || needs_motive_check || used_witness) {
+            let well_typed = if used_witness {
+                let cast = cast_ctx.expect("used_witness requires cast_ctx");
+                let eq_domain = equality::equation(
+                    cast.u.clone(),
+                    alpha.clone(),
+                    cast.start.clone(),
+                    Expr::fvar(marker.clone()),
+                );
+                let body_abs = template
+                    .abstract_fvar(cast.witness, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                let inner = Expr::lam(
+                    Name::from_components(["_h"]),
+                    eq_domain.clone(),
+                    body_abs,
+                    BinderInfo::Default,
+                )
                 .abstract_fvar(marker, 0)
                 .map_err(|_| failure(SourceInferenceError::Scope))?;
-            let motive = Expr::lam(
-                Name::from_components(["_a"]),
-                alpha.clone(),
-                abstracted,
-                BinderInfo::Default,
-            );
-            let expected_motive = Expr::forall_e(
-                Name::anonymous(),
-                alpha.clone(),
-                result_type.clone(),
-                BinderInfo::Default,
-            );
-            if self.motive_well_typed(&motive, &expected_motive)? {
-                Ok((template, true))
-            } else if skipped_frozen {
-                // Never unfreeze a `simp +singlePass` subtree via fallback.
-                Ok((target.clone(), false))
+                let motive = Expr::lam(
+                    Name::from_components(["_a"]),
+                    alpha.clone(),
+                    inner,
+                    BinderInfo::Default,
+                );
+                let eq_domain_abs = eq_domain
+                    .abstract_fvar(marker, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                let expected_motive = Expr::forall_e(
+                    Name::from_components(["_a"]),
+                    alpha.clone(),
+                    Expr::forall_e(
+                        Name::from_components(["_h"]),
+                        eq_domain_abs,
+                        result_type.clone(),
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Default,
+                );
+                self.motive_well_typed(&motive, &expected_motive)?
             } else {
-                self.rewrite_template(target, pattern, &replacement)
+                plain_motive_ok(self, &template)?
+            };
+            if well_typed {
+                return Ok((template, true, used_witness));
+            }
+            if skipped_frozen {
+                // Never unfreeze a `simp +singlePass` subtree via fallback.
+                return Ok((target.clone(), false, false));
+            }
+            let (fallback, fallback_matched) =
+                self.rewrite_template(target, pattern, &replacement)?;
+            if fallback_matched && plain_motive_ok(self, &fallback)? {
+                Ok((fallback, true, false))
+            } else {
+                Ok((target.clone(), false, false))
             }
         } else if matched {
-            Ok((template, true))
+            Ok((template, true, false))
         } else if skipped_frozen {
-            Ok((target.clone(), false))
+            Ok((target.clone(), false, false))
         } else {
-            self.rewrite_template(target, pattern, &replacement)
+            let (fallback, fallback_matched) =
+                self.rewrite_template(target, pattern, &replacement)?;
+            if fallback_matched && plain_motive_ok(self, &fallback)? {
+                Ok((fallback, true, false))
+            } else {
+                Ok((target.clone(), false, false))
+            }
         }
     }
 
     /// Replace matching subterms ONLY inside `simp`-visitable congruence positions
     /// (skipping `Fixed`/`Cast`/`SubsingletonInst` application arguments, lambda
     /// binder domains, dependent `ForallE` domains, `LetE` type annotations, and
-    /// `simp +singlePass` frozen subtrees). Returns
-    /// `(rebuilt, matched, skipped_non_visitable, skipped_frozen)` so callers can
-    /// K1-validate selective motives when a non-visitable argument may need to
-    /// co-vary without ever unfreezing a `simp +singlePass` subtree.
+    /// `simp +singlePass` frozen subtrees). When an earlier visited argument
+    /// changes and a later `Kind::Cast` proof argument depends on it (such as
+    /// `Option.get o h` or `Array.getElem xs i h`), casts the proof argument
+    /// along `Eq.rec` when `cast_ctx` is provided. Returns
+    /// `(rebuilt, matched, skipped_non_visitable, skipped_frozen, needs_motive_check, used_witness)`
+    /// so callers K1-validate dependent motives without ever unfreezing a
+    /// `simp +singlePass` subtree or emitting an ill-typed motive to the kernel.
+    #[allow(clippy::type_complexity)]
     pub(super) fn rewrite_simp_template(
         &mut self,
         target: &Expr,
         pattern: &Expr,
+        marker: &FVarId,
         replacement: &Expr,
-    ) -> Result<(Expr, bool, bool, bool), NatDefinitionElabError> {
+        cast_ctx: Option<SimpCastContext<'_>>,
+    ) -> Result<(Expr, bool, bool, bool, bool, bool), NatDefinitionElabError> {
         fn contains_pattern(
             ctx: &mut Context,
             root: &Expr,
@@ -1044,6 +1182,8 @@ impl Context {
         let mut done: HashMap<usize, (Expr, bool)> = HashMap::new();
         let mut skipped_match = false;
         let mut skipped_frozen = false;
+        let mut needs_motive_check = false;
+        let mut used_witness = false;
         let mut work = vec![Step::Enter(target)];
         while let Some(step) = work.pop() {
             match step {
@@ -1146,20 +1286,92 @@ impl Context {
                 } => {
                     let key = term.allocation_identity();
                     let (new_head, head_changed) = done[&head.allocation_identity()].clone();
-                    let any_arg_changed = args
+                    let mut arg_changed: Vec<bool> = args
                         .iter()
                         .zip(&visit)
-                        .any(|(arg, &vis)| vis && done[&arg.allocation_identity()].1);
+                        .map(|(arg, &vis)| vis && done[&arg.allocation_identity()].1)
+                        .collect();
+                    let any_arg_changed = arg_changed.iter().any(|&c| c);
                     if !head_changed && !any_arg_changed {
                         done.insert(key, (term.clone(), false));
                     } else {
-                        let mut acc = new_head;
-                        for (arg, &vis) in args.iter().zip(&visit) {
+                        if head_changed && visit.iter().any(|&vis| !vis) {
+                            needs_motive_check = true;
+                        }
+                        let first_changed = arg_changed.iter().position(|&c| c);
+                        let has_later_non_visitable = first_changed
+                            .is_some_and(|first| visit.iter().skip(first + 1).any(|&vis| !vis));
+                        let details = if has_later_non_visitable && !head_changed {
+                            self.simp_application_argument_details(head, &args)?
+                        } else {
+                            None
+                        };
+                        let eq_rec_name = Name::from_components(["Eq", "rec"]);
+                        let has_eq_rec = cast_ctx.is_some() && self.txn.env.contains(&eq_rec_name);
+                        let mut new_args: Vec<Expr> = Vec::with_capacity(args.len());
+                        for (j, (arg, &vis)) in args.iter().zip(&visit).enumerate() {
                             let next_arg = if vis {
                                 done[&arg.allocation_identity()].0.clone()
+                            } else if let Some(ref info) = details
+                                && j < info.kinds.len()
+                                && info.deps[j].iter().any(|&i| arg_changed[i])
+                            {
+                                needs_motive_check = true;
+                                if info.kinds[j] == simplify::SimpArgKind::Cast
+                                    && has_eq_rec
+                                    && let Some(cast) = cast_ctx
+                                    && !arg.has_loose_bvars()
+                                    && !cast.alpha.has_loose_bvars()
+                                    && !cast.start.has_loose_bvars()
+                                    && new_args.iter().all(|a| !a.has_loose_bvars())
+                                    && let Ok(expected_prop) =
+                                        info.binder_types[j].subst_loose(0, &new_args)
+                                    && !expected_prop.has_loose_bvars()
+                                    && let Ok(body) = expected_prop.abstract_fvar(marker, 1)
+                                {
+                                    let eq_domain_bvar = equality::equation(
+                                        cast.u.clone(),
+                                        cast.alpha.clone(),
+                                        cast.start.clone(),
+                                        Expr::bvar(0).expect("zero bvar"),
+                                    );
+                                    let cast_motive = Expr::lam(
+                                        Name::from_components(["_x"]),
+                                        cast.alpha.clone(),
+                                        Expr::lam(
+                                            Name::from_components(["_h"]),
+                                            eq_domain_bvar,
+                                            body,
+                                            BinderInfo::Default,
+                                        ),
+                                        BinderInfo::Default,
+                                    );
+                                    used_witness = true;
+                                    arg_changed[j] = true;
+                                    app(
+                                        Expr::const_(
+                                            eq_rec_name.clone(),
+                                            vec![Level::zero(), cast.u.clone()],
+                                        ),
+                                        [
+                                            cast.alpha.clone(),
+                                            cast.start.clone(),
+                                            cast_motive,
+                                            (*arg).clone(),
+                                            Expr::fvar(marker.clone()),
+                                            Expr::fvar(cast.witness.clone()),
+                                        ],
+                                    )
+                                } else {
+                                    (*arg).clone()
+                                }
                             } else {
                                 (*arg).clone()
                             };
+                            new_args.push(next_arg);
+                        }
+                        let mut acc = new_head;
+                        for next_arg in new_args {
                             acc = Expr::app(acc, next_arg);
                         }
                         done.insert(key, (acc, true));
@@ -1271,7 +1483,14 @@ impl Context {
         let (rebuilt, matched) = done
             .remove(&target.allocation_identity())
             .expect("rewrite_simp_template finishes root");
-        Ok((rebuilt, matched, skipped_match, skipped_frozen))
+        Ok((
+            rebuilt,
+            matched,
+            skipped_match,
+            skipped_frozen,
+            needs_motive_check,
+            used_witness,
+        ))
     }
 
     pub(super) fn rewrite_template(

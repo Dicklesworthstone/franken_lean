@@ -1349,8 +1349,12 @@ impl Context {
                     rules.push(local.clone());
                 }
             }
+            let original_kinds = self.cached_original_const_kinds();
             for entry in rules {
                 self.tick()?;
+                if super::is_unexposed_simp_definition(&self.txn.env, &original_kinds, &entry) {
+                    continue;
+                }
                 let definition = entry.proof.is_none()
                     && matches!(
                         self.txn.env.find(&entry.declaration),

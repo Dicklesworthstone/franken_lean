@@ -977,7 +977,10 @@ impl Context {
     ) -> Result<(), NatDefinitionElabError> {
         let slice = self.instance_goals.get(start..).unwrap_or(&[]);
         if slice.iter().all(|id| self.txn.mvars.is_assigned(id))
-            && (scoped || (self.postponed_coercions.is_empty() && self.postponed_fields.is_empty()))
+            && (scoped
+                || (self.postponed_coercions.is_empty()
+                    && self.postponed_fields.is_empty()
+                    && self.postponed_substs.is_empty()))
         {
             return Ok(());
         }
@@ -1045,6 +1048,10 @@ impl Context {
                     self.flush(false)?;
                     continue;
                 }
+                if self.resume_postponed_substs()? {
+                    self.flush(false)?;
+                    continue;
+                }
                 if final_pass && self.resolve_default_instance(&registry)? {
                     // As after an ordinary answer: the default's assignments may decide
                     // suspended equations (`?β × ?γ =?= Nat × Nat`) that block other goals.
@@ -1063,6 +1070,7 @@ impl Context {
             // instance goal it left unsolved is reported instead.
             self.finish_postponed_coercions()?;
             self.finish_postponed_fields()?;
+            self.finish_postponed_substs()?;
         }
         if final_pass
             && let Some(id) = self

@@ -293,6 +293,7 @@ impl Context {
         trial.bound_metavars.clear();
         trial.postponed_coercions.clear();
         trial.postponed_fields.clear();
+        trial.postponed_substs.clear();
         let result = (|| {
             // expandMacrosInPatterns has already visited this primitive leaf.
             let term = trial.atom(syntax, Some(&expected))?;

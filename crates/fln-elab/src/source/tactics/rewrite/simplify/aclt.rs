@@ -288,7 +288,11 @@ impl Context {
         {
             let cache = Arc::clone(&self.simp_key_cache.0);
             let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if memo.environment.as_ref() != Some(&environment) {
+            if memo
+                .environment
+                .as_ref()
+                .is_none_or(|cached| !cached.has_same_snapshot(&environment))
+            {
                 *memo = SimpKeyMemo {
                     environment: Some(environment),
                     ..SimpKeyMemo::default()

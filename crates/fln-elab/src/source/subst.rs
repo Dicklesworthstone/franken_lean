@@ -21,6 +21,17 @@ use super::*;
 mod fallback;
 mod operand;
 
+/// `h ▸ e` waiting for metavariables in its expected type to settle
+/// (`tryPostponeIfHasMVars?`, `Lean/Elab/BuiltinNotation.lean:458`).
+#[derive(Clone)]
+pub(in crate::source) struct PostponedSubst {
+    hole: Expr,
+    expected: Expr,
+    args: Vec<Syntax>,
+    lctx: LocalContext,
+    options: KVMap,
+}
+
 /// Why `▸` was refused: the pin's messages' first lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubstError {
@@ -130,19 +141,111 @@ impl Context {
         args: &[Syntax],
         expected: Option<&Expr>,
     ) -> Result<Typed, NatDefinitionElabError> {
+        let [_, arrow, _] = args else {
+            return Err(failure(SourceInferenceError::Scope));
+        };
+        expect_atom(arrow, "▸", "substitution arrow")?;
+        // `tryPostponeIfHasMVars?`: when the expected type still holds
+        // expression metavariables (e.g. an outer `Eq.trans` whose second
+        // argument determines the midpoint), postpone `h ▸ e` until later
+        // constraints instantiate those metavariables; if they never settle,
+        // the final pass retries with `expected = None`.
+        let expected = match expected {
+            Some(expected) => {
+                let expected = self.instantiate(expected)?;
+                if expected.has_expr_mvar() {
+                    let hole = self.hole(expected.clone())?;
+                    self.postponed_substs.push(PostponedSubst {
+                        hole: hole.clone(),
+                        expected: expected.clone(),
+                        args: args.to_vec(),
+                        lctx: self.txn.lctx.clone(),
+                        options: self.txn.options.clone(),
+                    });
+                    return Ok(Typed {
+                        value: hole,
+                        type_: expected,
+                    });
+                }
+                Some(expected)
+            }
+            None => None,
+        };
+        self.substitution_now(args, expected)
+    }
+
+    pub(super) fn resume_postponed_substs(&mut self) -> Result<bool, NatDefinitionElabError> {
+        let pending = std::mem::take(&mut self.postponed_substs);
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let mut waiting = Vec::new();
+        let mut progressed = false;
+        for record in pending {
+            self.tick()?;
+            let expected = self.instantiate(&record.expected)?;
+            if expected.has_expr_mvar() {
+                waiting.push(record);
+                continue;
+            }
+            let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
+            let saved_options = std::mem::replace(&mut self.txn.options, record.options);
+            let result = (|| {
+                let term = self.substitution_now(&record.args, Some(expected.clone()))?;
+                self.constrain(&record.hole, &term.value)?;
+                self.constrain_type(&term.type_, &expected)?;
+                Ok(())
+            })();
+            self.txn.lctx = saved_lctx;
+            self.txn.options = saved_options;
+            result?;
+            progressed = true;
+        }
+        self.postponed_substs.extend(waiting);
+        Ok(progressed)
+    }
+
+    pub(super) fn finish_postponed_substs(&mut self) -> Result<bool, NatDefinitionElabError> {
+        let mut progressed = false;
+        loop {
+            self.tick()?;
+            if self.resume_postponed_substs()? {
+                progressed = true;
+                self.flush(false)?;
+                continue;
+            }
+            let Some(record) =
+                (!self.postponed_substs.is_empty()).then(|| self.postponed_substs.remove(0))
+            else {
+                return Ok(progressed);
+            };
+            let expected = self.instantiate(&record.expected)?;
+            let chosen_expected = (!expected.has_expr_mvar()).then_some(expected.clone());
+            let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
+            let saved_options = std::mem::replace(&mut self.txn.options, record.options);
+            let result = (|| {
+                let term = self.substitution_now(&record.args, chosen_expected)?;
+                self.constrain(&record.hole, &term.value)?;
+                self.constrain_type(&term.type_, &expected)?;
+                Ok(())
+            })();
+            self.txn.lctx = saved_lctx;
+            self.txn.options = saved_options;
+            result?;
+            progressed = true;
+            self.flush(false)?;
+        }
+    }
+
+    fn substitution_now(
+        &mut self,
+        args: &[Syntax],
+        expected: Option<Expr>,
+    ) -> Result<Typed, NatDefinitionElabError> {
         let [heq_syntax, arrow, operand] = args else {
             return Err(failure(SourceInferenceError::Scope));
         };
         expect_atom(arrow, "▸", "substitution arrow")?;
-        // `tryPostponeIfHasMVars?`: an expected type still holding metavariables is not
-        // used.
-        let expected = match expected {
-            Some(expected) => {
-                let expected = self.instantiate(expected)?;
-                (!expected.has_expr_mvar()).then_some(expected)
-            }
-            None => None,
-        };
         let mut heq = self.term(heq_syntax, None)?;
         let (head, explicit) = self.explicit_application_head(heq_syntax)?;
         if !explicit

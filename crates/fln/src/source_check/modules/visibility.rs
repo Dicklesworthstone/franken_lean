@@ -1352,14 +1352,52 @@ impl<'a> PublicWorld<'a> {
         Ok(replayed)
     }
 
-    pub(super) fn finish(self) -> Result<replay::Export, SourceModuleCheckError> {
-        replay::Export::capture(
+    /// Return the environment used for the export, including journals added
+    /// during finalization. Its logical root is the one replay must reproduce.
+    pub(super) fn finish(
+        mut self,
+        private: &Environment,
+    ) -> Result<(replay::Export, Environment), SourceModuleCheckError> {
+        use fln_elab::original_const_kinds::{OriginalConstKind, OriginalConstKindEntry};
+
+        let mut original_kinds = Vec::new();
+        for declaration in &self.declarations {
+            let Declaration::Axiom(signature) = declaration else {
+                continue;
+            };
+            let Some(implementation) = private.find(&signature.base.name) else {
+                continue;
+            };
+            let kind = match implementation {
+                ConstantInfo::Defn(_) => OriginalConstKind::Defn,
+                ConstantInfo::Thm(_) => OriginalConstKind::Thm,
+                ConstantInfo::Opaque(_) => OriginalConstKind::Opaque,
+                _ => continue,
+            };
+            original_kinds.push(OriginalConstKindEntry {
+                declaration: signature.base.name.clone(),
+                kind,
+            });
+        }
+        if !original_kinds.is_empty() {
+            self.engine.environment = fln_elab::original_const_kinds::register_module(
+                self.engine.environment(),
+                &original_kinds,
+            )
+            .map_err(|_| SourceModuleCheckError::Extension {
+                module: self.module.clone(),
+                extension: fln_elab::original_const_kinds::journal_name(),
+                reason: "original-const-kind journal registration failed",
+            })?;
+        }
+        let export = replay::Export::capture(
             &self.module,
             &self.initial,
             self.engine.environment(),
             self.declarations,
             self.meter,
-        )
+        )?;
+        Ok((export, self.engine.environment))
     }
 }
 

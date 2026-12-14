@@ -510,12 +510,19 @@ impl Context {
     ) -> Result<(), NatDefinitionElabError> {
         loop {
             self.tick()?;
+            let subst_progressed = self.resume_postponed_substs()?;
+            if subst_progressed {
+                self.flush(false)?;
+            }
             let pending = std::mem::take(&mut self.postponed_eliminators);
             if pending.is_empty() {
+                if final_pass && self.finish_postponed_substs()? {
+                    continue;
+                }
                 return Ok(());
             }
             let mut waiting = Vec::new();
-            let mut progressed = false;
+            let mut progressed = subst_progressed;
             for record in pending {
                 let expected = self.instantiate(&record.expected)?;
                 if expected_unavailable(&expected) {

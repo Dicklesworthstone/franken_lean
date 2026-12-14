@@ -157,6 +157,11 @@ theorem stM_prod_eta [Monad m] (x : stM m (StateT σ m) α) :
     (pure (x.1, x.2) : m (α × σ)) = pure x := by
   simp
 
+-- Fix I1/O1: controlAt untyped ExceptT.run must stay well within unification budget
+def controlAt_untyped_run [Monad m]
+    (f : ({β : Type u} → ExceptT ε m β → m (stM m (ExceptT ε m) β)) → m (stM m (ExceptT ε m) α)) :=
+  ExceptT.run (controlAt m f)
+
 -- Fix S: post-order reach priority (inner global simp rule beats outer explicit rule)
 def postF (x : Nat) : Nat := x + 1
 def postG (x : Nat) : Nat := x
@@ -180,6 +185,7 @@ fn reader_t_lawful_instances_elaborate_within_default_budget() {
                 &lib,
                 &[
                     "Init.Control.Lawful.Basic",
+                    "Init.Control.Except",
                     "Init.Control.Option",
                     "Init.Control.State",
                     "Init.Data.Nat.Basic",

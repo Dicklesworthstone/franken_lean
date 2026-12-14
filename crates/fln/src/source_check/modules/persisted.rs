@@ -483,6 +483,7 @@ impl SourceModuleRecord {
             fln_elab::aux_recursors::no_confusion_journal_name(),
             fln_elab::reducibility::export::journal_name(),
             fln_elab::noncomputable::journal_name(),
+            fln_elab::original_const_kinds::journal_name(),
             fln_elab::unbox::journal_name(),
             fln_elab::never_extract::journal_name(),
             fln_elab::coe_decl::journal_name(),

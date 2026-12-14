@@ -2589,7 +2589,7 @@ fn first_order_preserves_folded_definition_application_before_unfolding() {
     // 4. Negative control: mismatched argument domain refuses cleanly without mutating state.
     {
         let mut txn = base.clone();
-        let f_id = natural(&mut txn, "f", type_arrow_type);
+        let f_id = natural(&mut txn, "f", type_arrow_type.clone());
         let applied = Expr::app(Expr::mvar(f_id), nat());
         let target = Expr::app(Expr::app(alias, m), alpha);
         let before = txn.clone();
@@ -2600,4 +2600,63 @@ fn first_order_preserves_folded_definition_application_before_unfolding() {
         );
         assert_semantics_unchanged(&txn, &before);
     }
+
+    // 5. Definition unfolding to the exact same still-open flexible head
+    //    (`Transformer ?m ?α =?= ?m (Wrap ?α)`, mirroring `ExceptT ?ε ?m ?α =?= ?m (Except ?ε ?α)`):
+    //    `first_order_postponed` solves both function and argument equations with zero
+    //    assignments and removes the discharged equation instead of looping to `StepLimit`.
+    for flip in [false, true] {
+        let mut txn = base.clone();
+        let m_id = natural(&mut txn, "m_open", type_arrow_type.clone());
+        let a_id = natural(&mut txn, "a_open", type0.clone());
+        let folded = Expr::app(
+            Expr::app(transformer.clone(), Expr::mvar(m_id.clone())),
+            Expr::mvar(a_id.clone()),
+        );
+        let unfolded = Expr::app(
+            Expr::mvar(m_id.clone()),
+            Expr::app(wrap.clone(), Expr::mvar(a_id.clone())),
+        );
+        let (lhs, rhs) = if flip {
+            (&unfolded, &folded)
+        } else {
+            (&folded, &unfolded)
+        };
+        txn.unify(lhs, rhs, default_budget())
+            .expect("open-head definition unfolding must discharge without looping");
+        assert!(!txn.mvars.is_assigned(&m_id));
+        assert!(!txn.mvars.is_assigned(&a_id));
+    }
+}
+
+#[test]
+fn infer_alias_levels_solves_closed_target_against_open_universe_alias() {
+    let mut base = transaction();
+    let u = LMVarId(name("u"));
+    let p = Level::param(name("p"));
+    let a = natural(&mut base, "a", Expr::sort(p.clone()));
+    let b = natural(&mut base, "b", Expr::sort(Level::mvar(u.clone())));
+
+    let mut default_txn = base.clone();
+    let before = default_txn.clone();
+    assert!(matches!(
+        default_txn.unify(&Expr::mvar(a.clone()), &Expr::mvar(b.clone()), budget()),
+        Err(UnificationError::Deferred(
+            UnificationDeferred::UnresolvedAssignmentType(_)
+        ))
+    ));
+    assert_semantics_unchanged(&default_txn, &before);
+
+    let mut source_budget = budget();
+    source_budget.infer_alias_levels = true;
+    let report = base
+        .unify(
+            &Expr::mvar(a.clone()),
+            &Expr::mvar(b.clone()),
+            source_budget,
+        )
+        .expect("infer_alias_levels must infer ?u := p for bare alias");
+    assert_eq!(report.universe_assignments, vec![u.clone()]);
+    assert_eq!(base.universes.instantiate(&Level::mvar(u)).unwrap(), p);
+    assert_eq!(base.mvars.get_assigned_expr(&a), Some(&Expr::mvar(b)));
 }

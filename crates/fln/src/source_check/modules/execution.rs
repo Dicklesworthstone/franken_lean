@@ -842,7 +842,10 @@ impl imported::SourceOleanImport {
                     error,
                 }
             })?;
-            let public_export = public.map(visibility::PublicWorld::finish).transpose()?;
+            let public_export = public
+                .map(|world| world.finish(completed.batch.engine.environment()))
+                .transpose()?
+                .map(|(export, _)| export);
             if index != plan.entry || artifacts.is_some() {
                 let declarations = declarations(&completed, &mut meter)?;
                 let private = replay::Export::capture(

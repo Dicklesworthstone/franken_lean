@@ -1588,3 +1588,128 @@ fn exported_private_theorems_project_checked_non_axiom_entries_from_private_impo
         "{error:?}"
     );
 }
+
+#[test]
+fn exported_public_realized_eq_theorem_projects_checked_private_import_eq_def_but_not_axioms_or_types()
+ {
+    // Lean v4.36.0's `Init.Data.Array.Lemmas` exports public `Array.foldlM.loop.eq_1`
+    // whose proof cites `Array.foldlM.loop.eq_def` from its private import
+    // `Init.Data.Array.Bootstrap`.
+    let eq_def = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("Lower.loop.eq_def"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(name("True.intro")),
+        all: vec![name("Lower.loop.eq_def")],
+    });
+    let eq_1 = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("Lower.loop.eq_1"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(name("Lower.loop.eq_def")),
+        all: vec![name("Lower.loop.eq_1")],
+    });
+    let receipt = upper_over_private_lower(
+        std::slice::from_ref(&eq_def),
+        std::slice::from_ref(&eq_1),
+        std::slice::from_ref(&eq_1),
+    );
+    let projected = project_upper(&receipt).unwrap().into_complete().unwrap();
+    let env = projected.checked.engine.environment();
+    assert!(env.contains(&name("Lower.loop.eq_1")));
+    assert!(!env.contains(&name("Lower.loop.eq_def")));
+    assert!(env.contains(&name("answer")));
+
+    // A public equation theorem whose proof cites a private-import axiom stays refused.
+    let lower_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: name("Lower.hiddenEqAxiom"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        is_unsafe: false,
+    });
+    let bad_eq = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("Lower.bad.eq_1"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(name("Lower.hiddenEqAxiom")),
+        all: vec![name("Lower.bad.eq_1")],
+    });
+    let receipt = upper_over_private_lower(
+        &[lower_axiom],
+        std::slice::from_ref(&bad_eq),
+        std::slice::from_ref(&bad_eq),
+    );
+    let SourceModuleCheckError::ImportDeclarations { module, error } =
+        project_upper(&receipt).unwrap_err()
+    else {
+        panic!(
+            "expected exported dependency refusal for public eq theorem citing private-import axiom"
+        )
+    };
+    assert_eq!(module, name("Upper"));
+    assert!(
+        matches!(error.as_ref(), OleanCheckError::MissingConstants { declaration, names }
+            if *declaration == name("Lower.bad.eq_1") && names == &[name("Lower.hiddenEqAxiom")]),
+        "{error:?}"
+    );
+
+    // A public equation theorem whose statement/type leaks a private-import helper stays refused.
+    let lower_def = definition(
+        name("Lower.hiddenVal"),
+        constant(name("Nat")),
+        natural(0),
+        DefinitionSafety::Safe,
+    );
+    let leaked_type = Expr::app(
+        Expr::app(
+            Expr::app(
+                Expr::const_(name("Eq"), vec![Level::succ(Level::zero()).unwrap()]),
+                constant(name("Nat")),
+            ),
+            constant(name("Lower.hiddenVal")),
+        ),
+        constant(name("Lower.hiddenVal")),
+    );
+    let leaked_proof = Expr::app(
+        Expr::app(
+            Expr::const_(name("Eq.refl"), vec![Level::succ(Level::zero()).unwrap()]),
+            constant(name("Nat")),
+        ),
+        constant(name("Lower.hiddenVal")),
+    );
+    let leaked_eq = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("Lower.leaked.eq_1"),
+            level_params: Vec::new(),
+            type_: leaked_type,
+        },
+        value: leaked_proof,
+        all: vec![name("Lower.leaked.eq_1")],
+    });
+    let receipt = upper_over_private_lower(
+        &[lower_def],
+        std::slice::from_ref(&leaked_eq),
+        std::slice::from_ref(&leaked_eq),
+    );
+    let SourceModuleCheckError::ImportDeclarations { module, error } =
+        project_upper(&receipt).unwrap_err()
+    else {
+        panic!(
+            "expected exported dependency refusal for public eq theorem leaking private-import type"
+        )
+    };
+    assert_eq!(module, name("Upper"));
+    assert!(
+        matches!(error.as_ref(), OleanCheckError::MissingConstants { declaration, names }
+            if *declaration == name("Lower.leaked.eq_1") && names == &[name("Lower.hiddenVal")]),
+        "{error:?}"
+    );
+}

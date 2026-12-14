@@ -987,7 +987,73 @@ impl Context {
         );
         children
     }
+}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::source::tactics::rewrite) enum SimpArgKind {
+    Eq,
+    Fixed,
+    Cast,
+    SubsingletonInst,
+}
+
+pub(in crate::source::tactics::rewrite) struct SimpAppArgInfo {
+    pub(in crate::source::tactics::rewrite) kinds: Vec<SimpArgKind>,
+    pub(in crate::source::tactics::rewrite) binder_types: Vec<Expr>,
+    pub(in crate::source::tactics::rewrite) deps: Vec<Vec<usize>>,
+}
+
+/// Mirror `Expr.cleanupAnnotations` (`Lean/Expr.lean`): strip `MData`,
+/// `outParam`/`semiOutParam`, and the default/tactic payloads of
+/// `optParam`/`autoParam` so parameter dependency analysis sees only real type
+/// dependencies (e.g. `Array.foldl`'s `stop : Nat := as.size` has cleaned type
+/// `Nat` and does not depend on `as`).
+fn cleanup_type_annotations(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr.node() {
+            ExprNode::MData { expr: inner, .. } => expr = inner,
+            ExprNode::App { f, a } => {
+                let mut f_clean = f;
+                while let ExprNode::MData { expr: inner, .. } = f_clean.node() {
+                    f_clean = inner;
+                }
+                match f_clean.node() {
+                    ExprNode::Const { name, .. }
+                        if name.parent().is_anonymous()
+                            && matches!(
+                                name.leaf_view(),
+                                LeafView::Str("outParam" | "semiOutParam")
+                            ) =>
+                    {
+                        expr = a;
+                    }
+                    ExprNode::App { f: head, a: inner } => {
+                        let mut head_clean = head;
+                        while let ExprNode::MData { expr: inner_h, .. } = head_clean.node() {
+                            head_clean = inner_h;
+                        }
+                        match head_clean.node() {
+                            ExprNode::Const { name, .. }
+                                if name.parent().is_anonymous()
+                                    && matches!(
+                                        name.leaf_view(),
+                                        LeafView::Str("optParam" | "autoParam")
+                                    ) =>
+                            {
+                                expr = inner;
+                            }
+                            _ => return expr,
+                        }
+                    }
+                    _ => return expr,
+                }
+            }
+            _ => return expr,
+        }
+    }
+}
+
+impl Context {
     /// Argument policy for the complete application, shared with theorem
     /// matching. Computing it again at a function prefix would mistake later
     /// proof/instance dependencies for dependencies in the final result.
@@ -1008,6 +1074,38 @@ impl Context {
         Some(self.simp_arith_argument_kinds_with_args(&type_, args))
     }
 
+    /// Universe-instantiated argument kinds, cleaned binder types, and
+    /// dependency graph for a complete application whose earlier arguments
+    /// actually changed during `rewrite_simp_template`. Used to cast dependent
+    /// `Kind::Cast` proof arguments along `Eq.rec` and detect remaining
+    /// dependent arguments that require K1 motive validation.
+    pub(in crate::source::tactics::rewrite) fn simp_application_argument_details(
+        &mut self,
+        head: &Expr,
+        args: &[&Expr],
+    ) -> Result<Option<SimpAppArgInfo>, NatDefinitionElabError> {
+        let type_ = match head.node() {
+            ExprNode::Const { name, levels } => {
+                let Some(info) = self.txn.env.find(name).cloned() else {
+                    return Ok(None);
+                };
+                let base = info.constant_val();
+                if base.level_params.len() != levels.len() {
+                    return Ok(None);
+                }
+                self.instantiate_params(&base.type_, &base.level_params, levels)?
+            }
+            ExprNode::FVar { id } => {
+                let Some(local) = self.txn.lctx.find(id) else {
+                    return Ok(None);
+                };
+                local.type_.clone()
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.compute_simp_argument_info(&type_, args)))
+    }
+
     /// Argument-aware `getCongrSimpKinds` and `fixKindsForDependencies` over the
     /// declared telescope: accounts for closed lambda arguments (such as a
     /// non-dependent motive `fun _ _ _ => β` passed to a matcher
@@ -1019,17 +1117,22 @@ impl Context {
         type_: &Expr,
         args: &[&Expr],
     ) -> Vec<bool> {
+        let info = self.compute_simp_argument_info(type_, args);
+        let mut visit: Vec<bool> = info
+            .kinds
+            .into_iter()
+            .map(|kind| kind == SimpArgKind::Eq)
+            .collect();
+        visit.resize(args.len(), true);
+        visit
+    }
+
+    fn compute_simp_argument_info(&self, type_: &Expr, args: &[&Expr]) -> SimpAppArgInfo {
         let count = args.len();
-        #[derive(Clone, Copy, PartialEq)]
-        enum Kind {
-            Eq,
-            Fixed,
-            Cast,
-            SubsingletonInst,
-        }
         let mut binders: Vec<(&Expr, BinderInfo)> = Vec::new();
         let mut result = type_;
         while binders.len() < count {
+            result = cleanup_type_annotations(result);
             let ExprNode::ForallE {
                 binder_type,
                 body,
@@ -1039,9 +1142,10 @@ impl Context {
             else {
                 break;
             };
-            binders.push((binder_type, *binder_info));
+            binders.push((cleanup_type_annotations(binder_type), *binder_info));
             result = body;
         }
+        result = cleanup_type_annotations(result);
         let n = binders.len();
         // Record which lambda parameters each closed lambda argument actually
         // uses, so `motive x x_1 x_2` under `motive := fun _ _ _ => β` does not
@@ -1067,18 +1171,15 @@ impl Context {
                 used.iter().any(|u| !*u).then_some(used)
             })
             .collect();
-        let has_ignoring_lambda = lambda_used.iter().any(Option::is_some);
         let expr_uses_param = |expr: &Expr, depth: usize, param: usize| -> bool {
             let target_outer = (depth - 1 - param) as u32;
-            if !has_ignoring_lambda {
-                return expr.has_loose_bvar(target_outer);
-            }
             if !expr.has_loose_bvar(target_outer) {
                 return false;
             }
             let mut work: Vec<(&Expr, u32)> = vec![(expr, 0)];
             let mut seen = std::collections::HashSet::new();
-            while let Some((node, local)) = work.pop() {
+            while let Some((raw_node, local)) = work.pop() {
+                let node = cleanup_type_annotations(raw_node);
                 if !node.has_loose_bvars()
                     || !seen.insert((std::ptr::from_ref(node.node()) as usize, local))
                 {
@@ -1153,35 +1254,49 @@ impl Context {
             false
         };
         // Parameter `i` occurs in the type of parameter `j > i` as `BVar(j - 1 - i)`.
-        let depends = |j: usize, i: usize| expr_uses_param(binders[j].0, j, i);
+        let mut deps: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for (j, &(binder_type, _)) in binders.iter().enumerate() {
+            let mut dep_j = Vec::new();
+            for i in 0..j {
+                if expr_uses_param(binder_type, j, i) {
+                    dep_j.push(i);
+                }
+            }
+            deps.push(dep_j);
+        }
         let mut kinds = Vec::with_capacity(n);
         for i in 0..n {
             let (binder_type, info) = binders[i];
             let kind = if expr_uses_param(result, n, i) {
-                Kind::Fixed
+                SimpArgKind::Fixed
             } else if self.simp_arith_is_proof_type(binder_type, &binders[..i]) {
-                Kind::Cast
+                SimpArgKind::Cast
             } else if matches!(info, BinderInfo::InstImplicit) {
                 let decidable = matches!(const_application(binder_type), Some((head, _))
                     if head == &name("Decidable"));
-                if decidable && (0..i).any(|k| depends(i, k) && kinds[k] == Kind::Eq) {
-                    Kind::SubsingletonInst
+                if decidable && deps[i].iter().any(|&k| kinds[k] == SimpArgKind::Eq) {
+                    SimpArgKind::SubsingletonInst
                 } else {
-                    Kind::Fixed
+                    SimpArgKind::Fixed
                 }
             } else {
-                Kind::Eq
+                SimpArgKind::Eq
             };
             kinds.push(kind);
         }
         for i in 0..n {
-            if (i + 1..n).any(|j| depends(j, i) && matches!(kinds[j], Kind::Eq | Kind::Fixed)) {
-                kinds[i] = Kind::Fixed;
+            if (i + 1..n).any(|j| {
+                deps[j].contains(&i) && matches!(kinds[j], SimpArgKind::Eq | SimpArgKind::Fixed)
+            }) {
+                kinds[i] = SimpArgKind::Fixed;
             }
         }
-        let mut visit: Vec<bool> = kinds.into_iter().map(|kind| kind == Kind::Eq).collect();
-        visit.resize(count, true);
-        visit
+        let binder_types = binders.into_iter().map(|(ty, _)| ty.clone()).collect();
+        SimpAppArgInfo {
+            kinds,
+            binder_types,
+            deps,
+        }
     }
 
     /// Whether a binder type is a proposition, so its argument is a proof (`isProp`): a
@@ -1192,20 +1307,24 @@ impl Context {
         outer: &[(&Expr, BinderInfo)],
     ) -> bool {
         fn ends_in_prop(mut type_: &Expr) -> bool {
-            while let ExprNode::ForallE { body, .. } = type_.node() {
+            loop {
+                type_ = cleanup_type_annotations(type_);
+                let ExprNode::ForallE { body, .. } = type_.node() else {
+                    break;
+                };
                 type_ = body;
             }
             matches!(type_.node(), ExprNode::Sort { level } if level.is_zero())
         }
-        let mut type_ = type_;
+        let mut type_ = cleanup_type_annotations(type_);
         let mut depth = 0usize;
         while let ExprNode::ForallE { body, .. } = type_.node() {
-            type_ = body;
+            type_ = cleanup_type_annotations(body);
             depth += 1;
         }
         let mut head = type_;
         while let ExprNode::App { f, .. } = head.node() {
-            head = f;
+            head = cleanup_type_annotations(f);
         }
         match head.node() {
             ExprNode::Const { name, .. } => self

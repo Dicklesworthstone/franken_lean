@@ -88,6 +88,13 @@ pub struct UnificationBudget {
     /// `tryApproxMaxMax`, vendored `Lean/Meta/LevelDefEq.lean:50-85`, `Basic.lean:2634-2637`)
     /// only after all exact unification rules reach a fixed point with no progress.
     pub univ_approx: bool,
+    /// Infer universe constraints from a bare metavariable alias's declared type
+    /// even when the assigned hole's type is closed (`?α : Type u := ?β` with
+    /// `?β : Type ?u1` infers `?u1 := u`, mirroring Lean's `checkTypesAndAssign`,
+    /// vendored `Lean/Meta/ExprDefEq.lean:666-675`). Disabled by default in
+    /// `UnificationBudget::new` so bare-alias validation tests exercise universal
+    /// generalization; enabled by source elaboration.
+    pub infer_alias_levels: bool,
     /// A separate, caller-calibrated bound for each assignment's K1 check.
     pub kernel: Budget,
 }
@@ -111,6 +118,7 @@ impl UnificationBudget {
             offset_constraints: false,
             solve_self_max: false,
             univ_approx: false,
+            infer_alias_levels: false,
             kernel,
         }
     }
@@ -1369,6 +1377,41 @@ impl Engine<'_> {
         Ok(false)
     }
 
+    /// Mirror Lean's `processAssignmentFOApprox` before `tryEtaStruct`
+    /// (`Lean/Meta/ExprDefEq.lean`): hold back structure eta on an assignable
+    /// non-pattern flexible application against a constructor application
+    /// (e.g. `?f₁ ?a₁ =?= Prod.mk a₁ a₂` in `refine congr (congrArg _ ?_) ?_`)
+    /// so fixed-point `first_order_postponed` can match the constructor spine
+    /// before eta turns it into stuck field projections `(?f₁ ?a₁).1 =?= a₁`.
+    fn preserve_first_order_record_eta(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        if !left.has_expr_mvar() && !right.has_expr_mvar() {
+            return Ok(false);
+        }
+        for (flexible, value) in [(left, right), (right, left)] {
+            if flexible.has_expr_mvar()
+                && matches!(value.node(), ExprNode::App { .. })
+                && self.first_order_at_once(flexible, locals)?
+            {
+                let mut head = value;
+                while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                    self.meter.node()?;
+                    head = f;
+                }
+                if matches!(head.node(), ExprNode::Const { name, .. }
+                    if matches!(self.work.env.find(name), Some(ConstantInfo::Ctor(_))))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn first_order_postponed(
         &mut self,
         (left, right, locals): &Equation,
@@ -2315,6 +2358,9 @@ impl Engine<'_> {
             pending.push_front((left, right, locals.clone()));
             return Ok(());
         }
+        if self.preserve_first_order_record_eta(&left, &right, locals)? {
+            return Err(UnificationError::Deferred(reason));
+        }
         if self.record_eta(&left, &right, locals, pending)? {
             return Ok(());
         }
@@ -2820,7 +2866,10 @@ impl Engine<'_> {
                         typing.push_back(equation);
                     }
                 }
-                if !typing.is_empty() {
+                // At implicit transparency, enqueue_assignment_type_equation
+                // can solve a hint immediately. Even with an empty queue, that
+                // assignment can unblock a previously unavailable hint.
+                if !typing.is_empty() || self.generation() != current_generation {
                     // Keep every postponed equation. Type progress may unlock
                     // it; an inferred type is not permission to discard it.
                     typing.extend(postponed);
@@ -2853,11 +2902,21 @@ impl Engine<'_> {
                     // approximates it first-order at once, unifying its arguments. Here that
                     // comes after ordinary constraints and pending instances, and before head
                     // recovery, which only aligns suffixes that are already equal.
-                    for equation in &postponed {
-                        if self.first_order_postponed(equation, &mut pending)? {
+                    //
+                    // Once `first_order_postponed` solves both function and argument equations
+                    // via `try_congruence_equations_inner` (forwarding any deferred level
+                    // equations onto `pending`), remove the discharged equation from
+                    // `postponed`. Otherwise a definition unfolding to the same still-open
+                    // flexible head (e.g. `ExceptT ?ε ?m ?α =?= ?m (Except ?ε ?α)`) replays
+                    // forever without changing `generation`.
+                    let mut index = 0;
+                    while index < postponed.len() {
+                        if self.first_order_postponed(&postponed[index], &mut pending)? {
+                            postponed.remove(index);
                             progress = true;
                             break;
                         }
+                        index += 1;
                     }
                 }
                 if !progress {
@@ -2902,6 +2961,32 @@ impl Engine<'_> {
                             progress = true;
                             break;
                         }
+                    }
+                }
+                if !progress {
+                    // If `preserve_first_order_record_eta` held back structure
+                    // eta so `first_order_postponed` could try matching the
+                    // constructor spine first, and no fixed-point rule could
+                    // make progress, fall back to ordinary `record_eta`.
+                    let mut index = 0;
+                    while index < postponed.len() {
+                        let (left, right, locals) = postponed[index].clone();
+                        let left = self.instantiate(&left)?;
+                        let right = self.instantiate(&right)?;
+                        let left = self.whnf(&left, &locals)?;
+                        let right = self.whnf(&right, &locals)?;
+                        if self.preserve_first_order_record_eta(&left, &right, &locals)? {
+                            match self.record_eta(&left, &right, &locals, &mut pending) {
+                                Ok(true) => {
+                                    postponed.remove(index);
+                                    progress = true;
+                                    break;
+                                }
+                                Ok(false) | Err(UnificationError::Deferred(_)) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        index += 1;
                     }
                 }
                 if !progress

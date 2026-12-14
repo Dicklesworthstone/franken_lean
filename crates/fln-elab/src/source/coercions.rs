@@ -52,8 +52,17 @@ impl Context {
         actual: &Expr,
         expected: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
+        self.coercion_eq_with_univ_approx(actual, expected, true)
+    }
+
+    pub(in crate::source) fn coercion_eq_with_univ_approx(
+        &mut self,
+        actual: &Expr,
+        expected: &Expr,
+        allow_univ_approx: bool,
+    ) -> Result<bool, NatDefinitionElabError> {
         Ok(matches!(
-            self.coercion_conversion(actual, expected)?,
+            self.coercion_conversion_with_univ_approx(actual, expected, allow_univ_approx)?,
             Conversion::Equal
         ))
     }
@@ -62,6 +71,15 @@ impl Context {
         &mut self,
         actual: &Expr,
         expected: &Expr,
+    ) -> Result<Conversion, NatDefinitionElabError> {
+        self.coercion_conversion_with_univ_approx(actual, expected, true)
+    }
+
+    fn coercion_conversion_with_univ_approx(
+        &mut self,
+        actual: &Expr,
+        expected: &Expr,
+        allow_univ_approx: bool,
     ) -> Result<Conversion, NatDefinitionElabError> {
         let actual = self.instantiate(actual)?;
         let expected = self.instantiate(expected)?;
@@ -90,7 +108,8 @@ impl Context {
         let mut budget = UnificationBudget::new(self.kernel);
         budget.transparency = UnificationTransparency::Default;
         budget.solve_self_max = true;
-        budget.univ_approx = true;
+        budget.univ_approx = allow_univ_approx;
+        budget.infer_alias_levels = true;
         // The pin's `isDefEq` here synthesizes an instance its unification has
         // determined (`change 5 = 5` meets `(2 : Int) + 3 = 5` with `?α := Int`).
         match self.unify_pending(&[(actual.clone(), expected.clone())], budget)? {
@@ -417,7 +436,7 @@ impl Context {
                     }
                 }
             }
-        } else if self.coercion_eq(expected, actual)? {
+        } else if self.coercion_eq_with_univ_approx(expected, actual, false)? {
             return Ok(());
         }
         self.first_order_result_hint(actual, expected).map(|_| ())
@@ -610,6 +629,7 @@ impl Context {
             || !self.postponed_eliminators.is_empty()
             || !self.postponed_fields.is_empty()
             || !self.postponed_coercions.is_empty()
+            || !self.postponed_substs.is_empty()
             || !self.equations.is_empty()
             || self.application_type_unavailable(type_)?.is_none()
         {
@@ -829,16 +849,24 @@ impl Context {
         {
             return Ok(None);
         }
-        let (Some(left), Some(right)) = (self.rigid_shape(&actual), self.rigid_shape(&expected))
-        else {
-            return Ok(None);
-        };
+        Ok(self.distinct_rigid_shapes(&actual, &expected))
+    }
+
+    /// Compare only heads that cannot reduce. Arguments and universes may
+    /// still contain holes, so equal heads say nothing about conversion.
+    pub(in crate::source) fn distinct_rigid_shapes(
+        &self,
+        actual: &Expr,
+        expected: &Expr,
+    ) -> Option<(String, String)> {
+        let left = self.rigid_shape(actual)?;
+        let right = self.rigid_shape(expected)?;
         let distinct = match (&left, &right) {
             (RigidShape::Constant(a, _), RigidShape::Constant(b, _)) => a != b,
             (RigidShape::Sort, RigidShape::Sort) | (RigidShape::Pi, RigidShape::Pi) => false,
             _ => true,
         };
-        Ok(distinct.then(|| (left.describe(), right.describe())))
+        distinct.then(|| (left.describe(), right.describe()))
     }
 
     fn rigid_shape(&self, type_: &Expr) -> Option<RigidShape> {

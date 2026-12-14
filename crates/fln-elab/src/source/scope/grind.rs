@@ -618,6 +618,19 @@ pub fn apply_with_kind_env(
     let kind_info = kind_environment
         .and_then(|env| env.find(declaration))
         .unwrap_or(info);
+    let original_kind = if matches!(kind_info, ConstantInfo::Axiom(_)) {
+        crate::original_const_kinds::OriginalConstKinds::read(environment)
+            .map_err(|_| registry_error(GrindPatternError::Malformed))?
+            .get(declaration)
+    } else {
+        None
+    };
+    let is_originally_thm = matches!(kind_info, ConstantInfo::Thm(_))
+        || (matches!(kind_info, ConstantInfo::Axiom(_))
+            && original_kind == Some(crate::original_const_kinds::OriginalConstKind::Thm));
+    let is_originally_defn = matches!(kind_info, ConstantInfo::Defn(_))
+        || (matches!(kind_info, ConstantInfo::Axiom(_))
+            && original_kind == Some(crate::original_const_kinds::OriginalConstKind::Defn));
     let mut next = environment.clone();
     let mut new_rows = Vec::new();
     for request in requests {
@@ -707,44 +720,42 @@ pub fn apply_with_kind_env(
                 if request.min_indexable {
                     return Err(invalid("redundant modifier `!` in `grind` attribute"));
                 }
-                match kind_info {
-                    ConstantInfo::Thm(_) => {}
-                    ConstantInfo::Defn(_) => {
-                        if matches!(
-                            request.modifier,
-                            Modifier::EqRhs { .. } | Modifier::EqBoth { .. }
-                        ) {
-                            return Err(invalid(
-                                "declaration is a definition, you must only use the left-hand side for extracting patterns",
-                            ));
-                        }
-                        continue;
-                    }
-                    _ => {
+                if is_originally_thm {
+                } else if is_originally_defn {
+                    if matches!(
+                        request.modifier,
+                        Modifier::EqRhs { .. } | Modifier::EqBoth { .. }
+                    ) {
                         return Err(invalid(
-                            "equational `grind` attribute can only be applied to equational theorems or function definitions",
+                            "declaration is a definition, you must only use the left-hand side for extracting patterns",
                         ));
                     }
+                    continue;
+                } else {
+                    return Err(invalid(
+                        "equational `grind` attribute can only be applied to equational theorems or function definitions",
+                    ));
                 }
             }
             _ => {
                 // Lean/Meta/Tactic/Grind/EMatchTheorem.lean:1451-1457 & Attr.lean:209
-                match kind_info {
-                    ConstantInfo::Induct(_) if matches!(request.modifier, Modifier::Infer) => {
-                        continue;
+                if matches!(kind_info, ConstantInfo::Induct(_))
+                    && matches!(request.modifier, Modifier::Infer)
+                {
+                    continue;
+                } else if is_originally_defn {
+                    if request.min_indexable {
+                        return Err(invalid("redundant modifier `!` in `grind` attribute"));
                     }
-                    ConstantInfo::Thm(_) | ConstantInfo::Ctor(_) | ConstantInfo::Axiom(_) => {}
-                    ConstantInfo::Defn(_) => {
-                        if request.min_indexable {
-                            return Err(invalid("redundant modifier `!` in `grind` attribute"));
-                        }
-                        continue;
-                    }
-                    _ => {
-                        return Err(invalid(
-                            "`grind` attribute can only be applied to equational theorems or function definitions",
-                        ));
-                    }
+                    continue;
+                } else if matches!(
+                    kind_info,
+                    ConstantInfo::Thm(_) | ConstantInfo::Ctor(_) | ConstantInfo::Axiom(_)
+                ) {
+                } else {
+                    return Err(invalid(
+                        "`grind` attribute can only be applied to equational theorems or function definitions",
+                    ));
                 }
             }
         }

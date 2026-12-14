@@ -762,7 +762,7 @@ impl RegistryCache {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((cached, registry)) = guard.as_ref()
-                && cached == env
+                && cached.has_same_snapshot(env)
             {
                 return Ok(std::sync::Arc::clone(registry));
             }
@@ -790,7 +790,7 @@ impl RegistryCache {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((cached, cached_scopes, registry)) = guard.as_ref()
-                && cached == env
+                && cached.has_same_snapshot(env)
                 && cached_scopes == scopes
             {
                 return Ok(std::sync::Arc::clone(registry));
