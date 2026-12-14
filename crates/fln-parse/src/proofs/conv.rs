@@ -3,7 +3,8 @@
 //! are the one-keyword ones (`lhs`, `congr`, `whnf`, `left`, `rfl`, …), `arg (@)?(-)?n`,
 //! `enter [n, @n, x, in p, …]`, `ext x …`, `intro x …`, `unfold f …`, `delta f …`, `rw [rules]`,
 //! `rewrite`, `simp`, `dsimp`, `apply e`, `change e`, `pattern (occs)? p`, `clear h …`,
-//! `tactic => tacs`, `first | … | …`, `try`, `repeat`, `fail_if_success`, a nested `conv => …`,
+//! `tactic => tacs`, `tactic' => tacs`, `first | … | …`, `try`, `repeat`, `fail_if_success`,
+//! a nested `conv => …`,
 //! `all_goals`, `any_goals`, `focus`, `case`, `case'`, `next`, `<;>`, `· convSeq`, `{ … }`,
 //! `( … )`, `calc`, `guard_expr`, `guard_target` and `guard_hyp`; any other is
 //! refused where it starts. A tactic
@@ -108,6 +109,25 @@ pub(super) fn tactic(
     Ok(Syntax::node(
         conv_kind("conv"),
         vec![keyword, at_slot, in_slot, leaves.leaf(arrow)?, body],
+    ))
+}
+
+/// `conv' => convSeq` executes conversion syntax on the existing tactic goals.
+pub(super) fn tactic_core(
+    leaves: &Leaves,
+    view: &SourceView,
+    tokens: &[LexedToken],
+    range: Range<usize>,
+    keyword: Syntax,
+) -> Result<Syntax, NatDefinitionParseError> {
+    let start = range.start;
+    if range.len() < 3 || !symbol(tokens, start + 1, "=>") {
+        return Err(refusal(view, tokens, start));
+    }
+    let body = sequence(leaves, view, tokens, start + 2..range.end)?;
+    Ok(Syntax::node(
+        conv_kind("convTactic"),
+        vec![keyword, leaves.leaf(start + 1)?, body],
     ))
 }
 
@@ -265,6 +285,11 @@ fn items(
     let mut owns_sequence = takes_sequence(tokens, item);
     let mut depth = 0usize;
     for at in range.start..=range.end {
+        // The pin's sepByIndentSemicolon accepts one trailing separator.
+        // Leading and consecutive separators still reach conv_tactic with an empty range.
+        if at == range.end && item == at {
+            break;
+        }
         // A tactic ending in a sequence of its own (`conv => s`, `· s`, `try s`, `first | s`,
         // `tactic => t`, …) takes the `;`-separated tactics after it into that sequence.
         let boundary = at == range.end
@@ -1002,6 +1027,67 @@ fn first_operand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversion_bridges_preserve_categories_and_source() {
+        for (source, outer_skips) in [
+            (
+                "theorem t : True := by\r\n  conv' => skip; rfl;\r\n  skip\r\n",
+                1,
+            ),
+            (
+                "theorem t : True := by constructor <;> conv' => skip; rfl;",
+                0,
+            ),
+            (
+                "theorem t : True := by conv => tactic' => conv' => skip",
+                0,
+            ),
+        ] {
+            let parsed = parse_source_command(source.as_bytes()).unwrap();
+            assert_eq!(parsed.reconstruct_original(), source.as_bytes());
+            assert_eq!(
+                parsed.reconstruct_normalized().unwrap(),
+                source.replace("\r\n", "\n").as_bytes()
+            );
+            let mut pending = vec![parsed.syntax()];
+            let mut bridges = 0;
+            let mut skips = 0;
+            while let Some(syntax) = pending.pop() {
+                if let Syntax::Node { kind, args, .. } = syntax {
+                    if kind == &conv_kind("convTactic") {
+                        assert_eq!(args.len(), 3);
+                        assert!(matches!(&args[0], Syntax::Atom { val, .. } if val == "conv'"));
+                        assert_eq!(args[2].kind(), Some(&conv_kind("convSeq")));
+                        bridges += 1;
+                    }
+                    if kind == &parser_kind(&["Tactic", "skip"]) {
+                        skips += 1;
+                    }
+                    pending.extend(args);
+                }
+            }
+            assert_eq!(bridges, 1, "{source}");
+            assert_eq!(skips, outer_skips, "{source}");
+        }
+    }
+
+    #[test]
+    fn incomplete_conversion_bridges_and_empty_operands_are_refused() {
+        for tactic in [
+            "conv'",
+            "conv' skip",
+            "conv' =>",
+            "conv' at h => skip",
+            "conv' => ;",
+            "conv' => skip;;",
+            "conv' => { skip;; }",
+            "conv => conv' => skip",
+        ] {
+            let source = format!("theorem t : True := by {tactic}");
+            assert!(parse_source_command(source.as_bytes()).is_err(), "{source}");
+        }
+    }
 
     #[test]
     fn guards_keep_the_pinned_conv_kind_and_lossless_operands() {

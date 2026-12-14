@@ -11,7 +11,7 @@
 //! indices, names and patterns, `congr` (with its case tags, over-applied functions and
 //! implications), `ext`/`intro` into `∀`, `fun` and `let`, `pattern` (one occurrence, a list,
 //! `*`) and `conv in`, `conv at h`, `rw`/`rewrite`, `change`, `zeta`, `unfold`, `simp only`,
-//! `dsimp only`, `simp`, `delta`, `reduce`, `clear`, `apply`, `tactic =>`, `rfl`, `skip`, `done`, `·`, `{ }`,
+//! `dsimp only`, `simp`, `delta`, `reduce`, `clear`, `apply`, `tactic =>`, `tactic' =>`, `conv' =>`, `rfl`, `skip`, `done`, `·`, `{ }`,
 //! `( )`, `first`, `try`, `repeat`, `fail_if_success`, nested `conv =>` blocks, `calc` (with a
 //! first step that has no proof), `rw` abstracting as the pin's `kabstract`, and goal display
 //! through `trace_state`; then failures the pin reports and transparency boundaries.
@@ -2054,6 +2054,248 @@ const CONV_GUARD_REFUSED: &[(&str, &str, &str)] = &[
     (
         "GuardsLeaveTheGoal.lean",
         "example (x y : Nat) : x = y := by conv => lhs; guard_target = x\n",
+        "unsolved goals",
+    ),
+];
+
+
+/// Bridges expose the current frontier while preserving focus and deferred closes.
+#[test]
+fn conversion_tactic_bridges_preserve_frontiers_and_continuations() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace("tactic-bridges");
+    for (name, body) in TACTIC_BRIDGE_ACCEPTED {
+        std::fs::write(root.join(name), format!("{GOAL_CONTROL_HEADER}{body}")).unwrap();
+        if let Some((code, stdout)) = pinned(&lib, &root, name) {
+            assert_eq!((code, stdout.as_str()), (0, ""), "{name}: {stdout}");
+        }
+        let (code, stdout, stderr) = ours(&lib, &root, name);
+        assert_eq!(code, 0, "{name}: {stdout}{stderr}");
+        assert_eq!(stdout, "", "{name}: {stderr}");
+        assert!(stderr.is_empty(), "{name}: {stderr}");
+    }
+}
+
+/// Ordinary tactics inside the core bridge retain every conversion annotation.
+#[test]
+fn conversion_tactic_core_preserves_conversion_goal_display() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace("tactic-bridge-display");
+    let name = "BridgeDisplay.lean";
+    let body = r#"example (a b : Nat) : a + b = a + b := by
+  conv =>
+    lhs
+    congr
+    tactic' => trace_state
+    all_goals rfl
+"#;
+    std::fs::write(root.join(name), format!("{GOAL_CONTROL_HEADER}{body}")).unwrap();
+    let expected = pinned(&lib, &root, name);
+    if let Some((code, stdout)) = &expected {
+        assert_eq!(*code, 0, "{name}: {stdout}");
+    }
+    let (code, stdout, stderr) = ours(&lib, &root, name);
+    assert_eq!(code, 0, "{name}: {stdout}{stderr}");
+    assert!(stdout.contains("| a\n"), "{stdout}");
+    assert!(stdout.contains("| b\n"), "{stdout}");
+    assert!(stderr.is_empty(), "{name}: {stderr}");
+    if let Some((_, expected)) = expected {
+        assert_eq!(stdout, expected, "{name}: {stderr}");
+    }
+}
+
+/// Bridges cannot discard obligations or skip a failing body on an empty frontier.
+#[test]
+fn conversion_tactic_bridges_preserve_failures_and_obligations() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace("tactic-bridges-refused");
+    for (name, body, native_message) in TACTIC_BRIDGE_REFUSED {
+        std::fs::write(root.join(name), format!("{GOAL_CONTROL_HEADER}{body}")).unwrap();
+        if let Some((code, stdout)) = pinned(&lib, &root, name) {
+            assert_eq!(code, 1, "{name}: the pin accepted: {stdout}");
+        }
+        let (code, stdout, stderr) = ours(&lib, &root, name);
+        assert_eq!(code, 1, "{name}: {stdout}{stderr}");
+        assert!(
+            stdout.contains(": error") && stdout.contains(native_message),
+            "{name}: {stdout}{stderr}"
+        );
+        assert!(stderr.is_empty(), "{name}: {stderr}");
+        assert!(
+            !stdout.contains("unsupported tactic") && !stdout.contains("parse refused"),
+            "{name}: {stdout}"
+        );
+    }
+}
+
+const TACTIC_BRIDGE_ACCEPTED: &[(&str, &str)] = &[
+    (
+        "WholeFrontier.lean",
+        r#"example (a b : Nat) (h : a = b) : a + a = b + b := by
+  conv =>
+    lhs
+    congr
+    tactic' => all_goals exact h
+    tactic' => done
+"#,
+    ),
+    (
+        "ComposedBridges.lean",
+        r#"example (a b : Nat) (h : a = b) : a + a = b + b := by
+  conv =>
+    lhs
+    congr
+    tactic' =>
+      all_goals conv' => rw [h]
+"#,
+    ),
+    (
+        "FocusBoundary.lean",
+        r#"example (a b c d : Nat) (h : a = b) (k : c = d) : a + c = b + d := by
+  conv =>
+    lhs
+    congr
+    focus
+      tactic' => all_goals exact h
+    rw [k]
+"#,
+    ),
+    (
+        "FocusedTactic.lean",
+        r#"example (a b c d : Nat) (h : a = b) (k : c = d) : a + c = b + d := by
+  conv =>
+    lhs
+    congr
+    tactic => all_goals exact h
+    rw [k]
+"#,
+    ),
+    (
+        "BinderClose.lean",
+        r#"example (P Q : Nat → Prop) (h : ∀ n, P n = Q n) (hq : ∀ n, Q n) : ∀ n, P n := by
+  conv =>
+    intro n
+    tactic' => exact h n
+  exact hq
+"#,
+    ),
+    (
+        "BridgeRollback.lean",
+        r#"example (a b c : Nat) (h : a = b) (k : a = c) : a + a = c + c := by
+  conv =>
+    lhs
+    congr
+    first
+    | tactic' =>
+        exact h
+        fail
+    | tactic' =>
+        all_goals exact k
+"#,
+    ),
+    (
+        "RotateFrontier.lean",
+        r#"example (a b c d : Nat) (h : a = b) (k : c = d) : a + c = b + d := by
+  conv =>
+    lhs
+    congr
+    tactic' =>
+      rotate_left
+      exact k
+      exact h
+"#,
+    ),
+    (
+        "OrdinaryContinuation.lean",
+        r#"example (a b : Nat) (h : a = b) : a = b := by
+  conv' => rw [h]
+  rfl
+"#,
+    ),
+    (
+        "InlineConvBody.lean",
+        r#"example (a b c : Nat) (h : a = b) : a + c = b + c := by
+  conv' => arg 1; rw [h]; rfl
+"#,
+    ),
+    (
+        "SequenceConvOperand.lean",
+        r#"example (a b : Nat) (h : a = b) : (a = b) ∧ (a = b) := by
+  constructor <;> conv' => rw [h]; rfl;
+"#,
+    ),
+    (
+        "EmptyOrdinaryFrontier.lean",
+        r#"example : True := by
+  exact True.intro
+  conv' => tactic' => done
+"#,
+    ),
+    (
+        "UnchangedOrdinaryGoal.lean",
+        r#"example : True := by
+  conv' => skip
+  exact True.intro
+"#,
+    ),
+    (
+        "OuterProofBoundary.lean",
+        r#"example (a b : Nat) (h : a = b) (P : Prop) (hp : P) : (a + a = b + b) ∧ P := by
+  constructor
+  · conv =>
+      lhs
+      congr
+      tactic' => all_goals exact h
+  · exact hp
+"#,
+    ),
+    (
+        "TrailingConvSeparators.lean",
+        r#"example (n : Nat) : n = n := by conv' => rfl;
+example (n : Nat) : n = n := by conv' => { rfl; }
+"#,
+    ),
+];
+
+const TACTIC_BRIDGE_REFUSED: &[(&str, &str, &str)] = &[
+    (
+        "BridgeObligation.lean",
+        r#"axiom guarded (n : Nat) : False → n = n
+example (n : Nat) : n = n := by
+  conv =>
+    lhs
+    tactic' => apply guarded
+"#,
+        "There are unsolved goals",
+    ),
+    (
+        "EmptyBridgeFailure.lean",
+        r#"example (n : Nat) : n = n := by
+  conv =>
+    lhs
+    tactic' => rfl
+    tactic' => fail
+"#,
+        "explicit tactic failure",
+    ),
+    (
+        "OrdinaryBridgeNeedsEquality.lean",
+        r#"example : True := by
+  conv' => change True
+"#,
+        "Conversion-mode tactic found an invalid",
+    ),
+    (
+        "OrdinaryBridgeLeavesObligation.lean",
+        r#"example (a b : Nat) : a = b := by
+  conv' => skip
+"#,
         "unsolved goals",
     ),
 ];

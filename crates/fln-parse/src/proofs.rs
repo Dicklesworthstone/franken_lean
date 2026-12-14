@@ -389,6 +389,7 @@ pub(crate) fn tactic(
             "ac_nf",
             "ext1",
             "conv",
+            "conv'",
             "infer_instance",
             "exfalso",
             "false_or_by_contra",
@@ -429,6 +430,7 @@ pub(crate) fn tactic(
         TokenKind::Symbol(symbol) if symbol == "native_decide" => Some("native_decide"),
         TokenKind::Symbol(symbol) if symbol == "ac_nf0" => Some("ac_nf0"),
         TokenKind::Symbol(symbol) if symbol == "ac_nf" => Some("ac_nf"),
+        TokenKind::Symbol(symbol) if symbol == "conv'" => Some("conv'"),
         // `suffices` is a keyword token, not an identifier.
         TokenKind::Symbol(symbol) if symbol == "suffices" => Some("suffices"),
         TokenKind::Symbol(symbol) if symbol == "exists" => Some("exists"),
@@ -515,6 +517,7 @@ pub(crate) fn tactic(
         "generalize" => generalize(leaves, view, tokens, range, atom),
         "exists" => exists(leaves, view, tokens, range, atom),
         "conv" => conv::tactic(leaves, view, tokens, range, atom),
+        "conv'" => conv::tactic_core(leaves, view, tokens, range, atom),
         "by_cases" => by_cases(leaves, view, tokens, range, atom),
         "suffices" => suffices(leaves, view, tokens, range, atom),
         "change" => change(leaves, view, tokens, range, atom),

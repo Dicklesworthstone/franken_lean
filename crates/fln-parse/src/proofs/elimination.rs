@@ -1655,7 +1655,10 @@ fn chain_at(tokens: &[LexedToken], range: Range<usize>) -> Option<usize> {
 
 /// Whether the tactic at `at` takes a `tacticSeq` (or `conv`'s `convSeq`) after its head.
 fn sequence_operand(tokens: &[LexedToken], at: usize) -> bool {
-    word(tokens, at, "first") || word(tokens, at, "conv") || control_word(tokens, at).is_some()
+    word(tokens, at, "first")
+        || word(tokens, at, "conv")
+        || word(tokens, at, "conv'")
+        || control_word(tokens, at).is_some()
 }
 
 fn split(
@@ -1689,7 +1692,7 @@ fn split(
                 plan_choice(view, tokens, operand, range.end, baseline)?.end
             } else if let Some((keyword, kind)) = control_word(tokens, operand) {
                 plan_control(view, tokens, operand, range.end, baseline, keyword, kind)?.end
-            } else if word(tokens, operand, "conv") {
+            } else if word(tokens, operand, "conv") || word(tokens, operand, "conv'") {
                 block_end(view, tokens, operand, range.end, baseline)
             } else {
                 plain_end(view, tokens, cursor, range.end, baseline)
@@ -1810,9 +1813,9 @@ fn split(
                 return Err(refusal(view, tokens, in_at));
             }
             (Plan::Open(cursor, in_at, end), end)
-        } else if word(tokens, cursor, "conv") {
-            // `conv … => convSeq` takes the `;`s after it: it ends where a line returns to
-            // `baseline`.
+        } else if word(tokens, cursor, "conv") || word(tokens, cursor, "conv'") {
+            // `conv … => convSeq` and `conv' => convSeq` take the `;`s after them:
+            // they end where a line returns to `baseline`.
             let end = block_end(view, tokens, cursor, range.end, baseline);
             (Plan::Plain(cursor..end), end)
         } else {

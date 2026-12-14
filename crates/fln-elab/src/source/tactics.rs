@@ -1673,6 +1673,14 @@ impl Context {
                         proof.cursor += 1;
                         continue;
                     }
+                    if let Syntax::Node { kind, args, .. } = instruction
+                        && (kind == &conv::conv_kind("nestedTacticCore")
+                            || kind == &conv::conv_kind("convTactic"))
+                    {
+                        proof.cursor += 1;
+                        self.start_conv_bridge(proof, kind, args)?;
+                        continue;
+                    }
                     if extensionality::is_empty(instruction) {
                         self.require_declared_tactic(&["tacticFunext___"])?;
                         proof.cursor += 1;

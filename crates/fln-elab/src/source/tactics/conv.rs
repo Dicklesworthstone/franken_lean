@@ -140,8 +140,8 @@ pub(super) enum Finish<'a> {
         remaining: &'a [Syntax],
         body: &'a Syntax,
     },
-    /// `tactic => …` (`evalNestedTactic`): the goals left of shape `_ = ?m …` become conv goals
-    /// again (`remarkAsConvGoal`).
+    /// `tactic => …` and `tactic' => …`: the goals left of shape `_ = ?m …` become conv
+    /// goals again (`remarkAsConvGoal`).
     Tactic,
 }
 
@@ -495,6 +495,58 @@ impl Context {
         Ok(instructions)
     }
 
+    /// The unfocused bridges between ordinary and conversion tactics
+    /// (`evalNestedTacticCore` and `evalConvTactic`). The current goal, if any,
+    /// is already back on `proof.work`; both bridges also run on an empty frontier.
+    pub(super) fn start_conv_bridge<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        kind: &Name,
+        args: &'a [Syntax],
+    ) -> Result<(), NatDefinitionElabError> {
+        let core = kind == &conv_kind("nestedTacticCore");
+        if !core && kind != &conv_kind("convTactic") {
+            return Err(error(TacticError::MalformedScript));
+        }
+        self.require_declared_tactic(&["Lean", "Parser", "Tactic", "Conv", "conv"])?;
+        let [keyword, arrow, sequence] = args else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        expect_atom(
+            keyword,
+            if core { "tactic'" } else { "conv'" },
+            "conversion bridge keyword",
+        )?;
+        expect_atom(arrow, "=>", "conversion bridge arrow")?;
+        if !core {
+            // `conv'` evaluates its body directly: it neither creates a new
+            // equality goal nor closes or remarks the goals the body leaves.
+            let body = self.conv_instructions(sequence)?;
+            return self.start_macro_scope(proof, body);
+        }
+        let body = self.proof_instructions(sequence)?;
+        // `tactic'` keeps the conversion annotations and exposes every goal
+        // in the current scope. Suspended outer goals remain behind their
+        // barrier. Move deferred closes with their goals, without executing
+        // them or changing their order.
+        let boundary = proof
+            .work
+            .iter()
+            .rposition(|work| {
+                matches!(
+                    work,
+                    Work::EndScript(..)
+                        | Work::EndControl(_)
+                        | Work::EndAttempt(_)
+                        | Work::EndOptions(_)
+                )
+            })
+            .map_or(0, |position| position + 1);
+        let mut goals = proof.work.split_off(boundary);
+        goals.reverse();
+        self.start_conv_frame(proof, goals, body, Finish::Tactic)
+    }
+
     /// One conv instruction (or the `conv` tactic itself) on `goal`, the main goal.
     pub(super) fn conv_instruction<'a>(
         &mut self,
@@ -620,6 +672,10 @@ impl Context {
             "convTrace_state" => {
                 proof.work.push(Work::Goal(goal));
                 self.trace_proof_state(proof, instruction)
+            }
+            "nestedTacticCore" | "convTactic" => {
+                proof.work.push(Work::Goal(goal));
+                self.start_conv_bridge(proof, kind, args)
             }
             "nestedTactic" => {
                 let [keyword, arrow, sequence] = args.as_slice() else {
