@@ -765,15 +765,20 @@ mod tests {
     }
     #[test]
     fn deeply_nested_returning_loops_use_the_heap_without_quadratic_scan_work() {
+        // The bound is per nesting level: 1 MiB for 4800 levels is the 218 bytes a level that
+        // 128 KiB for 600 levels allowed, far less than one level's frames would take if the
+        // lowering recursed. It also absorbs the path's depth-independent frames, about 125 KB
+        // on a debug build (measured 2026-12-13), which 128 KiB alone no longer held.
+        const DEPTH: usize = 4800;
         std::thread::Builder::new()
-            .stack_size(128 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(|| {
                 let mut body = returning("payload");
-                for _ in 0..600 {
+                for _ in 0..DEPTH {
                     body = loop_(sequence(vec![body]));
                 }
                 let result = expanded(sequence(vec![body, returning("suffix")]));
-                assert_eq!(count(&result, "collection"), 600);
+                assert_eq!(count(&result, "collection"), DEPTH);
                 assert_eq!(count(&result, "payload"), 1);
                 assert_eq!(count(&result, "suffix"), 1);
             })
