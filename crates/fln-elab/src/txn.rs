@@ -423,79 +423,13 @@ impl ElabTxn {
         child: ElabTxn,
         outcome: TxnOutcome,
     ) -> Result<Option<Expr>, &'static str> {
-        self.verify_no_state_leaks(checkpoint)?;
-        let base = &checkpoint.snapshot;
-        if matches!(&outcome, TxnOutcome::CommitAll)
-            && !child
-                .decisions
-                .records()
-                .starts_with(base.decisions.records())
-        {
-            return Err("child replaced the inherited decision journal");
+        let (spent, overrun) = self.charge_child_work(checkpoint, &child.budget)?;
+        if overrun.is_some() {
+            return Err("max heartbeats exceeded");
         }
-        self.charge_child_work(&base.budget, &child.budget)?;
-        if child.budget.current_rec_depth != base.budget.current_rec_depth {
-            return Err("child left an unbalanced elaboration recursion depth");
-        }
-        match outcome {
-            TxnOutcome::CommitAll => {
-                for record in &child.decisions.records()[base.decisions.len()..] {
-                    self.decisions.record(record.clone());
-                }
-                self.env = child.env;
-                self.lctx = child.lctx;
-                self.mvars = child.mvars;
-                self.universes = child.universes;
-                self.constraints = child.constraints;
-                self.messages = child.messages;
-                self.info_tree = child.info_tree;
-                self.options = child.options;
-                self.seed = child.seed;
-                self.exposed_candidate = child.exposed_candidate;
-                self.nat_sub_model_cache = child.nat_sub_model_cache;
-                Ok(None)
-            }
-            TxnOutcome::CommitDiagnosticsOnly => {
-                self.messages = child.messages;
-                self.info_tree = child.info_tree;
-                self.decisions.record(DecisionRecord::TransactionRollback {
-                    branch_id: 0,
-                    reason: "commit_diagnostics_only".to_string(),
-                });
-                Ok(None)
-            }
-            TxnOutcome::Rollback => {
-                self.decisions.record(DecisionRecord::TransactionRollback {
-                    branch_id: 0,
-                    reason: "explicit_rollback".to_string(),
-                });
-                Ok(None)
-            }
-            TxnOutcome::ExposeCandidate {
-                candidate,
-                obligations,
-            } => {
-                self.exposed_candidate = Some(ExposedCandidate {
-                    expression: candidate.clone(),
-                    obligations,
-                    env: child.env,
-                    lctx: child.lctx,
-                    mvars: child.mvars,
-                    universes: child.universes,
-                    constraints: child.constraints,
-                    options: child.options,
-                    seed: child.seed,
-                });
-                Ok(Some(candidate))
-            }
-            TxnOutcome::Fork { alternatives_count } => {
-                self.decisions.record(DecisionRecord::TransactionFork {
-                    branch_id: 0,
-                    num_alternatives: alternatives_count,
-                });
-                Ok(None)
-            }
-        }
+        let disposition = TxnDispositionV1::from_txn_outcome(outcome);
+        self.publish_child(&checkpoint.snapshot, child, disposition, spent)
+            .map(|resolution| resolution.exposed_candidate)
     }
 
     /// Resolve a child transaction wrapped in the canonical three-way [`Outcome`]
@@ -505,7 +439,6 @@ impl ElabTxn {
     /// child tasks, and heartbeat budget overruns still charge spent child work
     /// (unless the parent checkpoint itself was already corrupted), while
     /// publishing zero semantic state, diagnostics, InfoTree nodes, or candidates.
-    #[allow(clippy::too_many_lines)]
     pub fn resolve_child_outcome(
         &mut self,
         checkpoint: &TxnCheckpoint,
@@ -513,35 +446,11 @@ impl ElabTxn {
         outcome: Outcome<TxnDispositionV1>,
         drain: ChildTaskDrain,
     ) -> Outcome<TxnResolution> {
-        if let Err(msg) = self.verify_no_state_leaks(checkpoint) {
-            return Outcome::InternalFault(InternalFault::new("FL-INV-07", msg));
-        }
-        let base = &checkpoint.snapshot;
-        if self.budget.heartbeats_consumed < base.budget.heartbeats_consumed {
-            return Outcome::InternalFault(InternalFault::new(
-                "FL-INV-07",
-                "parent heartbeat accounting moved backwards",
-            ));
-        }
-        let Some(spent) = child
-            .budget
-            .heartbeats_consumed
-            .checked_sub(base.budget.heartbeats_consumed)
-        else {
-            return Outcome::InternalFault(InternalFault::new(
-                "FL-INV-07",
-                "child heartbeat accounting moved backwards",
-            ));
+        let fault = |msg| Outcome::InternalFault(InternalFault::new("FL-INV-07", msg));
+        let (spent, overrun) = match self.charge_child_work(checkpoint, &child.budget) {
+            Ok(charged) => charged,
+            Err(msg) => return fault(msg),
         };
-        let Some(total) = self.budget.heartbeats_consumed.checked_add(spent) else {
-            self.budget.heartbeats_consumed = u64::MAX;
-            return Outcome::InternalFault(InternalFault::new(
-                "FL-INV-07",
-                "heartbeat counter overflow",
-            ));
-        };
-        self.budget.heartbeats_consumed = total;
-        let overrun = self.budget.max_heartbeats > 0 && total > self.budget.max_heartbeats;
 
         let disposition = match outcome {
             Outcome::Complete(disp) => disp,
@@ -550,40 +459,37 @@ impl ElabTxn {
         };
 
         if !drain.is_fully_drained() {
-            return Outcome::InternalFault(InternalFault::new(
-                "FL-INV-07",
-                "undrained child tasks at transaction boundary",
-            ));
+            return fault("undrained child tasks at transaction boundary");
         }
 
-        if overrun {
-            let usage = ResourceUsage {
-                reason: ResourceReason::Heartbeats {
-                    consumed: total,
-                    limit: self.budget.max_heartbeats,
-                },
-                allowed: self.budget.max_heartbeats,
-                observed: total,
-            };
+        if let Some(usage) = overrun {
             return Outcome::Inconclusive(Inconclusive::resource(usage));
         }
+        match self.publish_child(&checkpoint.snapshot, child, disposition, spent) {
+            Ok(resolution) => Outcome::complete(resolution),
+            Err(msg) => fault(msg),
+        }
+    }
 
+    /// Both resolution APIs reach this point only after charging the child.
+    /// Check every publication precondition before changing any parent product.
+    fn publish_child(
+        &mut self,
+        base: &Self,
+        child: Self,
+        disposition: TxnDispositionV1,
+        spent: u64,
+    ) -> Result<TxnResolution, &'static str> {
         if matches!(&disposition, TxnDispositionV1::CommitAll)
             && !child
                 .decisions
                 .records()
                 .starts_with(base.decisions.records())
         {
-            return Outcome::InternalFault(InternalFault::new(
-                "FL-INV-07",
-                "child replaced the inherited decision journal",
-            ));
+            return Err("child replaced the inherited decision journal");
         }
         if child.budget.current_rec_depth != base.budget.current_rec_depth {
-            return Outcome::InternalFault(InternalFault::new(
-                "FL-INV-07",
-                "child left an unbalanced elaboration recursion depth",
-            ));
+            return Err("child left an unbalanced elaboration recursion depth");
         }
 
         let disposition_name = disposition.disposition_name();
@@ -602,7 +508,9 @@ impl ElabTxn {
                 self.options = child.options;
                 self.seed = child.seed;
                 self.exposed_candidate = child.exposed_candidate;
+                self.checked_locals = child.checked_locals;
                 self.nat_sub_model_cache = child.nat_sub_model_cache;
+                self.registry_cache = child.registry_cache;
                 None
             }
             TxnDispositionV1::CommitDiagnosticsOnly => {
@@ -647,7 +555,7 @@ impl ElabTxn {
             }
         };
 
-        Outcome::complete(TxnResolution {
+        Ok(TxnResolution {
             schema_version: TXN_DISPOSITION_VERSION,
             disposition_name,
             heartbeats_charged: spent,
@@ -776,9 +684,11 @@ impl ElabTxn {
 
     fn charge_child_work(
         &mut self,
-        base: &ElabBudget,
+        checkpoint: &TxnCheckpoint,
         child: &ElabBudget,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(u64, Option<ResourceUsage>), &'static str> {
+        self.verify_no_state_leaks(checkpoint)?;
+        let base = &checkpoint.snapshot.budget;
         if self.budget.heartbeats_consumed < base.heartbeats_consumed {
             return Err("parent heartbeat accounting moved backwards");
         }
@@ -789,10 +699,16 @@ impl ElabTxn {
         let total = self.budget.heartbeats_consumed.checked_add(spent);
         self.budget.heartbeats_consumed = total.unwrap_or(u64::MAX);
         let total = total.ok_or("heartbeat counter overflow")?;
-        if self.budget.max_heartbeats > 0 && total > self.budget.max_heartbeats {
-            return Err("max heartbeats exceeded");
-        }
-        Ok(())
+        let limit = self.budget.max_heartbeats;
+        let overrun = (limit > 0 && total > limit).then_some(ResourceUsage {
+            reason: ResourceReason::Heartbeats {
+                consumed: total,
+                limit,
+            },
+            allowed: limit,
+            observed: total,
+        });
+        Ok((spent, overrun))
     }
 
     /// Compare semantic values and indexes, not merely their cardinalities.
@@ -826,6 +742,11 @@ impl ElabTxn {
         }
         if self.seed != base.seed {
             return Err("leak detected: deterministic seed modified after rollback");
+        }
+        if self.allow_unsafe != base.allow_unsafe
+            || self.quasi_pattern_approx != base.quasi_pattern_approx
+        {
+            return Err("leak detected: assignment policy modified after rollback");
         }
         if self.budget.max_heartbeats != base.budget.max_heartbeats
             || self.budget.max_rec_depth != base.budget.max_rec_depth
@@ -969,6 +890,72 @@ mod tests {
             txn.decisions.records()[1],
             DecisionRecord::TransactionFork { .. }
         ));
+    }
+
+    #[test]
+    fn both_resolvers_charge_refused_journal_replacements_without_publishing() {
+        let mut parent = transaction();
+        parent.decisions.record(DecisionRecord::TransactionFork {
+            branch_id: 1,
+            num_alternatives: 2,
+        });
+        parent.budget.heartbeats_consumed = 7;
+        let checkpoint = parent.checkpoint();
+        let mut child = parent.child_txn();
+        child.decisions.truncate(0);
+        child.budget.heartbeats_consumed += 3;
+        declare(&mut child, "private");
+        let mut typed = parent.clone();
+        assert!(matches!(
+            typed.resolve_child_outcome(
+                &checkpoint,
+                child.clone(),
+                Outcome::complete(TxnDispositionV1::CommitAll),
+                ChildTaskDrain::NONE,
+            ),
+            Outcome::InternalFault(_)
+        ));
+        assert_eq!(
+            parent.commit_outcome(&checkpoint, child, TxnOutcome::CommitAll),
+            Err("child replaced the inherited decision journal")
+        );
+        assert_eq!(parent.budget.heartbeats_consumed, 10);
+        assert_eq!(parent, typed);
+        parent.verify_no_state_leaks(&checkpoint).unwrap();
+    }
+
+    #[test]
+    fn both_resolvers_detect_changed_parent_assignment_policy() {
+        for safety in [false, true] {
+            let mut parent = transaction();
+            let checkpoint = parent.checkpoint();
+            let mut child = parent.child_txn();
+            declare(&mut child, "private");
+            child.budget.heartbeats_consumed = 5;
+            if safety {
+                parent.allow_unsafe = true;
+            } else {
+                parent.quasi_pattern_approx = true;
+            }
+            let changed = parent.clone();
+            assert!(parent.verify_no_term_leaks(&checkpoint).is_err());
+            assert!(
+                parent
+                    .commit_outcome(&checkpoint, child.clone(), TxnOutcome::CommitAll)
+                    .is_err()
+            );
+            assert_eq!(parent, changed);
+            assert!(matches!(
+                parent.resolve_child_outcome(
+                    &checkpoint,
+                    child,
+                    Outcome::complete(TxnDispositionV1::CommitAll),
+                    ChildTaskDrain::NONE,
+                ),
+                Outcome::InternalFault(_)
+            ));
+            assert_eq!(parent, changed);
+        }
     }
 
     #[test]

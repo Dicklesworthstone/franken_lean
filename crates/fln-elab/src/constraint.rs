@@ -448,9 +448,9 @@ impl ElabTxn {
         if cancelled() {
             return Err(cancelled_error());
         }
-        self.mvars = trial.mvars;
-        self.universes = trial.universes;
-        self.constraints = trial.constraints;
+        // Publish the complete solve, including validation retained by the
+        // selected batch. A cancelled resumption above pays only for its work.
+        *self = trial;
         Ok(report)
     }
 
@@ -587,9 +587,9 @@ impl ElabTxn {
                 UnificationError::Cancelled,
             ));
         }
-        self.mvars = trial.mvars;
-        self.universes = trial.universes;
-        self.constraints = trial.constraints;
+        // The trial is a private copy of this transaction. Retain the same
+        // checked context as a direct unification after the last stop check.
+        *self = trial;
         Ok(ConstraintSolveReport {
             solved: selected.into_iter().collect(),
             unification,
@@ -795,6 +795,152 @@ mod tests {
 
     fn numeral(value: u64) -> Expr {
         Expr::lit(Literal::Nat(NatLit::from_u64(value)))
+    }
+
+    fn scoped_equation(txn: &mut ElabTxn, name: &str) -> ConstraintId {
+        let id = mvar(name);
+        txn.mvars.declare(
+            id.clone(),
+            id.0.clone(),
+            Expr::sort(Level::one()),
+            txn.lctx.clone(),
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        txn.postpone(
+            ConstraintKind::DefEq {
+                lhs: Expr::mvar(id),
+                rhs: nat(),
+            },
+            0,
+        )
+    }
+
+    #[test]
+    fn queued_and_resumed_assignments_retain_only_successful_validation_work() {
+        use std::cell::Cell;
+
+        let (mut txn, budget, _) = solver_transaction();
+        let local = FVarId(Name::from_components(["saved"]));
+        txn.lctx
+            .add_let(local.clone(), local.0.clone(), nat(), numeral(7));
+        let first = scoped_equation(&mut txn, "first");
+        let polls = Cell::new(0);
+        let mut cancelled = txn.clone();
+        let cold = txn
+            .solve_constraints_with(&[first], budget, &|| {
+                polls.set(polls.get() + 1);
+                false
+            })
+            .unwrap();
+        assert!(txn.checked_locals.is_some());
+        let remaining = Cell::new(polls.get());
+        let result = cancelled.solve_constraints_with(&[first], budget, &|| {
+            remaining.set(remaining.get() - 1);
+            remaining.get() == 0
+        });
+        assert!(matches!(
+            result,
+            Err(ConstraintSolveError::Unification(
+                UnificationError::Cancelled
+            ))
+        ));
+        assert!(cancelled.checked_locals.is_none());
+        assert!(cancelled.constraints.constraints().contains_key(&first));
+        assert!(!cancelled.mvars.is_assigned(&mvar("first")));
+        assert_eq!(
+            cancelled.budget.heartbeats_consumed,
+            txn.budget.heartbeats_consumed
+        );
+
+        let second = scoped_equation(&mut txn, "second");
+        let warm = txn
+            .solve_constraints_with(&[second], budget, &|| false)
+            .unwrap();
+        assert_eq!(
+            cold.unification.kernel_checks,
+            warm.unification.kernel_checks
+        );
+        assert!(warm.unification.unifier_steps < cold.unification.unifier_steps);
+        // With exactly the warm allowance a fresh solve stops before it can
+        // publish. The same constraint fits after the saved telescope was checked.
+        let exact = UnificationBudget {
+            max_steps: warm.unification.unifier_steps,
+            ..budget
+        };
+        let mut fresh = cancelled.clone();
+        assert!(matches!(
+            fresh.solve_constraints_with(&[first], exact, &|| false),
+            Err(ConstraintSolveError::Unification(
+                UnificationError::StepLimit { .. }
+            ))
+        ));
+        assert!(fresh.constraints.constraints().contains_key(&first));
+        assert!(!fresh.mvars.is_assigned(&mvar("first")));
+        let detached = cancelled.constraints.remove(&first).unwrap();
+        cancelled
+            .resume_constraints_with(&[detached], budget, &|| false)
+            .unwrap();
+        assert!(cancelled.checked_locals.is_some());
+        let retry = scoped_equation(&mut cancelled, "retry");
+        let resumed = cancelled
+            .solve_constraints_with(&[retry], exact, &|| false)
+            .unwrap();
+        assert_eq!(
+            resumed.unification.kernel_checks,
+            cold.unification.kernel_checks
+        );
+        // The same name with a different value must go through K1 again.
+        cancelled.lctx.truncate(0);
+        cancelled.lctx.add_let(local.clone(), local.0, nat(), nat());
+        let bad = scoped_equation(&mut cancelled, "bad");
+        assert!(matches!(
+            cancelled.solve_constraints_with(&[bad], budget, &|| false),
+            Err(ConstraintSolveError::Unification(
+                UnificationError::AssignmentCheck { .. }
+            ))
+        ));
+        assert!(!cancelled.mvars.is_assigned(&mvar("bad")));
+        assert!(cancelled.constraints.constraints().contains_key(&bad));
+    }
+
+    #[test]
+    fn child_commits_transfer_validation_work_and_rollbacks_discard_it() {
+        use crate::txn::{ChildTaskDrain, TxnDispositionV1, TxnOutcome};
+
+        let (mut parent, budget, _) = solver_transaction();
+        let local = FVarId(Name::from_components(["saved"]));
+        parent
+            .lctx
+            .add_let(local.clone(), local.0, nat(), numeral(1));
+        let checkpoint = parent.checkpoint();
+        let mut child = parent.child_txn();
+        scoped_equation(&mut child, "child");
+        child
+            .unify(&Expr::mvar(mvar("child")), &nat(), budget)
+            .unwrap();
+        assert!(child.checked_locals.is_some());
+        parent
+            .commit_outcome(&checkpoint, child.clone(), TxnOutcome::Rollback)
+            .unwrap();
+        assert!(parent.checked_locals.is_none());
+        let mut typed = parent.clone();
+        parent
+            .commit_outcome(&checkpoint, child.clone(), TxnOutcome::CommitAll)
+            .unwrap();
+        assert!(matches!(
+            typed.resolve_child_outcome(
+                &checkpoint,
+                child,
+                Outcome::complete(TxnDispositionV1::CommitAll),
+                ChildTaskDrain::NONE,
+            ),
+            Outcome::Complete(_)
+        ));
+        assert_eq!(parent, typed);
+        assert!(parent.checked_locals.is_some());
+        assert!(typed.checked_locals.is_some());
     }
 
     fn pi(domain: Expr, body: Expr) -> Expr {

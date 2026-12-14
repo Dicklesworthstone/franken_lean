@@ -115,7 +115,10 @@ pub struct MetavarStore {
     /// In a temporary metavariable scope, only declarations created inside it
     /// are assignable. Checkpoints carry this permission set with their store.
     assignment_scope: Option<HashSet<MVarId>>,
-    /// Reverse edges from types, local contexts, assignment values and explicit reads.
+    /// A replacement declaration retires only its own type and telescope edges.
+    /// An assignment or explicit read can require the very same edge.
+    declaration_readers: HashMap<MVarId, HashSet<MVarId>>,
+    /// Reverse edges from assignment values and explicit reads.
     readers: HashMap<MVarId, HashSet<MVarId>>,
     /// The next index the unifier may use for a fresh local (`_fln_unify_local.N`).
     unify_locals: FreshLocalCounter,
@@ -132,6 +135,7 @@ enum MVarUndo {
         prev_decl: Option<MetavarDecl>,
         added_to_scope: bool,
         added_readers: Vec<MVarId>,
+        removed_readers: Vec<MVarId>,
     },
     Assigned {
         id: MVarId,
@@ -267,6 +271,15 @@ fn apply_beta(f: &Expr, arguments: &[Expr]) -> Result<Expr, fln_core::expr::TooM
     }
 }
 
+fn remove_reader(graph: &mut HashMap<MVarId, HashSet<MVarId>>, read: &MVarId, reader: &MVarId) {
+    if let Some(readers) = graph.get_mut(read) {
+        readers.remove(reader);
+        if readers.is_empty() {
+            graph.remove(read);
+        }
+    }
+}
+
 impl MetavarStore {
     pub fn new() -> Self {
         Self::default()
@@ -327,9 +340,8 @@ impl MetavarStore {
         self.decls.get(id)
     }
 
-    /// Insert a generalized dependency only into a saved scope that already
-    /// contains its auto-bound anchor. Other scopes and all metavariable
-    /// metadata stay intact. The caller meters the declaration/context walks.
+    /// Record the trail position so nested commits can still be rolled back
+    /// by their enclosing trial.
     pub(crate) fn begin_trial(&mut self) -> usize {
         self.undo.active += 1;
         self.undo.entries.len()
@@ -357,6 +369,7 @@ impl MetavarStore {
                     prev_decl,
                     added_to_scope,
                     added_readers,
+                    removed_readers,
                 } => {
                     match prev_decl {
                         Some(decl) => {
@@ -371,12 +384,14 @@ impl MetavarStore {
                     }
                     for read in added_readers {
                         undone += 1;
-                        if let Some(readers) = self.readers.get_mut(&read) {
-                            readers.remove(&id);
-                            if readers.is_empty() {
-                                self.readers.remove(&read);
-                            }
-                        }
+                        remove_reader(&mut self.declaration_readers, &read, &id);
+                    }
+                    for read in removed_readers {
+                        undone += 1;
+                        self.declaration_readers
+                            .entry(read)
+                            .or_default()
+                            .insert(id.clone());
                     }
                 }
                 MVarUndo::Assigned {
@@ -388,12 +403,7 @@ impl MetavarStore {
                     self.revision = AssignmentRevision(prev_revision);
                     for dep in added_readers {
                         undone += 1;
-                        if let Some(readers) = self.readers.get_mut(&dep) {
-                            readers.remove(&id);
-                            if readers.is_empty() {
-                                self.readers.remove(&dep);
-                            }
-                        }
+                        remove_reader(&mut self.readers, &dep, &id);
                     }
                 }
             }
@@ -405,6 +415,9 @@ impl MetavarStore {
         undone
     }
 
+    /// Insert a generalized dependency only into a saved scope that already
+    /// contains its auto-bound anchor. Other scopes and all metavariable
+    /// metadata stay intact. The caller meters the declaration/context walks.
     pub(crate) fn insert_local_before(
         &mut self,
         id: &MVarId,
@@ -440,16 +453,17 @@ impl MetavarStore {
                 }
             }
         }
-        let mut dependencies = self.collect_mvars(&local.type_);
-        if let Some(value) = &local.value {
-            dependencies.extend(self.collect_mvars(value));
-        }
+        let dependencies =
+            Self::collect_from(std::iter::once(&local.type_).chain(&local.value), None);
         self.decls
             .get_mut(id)
             .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
             .lctx = lctx;
         for read in dependencies {
-            self.readers.entry(read).or_default().insert(id.clone());
+            self.declaration_readers
+                .entry(read)
+                .or_default()
+                .insert(id.clone());
         }
         Ok(true)
     }
@@ -489,8 +503,8 @@ impl MetavarStore {
         self.assignments.get(id).map(|a| &a.expr)
     }
 
-    /// Declare a metavariable and record the unresolved dependencies of its
-    /// type and local context, including local let-values hidden by metadata.
+    /// Declare a metavariable and index its type and local context, including
+    /// local let-values hidden by metadata. Replacement drops obsolete reads.
     #[allow(clippy::too_many_arguments)]
     pub fn declare(
         &mut self,
@@ -526,17 +540,22 @@ impl MetavarStore {
         } else {
             false
         };
-        let mut read_mvars = self.collect_mvars(&type_);
-        for local in lctx.decls() {
-            read_mvars.extend(self.collect_mvars(&local.type_));
-            if let Some(value) = &local.value {
-                read_mvars.extend(self.collect_mvars(value));
+        let read_mvars = Self::declaration_reads(&type_, &lctx);
+        let mut removed_readers = Vec::new();
+        if let Some(previous) = self.decls.get(&id) {
+            for read in Self::declaration_reads(&previous.type_, &previous.lctx) {
+                if !read_mvars.contains(&read) {
+                    remove_reader(&mut self.declaration_readers, &read, &id);
+                    if self.undo.active > 0 {
+                        removed_readers.push(read);
+                    }
+                }
             }
         }
         let mut added_readers = Vec::new();
         for read in read_mvars {
             let inserted = self
-                .readers
+                .declaration_readers
                 .entry(read.clone())
                 .or_default()
                 .insert(id.clone());
@@ -564,6 +583,7 @@ impl MetavarStore {
                 prev_decl,
                 added_to_scope,
                 added_readers,
+                removed_readers,
             });
         }
         self.decls.get(&id).unwrap()
@@ -599,8 +619,16 @@ impl MetavarStore {
         if self.assignments.contains_key(&id) {
             return Err(MetavarError::AlreadyAssigned { id });
         }
-        let dependencies = self.collect_mvars(&val);
-        if dependencies.contains(&id) {
+        // A direct alias reads the declaration even after the alias has a
+        // value. Follow existing values for cycle detection only. Flattening
+        // the reader edges would lose dependencies in those declarations.
+        let dependencies = Self::collect_from(std::iter::once(&val), None);
+        let values = dependencies
+            .iter()
+            .filter_map(|dep| self.get_assigned_expr(dep));
+        if dependencies.contains(&id)
+            || Self::collect_from(values, Some(&self.assignments)).contains(&id)
+        {
             return Err(MetavarError::OccursCheckFailed { id });
         }
         let wake_ups = self.targeted_wake_up(&id);
@@ -647,11 +675,15 @@ impl MetavarStore {
         let mut affected = HashSet::new();
         let mut pending = vec![id];
         while let Some(current) = pending.pop() {
-            if let Some(readers) = self.readers.get(current) {
-                for reader in readers {
-                    if reader != id && affected.insert(reader.clone()) {
-                        pending.push(reader);
-                    }
+            for reader in self
+                .declaration_readers
+                .get(current)
+                .into_iter()
+                .chain(self.readers.get(current))
+                .flatten()
+            {
+                if reader != id && affected.insert(reader.clone()) {
+                    pending.push(reader);
                 }
             }
         }
@@ -794,16 +826,34 @@ impl MetavarStore {
     /// assignment edge. Shared terms and repeated assignment references are
     /// scanned once, without recursion or expression expansion.
     pub fn collect_mvars(&self, expr: &Expr) -> HashSet<MVarId> {
+        Self::collect_from(std::iter::once(expr), Some(&self.assignments))
+    }
+
+    /// Keep direct references stable even when an alias is assigned between
+    /// declaration and replacement. Wake-up follows assignment edges separately.
+    fn declaration_reads(type_: &Expr, lctx: &LocalContext) -> HashSet<MVarId> {
+        let fields = lctx
+            .decls()
+            .iter()
+            .flat_map(|local| std::iter::once(&local.type_).chain(&local.value));
+        Self::collect_from(std::iter::once(type_).chain(fields), None)
+    }
+
+    fn collect_from<'a>(
+        roots: impl IntoIterator<Item = &'a Expr>,
+        assignments: Option<&'a HashMap<MVarId, MetavarAssignment>>,
+    ) -> HashSet<MVarId> {
         let mut mvars = HashSet::new();
         let mut visited = HashSet::new();
-        let mut pending = vec![expr];
-        while let Some(current) = pending.pop() {
+        let mut roots = roots.into_iter();
+        let mut pending = Vec::new();
+        while let Some(current) = pending.pop().or_else(|| roots.next()) {
             if !current.has_expr_mvar() || !visited.insert(std::ptr::from_ref(current.node())) {
                 continue;
             }
             match current.node() {
                 ExprNode::MVar { id } => {
-                    if let Some(assignment) = self.assignments.get(id) {
+                    if let Some(assignment) = assignments.and_then(|map| map.get(id)) {
                         pending.push(&assignment.expr);
                     } else {
                         mvars.insert(id.clone());
@@ -1281,6 +1331,224 @@ mod tests {
             HashSet::from([reader.clone()])
         );
         assert_eq!(store.targeted_wake_up(&value_dep), HashSet::from([reader]));
+    }
+
+    #[test]
+    fn replacing_a_telescope_wakes_only_the_current_constraint_readers() {
+        use crate::constraint::{ConstraintKind, ConstraintQueue};
+
+        let mut store = MetavarStore::new();
+        let old_ty = declare(&mut store, "old_ty");
+        let old_val = declare(&mut store, "old_val");
+        let current = declare(&mut store, "current");
+        let reader = declare(&mut store, "reader");
+        let mut locals = LocalContext::new();
+        let name = Name::from_components(["saved"]);
+        locals.add_let(
+            FVarId(name.clone()),
+            name,
+            Expr::sort(Level::one()),
+            metadata(Expr::mvar(old_val.clone())),
+        );
+        store.declare(
+            reader.clone(),
+            reader.0.clone(),
+            Expr::mvar(old_ty.clone()),
+            locals,
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        store.declare(
+            reader.clone(),
+            reader.0.clone(),
+            metadata(Expr::mvar(current.clone())),
+            LocalContext::new(),
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        let mut queue = ConstraintQueue::new();
+        let waiting = queue.enqueue(
+            ConstraintKind::DefEq {
+                lhs: Expr::mvar(reader.clone()),
+                rhs: Expr::sort(Level::zero()),
+            },
+            HashSet::from([reader]),
+            0,
+        );
+        for unrelated in [old_ty, old_val] {
+            let woken = queue
+                .assign_mvar(
+                    &mut store,
+                    unrelated,
+                    Expr::sort(Level::zero()),
+                    AssignmentJustification::DirectDefEq,
+                )
+                .unwrap();
+            assert!(woken.is_empty());
+            assert!(queue.constraints().contains_key(&waiting));
+        }
+        let woken = queue
+            .assign_mvar(
+                &mut store,
+                current,
+                Expr::sort(Level::zero()),
+                AssignmentJustification::DirectDefEq,
+            )
+            .unwrap();
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].id, waiting);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn assignment_order_preserves_reads_in_an_already_assigned_alias_type() {
+        use crate::constraint::{ConstraintKind, ConstraintQueue};
+
+        for alias_first in [false, true] {
+            let mut store = MetavarStore::new();
+            let input = declare(&mut store, "input");
+            let alias = declare(&mut store, "alias");
+            let reader = declare(&mut store, "reader");
+            store.declare(
+                alias.clone(),
+                alias.0.clone(),
+                Expr::mvar(input.clone()),
+                LocalContext::new(),
+                MetavarKind::Natural,
+                0,
+                None,
+            );
+            let original = store.clone();
+            let mark = store.begin_trial();
+            let mut assignments = [
+                (alias.clone(), Expr::sort(Level::zero())),
+                (reader.clone(), metadata(Expr::mvar(alias))),
+            ];
+            if !alias_first {
+                assignments.reverse();
+            }
+            for (id, value) in assignments {
+                store
+                    .assign(id, value, AssignmentJustification::UserGiven)
+                    .unwrap();
+            }
+            // A ground instantiation still depends on the alias's declared type.
+            let kind = ConstraintKind::DefEq {
+                lhs: Expr::mvar(reader.clone()),
+                rhs: Expr::sort(Level::zero()),
+            };
+            assert_eq!(kind.dependencies(&store), HashSet::from([input.clone()]));
+            let mut queue = ConstraintQueue::new();
+            let waiting = queue.enqueue(kind, HashSet::from([reader]), 0);
+            let woken = queue
+                .assign_mvar(
+                    &mut store,
+                    input,
+                    Expr::sort(Level::one()),
+                    AssignmentJustification::UserGiven,
+                )
+                .unwrap();
+            assert_eq!(woken.len(), 1, "alias_first={alias_first}");
+            assert_eq!(woken[0].id, waiting);
+            store.rollback_trial(mark);
+            assert_eq!(store, original);
+        }
+    }
+
+    #[test]
+    fn replacing_a_declaration_after_an_alias_assignment_removes_its_original_read() {
+        for assign_first in [false, true] {
+            let mut store = MetavarStore::new();
+            let alias = declare(&mut store, "alias");
+            let input = declare(&mut store, "input");
+            let id = MVarId(Name::from_components(["reader"]));
+            let assign = |store: &mut MetavarStore| {
+                store
+                    .assign(
+                        alias.clone(),
+                        Expr::mvar(input.clone()),
+                        AssignmentJustification::DirectDefEq,
+                    )
+                    .unwrap();
+            };
+            if assign_first {
+                assign(&mut store);
+            }
+            store.declare(
+                id.clone(),
+                id.0.clone(),
+                Expr::mvar(alias.clone()),
+                LocalContext::new(),
+                MetavarKind::Natural,
+                0,
+                None,
+            );
+            if !assign_first {
+                assign(&mut store);
+            }
+            assert_eq!(
+                store.targeted_wake_up(&input),
+                HashSet::from([alias.clone(), id])
+            );
+            declare(&mut store, "reader");
+            assert_eq!(store.targeted_wake_up(&input), HashSet::from([alias]));
+        }
+    }
+
+    #[test]
+    fn overlapping_reads_survive_replacement_and_nested_trial_rollback() {
+        let mut store = MetavarStore::new();
+        let a = declare(&mut store, "a");
+        let b = declare(&mut store, "b");
+        let c = declare(&mut store, "c");
+        let id = declare(&mut store, "reader");
+        let replace = |store: &mut MetavarStore, input: &MVarId| {
+            store.declare(
+                id.clone(),
+                id.0.clone(),
+                Expr::mvar(input.clone()),
+                LocalContext::new(),
+                MetavarKind::Natural,
+                0,
+                None,
+            );
+        };
+        replace(&mut store, &a);
+        let original = store.clone();
+        let outer = store.begin_trial();
+        replace(&mut store, &b);
+        assert!(store.targeted_wake_up(&a).is_empty());
+        let inner = store.begin_trial();
+        replace(&mut store, &c);
+        store.commit_trial(inner);
+        assert!(store.targeted_wake_up(&b).is_empty());
+        assert_eq!(store.targeted_wake_up(&c), HashSet::from([id.clone()]));
+        store.rollback_trial(outer);
+        assert_eq!(store, original);
+
+        // Each former declaration edge is still independently required.
+        store.register_reader(a.clone(), id.clone());
+        replace(&mut store, &b);
+        store
+            .assign(
+                id.clone(),
+                Expr::mvar(b.clone()),
+                AssignmentJustification::UserGiven,
+            )
+            .unwrap();
+        let baseline = store.clone();
+        let outer = store.begin_trial();
+        replace(&mut store, &c);
+        let inner = store.begin_trial();
+        replace(&mut store, &a);
+        store.rollback_trial(inner);
+        store.commit_trial(outer);
+        for input in [&a, &b, &c] {
+            assert_eq!(store.targeted_wake_up(input), HashSet::from([id.clone()]));
+        }
+        assert!(baseline.targeted_wake_up(&c).is_empty());
     }
 
     #[test]
