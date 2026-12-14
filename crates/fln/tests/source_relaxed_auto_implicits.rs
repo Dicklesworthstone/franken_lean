@@ -229,6 +229,120 @@ fn anonymous_instances_infer_multi_letter_term_indices_before_their_bodies() {
 
 const RELAX_TYPES: &str = "set_option backward.isDefEq.respectTransparency.types false in\n";
 
+// Lean 4.36, tests/elab/9077.lean, scenarios 2 and 3. The expected argument
+// is well typed at implicit transparency. Search must nevertheless obtain a
+// dictionary for Copy α at instance transparency before it can use that value.
+fn dictionary_assignment(extra: &str, carrier: &str, binder: &str) -> String {
+    format!(
+        r#"class Dict (α : Type) where
+  n : Nat
+@[implicit_reducible] def Copy (α : Type) := α
+axiom Key (α : Type) {binder} : Type
+class Need (β : Type) where
+  n : Nat
+instance selectKey (α : Type) [d : Dict α] : Need (@Key α d) where
+  n := 7
+{extra}def selected (α : Type) [d : Dict α] : Need (@Key {carrier} d) := inferInstance"#
+    )
+}
+
+const COPY_DICT: &str = "instance copied (α : Type) [d : Dict α] : Dict (Copy α) := d\n";
+const OTHER_DICT: &str = "instance different (α : Type) : Dict (Copy α) where\n  n := 0\n";
+const RELAX_INSTANCE: &str =
+    "set_option backward.isDefEq.respectTransparency.instanceSearchTypes false in\n";
+
+fn ordinary_dictionary() -> String {
+    dictionary_assignment("", "(Copy α)", "(d : Dict α)").replacen(
+        "selectKey (α : Type) [d : Dict α]",
+        "selectKey (α : Type) {d : Dict α}",
+        1,
+    )
+}
+
+// The replacement has the right type, but it unfolds only at .implicit.
+// This forces the comparison after synthesis to use the first argument
+// pass's own transparency (tests/elab/isDefEqArgsFirstPassBump.lean).
+fn first_pass_dictionary(binder: &str, option: &str) -> String {
+    dictionary_assignment(
+        &format!(
+            "@[implicit_reducible] def copied (α : Type) [d : Dict α] : Dict (Copy α) := d\n\
+             attribute [instance] copied\n{option}"
+        ),
+        "(Copy α)",
+        binder,
+    )
+}
+
+#[test]
+fn synthesized_replacement_respects_the_first_pass_binder() {
+    on_stack(|| {
+        let base = seed();
+        checked(&base, &first_pass_dictionary("[d : Dict α]", DISABLE_BUMP));
+        checked(&base, &first_pass_dictionary("{d : Dict α}", ""));
+        for (binder, option) in [("(d : Dict α)", ""), ("{d : Dict α}", DISABLE_BUMP)] {
+            let source = first_pass_dictionary(binder, option);
+            assert_instance_failure(&base, &source, "def selected ");
+        }
+    });
+}
+
+#[test]
+fn candidate_dictionary_requires_an_instance_at_the_inferred_carrier() {
+    on_stack(|| {
+        let base = seed();
+        let root = base.logical_root(&KVMap::new());
+        let binder = "(d : Dict α)";
+        checked(&base, &dictionary_assignment("", "α", binder));
+        checked(&base, &ordinary_dictionary());
+        let options = KVMap::from_entries(vec![(
+            name("backward.isDefEq.respectTransparency.instanceSearchTypes"),
+            fln::DataValue::OfBool(false),
+        )]);
+        let source = dictionary_assignment("", "(Copy α)", binder);
+        base.check_source_files(
+            &[source.as_bytes()],
+            &options,
+            SourceCheckLimits::new(limits()),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        for extra in ["", OTHER_DICT] {
+            assert_instance_failure(
+                &base,
+                &dictionary_assignment(extra, "(Copy α)", binder),
+                "def selected ",
+            );
+            assert_eq!(base.logical_root(&KVMap::new()), root);
+        }
+        let engine = checked(&base, &dictionary_assignment(COPY_DICT, "(Copy α)", binder));
+        let Some(ConstantInfo::Defn(selected)) = engine.environment().find(&name("selected"))
+        else {
+            panic!("missing selected");
+        };
+        assert!(!selected.value.has_expr_mvar());
+        assert!(!selected.value.has_level_mvar());
+        // The selected evidence must actually use the newly synthesized
+        // dictionary. Merely checking for one and keeping d would pass K1.
+        let mut evidence = &selected.value;
+        while let ExprNode::Lam { body, .. } = evidence.node() {
+            evidence = body;
+        }
+        for expected in ["inferInstance", "selectKey", "copied"] {
+            let ExprNode::App { f, a } = evidence.node() else {
+                panic!("expected {expected} in {evidence:?}");
+            };
+            let mut head = f;
+            while let ExprNode::App { f, .. } = head.node() {
+                head = f;
+            }
+            assert!(matches!(head.node(), ExprNode::Const { name: n, .. } if *n == name(expected)));
+            evidence = a;
+        }
+        assert_eq!(base.logical_root(&KVMap::new()), root);
+    });
+}
+
 fn implicit_argument(binder: &str, option: &str) -> String {
     format!(
         r#"class Witness where
@@ -583,6 +697,25 @@ fn exact_pin_agrees_on_relaxed_header_option_and_unknown_name_cases() {
             (implicit_argument("[w : Witness]", DISABLE_BUMP), true),
             (implicit_argument("(w : Witness)", ""), false),
             (blocked_after_instance(), false),
+            (dictionary_assignment("", "α", "(d : Dict α)"), true),
+            (dictionary_assignment("", "(Copy α)", "(d : Dict α)"), false),
+            (ordinary_dictionary(), true),
+            (
+                dictionary_assignment(RELAX_INSTANCE, "(Copy α)", "(d : Dict α)"),
+                true,
+            ),
+            (
+                dictionary_assignment(OTHER_DICT, "(Copy α)", "(d : Dict α)"),
+                false,
+            ),
+            (
+                dictionary_assignment(COPY_DICT, "(Copy α)", "(d : Dict α)"),
+                true,
+            ),
+            (first_pass_dictionary("[d : Dict α]", DISABLE_BUMP), true),
+            (first_pass_dictionary("{d : Dict α}", ""), true),
+            (first_pass_dictionary("(d : Dict α)", ""), false),
+            (first_pass_dictionary("{d : Dict α}", DISABLE_BUMP), false),
         ])
         .chain(MODULE_HEADERS.iter().map(|(body, binder)| {
             (

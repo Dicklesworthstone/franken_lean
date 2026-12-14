@@ -792,6 +792,8 @@ pub fn source_seed_declarations_iter() -> impl Iterator<Item = Declaration> {
         || SourceSeedBatch::One(Some(quotient_seed_declaration())),
         || SourceSeedBatch::One(Some(quotient_sound_seed_declaration())),
         || SourceSeedBatch::One(Some(propext_seed_declaration())),
+        || SourceSeedBatch::One(Some(inhabited::function_inhabited_seed_declaration(false))),
+        || SourceSeedBatch::One(Some(inhabited::function_inhabited_seed_declaration(true))),
         || SourceSeedBatch::Many(Vec::from(collections::option_seed_declarations()).into_iter()),
         || SourceSeedBatch::Many(Vec::from(collections::list_seed_declarations()).into_iter()),
         || {
@@ -936,6 +938,14 @@ mod tests {
         assert_eq!(declarations[82], quotient_sound_seed_declaration());
         assert_eq!(declarations[83], propext_seed_declaration());
         assert_eq!(
+            declarations[84],
+            inhabited::function_inhabited_seed_declaration(false)
+        );
+        assert_eq!(
+            declarations[85],
+            inhabited::function_inhabited_seed_declaration(true)
+        );
+        assert_eq!(
             declarations.last(),
             Some(&decidable_option::option_equality_decision_seed_declaration())
         );
@@ -955,7 +965,7 @@ mod tests {
             .name("bounded-source-seed".into())
             .stack_size(64 * 1024)
             .spawn(move || {
-                assert_eq!(expected.len(), 104);
+                assert_eq!(expected.len(), 106);
                 // Include every boundary inside a multi-declaration batch and
                 // the exhausted iterator, not just a completed traversal.
                 for prefix in 0..=expected.len() {

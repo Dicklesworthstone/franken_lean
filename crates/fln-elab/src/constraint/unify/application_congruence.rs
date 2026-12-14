@@ -15,11 +15,26 @@ pub(super) enum CongruenceResult {
     Refused { made_assignments: bool },
 }
 
-/// Keep postponed arguments in binder order, including when ordinary
-/// implicit arguments and instance dictionaries use different modes.
-pub(super) struct ImplicitGroup {
+/// Preserve binder order within each pass. Adjacent equations at one
+/// transparency share a worklist, so they can unblock each other.
+pub(super) struct ArgumentGroup {
     bump: bool,
     equations: Vec<Equation>,
+}
+
+impl ArgumentGroup {
+    fn push(groups: &mut Vec<Self>, bump: bool, equation: Equation) {
+        if let Some(group) = groups.last_mut()
+            && group.bump == bump
+        {
+            group.equations.push(equation);
+        } else {
+            groups.push(Self {
+                bump,
+                equations: vec![equation],
+            });
+        }
+    }
 }
 
 /// The pin's `withImplicitConfig` restores these reductions when comparing
@@ -162,25 +177,27 @@ impl Engine<'_> {
         if !try_regular && binders.iter().all(|info| *info == BinderInfo::Default) {
             return Ok(false);
         }
-        let mut equations = Vec::with_capacity(left_arguments.len() + levels.len());
+        let mut first = Vec::new();
         let mut implicit = Vec::new();
         for (i, (left, right)) in left_arguments.into_iter().zip(right_arguments).enumerate() {
             self.meter.node()?;
             self.queue_argument(
                 binders.get(i),
                 (left, right, locals.clone()),
-                &mut equations,
+                &mut first,
                 &mut implicit,
             );
         }
         for (left, right) in levels.iter().zip(right_levels) {
             self.meter.node()?;
-            equations.push((
+            let equation = (
                 Expr::sort(left.clone()),
                 Expr::sort(right.clone()),
                 locals.clone(),
-            ));
+            );
+            ArgumentGroup::push(&mut first, false, equation);
         }
+        first.extend(implicit);
         // At `instances` transparency (or on ground pairs, where no assignment
         // can advance generation) this rung precedes the unfolding path it falls
         // back to; a refused trial must abort at its first unsettled argument.
@@ -189,8 +206,8 @@ impl Engine<'_> {
         let mut deferred_levels = Vec::new();
         let solved = matches!(
             self.try_congruence_equations_inner(
-                &equations,
-                &implicit,
+                &[],
+                &first,
                 fail_fast,
                 true,
                 defer_levels.then_some(&mut deferred_levels),
@@ -235,9 +252,13 @@ impl Engine<'_> {
         &self,
         binder: Option<&BinderInfo>,
         equation: Equation,
-        first: &mut Vec<Equation>,
-        implicit: &mut Vec<ImplicitGroup>,
+        first: &mut Vec<ArgumentGroup>,
+        implicit: &mut Vec<ArgumentGroup>,
     ) {
+        if matches!(binder, None | Some(BinderInfo::Default)) {
+            ArgumentGroup::push(first, false, equation);
+            return;
+        }
         let bare_assignable = |expr: &Expr| {
             matches!(
                 expr.node(),
@@ -249,31 +270,17 @@ impl Engine<'_> {
                         })
             )
         };
-        if matches!(binder, None | Some(BinderInfo::Default))
-            || bare_assignable(&equation.0)
-            || bare_assignable(&equation.1)
-        {
-            first.push(equation);
-            return;
-        }
-        // The annotation [..] determines this, even for a class-typed {..}
-        // argument. Disabling the bump leaves it in the second pass.
+        // A bare hole is solved early, but a fallback to synthesis can
+        // require comparing its replacement at this implicit position.
+        // The [..] annotation, not the class of the argument, forces a bump.
+        let early = bare_assignable(&equation.0) || bare_assignable(&equation.1);
         let bump = binder == Some(&BinderInfo::InstImplicit)
             || self.work.options.is_empty()
             || self.work.options.get_bool(
                 &Name::from_components(["backward", "isDefEq", "implicitBump"]),
                 true,
             );
-        if let Some(group) = implicit.last_mut()
-            && group.bump == bump
-        {
-            group.equations.push(equation);
-        } else {
-            implicit.push(ImplicitGroup {
-                bump,
-                equations: vec![equation],
-            });
-        }
+        ArgumentGroup::push(if early { first } else { implicit }, bump, equation);
     }
 
     /// With the pin's default `backward.isDefEq.implicitBump`, all implicit
@@ -316,7 +323,7 @@ impl Engine<'_> {
             return Ok(None);
         }
 
-        let mut first_pass = Vec::with_capacity(left_arguments.len() + levels.len());
+        let mut first_pass = Vec::new();
         let mut implicit_pass = Vec::new();
         for (index, (lhs, rhs)) in left_arguments.into_iter().zip(right_arguments).enumerate() {
             self.meter.node()?;
@@ -330,16 +337,17 @@ impl Engine<'_> {
                 &mut implicit_pass,
             );
         }
-        if implicit_pass.is_empty() {
+        if implicit_pass.is_empty() && !first_pass.iter().any(|group| group.bump) {
             return Ok(None);
         }
         for (lhs, rhs) in levels.iter().zip(right_levels) {
             self.meter.node()?;
-            first_pass.push((
+            let equation = (
                 Expr::sort(lhs.clone()),
                 Expr::sort(rhs.clone()),
                 locals.clone(),
-            ));
+            );
+            ArgumentGroup::push(&mut first_pass, false, equation);
         }
 
         let generation = self.generation();
@@ -347,8 +355,8 @@ impl Engine<'_> {
         let defer_levels = self.budget.max_assignments > 0;
         if !first_pass.is_empty() {
             match self.try_congruence_equations_inner(
-                &first_pass,
                 &[],
+                &first_pass,
                 self.fail_fast,
                 true,
                 defer_levels.then_some(&mut deferred_levels),
@@ -356,6 +364,10 @@ impl Engine<'_> {
                 CongruenceResult::Solved => {}
                 refused @ CongruenceResult::Refused { .. } => return Ok(Some(refused)),
             }
+        }
+        if implicit_pass.is_empty() {
+            outer_pending.extend(deferred_levels);
+            return Ok(Some(CongruenceResult::Solved));
         }
         // `first_pass` already committed K1-checked assignments (e.g. carrier types
         // and explicit arguments) into `self`, so `implicit_pass` now sees them
@@ -407,7 +419,7 @@ impl Engine<'_> {
     pub(super) fn try_congruence_equations_inner(
         &mut self,
         equations: &[Equation],
-        implicit: &[ImplicitGroup],
+        groups: &[ArgumentGroup],
         fail_fast: bool,
         allow_pending: bool,
         deferred_levels_out: Option<&mut Vec<Equation>>,
@@ -464,7 +476,7 @@ impl Engine<'_> {
         } else {
             self.solve(equations, &[], &[])
         };
-        for group in implicit {
+        for group in groups {
             if result.is_err() {
                 break;
             }
@@ -647,6 +659,24 @@ impl Engine<'_> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Instance candidate selection may determine parameters of the
+    /// prerequisite. Keep those assignments only if the types agree at
+    /// exactly .instances, and restore the ambient mode even on exhaustion.
+    pub(super) fn try_instance_type_equation(
+        &mut self,
+        equation: Equation,
+    ) -> Result<bool, UnificationError> {
+        if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
+            return Ok(false);
+        }
+        let saved_budget = self.budget;
+        self.budget.transparency = UnificationTransparency::Instances;
+        enable_implicit_reductions(&mut self.budget);
+        let result = self.try_congruence_equations(&[equation], self.fail_fast, true);
+        self.budget = saved_budget;
+        Ok(matches!(result?, CongruenceResult::Solved))
     }
 
     /// The pin's respectTransparencyAtTypes (Lean/Meta/ExprDefEq.lean).

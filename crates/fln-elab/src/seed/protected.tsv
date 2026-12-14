@@ -324,6 +324,7 @@ PProd.snd	unprotected
 PUnit	unprotected
 PUnit.rec	unprotected
 PUnit.unit	unprotected
+Pi.instInhabited	unprotected
 Pow	unprotected
 Pow.mk	unprotected
 Pow.pow	unprotected
@@ -416,6 +417,7 @@ instHXorOfXorOp	unprotected
 instInhabitedBool	unprotected
 instInhabitedFloat	unprotected
 instInhabitedFloat32	unprotected
+instInhabitedForall	unprotected
 instInhabitedNat	unprotected
 instLEFloat	unprotected
 instLEFloat32	unprotected

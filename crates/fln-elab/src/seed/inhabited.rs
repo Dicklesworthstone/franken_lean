@@ -308,6 +308,78 @@ pub fn scalar_inhabited_seed_declaration(scalar: &str) -> Declaration {
     })
 }
 
+/// The two function instances of Init/Prelude.lean. A dependent codomain
+/// needs a whole family of dictionaries, applied to the same argument as β.
+pub(super) fn function_inhabited_seed_declaration(dependent: bool) -> Declaration {
+    let u = Level::param(name("u"));
+    let v = Level::param(name("v"));
+    let level = Level::imax(u.clone(), v.clone()).expect("fixed function universe");
+    let alpha = local("α");
+    let beta = local("β");
+    let instance = local("inst");
+    let arrow = |body| bind("a", alpha.clone(), body, BinderInfo::Default, false);
+    let (label, style, family, codomain, dictionary) = if dependent {
+        (
+            "Pi.instInhabited",
+            BinderInfo::Implicit,
+            arrow(Expr::sort(v.clone())),
+            Expr::app(beta, local("a")),
+            Expr::app(instance, local("a")),
+        )
+    } else {
+        (
+            "instInhabitedForall",
+            BinderInfo::Default,
+            Expr::sort(v.clone()),
+            beta,
+            instance,
+        )
+    };
+    let required = Expr::app(
+        Expr::const_(name("Inhabited"), vec![v.clone()]),
+        codomain.clone(),
+    );
+    let required = if dependent { arrow(required) } else { required };
+    let wrap = |body, lambda| {
+        let body = bind(
+            "inst",
+            required.clone(),
+            body,
+            BinderInfo::InstImplicit,
+            lambda,
+        );
+        let body = bind("β", family.clone(), body, BinderInfo::Implicit, lambda);
+        bind("α", Expr::sort(u.clone()), body, style, lambda)
+    };
+    let function = arrow(codomain.clone());
+    let result = Expr::app(
+        Expr::const_(name("Inhabited"), vec![level.clone()]),
+        function.clone(),
+    );
+    let default = apply(
+        Expr::const_(name("Inhabited.default"), vec![v]),
+        [codomain, dictionary],
+    );
+    let value = apply(
+        Expr::const_(name("Inhabited.mk"), vec![level]),
+        [
+            function,
+            bind("a", alpha, default, BinderInfo::Default, true),
+        ],
+    );
+    Declaration::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: name(label),
+            level_params: vec![name("u"), name("v")],
+            type_: wrap(result, false),
+        },
+        value: wrap(value, true),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![name(label)],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

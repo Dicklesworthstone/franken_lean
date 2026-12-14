@@ -4,6 +4,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::source_check::modules::imported::reducibility_status;
 use fln_comp::flbc::{self, ArgumentOwnership, Instruction, ResultOwnership};
 use fln_core::diag::ResourceReason;
 use fln_core::outcome::InconclusiveCause;
@@ -139,6 +140,7 @@ fn activate_class_context(
     classes: &BTreeMap<Name, ClassParameters>,
     instances: &[metadata::InstanceEntry],
     defaults: &[metadata::DefaultEntry],
+    reducibility: &[metadata::ReducibilityEntry],
 ) -> Environment {
     let mut activation = ImportActivation::new(environment);
     for (class, parameters) in classes {
@@ -204,6 +206,13 @@ fn activate_class_context(
             .register_default(&row.declaration, row.priority)
             .unwrap();
     }
+    // Even the Prelude-only environment needs the actual outParam
+    // attribute to reduce the result domain of heterogeneous operators.
+    for row in reducibility {
+        activation = activation
+            .register_reducibility(&row.declaration, reducibility_status(row.status))
+            .unwrap();
+    }
     activation.finish().unwrap()
 }
 
@@ -228,6 +237,7 @@ fn fixture_from_modules(
             let mut prelude_classes = BTreeMap::new();
             let mut prelude_instances = Vec::new();
             let mut prelude_defaults = Vec::new();
+            let mut prelude_reducibility = Vec::new();
             let mut prelude_implementations = Vec::new();
             let mut prelude_patterns = Vec::new();
             let mut owners = BTreeMap::new();
@@ -265,6 +275,7 @@ fn fixture_from_modules(
                                     metadata::CLASS_EXTENSION,
                                     metadata::INSTANCE_EXTENSION,
                                     metadata::DEFAULT_EXTENSION,
+                                    metadata::REDUCIBILITY_EXTENSION,
                                     metadata::IMPLEMENTED_BY_EXTENSION,
                                     metadata::MATCH_PATTERN_EXTENSION,
                                 ]
@@ -277,6 +288,7 @@ fn fixture_from_modules(
                 if module == "Init/Prelude" {
                     prelude_instances.extend(decoded_metadata.instances.iter().cloned());
                     prelude_defaults.extend(decoded_metadata.defaults.iter().cloned());
+                    prelude_reducibility.extend(decoded_metadata.reducibility);
                     prelude_implementations.extend(decoded_metadata.implemented_by);
                     prelude_patterns.extend(decoded_metadata.match_patterns);
                 }
@@ -347,6 +359,7 @@ fn fixture_from_modules(
                 &prelude_classes,
                 &prelude_instances,
                 &prelude_defaults,
+                &prelude_reducibility,
             );
             for (label, entries) in &actual_externs {
                 environment = externs::register(&environment, label, entries.clone()).unwrap();
@@ -362,6 +375,7 @@ fn fixture_from_modules(
                 &prelude_classes,
                 &prelude_instances,
                 &prelude_defaults,
+                &prelude_reducibility,
             );
             for (label, entries) in prelude_externs {
                 prelude = externs::register(&prelude, &label, entries).unwrap();

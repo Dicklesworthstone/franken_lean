@@ -98,10 +98,21 @@ fn semi_output_cycle_failure_is_a_missing_instance_and_recovers_after_registrati
         .unwrap_err();
     assert_eq!(error.disposition(), ("elaboration", false, 1));
     assert_eq!(before, base.logical_root(&KVMap::new()));
-    checked(
+    // v4.36.0 prints @step Bool (@step Nat base) even when the base is
+    // registered last. The open query resumes before its root consumer.
+    let recovered = checked(
         &base,
-        "instance base : Choose Nat := Choose.mk 7\ndef result : Choose Bool := inferInstance\ntheorem recovered : result.tag = 8 := by rfl",
+        "instance base : Choose Nat := Choose.mk 7\ndef result : Choose Bool := inferInstance\ntheorem recovered : result.tag = 9 := by rfl",
     );
+    let error = recovered
+        .check_source_files(
+            &[b"theorem stale : result.tag = 8 := by rfl"],
+            &KVMap::new(),
+            limits(),
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), ("elaboration", false, 1));
+    assert_eq!(before, base.logical_root(&KVMap::new()));
 }
 
 #[test]

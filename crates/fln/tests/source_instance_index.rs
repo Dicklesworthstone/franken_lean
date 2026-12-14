@@ -550,18 +550,18 @@ fn the_search_tries_the_pins_order_and_selects_the_pins_instance_under_init_core
     });
 }
 
-/// Two goals with two applicable candidates each, as source, against the pin's own
-/// elaboration of the same declarations (bead `fln-vm35`). Measured with the pinned
-/// `lean` on `prelude`, `import Init.Core`, these two declarations,
+/// Compare source selection with the pin's own elaboration (bead `fln-vm35`).
+/// Measured with v4.36.0 on `prelude`, `import Init.Core`, these declarations,
 /// `set_option trace.Meta.synthInstance.instances true` and, under `pp.explicit`,
 /// `#print`:
 ///
 /// - `SizeOf Nat`, two priorities: the pin offers `#[instSizeOfDefault, instSizeOfNat]`
 ///   (priorities 100 and 1000) and elaborates `instSizeOfNat`.
-/// - `LawfulBEq Bool`, one priority: the pin offers `#[@instLawfulBEq,
-///   instLawfulBEqBool]`, tries the later and more specific `instLawfulBEqBool`
-///   first, and elaborates it. In registry order, newest first, this search chose
-///   `instLawfulBEq`.
+/// - `LawfulBEq Bool` has only `@instLawfulBEq` in this closure at v4.36.0.
+///   Register the specialization after the first query to exercise the original
+///   equal-priority choice and catch reuse of the previous answer.
+/// - For two wholly imported ties the pin selects `instInhabitedProp` over
+///   `instInhabitedSort`, and `Pi.instInhabited` over `instInhabitedForall`.
 #[test]
 fn two_applicable_candidates_select_the_pins_instance_under_init_core() {
     let Some(lib) = pinned_lib() else {
@@ -573,13 +573,23 @@ fn two_applicable_candidates_select_the_pins_instance_under_init_core() {
         let limits =
             SourceCheckLimits::new(EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)));
         let source = "def s : SizeOf Nat := inferInstance\n\
-                      theorem l : LawfulBEq Bool := inferInstance\n";
+                      theorem l : LawfulBEq Bool := inferInstance\n\
+                      def p : Inhabited Prop := inferInstance\n\
+                      def f : Inhabited (Nat → Nat) := inferInstance\n\
+                      instance instLawfulBEqBool : LawfulBEq Bool := inferInstance\n\
+                      theorem specific : LawfulBEq Bool := inferInstance\n";
         let checked = match engine.check_source_files(&[source.as_bytes()], &KVMap::new(), limits) {
             Ok(Outcome::Complete(checked)) => checked,
             other => panic!("{source} must be admitted: {other:?}"),
         };
         let env = checked.engine.environment();
-        for (declaration, pin) in [("s", "instSizeOfNat"), ("l", "instLawfulBEqBool")] {
+        for (declaration, pin) in [
+            ("s", "instSizeOfNat"),
+            ("l", "instLawfulBEq"),
+            ("p", "instInhabitedProp"),
+            ("f", "Pi.instInhabited"),
+            ("specific", "instLawfulBEqBool"),
+        ] {
             let value = match env.find(&n(declaration)) {
                 Some(ConstantInfo::Defn(definition)) => definition.value.clone(),
                 Some(ConstantInfo::Thm(theorem)) => theorem.value.clone(),

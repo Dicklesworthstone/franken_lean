@@ -3720,7 +3720,7 @@ fn instance_key(key: metadata::DiscrTreeKey) -> instances::discr_tree::Key {
 }
 
 /// The decoded olean status as the elaborator's.
-fn reducibility_status(
+pub(crate) fn reducibility_status(
     status: metadata::ReducibilityStatus,
 ) -> fln_elab::reducibility::Reducibility {
     use fln_elab::reducibility::Reducibility;

@@ -1475,6 +1475,16 @@ impl Context {
                 let ExprNode::MVar { id } = arg.node() else {
                     unreachable!("fresh instance hole")
                 };
+                // Only tryResolve marks the [..] prerequisites. An ordinary
+                // class-typed parameter below can also block a projection,
+                // but that alone does not give it the stricter assignment rule.
+                if !default_application {
+                    self.txn.mvars.mark_instance_typed(id).map_err(|error| {
+                        failure(SourceInferenceError::Unification(Box::new(
+                            UnificationError::Metavariable(error),
+                        )))
+                    })?;
+                }
                 self.instance_goals.push(id.clone());
                 subgoals.push(id.clone());
                 positions.push(position);

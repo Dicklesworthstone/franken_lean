@@ -1388,7 +1388,8 @@ impl EngineBuilder {
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
         }
-        // The pin's generated recursion helpers are reducible, except the
+        // The function dictionaries are instance-reducible. The pin's
+        // generated recursion helpers are reducible, except the
         // matcher and Nat.add itself, which are implicit_reducible. Their
         // Abbrev hints alone must not override the effective source status.
         for (name, status) in [
@@ -1415,6 +1416,14 @@ impl EngineBuilder {
             ),
             (
                 "Nat.add",
+                fln_elab::reducibility::Reducibility::InstanceReducible,
+            ),
+            (
+                "instInhabitedForall",
+                fln_elab::reducibility::Reducibility::InstanceReducible,
+            ),
+            (
+                "Pi.instInhabited",
                 fln_elab::reducibility::Reducibility::InstanceReducible,
             ),
         ] {
@@ -1450,6 +1459,8 @@ impl EngineBuilder {
             "instInhabitedNat",
             "String.instInhabited",
             "instInhabitedBool",
+            "instInhabitedForall",
+            "Pi.instInhabited",
             "instDecidableTrue",
             "instDecidableFalse",
             "instDecidableNot",

@@ -54,6 +54,9 @@ pub struct MetavarDecl {
     pub type_: Expr,
     pub lctx: LocalContext,
     pub kind: MetavarKind,
+    /// A prerequisite of an instance candidate (Lean's `markInstanceTyped`).
+    /// Still assignable, but its type must be preserved at instance transparency.
+    pub instance_typed: bool,
     pub depth: u32,
     pub origin: Option<Name>,
     pub delayed: Option<DelayedAssignment>,
@@ -478,6 +481,15 @@ impl MetavarStore {
         Ok(())
     }
 
+    pub(crate) fn mark_instance_typed(&mut self, id: &MVarId) -> Result<(), MetavarError> {
+        debug_assert_eq!(self.undo.active, 0);
+        self.decls
+            .get_mut(id)
+            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
+            .instance_typed = true;
+        Ok(())
+    }
+
     pub(crate) fn set_scope_args(&mut self, id: &MVarId, count: usize) -> Result<(), MetavarError> {
         debug_assert_eq!(self.undo.active, 0);
         self.decls
@@ -571,6 +583,7 @@ impl MetavarStore {
                 type_,
                 lctx,
                 kind,
+                instance_typed: false,
                 depth,
                 origin,
                 delayed: None,

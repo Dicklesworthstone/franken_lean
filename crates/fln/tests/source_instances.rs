@@ -58,6 +58,27 @@ theorem boolDefault : default = false := by rfl"#,
     );
 }
 #[test]
+fn default_functions_use_the_codomain_dictionary_at_each_argument() {
+    let checked = checked(
+        &engine(),
+        "def constantDefault : Nat → Nat := default
+theorem first : constantDefault 8 = 0 := rfl
+def byIndex (β : Nat → Type) [(i : Nat) → Inhabited (β i)] : (i : Nat) → β i := default
+theorem atIndex (β : Nat → Type) [(i : Nat) → Inhabited (β i)] (i : Nat) : byIndex β i = (default : β i) := rfl
+opaque limitObj : Nat → Nat",
+    );
+    let Some(ConstantInfo::Defn(indexed)) = checked.environment().find(&n("byIndex")) else {
+        panic!("missing dependent function");
+    };
+    assert!(has_constant(&indexed.value, &n("Pi.instInhabited")));
+    let Some(ConstantInfo::Opaque(opaque)) = checked.environment().find(&n("limitObj")) else {
+        panic!("missing opaque function");
+    };
+    assert!(has_constant(&opaque.value, &n("Inhabited.default")));
+    assert!(has_constant(&opaque.value, &n("instInhabitedNat")));
+}
+
+#[test]
 fn source_instance_binders_feed_calls_after_explicit_argument_inference() {
     checked(
         &engine(),

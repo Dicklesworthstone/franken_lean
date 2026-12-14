@@ -78,6 +78,17 @@ impl<'a> PendingState<'a> {
         self.spent
     }
 
+    /// A direct assignment attempt can ask the owner before the worklist
+    /// reaches its fixed point. Share a refusal across both routes until a
+    /// term or universe assignment could have changed the goal.
+    pub(super) fn begin_request(&mut self, goal: &MVarId, generation: usize) -> bool {
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.declined.clear();
+        }
+        self.declined.insert(goal.clone())
+    }
+
     pub(super) fn owns_pending(&self, goal: &MVarId) -> bool {
         self.owner
             .as_deref()
@@ -429,11 +440,6 @@ impl Engine<'_> {
         if self.pending.owner.is_none() {
             return Ok(false);
         }
-        let generation = self.generation();
-        if self.pending.generation != Some(generation) {
-            self.pending.generation = Some(generation);
-            self.pending.declined.clear();
-        }
         let mut goals = Vec::new();
         let mut seen = HashSet::new();
         for (left, right, locals) in postponed {
@@ -450,7 +456,7 @@ impl Engine<'_> {
         let mut retry_alignment = false;
         for goal in goals {
             self.meter.tick()?;
-            if !self.pending.declined.insert(goal.clone()) {
+            if !self.pending.begin_request(&goal, self.generation()) {
                 continue;
             }
             // On refusal, replay the postponed equations once with alignment
@@ -463,25 +469,107 @@ impl Engine<'_> {
             if declaration.depth > self.budget.max_metavar_depth {
                 continue;
             }
-            // The owner's own unification batches must not reuse an identity
-            // this batch has already opened.
-            self.work.mvars.advance_unify_locals(self.next_local);
-            let already = self.meter.steps.saturating_add(self.pending.spent);
-            let owner = self
-                .pending
-                .owner
-                .as_deref_mut()
-                .expect("an owner was checked above");
-            let answer = owner.synthesize(&self.work, &goal, already);
-            self.charge_pending(answer.spent)?;
-            let Some((value, class_name)) = answer.result? else {
-                continue;
-            };
-            if self.assign_pending(&goal, &declaration, value, class_name, pending)? {
+            if self.synthesize_goal(&goal, &declaration, pending)? {
                 return Ok(true);
             }
         }
         Ok(retry_alignment)
+    }
+
+    /// Shared by fixed-point synthesis and the pin's immediate fallback for
+    /// an instance prerequisite whose proposed value has the wrong type.
+    pub(super) fn synthesize_goal(
+        &mut self,
+        goal: &MVarId,
+        declaration: &MetavarDecl,
+        pending: &mut VecDeque<Equation>,
+    ) -> Result<bool, UnificationError> {
+        let Some(owner) = self.pending.owner.as_deref_mut() else {
+            return Ok(false);
+        };
+        // The owner's own unification batches must not reuse an identity
+        // this batch has already opened.
+        self.work.mvars.advance_unify_locals(self.next_local);
+        let already = self.meter.steps.saturating_add(self.pending.spent);
+        let answer = owner.synthesize(&self.work, goal, already);
+        self.charge_pending(answer.spent)?;
+        let Some((value, class_name)) = answer.result? else {
+            return Ok(false);
+        };
+        self.assign_pending(goal, declaration, value, class_name, pending)
+    }
+
+    /// Only the spine can change the inferred type after assignment. An
+    /// argument hole is substituted into the result and its expected type
+    /// together. Follow a delayed assignment to its pending value instead.
+    fn admissible_instance_spine(&mut self, value: &Expr) -> Result<bool, UnificationError> {
+        let mut stack = vec![value];
+        let mut seen = HashSet::new();
+        while let Some(expr) = stack.pop() {
+            self.meter.node()?;
+            if !expr.has_expr_mvar() || !seen.insert(expr.allocation_identity()) {
+                continue;
+            }
+            match expr.node() {
+                ExprNode::MVar { id } => {
+                    let Some(decl) = self.work.mvars.get_decl(id) else {
+                        return Ok(false);
+                    };
+                    if let Some(delayed) = &decl.delayed {
+                        stack.push(&delayed.val);
+                    } else if !decl.instance_typed
+                        && decl.kind != MetavarKind::SyntheticOpaque
+                        && decl.depth <= self.budget.max_metavar_depth
+                        && self.work.mvars.assignment_permitted(id)
+                    {
+                        return Ok(false);
+                    }
+                }
+                ExprNode::App { f, .. } => stack.push(f),
+                ExprNode::Lam { body, .. } => stack.push(body),
+                ExprNode::LetE { value, body, .. } => {
+                    stack.push(body);
+                    stack.push(value);
+                }
+                ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => stack.push(expr),
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// Lean/Meta/ExprDefEq.lean, checkTypesAndAssign. Only prerequisites
+    /// marked by tryResolve use exact instance transparency, including when
+    /// the enclosing argument comparison is more permissive.
+    pub(super) fn instance_assignment_allowed(
+        &mut self,
+        candidate: &PatternCandidate,
+    ) -> Result<bool, UnificationError> {
+        if !self.work.options.is_empty()
+            && !self.work.options.get_bool(
+                &Name::from_components([
+                    "backward",
+                    "isDefEq",
+                    "respectTransparency",
+                    "instanceSearchTypes",
+                ]),
+                true,
+            )
+        {
+            return Ok(true);
+        }
+        if !self.admissible_instance_spine(&candidate.value)? {
+            return Ok(false);
+        }
+        let decl = &candidate.declaration;
+        let Some(actual) = self.assignment_value_type(&candidate.value, &decl.lctx)? else {
+            return Ok(false);
+        };
+        let expected = self.instantiate(&decl.type_)?;
+        if self.same_up_to_assignment(&expected, &actual)? {
+            return Ok(true);
+        }
+        self.try_instance_type_equation((expected, actual, decl.lctx.clone()))
     }
 
     /// Unassigned opaque holes of `expr`, first occurrence first.
@@ -705,5 +793,74 @@ impl Engine<'_> {
             pending.push_front(equation);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fln_core::options::KVMap;
+    use fln_env::environment::Environment;
+
+    #[derive(Default)]
+    struct Declines(Vec<MVarId>);
+
+    impl PendingSynthesis for Declines {
+        fn synthesize(&mut self, _: &ElabTxn, goal: &MVarId, _: u64) -> PendingAnswer {
+            self.0.push(goal.clone());
+            PendingAnswer {
+                result: Ok(None),
+                spent: 7,
+            }
+        }
+    }
+
+    #[test]
+    fn declined_prerequisite_is_shared_by_quick_reduced_and_postponed_attempts() {
+        let mut txn = ElabTxn::new(Environment::new(), KVMap::new(), 0);
+        let goal = MVarId(Name::from_components(["prerequisite"]));
+        let prop = Expr::sort(Level::zero());
+        txn.mvars.declare(
+            goal.clone(),
+            goal.0.clone(),
+            prop.clone(),
+            txn.lctx.clone(),
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        txn.mvars.mark_instance_typed(&goal).unwrap();
+        // Prop itself has type Type, so it cannot be a proof of Prop.
+        let mut equations = vec![(Expr::mvar(goal.clone()), prop.clone())];
+        let sibling = MVarId(Name::from_components(["sibling"]));
+        txn.mvars.declare(
+            sibling.clone(),
+            sibling.0.clone(),
+            Expr::sort(Level::one()),
+            txn.lctx.clone(),
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        let before = txn.mvars.clone();
+        for requests in [1, 2] {
+            let mut owner = Declines::default();
+            let spent = txn.budget.heartbeats_consumed;
+            let result = txn.unify_many_with_pending(
+                &equations,
+                UnificationBudget::new(Budget::DEFAULT),
+                &|| false,
+                &mut owner,
+            );
+            assert!(matches!(result, Err(UnificationError::Deferred(_))));
+            assert_eq!(txn.mvars, before);
+            assert!(txn.budget.heartbeats_consumed - spent >= 7 * requests as u64);
+            assert_eq!(owner.0, vec![goal.clone(); requests]);
+            // Progress after the first refusal permits exactly one new
+            // request, but the failed batch rolls the sibling back as well.
+            if requests == 1 {
+                equations.push((Expr::mvar(sibling.clone()), prop.clone()));
+            }
+        }
     }
 }

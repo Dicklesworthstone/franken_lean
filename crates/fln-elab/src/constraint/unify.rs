@@ -988,7 +988,8 @@ impl Engine<'_> {
     }
 
     /// Whether `type_` (after peeling any leading `∀` binders) is headed by a
-    /// registered type class (`Lean/Meta/ExprDefEq.lean:646` `isInstanceTyped`).
+    /// registered type class. This also covers ordinary class parameters,
+    /// which do not carry the candidate prerequisite's instance_typed flag.
     fn is_class_typed(&mut self, type_: &Expr) -> Result<bool, UnificationError> {
         let mut cursor = type_;
         loop {
@@ -1244,7 +1245,7 @@ impl Engine<'_> {
         }))
     }
 
-    /// A candidate is scope-checked now and type-checked after the whole batch.
+    /// A candidate is scope-checked now and K1-checked after the whole batch.
     /// Every refusal precedes assignment mutation, allowing reverse orientation.
     fn pattern(
         &mut self,
@@ -1262,6 +1263,20 @@ impl Engine<'_> {
             &candidate.declaration.lctx,
             candidate.declaration.depth,
         )?;
+        if candidate.declaration.instance_typed && !self.instance_assignment_allowed(&candidate)? {
+            // Infer a dictionary of the requested type, then replay the
+            // original equation at its argument's transparency. A different
+            // dictionary must still fail the enclosing trial or batch.
+            if !self.pending.begin_request(&candidate.id, self.generation())
+                || !self.synthesize_goal(&candidate.id, &candidate.declaration, pending)?
+            {
+                return Err(UnificationError::Deferred(
+                    UnificationDeferred::UnresolvedAssignmentType(candidate.id),
+                ));
+            }
+            pending.push_back((lhs.clone(), rhs.clone(), locals.clone()));
+            return Ok(true);
+        }
         let typing = self.assignment_type_equation(&candidate.function_type, rhs, locals)?;
         self.assignment_slot()?;
         let awakened = self

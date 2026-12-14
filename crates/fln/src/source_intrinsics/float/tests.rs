@@ -4,6 +4,7 @@
 //! Every new source definition and changed model below still passes both
 //! ordinary declaration checkers. The Reference supplies no execution fallback.
 use super::*;
+use crate::source_check::modules::imported::reducibility_status;
 use fln_elab::externs::{self, ExternEntry};
 use fln_elab::instances::imported;
 use fln_olean::source_extensions as metadata;
@@ -190,6 +191,7 @@ fn fixture() -> Option<&'static Fixture> {
             let mut classes = Vec::new();
             let mut instances = Vec::new();
             let mut defaults = Vec::new();
+            let mut reducibility = Vec::new();
             let mut pending: Vec<(Name, bool)> = ROOT_MODULES
                 .iter()
                 .rev()
@@ -245,6 +247,7 @@ fn fixture() -> Option<&'static Fixture> {
                 classes.extend(extensions.classes);
                 instances.extend(extensions.instances);
                 defaults.extend(extensions.defaults);
+                reducibility.extend(extensions.reducibility);
                 for row in extensions.implemented_by {
                     implementation_rows.insert(row.declaration, row.implementation);
                 }
@@ -368,6 +371,15 @@ fn fixture() -> Option<&'static Fixture> {
                 if needed.contains(&row.class) && needed.contains(&row.declaration) {
                     activation = activation
                         .register_default(&row.declaration, row.priority)
+                        .unwrap();
+                }
+            }
+            // The dictionary telescope contains outParam, whose source
+            // reducibility is recorded in the module, not the kernel hints.
+            for row in reducibility {
+                if needed.contains(&row.declaration) {
+                    activation = activation
+                        .register_reducibility(&row.declaration, reducibility_status(row.status))
                         .unwrap();
                 }
             }
