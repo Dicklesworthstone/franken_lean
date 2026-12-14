@@ -1,7 +1,7 @@
 //! Local-context validation for assignment obligations. A transaction may
 //! retain a checked prefix, but only the successful K1 path can construct it.
 //! Referenced locals always remain part of the assignment's own telescope.
-use super::{Engine, UnificationError, ValidationTarget, same_terms};
+use super::{Engine, UnificationError, UnificationTransparency, ValidationTarget, same_terms};
 use crate::lctx::{LocalContext, LocalDecl};
 use fln_core::expr::MVarId;
 use fln_env::environment::Environment;
@@ -26,8 +26,39 @@ impl std::fmt::Debug for CheckedLocals {
 
 impl Engine<'_> {
     pub(super) fn check_assignment(&mut self, id: &MVarId) -> Result<(), UnificationError> {
-        let (prepared, reused) = self.prepare_assignment_check(id)?;
-        self.check_prepared_value(&ValidationTarget::Assignment(id.clone()), prepared)?;
+        let target = ValidationTarget::Assignment(id.clone());
+        let decl = self
+            .work
+            .mvars
+            .get_decl(id)
+            .cloned()
+            .expect("declared metavariable");
+        let value = self
+            .work
+            .mvars
+            .get_assigned_expr(id)
+            .cloned()
+            .expect("reported assignment");
+        let (prepared, reused) =
+            self.prepare_value_check(&target, &value, &decl.type_, &decl.lctx, decl.depth)?;
+        self.check_prepared_value(&target, prepared)?;
+        // K1 checks the whole term, including conversions inside its arguments.
+        // The pin's checkTypesAndAssign additionally compares just the two
+        // result types at max(caller, implicit). A closed assignment can skip
+        // every type-inference equation, so enforce this before publishing it.
+        if self.budget.transparency != UnificationTransparency::None
+            && self.budget.transparency < UnificationTransparency::Default
+            && self.assignment_transparency() == UnificationTransparency::Implicit
+            && let Some((left, right, locals)) =
+                self.value_type_equation(&decl.type_, &value, &decl.lctx)?
+            && !self.try_frozen_query(left, right, locals, UnificationTransparency::Implicit)?
+        {
+            // A conversion mismatch permits the ordinary source elaborator's
+            // Default retry. Instance and rewrite selection stay restricted.
+            return Err(UnificationError::Deferred(
+                super::UnificationDeferred::UnsupportedEquation,
+            ));
+        }
         self.remember_checked_locals(id, reused)
     }
 

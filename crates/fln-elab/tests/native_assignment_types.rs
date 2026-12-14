@@ -416,10 +416,22 @@ fn closed_assignment_types_preserve_default_opacity_and_batch_atomicity() {
             }
         }
     }
-    for expected in [hidden, wrapped] {
+    for expected in [hidden.clone(), wrapped.clone()] {
         let mut txn = base.clone();
-        let target = goal(&mut txn, "sameCarrier", expected);
-        txn.unify(&Expr::mvar(target), &opaque, budget()).unwrap();
+        let target = goal(&mut txn, "sameCarrier", expected.clone());
+        let mut limits = budget();
+        limits.transparency = UnificationTransparency::Default;
+        txn.unify(&Expr::mvar(target), &opaque, limits).unwrap();
+        let mut txn = base.clone();
+        let target = goal(&mut txn, "sameCarrier", expected.clone());
+        let before = txn.clone();
+        let result = txn.unify(&Expr::mvar(target), &opaque, budget());
+        if expected == hidden {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(UnificationError::Deferred(_))));
+            unchanged(&txn, &before);
+        }
     }
     let mut txn = base;
     let target = goal(&mut txn, "explicitAll", nat());
@@ -429,21 +441,42 @@ fn closed_assignment_types_preserve_default_opacity_and_batch_atomicity() {
 }
 
 #[test]
-fn closed_assignment_type_conversion_bumps_to_default_as_the_pin_does() {
+fn closed_assignment_types_use_at_least_implicit_transparency() {
     let mut base = transaction();
     let carrier = carrier_alias(&mut base, "OrdinaryCarrier", nat());
+    let marked = carrier_alias(&mut base, "MarkedCarrier", nat());
+    base.env = fln_elab::reducibility::register(
+        &base.env,
+        &name("MarkedCarrier"),
+        fln_elab::reducibility::Reducibility::ImplicitReducible,
+    )
+    .unwrap();
     let value = local(&mut base, "value", nat());
-    for mode in [
-        UnificationTransparency::None,
-        UnificationTransparency::Abbreviations,
-        UnificationTransparency::Instances,
-        UnificationTransparency::Default,
+    // Lean 4.36 checkTypesAndAssign uses withImplicitConfig by default.
+    // The solver's None mode disables native delta and retains K1 checking.
+    for (mode, opens_ordinary) in [
+        (UnificationTransparency::None, true),
+        (UnificationTransparency::Abbreviations, false),
+        (UnificationTransparency::Instances, false),
+        (UnificationTransparency::Implicit, false),
+        (UnificationTransparency::Default, true),
+        (UnificationTransparency::SafeDefinitions, true),
     ] {
-        let mut txn = base.clone();
-        let target = goal(&mut txn, "typed", carrier.clone());
-        let mut limits = budget();
-        limits.transparency = mode;
-        txn.unify(&Expr::mvar(target), &value, limits).unwrap();
+        for (expected, accepts) in [(&carrier, opens_ordinary), (&marked, true)] {
+            let mut txn = base.clone();
+            let target = goal(&mut txn, "typed", expected.clone());
+            let before = txn.clone();
+            let mut limits = budget();
+            limits.transparency = mode;
+            let result = txn.unify(&Expr::mvar(target.clone()), &value, limits);
+            if accepts {
+                result.unwrap();
+                assert_eq!(txn.mvars.get_assigned_expr(&target), Some(&value));
+            } else {
+                assert!(matches!(result, Err(UnificationError::Deferred(_))));
+                unchanged(&txn, &before);
+            }
+        }
     }
 }
 

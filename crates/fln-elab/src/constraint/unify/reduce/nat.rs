@@ -330,7 +330,13 @@ impl Engine<'_> {
         head: &Expr,
         arguments: &mut [Expr],
     ) -> Result<Option<NatOperation>, UnificationError> {
-        let Some(operation) = self.nat_operation_kind(head, arguments.len())? else {
+        // Closed literal evaluation also applies when checkTypesAndAssign
+        // compares result types at Implicit, even with offsets disabled.
+        // Symbolic smart unfolding still requires Default below.
+        if self.budget.transparency < UnificationTransparency::Implicit {
+            return Ok(None);
+        }
+        let Some(operation) = self.nat_operation_signature(head, arguments.len())? else {
             return Ok(None);
         };
         for argument in arguments {
@@ -990,12 +996,12 @@ impl Engine<'_> {
         if same_terms(dictionary, &expected, &mut self.meter)? {
             return Ok(true);
         }
-        // A dictionary comparison can itself expose an offset in a field.
-        // Reuse the solver's existing bound on nested comparison trials.
-        if self.congruence_depth >= super::super::application_congruence::MAX_CONGRUENCE_DEPTH {
-            return Ok(false);
-        }
-        self.try_frozen_instance_query(dictionary.clone(), expected, locals.clone())
+        self.try_frozen_query(
+            dictionary.clone(),
+            expected,
+            locals.clone(),
+            UnificationTransparency::Instances,
+        )
     }
 
     /// The pin's `isOffset?` (Offset.lean:87-106): `succ`, `Nat.add`, `Add.add` and

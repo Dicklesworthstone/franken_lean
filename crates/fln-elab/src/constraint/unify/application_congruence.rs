@@ -505,19 +505,23 @@ impl Engine<'_> {
         }
     }
 
-    /// Run a read-only (`max_assignments = 0`, `Instances` transparency)
+    /// Run a read-only (`max_assignments = 0`)
     /// definitional-equality check in-place without cloning `self.work.mvars`
     /// or `self.work.universes`, rolling back any scratch state afterwards.
-    pub(super) fn try_frozen_instance_query(
+    pub(super) fn try_frozen_query(
         &mut self,
         left: Expr,
         right: Expr,
         locals: LocalContext,
+        transparency: UnificationTransparency,
     ) -> Result<bool, UnificationError> {
         self.meter.node()?;
+        if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
+            return Ok(false);
+        }
         let saved_budget = self.budget;
         let mut query_budget = self.budget;
-        query_budget.transparency = UnificationTransparency::Instances;
+        query_budget.transparency = transparency;
         enable_implicit_reductions(&mut query_budget);
         query_budget.max_assignments = 0;
 
@@ -603,6 +607,24 @@ impl Engine<'_> {
         }
     }
 
+    /// The pin's respectTransparencyAtTypes (Lean/Meta/ExprDefEq.lean).
+    /// Type inference itself still runs at least at Default.
+    pub(super) fn assignment_transparency(&self) -> UnificationTransparency {
+        let options = &self.work.options;
+        if !options.is_empty() {
+            let key = Name::from_components(["backward", "isDefEq", "respectTransparency"]);
+            if !options.get_bool(&key, true) || !options.get_bool(&Name::str(key, "types"), true) {
+                return self
+                    .budget
+                    .transparency
+                    .max(UnificationTransparency::Default);
+            }
+        }
+        self.budget
+            .transparency
+            .max(UnificationTransparency::Implicit)
+    }
+
     /// Solve a non-instance metavariable's assignment-type equation
     /// (`mvarType =?= vType`) under the pin's `checkTypesAndAssign` with
     /// default `backward.isDefEq.respectTransparency.types := true`
@@ -619,10 +641,7 @@ impl Engine<'_> {
             return Ok(false);
         }
         let saved_budget = self.budget;
-        self.budget.transparency = self
-            .budget
-            .transparency
-            .max(UnificationTransparency::Implicit);
+        self.budget.transparency = self.assignment_transparency();
         enable_implicit_reductions(&mut self.budget);
         let defer_levels = self.budget.max_assignments > 0;
         let mut deferred_levels = Vec::new();

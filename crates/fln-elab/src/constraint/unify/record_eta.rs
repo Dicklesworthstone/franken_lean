@@ -480,7 +480,7 @@ impl Engine<'_> {
         }))
     }
 
-    /// Synthesize only a neutral spine's type. This is a candidate-selection
+    /// Synthesize a literal or neutral spine's type. This is a candidate-selection
     /// aid, not a type checker or an alternative to K1 assignment validation.
     /// Unknown heads, malformed applications and blocked types defer.
     pub(super) fn eta_neutral_type(
@@ -527,6 +527,15 @@ impl Engine<'_> {
         let type_ = match cached_head {
             Some(cached) => cached,
             None => match head.node() {
+                // Literal types are fixed even when the expected carrier is
+                // an alias. Keep the carrier visible to assignment conversion.
+                ExprNode::Lit { literal } => {
+                    let carrier = match literal {
+                        Literal::Nat(_) => "Nat",
+                        Literal::Str(_) => "String",
+                    };
+                    Some(Expr::const_(Name::from_components([carrier]), vec![]))
+                }
                 ExprNode::FVar { id } => locals.find(id).map(|local| local.type_.clone()),
                 ExprNode::MVar { id } => self
                     .work

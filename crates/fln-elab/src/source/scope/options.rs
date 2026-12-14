@@ -164,6 +164,12 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "backward.isDefEq.respectTransparency.types",
+        Bool(true),
+        "Lean/Meta/ExprDefEq.lean:57",
+        Honored,
+    ),
+    row(
         "backward.match.rowMajor",
         Bool(true),
         "Lean/Meta/Match/Match.lean:74",
@@ -1146,6 +1152,8 @@ mod tests {
             .map(|row| row.name)
             .collect();
         // `genCtorIdx`: `finish_constructor_auxiliaries` (`fln`, `source_records/auxiliaries.rs`).
+        // `backward.isDefEq.respectTransparency.types`: assignment_transparency
+        // in constraint/unify/application_congruence.rs, exercised by source_relaxed_auto_implicits.
         // `simprocs`: rewrite/simplify.rs; source_simp_config selects and disables
         // conditional pre-steps with the ordinary ite_true theorem erased.
         // `tactic.skipAssignedInstances`: matching/instance_args.rs;
@@ -1189,6 +1197,7 @@ mod tests {
                 "genSizeOf",
                 "genSizeOfSpec",
                 "bootstrap.inductiveCheckResultingUniverse",
+                "backward.isDefEq.respectTransparency.types",
                 "backward.match.rowMajor",
                 "backward.inferInstanceAs.wrap",
                 "backward.split",

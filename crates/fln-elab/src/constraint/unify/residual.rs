@@ -530,34 +530,6 @@ impl Engine<'_> {
         Ok((prepared, dependencies))
     }
 
-    /// Return one closed conditional typing obligation and the exact residual
-    /// metavariables quantified by it. The returned expressions are temporary
-    /// kernel inputs; neither these binders nor the validation store is published.
-    pub(super) fn prepare_assignment_check(
-        &mut self,
-        target: &MVarId,
-    ) -> Result<(PreparedValue, usize), UnificationError> {
-        let declaration = self
-            .work
-            .mvars
-            .get_decl(target)
-            .cloned()
-            .expect("the unifier assigns only declared metavariables");
-        let raw_value = self
-            .work
-            .mvars
-            .get_assigned_expr(target)
-            .cloned()
-            .expect("a reported assignment exists");
-        self.prepare_value_check(
-            &ValidationTarget::Assignment(target.clone()),
-            &raw_value,
-            &declaration.type_,
-            &declaration.lctx,
-            declaration.depth,
-        )
-    }
-
     /// An unused parameter still has a type-formation obligation. For simple
     /// arrows over earlier sort-typed locals it follows from the checks of
     /// those locals and Pi formation alone. No bound variable, let value,

@@ -12,23 +12,30 @@ use std::process::Command;
 
 // This retains the declaration and anonymous-instance shape of Prelude's
 // TSyntax, with a small source-built syntax type and Nat syntax kinds.
-const INDEXED_INSTANCE: &str = r#"namespace RelaxedHeader
+// Init/Prelude.lean marks SyntaxNodeKinds implicit_reducible. Without
+// that attribute the pin still infers ks but cannot assign [] to it
+// during instance search, since [] has type List Nat.
+fn indexed_instance(attribute: &str, option: &str) -> String {
+    format!(
+        r#"namespace RelaxedHeader
 inductive Syntax where
   | missing
   | atom (kind : Nat)
-def SyntaxNodeKinds := List Nat
+{attribute}def SyntaxNodeKinds := List Nat
 structure TSyntax (ks : SyntaxNodeKinds) where
   raw : Syntax
 instance : Inhabited Syntax where
   default := Syntax.missing
 instance : Inhabited (TSyntax ks) where
   default := ⟨default⟩
-def emptySyntax : TSyntax (List.nil : SyntaxNodeKinds) := default
+{option}def emptySyntax : TSyntax (List.nil : SyntaxNodeKinds) := default
 theorem default_raw : emptySyntax.raw = Syntax.missing := rfl
 def recoverKinds (_value : TSyntax syntaxKinds) : SyntaxNodeKinds := syntaxKinds
 theorem recovered_kinds : recoverKinds emptySyntax = (List.nil : SyntaxNodeKinds) := rfl
 end RelaxedHeader
-"#;
+"#
+    )
+}
 
 const TYPE_HEADERS: &str = r#"def keepCarrier (value : inferredCarrier) : inferredCarrier := value
 def Applied (family : Type → Type) : Type := family Nat
@@ -192,7 +199,7 @@ fn first_binder(engine: &Engine, declaration: &str) -> (Name, BinderInfo, Expr) 
 fn anonymous_instances_infer_multi_letter_term_indices_before_their_bodies() {
     on_stack(|| {
         let base = seed();
-        let checked = checked(&base, INDEXED_INSTANCE);
+        let checked = checked(&base, &indexed_instance("@[implicit_reducible] ", ""));
         let instance = "RelaxedHeader.instInhabitedTSyntax";
         let (binder, style, type_) = first_binder(&checked, instance);
         assert_eq!(binder, name("ks"));
@@ -217,6 +224,64 @@ fn anonymous_instances_infer_multi_letter_term_indices_before_their_bodies() {
             name("syntaxKinds")
         );
         assert!(!base.environment().contains(&name(instance)));
+    });
+}
+
+const RELAX_TYPES: &str = "set_option backward.isDefEq.respectTransparency.types false in\n";
+
+fn literal_index(attribute: &str, option: &str) -> String {
+    format!(
+        r#"{attribute}def Label := String
+structure Tagged (tag : Label) where
+  n : Nat
+instance : Inhabited (Tagged tag) where
+  default := ⟨0⟩
+{option}def emptyTag : Tagged ("test" : Label) := default"#
+    )
+}
+
+fn assert_instance_failure(base: &Engine, source: &str, declaration: &str) {
+    let Err(error) = base.check_source_files(
+        &[source.as_bytes()],
+        &KVMap::new(),
+        SourceCheckLimits::new(limits()),
+    ) else {
+        panic!("expected instance synthesis failure for {declaration}");
+    };
+    let fln::SourceCheckError::Command { offset, error, .. } = error else {
+        panic!("expected command failure for {declaration}, got {error:?}");
+    };
+    assert_eq!(source.find(declaration), Some(offset));
+    assert!(
+        matches!(
+            error.as_ref(),
+            fln::EngineExecutionError::Frontend(fln::DefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(_)
+                )
+            ))
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn instance_search_respects_alias_transparency_for_constructor_and_literal_indices() {
+    on_stack(|| {
+        let base = seed();
+        let root = base.logical_root(&KVMap::new());
+        let relaxed = indexed_instance("", RELAX_TYPES);
+        let accepted = checked(&base, &relaxed);
+        assert!(
+            accepted
+                .environment()
+                .contains(&name("RelaxedHeader.default_raw"))
+        );
+        assert_instance_failure(&base, &indexed_instance("", ""), "def emptySyntax ");
+        checked(&base, &literal_index("@[implicit_reducible] ", ""));
+        checked(&base, &literal_index("", RELAX_TYPES));
+        assert_instance_failure(&base, &literal_index("", ""), "def emptyTag ");
+        assert_eq!(base.logical_root(&KVMap::new()), root);
     });
 }
 
@@ -397,8 +462,11 @@ fn exact_pin_agrees_on_relaxed_header_option_and_unknown_name_cases() {
             .as_nanos(),
     ));
     std::fs::create_dir(&root).unwrap();
+    let prelude_instance = indexed_instance("@[implicit_reducible] ", "");
+    let relaxed = indexed_instance("", RELAX_TYPES);
     let accepted = [
-        INDEXED_INSTANCE,
+        prelude_instance.as_str(),
+        relaxed.as_str(),
         TYPE_HEADERS,
         SCOPED_OPTIONS,
         UNIVERSE_HEADERS,
@@ -409,6 +477,12 @@ fn exact_pin_agrees_on_relaxed_header_option_and_unknown_name_cases() {
         .map(|source| (source, true))
         .chain(REFUSED.iter().map(|source| (*source, false)))
         .map(|(source, accepted)| (source.to_owned(), accepted))
+        .chain([
+            (indexed_instance("", ""), false),
+            (literal_index("", ""), false),
+            (literal_index("@[implicit_reducible] ", ""), true),
+            (literal_index("", RELAX_TYPES), true),
+        ])
         .chain(MODULE_HEADERS.iter().map(|(body, binder)| {
             (
                 format!("module\npublic import Init\n{body}"),
