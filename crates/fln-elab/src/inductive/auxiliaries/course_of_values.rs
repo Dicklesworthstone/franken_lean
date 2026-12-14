@@ -10,8 +10,10 @@
 //! These functions confer no admission or attribute authority. In particular,
 //! the separate `brecOn.eq` theorem is not manufactured by these generators.
 
+use super::ctor_elim::subst_expr_level_params;
 use super::*;
 use fln_core::level::LevelView;
+use fln_env::constants::{ConstantInfo, TheoremVal};
 use std::collections::HashMap;
 
 struct Layout {
@@ -615,4 +617,221 @@ pub fn brec_on_declarations(
         value,
     )?;
     Ok([go, result])
+}
+
+/// Generate the `protected theorem <I>.brecOn.eq` unfolding equation for a
+/// non-Prop recursive family (`Lean/Meta/Constructions/BRecOn.lean:288-308`):
+///
+/// ```lean
+/// protected theorem <I>.brecOn.eq :
+///   ∀ {params} {motives} {indices} (t : ...) (F_1 ...) ...,
+///     <I>.brecOn ... t F_1 ... = F_main ... t (<I>.brecOn.go ... t F_1 ...).2
+/// ```
+///
+/// Proved by splitting `t` via `<major_family>.casesOn` and closing every
+/// constructor branch with `Eq.refl`. Returns `Ok(None)` when `Eq`, `Eq.refl`,
+/// or `<major_family>.casesOn` is unavailable in `lookup`.
+pub fn brec_on_eq_declaration<'a>(
+    recursor: &RecursorVal,
+    families: &[InductiveVal],
+    budget: RecordBudget,
+    lookup: impl Fn(&Name) -> Option<&'a ConstantInfo>,
+) -> Result<Option<TheoremVal>, AuxiliaryError> {
+    if argument_count(recursor)? > budget.max_binders {
+        return Err(AuxiliaryError::ResourceLimit);
+    }
+    let eq_const = Name::from_components(["Eq"]);
+    let eq_refl_const = Name::from_components(["Eq", "refl"]);
+    if lookup(&eq_const).is_none() || lookup(&eq_refl_const).is_none() {
+        return Ok(None);
+    }
+    let mut build = Build::new(budget, recursor)?;
+    let layout = Layout::new(&mut build, recursor, families)?;
+    let motives = layout.motives(recursor);
+    let prefix: Vec<_> = layout.locals[..layout.minor_start].iter().map(fv).collect();
+    let mut functionals = Vec::with_capacity(motives.len());
+    for (index, motive) in motives.iter().enumerate() {
+        build.work.tick()?;
+        let below_name = if let Some(name) = recursor.all.get(index) {
+            Name::str(name.clone(), "below")
+        } else {
+            Name::str(
+                recursor.all[0].clone(),
+                format!("below_{}", index - recursor.all.len() + 1),
+            )
+        };
+        let below = app(
+            Expr::const_(below_name, layout.levels.clone()),
+            prefix.iter().cloned(),
+        );
+        let (mut m_params, _) = build.telescope(&motive.type_)?;
+        let motive_app = app(fv(motive), m_params.iter().map(fv));
+        let below_app = app(below, m_params.iter().map(fv));
+        let history = build.local(Name::from_components(["f"]), below_app, BinderInfo::Default)?;
+        m_params.push(history);
+        let type_ = meta_close(&mut build, &m_params, motive_app, false)?;
+        functionals.push(build.local(
+            Name::str(Name::anonymous(), format!("F_{}", index + 1)),
+            type_,
+            BinderInfo::Default,
+        )?);
+    }
+
+    let mut params = layout.parameters();
+    params.extend(functionals.iter().cloned());
+
+    let go_name = Name::str(layout.brec_name.clone(), "go");
+    let eq_name = Name::str(layout.brec_name.clone(), "eq");
+    let go_app = app(
+        Expr::const_(go_name, layout.levels.clone()),
+        params.iter().map(fv),
+    );
+    let lhs = app(
+        Expr::const_(layout.brec_name.clone(), layout.levels.clone()),
+        params.iter().map(fv),
+    );
+    let suffix_locals = &layout.locals[layout.suffix..];
+    let rhs = Expr::app(
+        app(fv(&functionals[layout.main]), suffix_locals.iter().map(fv)),
+        Expr::proj(Name::from_components(["PProd"]), 1, go_app),
+    );
+    let eq_type = app(
+        Expr::const_(eq_const, vec![layout.levels[0].clone()]),
+        [layout.result.clone(), lhs.clone(), rhs],
+    );
+    let thm_type = meta_close(&mut build, &params, eq_type.clone(), false)?;
+
+    // Build proof via `<major_family>.casesOn` on the major premise, closing
+    // each constructor case by `Eq.refl`.
+    let major = suffix_locals
+        .last()
+        .ok_or(AuxiliaryError::InvalidTelescope)?;
+    let indices = &suffix_locals[..suffix_locals.len() - 1];
+    let (major_head, major_args) = spine(&mut build, &major.type_)?;
+    let ExprNode::Const {
+        name: major_family,
+        levels: major_levels,
+    } = major_head.node()
+    else {
+        return Ok(None);
+    };
+    let major_ind = find_family(&mut build, families, major_family)?;
+    let major_num_params = major_ind.num_params as usize;
+    if major_args.len() < major_num_params {
+        return Ok(None);
+    }
+    let major_params = &major_args[..major_num_params];
+    let major_indices = &major_args[major_num_params..];
+    if major_indices.len() != indices.len()
+        || !major_indices
+            .iter()
+            .zip(indices)
+            .all(|(arg, idx)| *arg == fv(idx))
+    {
+        return Ok(None);
+    }
+    let cases_on_name = Name::str(major_family.clone(), "casesOn");
+    let Some(ConstantInfo::Defn(cases_def)) = lookup(&cases_on_name) else {
+        return Ok(None);
+    };
+    let cases_levels = if cases_def.base.level_params.len() == major_levels.len() + 1 {
+        let mut lvls = Vec::with_capacity(major_levels.len() + 1);
+        lvls.push(Level::zero());
+        lvls.extend(major_levels.iter().cloned());
+        lvls
+    } else if cases_def.base.level_params.len() == major_levels.len() {
+        major_levels.clone()
+    } else {
+        return Ok(None);
+    };
+    let mut cases_ty = subst_expr_level_params(
+        &mut build.work,
+        &cases_def.base.type_,
+        &cases_def.base.level_params,
+        &cases_levels,
+    )?;
+    let peel = |ty: &Expr, arg: &Expr| -> Result<Expr, AuxiliaryError> {
+        let ExprNode::ForallE { body, .. } = ty.node() else {
+            return Err(AuxiliaryError::InvalidTelescope);
+        };
+        body.subst_loose(0, std::slice::from_ref(arg))
+            .map_err(|_| AuxiliaryError::InvalidTelescope)
+    };
+    for p_arg in major_params {
+        build.work.tick()?;
+        cases_ty = peel(&cases_ty, p_arg)?;
+    }
+    // Substitute a sentinel FVar for `casesOn`'s motive so each minor's body
+    // directly reveals the constructor's concrete `[indices..., ctor_app]` args.
+    let sentinel_motive = build.local(
+        Name::from_components(["_m"]),
+        Expr::sort(Level::zero()),
+        BinderInfo::Default,
+    )?;
+    cases_ty = peel(&cases_ty, &fv(&sentinel_motive))?;
+    for idx_arg in major_indices {
+        build.work.tick()?;
+        cases_ty = peel(&cases_ty, idx_arg)?;
+    }
+    cases_ty = peel(&cases_ty, &fv(major))?;
+
+    let mut minor_proofs = Vec::new();
+    while let ExprNode::ForallE {
+        binder_type: minor_ty,
+        body: next_ty,
+        ..
+    } = cases_ty.node()
+    {
+        build.work.tick()?;
+        let minor_ty = minor_ty.clone();
+        let next_ty = next_ty.clone();
+        let (minor_fields, minor_body) = build.telescope(&minor_ty)?;
+        let (head, target_args) = spine(&mut build, &minor_body)?;
+        if head != fv(&sentinel_motive) || target_args.len() != suffix_locals.len() {
+            return Ok(None);
+        }
+        let mut ty_c = layout.result.clone();
+        let mut lhs_c = lhs.clone();
+        for (local, replacement) in suffix_locals.iter().zip(&target_args) {
+            build.work.tick()?;
+            ty_c = ty_c
+                .abstract_fvar(&local.id, 0)
+                .and_then(|e| e.subst_loose(0, std::slice::from_ref(replacement)))
+                .map_err(|_| AuxiliaryError::InvalidTelescope)?;
+            lhs_c = lhs_c
+                .abstract_fvar(&local.id, 0)
+                .and_then(|e| e.subst_loose(0, std::slice::from_ref(replacement)))
+                .map_err(|_| AuxiliaryError::InvalidTelescope)?;
+        }
+        let refl_body = app(
+            Expr::const_(eq_refl_const.clone(), vec![layout.levels[0].clone()]),
+            [ty_c, lhs_c],
+        );
+        let minor_proof = meta_close(&mut build, &minor_fields, refl_body, true)?;
+        cases_ty = next_ty
+            .subst_loose(0, std::slice::from_ref(&minor_proof))
+            .map_err(|_| AuxiliaryError::InvalidTelescope)?;
+        minor_proofs.push(minor_proof);
+    }
+
+    let cases_motive = meta_close(&mut build, suffix_locals, eq_type, true)?;
+    let mut cases_args =
+        Vec::with_capacity(major_params.len() + 1 + major_indices.len() + 1 + minor_proofs.len());
+    cases_args.extend(major_params.iter().cloned());
+    cases_args.push(cases_motive);
+    cases_args.extend(major_indices.iter().cloned());
+    cases_args.push(fv(major));
+    cases_args.extend(minor_proofs);
+
+    let cases_app = app(Expr::const_(cases_on_name, cases_levels), cases_args);
+    let thm_value = meta_close(&mut build, &params, cases_app, true)?;
+    Ok(Some(TheoremVal {
+        base: ConstantVal {
+            name: eq_name.clone(),
+            level_params: recursor.base.level_params.clone(),
+            type_: thm_type,
+        },
+        value: thm_value,
+        all: vec![eq_name],
+    }))
 }

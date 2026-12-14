@@ -12,9 +12,10 @@ use fln_core::expr::{Expr, ExprNode};
 use fln_core::level::{Level, LevelView};
 use fln_core::name::{LeafView, Name};
 use fln_elab::inductive::auxiliaries::{
-    CtorIdxConstMeta, below_declaration, brec_on_declarations, cases_on_declaration,
-    constructor_injective_declarations, ctor_elim_declarations, ctor_idx_declarations,
-    ind_pred_below_declarations, no_confusion_declarations, rec_on_declaration_for,
+    CtorIdxConstMeta, below_declaration, brec_on_declarations, brec_on_eq_declaration,
+    cases_on_declaration, constructor_injective_declarations, ctor_elim_declarations,
+    ctor_idx_declarations, ind_pred_below_declarations, no_confusion_declarations,
+    rec_on_declaration_for,
 };
 use fln_elab::records::RecordBudget;
 use fln_env::constants::{
@@ -965,6 +966,7 @@ fn main() -> ExitCode {
     let mut below_tally = FamilyTally::default();
     let mut brec_go_tally = FamilyTally::default();
     let mut brec_on_tally = FamilyTally::default();
+    let mut brec_on_eq_tally = FamilyTally::default();
     let mut ctor_idx_tally = FamilyTally::default();
     let mut ctor_idx_impl_tally = FamilyTally::default();
     let mut ctor_elim_type_tally = FamilyTally::default();
@@ -979,7 +981,7 @@ fn main() -> ExitCode {
     let mut ind_pred_below_ctor_tally = FamilyTally::default();
     let mut ind_pred_below_cases_on_tally = FamilyTally::default();
     let mut ind_pred_brec_on_tally = FamilyTally::default();
-    // Per-shape (single / mutual / nested) parity totals across all 19 implemented generators.
+    // Per-shape (single / mutual / nested) parity totals across all 20 implemented generators.
     let mut shape_totals: [(usize, usize, usize); 3] = [(0, 0, 0); 3];
 
     for ind_name in &ind_names {
@@ -993,7 +995,7 @@ fn main() -> ExitCode {
         } else {
             0
         };
-        let snap_totals = |tallies: [&FamilyTally; 19]| -> (usize, usize, usize) {
+        let snap_totals = |tallies: [&FamilyTally; 20]| -> (usize, usize, usize) {
             let pop = tallies.iter().map(|t| t.population).sum();
             let id = tallies.iter().map(|t| t.identical).sum();
             let mm = tallies.iter().map(|t| t.mismatches).sum();
@@ -1005,6 +1007,7 @@ fn main() -> ExitCode {
             &below_tally,
             &brec_go_tally,
             &brec_on_tally,
+            &brec_on_eq_tally,
             &ctor_idx_tally,
             &ctor_idx_impl_tally,
             &ctor_elim_type_tally,
@@ -1081,6 +1084,7 @@ fn main() -> ExitCode {
             let below_name = Name::str(ind_name.clone(), format!("below{suffix}"));
             let brec_name = Name::str(ind_name.clone(), format!("brecOn{suffix}"));
             let go_name = Name::str(brec_name.clone(), "go");
+            let eq_name = Name::str(brec_name.clone(), "eq");
             let exp_below = match constants.get(&below_name) {
                 Some(ConstantInfo::Defn(def)) => Some(def),
                 _ => None,
@@ -1093,7 +1097,15 @@ fn main() -> ExitCode {
                 Some(ConstantInfo::Defn(def)) => Some(def),
                 _ => None,
             };
-            if exp_below.is_none() && exp_brec.is_none() && exp_go.is_none() {
+            let exp_brec_eq = match constants.get(&eq_name) {
+                Some(ConstantInfo::Thm(thm)) => Some(thm),
+                _ => None,
+            };
+            if exp_below.is_none()
+                && exp_brec.is_none()
+                && exp_go.is_none()
+                && exp_brec_eq.is_none()
+            {
                 continue;
             }
             let r_name = Name::str(ind_name.clone(), format!("rec{suffix}"));
@@ -1125,6 +1137,16 @@ fn main() -> ExitCode {
                             brec_on_tally.record_error(&brec_name, e.to_string());
                         }
                     }
+                }
+            }
+            if let Some(exp) = exp_brec_eq {
+                match brec_on_eq_declaration(rec, &fams, budget, |n| constants.get(n)) {
+                    Ok(Some(act_eq)) => brec_on_eq_tally.record_thm(&act_eq, exp),
+                    Ok(None) => brec_on_eq_tally.record_error(
+                        &eq_name,
+                        "generator returned None for pin brecOn.eq".to_owned(),
+                    ),
+                    Err(e) => brec_on_eq_tally.record_error(&eq_name, e.to_string()),
                 }
             }
         }
@@ -1424,6 +1446,7 @@ fn main() -> ExitCode {
             &below_tally,
             &brec_go_tally,
             &brec_on_tally,
+            &brec_on_eq_tally,
             &ctor_idx_tally,
             &ctor_idx_impl_tally,
             &ctor_elim_type_tally,
@@ -1462,6 +1485,7 @@ fn main() -> ExitCode {
     below_tally.print("below");
     brec_go_tally.print("brecOn.go");
     brec_on_tally.print("brecOn");
+    brec_on_eq_tally.print("brecOn.eq");
     ctor_idx_tally.print("ctorIdx");
     ctor_idx_impl_tally.print("ctorIdx._impl");
     ctor_elim_type_tally.print("ctorElimType");
@@ -1477,7 +1501,7 @@ fn main() -> ExitCode {
     ind_pred_below_cases_on_tally.print("ind_pred.b.cas");
     ind_pred_brec_on_tally.print("ind_pred.brecOn");
 
-    println!("=== PARITY BY INDUCTIVE SHAPE (19 IMPLEMENTED GENERATORS) ===");
+    println!("=== PARITY BY INDUCTIVE SHAPE (20 IMPLEMENTED GENERATORS) ===");
     for (label, (pop, id, mm)) in [
         ("single", shape_totals[0]),
         ("mutual", shape_totals[1]),
@@ -1530,6 +1554,7 @@ fn main() -> ExitCode {
         ("below", below_tally.population, 200),
         ("brecOn.go", brec_go_tally.population, 200),
         ("brecOn", brec_on_tally.population, 200),
+        ("brecOn.eq", brec_on_eq_tally.population, 200),
         ("ctorIdx", ctor_idx_tally.population, 2500),
         ("ctorIdx._impl", ctor_idx_impl_tally.population, 500),
         ("ctorElimType", ctor_elim_type_tally.population, 450),
@@ -1568,6 +1593,7 @@ fn main() -> ExitCode {
         + below_tally.mismatches
         + brec_go_tally.mismatches
         + brec_on_tally.mismatches
+        + brec_on_eq_tally.mismatches
         + ctor_idx_tally.mismatches
         + ctor_idx_impl_tally.mismatches
         + ctor_elim_type_tally.mismatches

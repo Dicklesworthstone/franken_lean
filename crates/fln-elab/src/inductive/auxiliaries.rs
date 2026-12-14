@@ -27,7 +27,7 @@ mod ctor_idx;
 mod ind_pred_below;
 mod injective;
 mod no_confusion;
-pub use course_of_values::{below_declaration, brec_on_declarations};
+pub use course_of_values::{below_declaration, brec_on_declarations, brec_on_eq_declaration};
 pub use ctor_elim::{CtorElimCandidates, ctor_elim_declarations};
 pub use ctor_idx::{
     CtorIdxCandidates, CtorIdxConstMeta, ctor_idx_declarations, is_runtime_builtin_type,

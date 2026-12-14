@@ -237,7 +237,7 @@ fn recursive_source_families_publish_checked_course_of_values_with_exact_tags() 
         .unwrap()
         .into_complete()
         .unwrap();
-    assert_eq!(batch.admissions.len(), 7);
+    assert_eq!(batch.admissions.len(), 8);
     assert_eq!(base.logical_root(&KVMap::new()), root);
     assert!(!base.environment().contains(&name("Chain")));
     let env = batch.engine.environment();
@@ -254,6 +254,14 @@ fn recursive_source_families_publish_checked_course_of_values_with_exact_tags() 
         assert_eq!(reducibility.get(&n), Some(Reducibility::Reducible));
         assert_eq!(tagged.contains(&n), suffix != "brecOn.go");
     }
+    let brec_on_eq = name("Chain.brecOn.eq");
+    assert!(
+        matches!(env.find(&brec_on_eq), Some(ConstantInfo::Thm(_))),
+        "generated brecOn.eq must pass both checking seats as a theorem"
+    );
+    assert!(protected.contains(&brec_on_eq));
+    assert!(!tagged.contains(&brec_on_eq));
+    assert_eq!(reducibility.get(&brec_on_eq), None);
     let nonrecursive_and_proof = checked(
         &batch.engine,
         "inductive Flag where | off | on\n\
@@ -298,7 +306,7 @@ fn recursive_source_families_publish_checked_course_of_values_with_exact_tags() 
 
 #[test]
 fn ordinary_source_course_of_values_proves_results_using_recursive_history() {
-    checked(
+    let chain_checked = checked(
         &checked(&engine(), PROD),
         &format!(
             "{CHAIN}\
@@ -306,17 +314,58 @@ fn ordinary_source_course_of_values_proves_results_using_recursive_history() {
                Chain.casesOn (motive := fun c => @Chain.below (fun _ => Nat) c -> Nat) c\n    \
                  (fun _ => 0) (fun head tail history => match history with\n      \
                    | PProd.mk previous _ => head + previous)\n\
-             theorem total_ok : Chain.brecOn (Chain.cons 20 (Chain.cons 22 Chain.nil)) sumStep = 42 := by rfl"
+             theorem total_ok : Chain.brecOn (Chain.cons 20 (Chain.cons 22 Chain.nil)) sumStep = 42 := by rfl\n\
+             theorem chain_unfold (c : Chain) : Chain.brecOn c sumStep = sumStep c (Chain.brecOn.go c sumStep).2 :=\n\
+               Chain.brecOn.eq c sumStep"
         ),
     );
-    checked(
+    assert!(matches!(
+        chain_checked.environment().find(&name("Chain.brecOn.eq")),
+        Some(ConstantInfo::Thm(_))
+    ));
+    let mutual_checked = checked(
         &checked(&engine(), PROD),
         "mutual\n\
          inductive Tree where | node (forest : Forest)\n\
          inductive Forest where | nil | cons (tree : Tree) (rest : Forest)\nend\n\
          theorem tree_ok : @Tree.brecOn (fun _ => Nat) (fun _ => Nat)\n  \
-           (Tree.node Forest.nil) (fun _ _ => 42) (fun _ _ => 0) = 42 := rfl",
+           (Tree.node Forest.nil) (fun _ _ => 42) (fun _ _ => 0) = 42 := rfl\n\
+         theorem tree_unfold (t : Tree) : @Tree.brecOn (fun _ => Nat) (fun _ => Nat) t (fun _ _ => 42) (fun _ _ => 0) =\n\
+           (fun _ _ => 42) t (@Tree.brecOn.go (fun _ => Nat) (fun _ => Nat) t (fun _ _ => 42) (fun _ _ => 0)).2 :=\n\
+           @Tree.brecOn.eq (fun _ => Nat) (fun _ => Nat) t (fun _ _ => 42) (fun _ _ => 0)",
     );
+    for thm in ["Tree.brecOn.eq", "Forest.brecOn.eq"] {
+        assert!(
+            matches!(
+                mutual_checked.environment().find(&name(thm)),
+                Some(ConstantInfo::Thm(_))
+            ),
+            "{thm}"
+        );
+    }
+    let indexed_and_nested = checked(
+        &checked(&engine(), PROD),
+        "inductive Vec (α : Type) : Nat -> Type where\n\
+           | nil : Vec α 0\n\
+           | cons (n : Nat) (head : α) (tail : Vec α n) : Vec α (Nat.succ n)\n\
+         inductive BoxList (α : Type) where\n\
+           | nil\n\
+           | cons (head : α) (tail : BoxList α)\n\
+         inductive Rose where\n\
+           | node (children : BoxList Rose)\n\
+         theorem vec_unfold {α : Type} (n : Nat) (v : Vec α n) (F : (k : Nat) -> (w : Vec α k) -> @Vec.below α (fun _ _ => Nat) k w -> Nat) :\n\
+           @Vec.brecOn α (fun _ _ => Nat) n v F = F n v (@Vec.brecOn.go α (fun _ _ => Nat) n v F).2 :=\n\
+           @Vec.brecOn.eq α (fun _ _ => Nat) n v F",
+    );
+    for thm in ["Vec.brecOn.eq", "Rose.brecOn.eq", "Rose.brecOn_1.eq"] {
+        assert!(
+            matches!(
+                indexed_and_nested.environment().find(&name(thm)),
+                Some(ConstantInfo::Thm(_))
+            ),
+            "{thm}"
+        );
+    }
 }
 
 #[test]

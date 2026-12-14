@@ -4,7 +4,7 @@
 use super::*;
 use fln_elab::inductive::auxiliaries::{
     AuxiliaryError, CtorIdxConstMeta, below_declaration, brec_on_declarations,
-    cases_on_declaration, ctor_elim_declarations, ctor_idx_declarations,
+    brec_on_eq_declaration, cases_on_declaration, ctor_elim_declarations, ctor_idx_declarations,
     ind_pred_below_declarations, injective_declarations, no_confusion_declarations,
     rec_on_declaration_for,
 };
@@ -43,6 +43,13 @@ impl Candidates {
             self.metadata.protected.push(name);
         }
         self.declarations.push(Declaration::Defn(definition));
+    }
+
+    fn push_theorem(&mut self, theorem: fln_env::constants::TheoremVal, protected: bool) {
+        if protected {
+            self.metadata.protected.push(theorem.base.name.clone());
+        }
+        self.declarations.push(Declaration::Thm(theorem));
     }
 }
 
@@ -283,11 +290,30 @@ impl Engine {
         // Every motive's below definition must precede all of the mutually
         // dependent brecOn helpers. The helper is protected and reducible, but
         // only brecOn itself receives the auxiliary-recursion tag.
+        let pending_defs: std::collections::HashMap<Name, ConstantInfo> = candidates
+            .declarations
+            .iter()
+            .filter_map(|decl| match decl {
+                Declaration::Defn(def) => {
+                    Some((def.base.name.clone(), ConstantInfo::Defn(def.clone())))
+                }
+                _ => None,
+            })
+            .collect();
         for (recursor, families) in course_recursors {
             let [go, brec_on] = brec_on_declarations(recursor, &families, budget)
                 .map_err(|error| frontend(SourceInferenceError::Auxiliary(error)))?;
             candidates.push(go, true, false, true);
             candidates.push(brec_on, true, true, true);
+            if let Some(brec_on_eq) = brec_on_eq_declaration(recursor, &families, budget, |name| {
+                pending_defs
+                    .get(name)
+                    .or_else(|| batch.engine.environment().find(name))
+            })
+            .map_err(|error| frontend(SourceInferenceError::Auxiliary(error)))?
+            {
+                candidates.push_theorem(brec_on_eq, true);
+            }
         }
         if candidates.declarations.is_empty() {
             return Ok(Outcome::Complete(batch));
