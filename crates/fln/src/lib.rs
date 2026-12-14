@@ -2997,13 +2997,25 @@ impl Engine {
                 })
             }
             SourceCommandKind::Check => {
-                fln_elab::elaborate_check_with_auxiliaries_in_scope_with_budget(
+                match fln_elab::elaborate_check_with_auxiliaries_in_scope_with_budget(
                     parsed.syntax(),
                     name,
                     self.environment(),
                     limits.kernel,
                     scope,
-                )
+                ) {
+                    // Lean's `#check` prints unresolved metavariables (`?m.1`) and
+                    // exits 0 rather than rejecting (e.g. `#check []`, `#check ⌜True⌝`).
+                    // Report a FL-INV-07 capability nonanswer instead of a false rejection.
+                    Err(fln_elab::NatDefinitionElabError::Inference(
+                        fln_elab::source::SourceInferenceError::UnresolvedHoles { .. },
+                    )) => {
+                        return Err(EngineExecutionError::NotImplemented {
+                            feature: "#check with unresolved metavariables",
+                        });
+                    }
+                    other => other,
+                }
             }
             _ => return Err(EngineExecutionError::StandaloneCheckRequired),
         })?;
@@ -4139,6 +4151,25 @@ impl Engine {
                                         .collect()
                                     }
                                     _ => Vec::new(),
+                                };
+                                let control = match control {
+                                    ScopeCommand::Variable(syntax) => ScopeCommand::Variable(
+                                        grammar
+                                            .expand_syntax(&syntax)
+                                            .map_err(|error| {
+                                                error.with_original_offset(original_offset)
+                                            })
+                                            .map_err(DefinitionFrontendError::Parse)
+                                            .map_err(EngineExecutionError::Frontend)
+                                            .map_err(|error| {
+                                                EngineExecutionError::BatchCommand {
+                                                    index: command_index,
+                                                    error: Box::new(error),
+                                                    at: Some(original_offset),
+                                                }
+                                            })?,
+                                    ),
+                                    other => other,
                                 };
                                 let command_base = engine.logical_root(options);
                                 match source_check::apply_module_control_command(

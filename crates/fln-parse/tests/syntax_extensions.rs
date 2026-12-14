@@ -1390,3 +1390,53 @@ fn local_runtime_macro_overrides_do_not_enter_persistent_exports() {
             .contains("requires shared import registration order")
     );
 }
+
+/// Bead `fln-imported-scoped-syntax-not-activated-lr35`: under `own_syntax_only()`,
+/// census-known imported `scoped syntax` and tokens activate on `open` / `open scoped` /
+/// `namespace`, expand natively where supported, and parse cleanly as their census node
+/// (never trailing input) where expansion is not implemented.
+#[test]
+fn own_syntax_only_activates_imported_scoped_syntax_and_expands_supported_rules() {
+    let mut spred = FileGrammar::new_with_census_imports(
+        false,
+        &[name("Std.Do.SPred.Notation")],
+        Some(name("Test.Scoped")),
+    )
+    .own_syntax_only();
+    // Before `open Std.Do`, scoped tokens `⌜` and `⊢ₛ` are absent.
+    assert!(!spred.grammar().table().contains("⌜"));
+    assert!(!spred.grammar().table().contains("⊢ₛ"));
+    let open = fln_parse::command_scope::parse(b"open Std.Do")
+        .unwrap()
+        .unwrap();
+    spred.apply(&open);
+    assert!(spred.grammar().table().contains("⌜"));
+    assert!(spred.grammar().table().contains("⊢ₛ"));
+
+    let expanded_pure = with_grammar(&spred.grammar(), || {
+        parse_source_command(b"def p := \xe2\x8c\x9cTrue\xe2\x8c\x9d")?.expanded()
+    })
+    .expect("⌜True⌝ parses and expands");
+    assert!(!kinds(expanded_pure.syntax()).contains(&name("Std.Do.«term⌜_⌝»")));
+
+    let expanded_entails = with_grammar(&spred.grammar(), || {
+        parse_source_command(b"def e (P Q : Prop) := P \xe2\x8a\xa2\xe2\x82\x9b Q")?.expanded()
+    })
+    .expect("P ⊢ₛ Q parses and expands");
+    assert!(!kinds(expanded_entails.syntax()).contains(&name("Std.Do.«term_⊢ₛ_»")));
+
+    // Unexpanded imported scoped syntax (`Std.Do.PostCond` `⊢ₚ`) parses into its
+    // census node cleanly (not trailing input), leaving elaboration to report exit 5.
+    let mut postcond = FileGrammar::new_with_census_imports(
+        false,
+        &[name("Std.Do.PostCond")],
+        Some(name("Test.PostCond")),
+    )
+    .own_syntax_only();
+    postcond.apply(&open);
+    let parsed_post = with_grammar(&postcond.grammar(), || {
+        parse_source_command(b"def e (P Q : Prop) := P \xe2\x8a\xa2\xe2\x82\x9a Q")?.expanded()
+    })
+    .expect("P ⊢ₚ Q parses cleanly as census node");
+    assert!(kinds(parsed_post.syntax()).contains(&name("Std.Do.«term_⊢ₚ_»")));
+}

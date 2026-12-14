@@ -161,11 +161,25 @@ fn check_mode(
             } else {
                 PreludeWorld::SeedFallback
             };
+            let mut header_imports = header.imports.clone();
+            let mut seen_imports = BTreeSet::new();
+            for &dependency in &dependencies[index] {
+                for predecessor in graph::postorder(dependency, &dependencies, modules, &mut meter)?
+                {
+                    if seen_imports.insert(predecessor) {
+                        for import in &headers[predecessor].imports {
+                            if !header_imports.contains(import) {
+                                header_imports.push(import.clone());
+                            }
+                        }
+                    }
+                }
+            }
             let mut grammar = SourceGrammar::for_header_in_world(
                 Some(module.name),
                 header.module_system,
                 use_header && header.prelude,
-                &header.imports,
+                &header_imports,
                 prelude_world,
             );
             let parsers = project(module.name)?;

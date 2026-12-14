@@ -84,6 +84,7 @@ mod generated;
 pub(crate) use generated::{quoted_builtin_operand, with_parse_errors};
 mod local_rules;
 mod macro_body;
+mod scoped_expansions;
 /// Scalar coercions erased while normalizing a macro command. Callers
 /// exporting that program must bind these pairs to the actual source scope's
 /// selected coercion behavior, just as they bind its monadic operations.
@@ -1714,6 +1715,9 @@ pub struct FileGrammar {
     /// Imported string interpolation whose native expansion is implemented below. The syntax
     /// still comes from the census and is available only through its declaring module.
     interpolation_kinds: Arc<BTreeSet<Name>>,
+    /// Imported `scoped syntax` declarations whose native expansion is implemented in
+    /// `scoped_expansions`. Activated on `open` / `namespace` and gated on admitted modules.
+    scoped_expansion_kinds: Arc<BTreeSet<Name>>,
     /// Expansions made so far, shared with every grammar built from this file: each takes the
     /// next macro scope.
     expansions: Rc<Cell<u64>>,
@@ -1763,6 +1767,7 @@ impl Clone for FileGrammar {
             runtime_macro_namespaces: self.runtime_macro_namespaces.clone(),
             initial_macro_scopes: self.initial_macro_scopes.clone(),
             interpolation_kinds: Arc::clone(&self.interpolation_kinds),
+            scoped_expansion_kinds: Arc::clone(&self.scoped_expansion_kinds),
             expansions: Rc::new(Cell::new(self.expansions.get())),
             imports_entered: self.imports_entered,
             closure_kinds: Arc::clone(&self.closure_kinds),
@@ -1833,6 +1838,12 @@ impl FileGrammar {
                 _ => None,
             })
             .collect();
+        let scoped_expansion_kinds = scoped
+            .values()
+            .flatten()
+            .filter(|decl| scoped_expansions::is_supported(&decl.module, &decl.decl))
+            .map(|decl| decl.decl.clone())
+            .collect();
         // A syntax declaration's name is its node kind, leading (`node`) or trailing
         // (`trailingNode`, as `xs[i]`'s is).
         let closure_kinds = imported
@@ -1870,6 +1881,7 @@ impl FileGrammar {
             runtime_macro_namespaces: BTreeSet::new(),
             initial_macro_scopes: BTreeSet::new(),
             interpolation_kinds: Arc::new(interpolation_kinds),
+            scoped_expansion_kinds: Arc::new(scoped_expansion_kinds),
             expansions: Rc::new(Cell::new(0)),
             imports_entered: true,
             closure_kinds: Arc::new(closure_kinds),
@@ -1884,10 +1896,28 @@ impl FileGrammar {
         })
     }
 
+    /// Like [`Self::new`], keeping every import that appears in the checked-in `Init`/`Std`
+    /// grammar census and ignoring non-census (user/external) imports whose parser journals
+    /// arrive separately via [`Self::import_artifact`] or [`Self::import_native`].
+    pub fn new_with_census_imports(
+        prelude: bool,
+        imports: &[Name],
+        module: Option<Name>,
+    ) -> FileGrammar {
+        let census = reference_census();
+        let known: Vec<Name> = imports
+            .iter()
+            .filter(|import| census.contains_module(import))
+            .cloned()
+            .collect();
+        Self::new(prelude, &known, module)
+            .expect("invariant: filtered imports are all described by the grammar census")
+    }
+
     /// This state with only the file's own declarations entered, over the import closure's
-    /// token table, together with imported syntax having a native expansion. Other imported
-    /// notations and syntax (scoped ones too) remain absent. Entering Init's `«term{}»` without
-    /// its expansion would make `{}` the pin's `choice`, which this elaborator cannot resolve.
+    /// token table, together with imported syntax having a native expansion and imported
+    /// `scoped syntax` activated by `open` / `namespace`. Unscoped Init notations such as
+    /// `«term{}»` remain absent so `{}` stays a structure instance rather than a `choice`.
     pub fn own_syntax_only(mut self) -> FileGrammar {
         self.imports_entered = false;
         self.cache.borrow_mut().clear();
@@ -1909,6 +1939,16 @@ impl FileGrammar {
                     }
                     _ => None,
                 })
+                .collect(),
+        );
+        self.scoped_expansion_kinds = Arc::new(
+            self.scoped
+                .values()
+                .flatten()
+                .filter(|decl| {
+                    admitted(&decl.module) && self.scoped_expansion_kinds.contains(&decl.decl)
+                })
+                .map(|decl| decl.decl.clone())
                 .collect(),
         );
         self.cache.borrow_mut().clear();
@@ -2293,13 +2333,18 @@ impl FileGrammar {
         for entry in &key.0 {
             match entry {
                 Trail::Namespace(namespace, declared_before, _) => {
-                    if self.imports_entered {
-                        if let Some(scoped) = self.scoped.get(namespace) {
-                            decls.extend(scoped.iter().cloned());
-                        }
-                        if let Some(scoped) = self.scoped_tokens.get(namespace) {
-                            tokens.extend(scoped.iter().cloned());
-                        }
+                    if let Some(scoped) = self.scoped.get(namespace) {
+                        decls.extend(
+                            scoped
+                                .iter()
+                                .filter(|decl| {
+                                    !self.artifact.has_scoped_decl(namespace, &decl.decl)
+                                })
+                                .cloned(),
+                        );
+                    }
+                    if let Some(scoped) = self.scoped_tokens.get(namespace) {
+                        tokens.extend(scoped.iter().cloned());
                     }
                     if let Some(scoped) = self.native_scoped.get(namespace) {
                         for decl in scoped {
@@ -2814,6 +2859,7 @@ impl FileGrammar {
         Expander {
             rules: self.active_rules(trail),
             interpolation_kinds: Arc::clone(&self.interpolation_kinds),
+            scoped_expansion_kinds: Arc::clone(&self.scoped_expansion_kinds),
             expansions: Rc::clone(&self.expansions),
             context: self.module.clone().unwrap_or_else(Name::anonymous),
         }
@@ -3370,6 +3416,7 @@ impl FileGrammar {
 pub struct Expander {
     rules: Arc<BTreeMap<Name, Arc<NotationRule>>>,
     interpolation_kinds: Arc<BTreeSet<Name>>,
+    scoped_expansion_kinds: Arc<BTreeSet<Name>>,
     expansions: Rc<Cell<u64>>,
     context: Name,
 }
@@ -3383,6 +3430,7 @@ impl Expander {
     pub fn expand(&self, syntax: &Syntax) -> Result<Syntax, &'static str> {
         if self.rules.is_empty()
             && self.interpolation_kinds.is_empty()
+            && self.scoped_expansion_kinds.is_empty()
             && !contains_debug_trace(syntax)
         {
             return Ok(syntax.clone());
@@ -3453,6 +3501,12 @@ impl Expander {
                     }
                     if self.interpolation_kinds.contains(kind) {
                         let expansion = self.expand_interpolation(args)?;
+                        built.push(self.expand_at(&expansion, depth + 1)?);
+                        continue;
+                    }
+                    if self.scoped_expansion_kinds.contains(kind)
+                        && let Some(expansion) = self.expand_scoped(kind, args)?
+                    {
                         built.push(self.expand_at(&expansion, depth + 1)?);
                         continue;
                     }
@@ -4734,7 +4788,10 @@ pub fn expand_active(syntax: &Syntax) -> Result<Option<Syntax>, &'static str> {
     let builtin = contains_debug_trace(syntax);
     if let Some(grammar) = active()
         && let Some(expander) = &grammar.expander
-        && (builtin || !expander.rules.is_empty() || !expander.interpolation_kinds.is_empty())
+        && (builtin
+            || !expander.rules.is_empty()
+            || !expander.interpolation_kinds.is_empty()
+            || !expander.scoped_expansion_kinds.is_empty())
     {
         return expander.expand(syntax).map(Some);
     }
@@ -4744,6 +4801,7 @@ pub fn expand_active(syntax: &Syntax) -> Result<Option<Syntax>, &'static str> {
     Expander {
         rules: Arc::new(BTreeMap::new()),
         interpolation_kinds: Arc::new(BTreeSet::new()),
+        scoped_expansion_kinds: Arc::new(BTreeSet::new()),
         expansions: Rc::new(Cell::new(0)),
         context: Name::anonymous(),
     }

@@ -26,21 +26,23 @@
 //!
 //! ## What production uses, and what it does not yet do
 //!
-//! The source pipeline lexes a body without being told the file's imports, so production lexes
-//! every body with the table of an ordinary file: no `prelude`, hence exactly the implicit
-//! `import Init` ([`implicit_init_table`]). That is the Reference's table for every file that
-//! imports nothing beyond `Init`. It is NOT the Reference's table for:
+//! For ordinary and `prelude` files whose imports appear in the checked-in `Init`/`Std` grammar
+//! census, `SourceGrammar` constructs a [`crate::extensions::FileGrammar`] from the census import
+//! closure (`TokenCensus::tokens_for` plus `module-tokens ... scoped:<ns>` and `syntax-decl ...
+//! scoped:<ns>`):
 //!
-//! * a `prelude` file, which sees only its explicit closure (`prelude import Init.Prelude` sees the
-//!   238 builtin tokens and not `+`, `=` or `at`);
-//! * a file importing a module outside the census (Lean.*, Mathlib, user modules), whose tokens
-//!   this census cannot know — decoding them from the imported `.olean` journals is the remaining
-//!   half of `fln-notation-from-imports-0edr`;
-//! * `scoped` syntax, whose tokens are active only after `open` (the census omits them).
+//! * a `prelude` file on the `lean` door sees only its explicit import closure (`prelude` with no
+//!   imports uses the 238 builtin tokens; `prelude import Init.Prelude` sees builtin tokens and
+//!   not `+`, `=` or `at`);
+//! * `scoped` syntax and tokens from census-covered imports are recorded in the census by
+//!   namespace and activated lexically on `open` / `open scoped` / `open … in` / `namespace`;
+//! * a file importing a module outside the census (Lean.*, Mathlib, user modules) draws its
+//!   non-census tokens and parser descriptions from imported `.olean` parser journals
+//!   (`ArtifactGrammar`), while retaining census entries for any `Init`/`Std` imports in its
+//!   closure.
 //!
-//! [`TokenCensus::table_for`] computes the faithful table for any header whose closure the
-//! census covers, and refuses one it does not; threading it into the body parsers is the step
-//! that retires the first gap.
+//! Standalone body parsers with no active [`crate::extensions::with_grammar`] scope fall back to
+//! [`implicit_init_table`].
 //!
 //! ## No keyword is lexed as an identifier
 //!
@@ -381,6 +383,11 @@ impl TokenCensus {
             seen.insert(module);
         }
         Ok(seen)
+    }
+
+    /// Whether the checked-in census describes `module`.
+    pub fn contains_module(&self, module: &Name) -> bool {
+        self.modules.contains_key(module)
     }
 
     /// The `scoped` tokens `module` declares for `namespace`.

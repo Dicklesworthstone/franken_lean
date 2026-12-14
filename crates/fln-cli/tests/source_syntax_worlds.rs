@@ -407,3 +407,169 @@ fn zero_import_prelude_uses_builtin_grammar_and_calc_requires_notation_extra() {
         String::from_utf8_lossy(&pin_red_core.stdout)
     );
 }
+
+/// Bead `fln-imported-scoped-syntax-not-activated-lr35`: imported `scoped syntax`
+/// activates on every `open` form (`open`, `open ... in`, `open scoped`,
+/// `open scoped ... in`, `open ... hiding`, `namespace`, relative `open`), agrees
+/// with pinned Lean `v4.36.0` on supported expansions (`Std.Do.SPred.Notation`,
+/// `List`, `Array`, `Int`, `Rat`, `BitVec`), and reports FL-INV-07 exit-5 capability
+/// nonanswers (never exit-1 trailing-input or metavariable rejections) for unexpanded
+/// scoped syntax (`Std.Do.PostCond`, `Lean.Order`) and `#check` queries.
+#[test]
+fn imported_scoped_syntax_activates_on_open_and_never_falsely_rejects() {
+    let Some(lib) = pinned_lib() else { return };
+    let pinned = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+    let root = workspace();
+    let records = root.join("records");
+    let run_both = |name: &str, source: &str| {
+        let entry = root.join(format!("{name}.lean"));
+        std::fs::write(&entry, source).unwrap();
+        let pin = Command::new(&pinned)
+            .arg(&entry)
+            .env("LEAN_PATH", &lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .expect("run pinned lean");
+        let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
+            .arg(&entry)
+            .env("LEAN_PATH", &lib)
+            .env("FLN_IMPORT_REUSE_DIR", &records)
+            .output()
+            .expect("run installed lean");
+        (pin, ours)
+    };
+
+    // 1. Every `open` form activating `Std.Do` scoped syntax agrees with pin (exit 0).
+    for (name, source) in [
+        (
+            "lr35_open_simple",
+            "import Std.Do.SPred.Notation\nopen Std.Do\ndef p : SPred [] := ⌜True⌝\n",
+        ),
+        (
+            "lr35_open_in",
+            "import Std.Do.SPred.Notation\nopen Std.Do in\ndef p : Std.Do.SPred [] := ⌜True⌝\n",
+        ),
+        (
+            "lr35_open_scoped",
+            "import Std.Do.SPred.Notation\nopen scoped Std.Do\ndef p : Std.Do.SPred [] := ⌜True⌝\n",
+        ),
+        (
+            "lr35_open_scoped_in",
+            "import Std.Do.SPred.Notation\nopen scoped Std.Do in\ndef p : Std.Do.SPred [] := ⌜True⌝\n",
+        ),
+        (
+            "lr35_open_hiding",
+            "import Std.Do.SPred.Notation\nopen Std.Do hiding SPred\ndef p : Std.Do.SPred [] := ⌜True⌝\n",
+        ),
+        (
+            "lr35_namespace",
+            "import Std.Do.SPred.Notation\nnamespace Std.Do\ndef p : SPred [] := ⌜True⌝\nend Std.Do\n",
+        ),
+        (
+            "lr35_open_relative",
+            "import Std.Do.SPred.Notation\nopen Std\nopen Do\ndef p : SPred [] := ⌜True⌝\n",
+        ),
+        (
+            "lr35_spred_full",
+            "import Std.Do.SPred.Notation\n\
+             open Std.Do\n\
+             variable (P Q : SPred [])\n\
+             variable (h : P ⊢ₛ Q)\n\
+             def e1 : Prop := P ⊢ₛ Q\n\
+             def e2 : Prop := ⊢ₛ P\n\
+             def e3 : Prop := P ⊣⊢ₛ Q\n\
+             def s1 : SPred [] := spred(P ∧ Q)\n\
+             def s2 : SPred [] := spred(P ∨ Q)\n\
+             def s3 : SPred [] := spred(¬ P)\n\
+             def s4 : SPred [] := spred(P → Q)\n\
+             def s5 : SPred [] := spred(P ↔ Q)\n\
+             def s6 : SPred [] := spred(∀ _ : Nat, P)\n\
+             def s7 : SPred [] := spred(∀ (_ x : Nat), P)\n\
+             def s8 : SPred [] := spred(∃ (_ : Nat), P)\n\
+             def s9 : SPred [] := spred(term(P))\n\
+             example (h : P ⊢ₛ Q) : P ⊢ₛ Q := h\n",
+        ),
+        (
+            "lr35_init_scoped",
+            "open List in\ndef p1 : Prop := [1] <+ [1, 2]\n\
+             open List in\ndef p2 : Prop := [1] ~ [1]\n\
+             open Array in\ndef p3 : Prop := #[1] ~ #[1]\n\
+             open Int in\ndef p4 : Int := -[0+1]\n\
+             open Rat in\ndef p5 : Rat := (1 : Int) /. (2 : Nat)\n\
+             open BitVec in\ndef p6 : BitVec 2 := (1 : Nat)#'(by decide : 1 < 2 ^ 2)\n",
+        ),
+    ] {
+        let (pin, ours) = run_both(name, source);
+        assert_eq!(pin.status.code(), Some(0), "{name} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(0), "{name} ours: {ours:?}");
+        assert!(ours.stderr.is_empty(), "{name} stderr: {ours:?}");
+    }
+
+    // 2. Pin-rejected `spred(∀ ...)` edge shapes stay rejected at both pin and ours.
+    for (name, source) in [
+        (
+            "lr35_spred_forall_lone_paren_hole",
+            "import Std.Do.SPred.Notation\nopen Std.Do\nvariable (P : SPred [])\ndef s : SPred [] := spred(∀ (_ : Nat), P)\n",
+        ),
+        (
+            "lr35_spred_forall_ident_then_hole",
+            "import Std.Do.SPred.Notation\nopen Std.Do\nvariable (P : SPred [])\ndef s : SPred [] := spred(∀ (x _ : Nat), P)\n",
+        ),
+    ] {
+        let (pin, ours) = run_both(name, source);
+        assert_eq!(pin.status.code(), Some(1), "{name} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(1), "{name} ours: {ours:?}");
+    }
+
+    // 3. Pin-accepted `#check` rows from `lr35` and unexpanded imported scoped syntax
+    //    must stop with FL-INV-07 exit 5 (`lean: capability:`), NEVER exit 1.
+    for (name, source) in [
+        (
+            "lr35_row1_check_pure",
+            "import Std.Do.SPred.Notation\nopen Std.Do\n#check ⌜True⌝\n",
+        ),
+        (
+            "lr35_row2_check_pure_in",
+            "import Std.Do.SPred.Notation\nopen Std.Do in\n#check ⌜True⌝\n",
+        ),
+        (
+            "lr35_row4_check_entails",
+            "import Std.Do.SPred.Notation\nopen Std.Do\nvariable (P Q : SPred [])\n#check P ⊢ₛ Q\n",
+        ),
+        (
+            "lr35_unexpanded_postcond_entails",
+            "import Std.Do.PostCond\nopen Std.Do\nvariable (P Q : PostCond Nat (.arg Nat .pure))\n#check P ⊢ₚ Q\n",
+        ),
+    ] {
+        let (pin, ours) = run_both(name, source);
+        assert_eq!(pin.status.code(), Some(0), "{name} pin: {pin:?}");
+        assert_eq!(ours.status.code(), Some(5), "{name} ours: {ours:?}");
+        assert!(ours.stdout.is_empty(), "{name} stdout: {ours:?}");
+        assert!(
+            String::from_utf8_lossy(&ours.stderr).contains("lean: capability:"),
+            "{name} stderr: {ours:?}"
+        );
+    }
+
+    // 4. Scoped syntax is NOT active without `open`, under `open (only)`, `open renaming`,
+    //    or after `open ... in` expires.
+    for (name, source) in [
+        (
+            "lr35_no_open",
+            "import Std.Do.SPred.Notation\n#check ⌜True⌝\n",
+        ),
+        (
+            "lr35_open_only",
+            "import Std.Do.SPred.Notation\nopen Std.Do (SPred)\n#check ⌜True⌝\n",
+        ),
+        (
+            "lr35_open_in_expires",
+            "import Std.Do.SPred.Notation\nopen Std.Do in\ndef p : Std.Do.SPred [] := ⌜True⌝\ndef q : Std.Do.SPred [] := ⌜True⌝\n",
+        ),
+    ] {
+        let (pin, ours) = run_both(name, source);
+        assert_eq!(pin.status.code(), Some(1), "{name} pin: {pin:?}");
+        assert_ne!(ours.status.code(), Some(0), "{name} ours: {ours:?}");
+    }
+}

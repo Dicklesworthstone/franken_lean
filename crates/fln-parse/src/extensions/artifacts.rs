@@ -75,6 +75,12 @@ impl ArtifactGrammar {
             .collect()
     }
 
+    pub(super) fn has_scoped_decl(&self, namespace: &Name, decl: &Name) -> bool {
+        self.scoped
+            .get(namespace)
+            .is_some_and(|decls| decls.iter().any(|entry| &entry.decl == decl))
+    }
+
     pub(super) fn activate(
         &self,
         namespace: &Name,

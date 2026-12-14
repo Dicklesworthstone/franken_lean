@@ -165,7 +165,10 @@ pub(super) fn declare(
             let owned = atoms::is_kind(kind) || file.declared.iter().any(|decl| decl.decl == *kind);
             let native = file.native_rule_counts.contains_key(kind)
                 || file.runtime_macro_kinds.contains(kind);
-            if (!owned && !native) || file.interpolation_kinds.contains(kind) {
+            if (!owned && !native)
+                || file.interpolation_kinds.contains(kind)
+                || file.scoped_expansion_kinds.contains(kind)
+            {
                 return Err("local macro_rules requires native source syntax");
             }
             let added = groups.get(kind).map_or(0, Vec::len);
@@ -188,7 +191,8 @@ pub(super) fn declare(
         }
     }
     for kind in affected {
-        let interpolation = Arc::make_mut(&mut file.interpolation_kinds).remove(&kind);
+        let interpolation = Arc::make_mut(&mut file.interpolation_kinds).remove(&kind)
+            || Arc::make_mut(&mut file.scoped_expansion_kinds).remove(&kind);
         let owned = atoms::is_kind(&kind) || file.declared.iter().any(|decl| decl.decl == kind);
         let native =
             file.native_rule_counts.contains_key(&kind) || file.runtime_macro_kinds.contains(&kind);

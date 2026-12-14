@@ -396,12 +396,29 @@ impl SourceGrammar {
         parsers: Option<&crate::imported_parsers::SourceParserProjection>,
         prelude_world: PreludeWorld,
     ) -> Result<Self, EngineExecutionError> {
+        let mut combined_imports = Vec::with_capacity(imports.len());
+        combined_imports.extend(imports.iter().cloned());
+        // Include census-known modules admitted transitively through user or
+        // external `.olean` imports so their `scoped syntax` activates on `open`.
+        if !engine.imported_modules.is_empty()
+            && (!prelude
+                || imports.iter().any(|import| {
+                    !fln_parse::reference_tokens::reference_census().contains_module(import)
+                }))
+        {
+            let census = fln_parse::reference_tokens::reference_census();
+            for admitted in engine.imported_modules.iter() {
+                if census.contains_module(admitted) && !combined_imports.contains(admitted) {
+                    combined_imports.push(admitted.clone());
+                }
+            }
+        }
         let mut grammar = Self::for_environment_with_parsers_in_world(
             engine.environment(),
             module,
             module_system,
             prelude,
-            imports,
+            &combined_imports,
             parsers,
             prelude_world,
         )?;
@@ -451,13 +468,13 @@ impl SourceGrammar {
         let name = module.cloned().unwrap_or_else(Name::anonymous);
         let use_closure =
             prelude && (!imports.is_empty() || prelude_world == PreludeWorld::EmptyClosure);
-        let file = use_closure
-            .then(|| FileGrammar::new(true, imports, Some(name.clone())).ok())
-            .flatten()
-            .unwrap_or_else(|| {
-                FileGrammar::new(false, &[], Some(name))
-                    .expect("invariant: the grammar census describes Init")
-            });
+        let file = if use_closure {
+            FileGrammar::new(true, imports, Some(name.clone())).unwrap_or_else(|_| {
+                FileGrammar::new_with_census_imports(false, imports, Some(name))
+            })
+        } else {
+            FileGrammar::new_with_census_imports(false, imports, Some(name))
+        };
         Self {
             file: file.own_syntax_only(),
             rule_sources: BTreeMap::new(),
@@ -1799,6 +1816,18 @@ impl SourceGrammar {
     /// `#check id` first asks for the signature of an existing global, before
     /// entering term elaboration or its macros (`elabCheckCore`). An unknown
     /// identifier still takes the normal atom-macro expansion path.
+    pub(crate) fn expand_syntax(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Syntax, fln_parse::NatDefinitionParseError> {
+        self.file.expand(syntax).map_err(|_| {
+            fln_parse::NatDefinitionParseError::OutsideSeedGrammar {
+                at: fln_parse::BytePos(0),
+                expected: fln_parse::NatDefinitionExpectation::ScalarValue,
+            }
+        })
+    }
+
     pub(crate) fn expand_command(
         &self,
         parsed: fln_parse::ParsedSourceCommand,
