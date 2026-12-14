@@ -619,7 +619,15 @@ impl Engine<'_> {
         let saved_budget = self.budget;
         let mut query_budget = self.budget;
         query_budget.transparency = transparency;
-        enable_implicit_reductions(&mut query_budget);
+        // Only implicit and instance checks use withImplicitConfig. A closed
+        // proof-type query at Default changes delta transparency alone, so
+        // independent switches such as zeta_delta must survive the query.
+        if matches!(
+            transparency,
+            UnificationTransparency::Implicit | UnificationTransparency::Instances
+        ) {
+            enable_implicit_reductions(&mut query_budget);
+        }
         query_budget.max_assignments = 0;
 
         let saved_constraints = if self.work.constraints.is_empty() {

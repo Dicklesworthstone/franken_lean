@@ -6,7 +6,7 @@ use fln_core::expr::{BinderInfo, Expr, FVarId, Literal, MVarId, NatLit};
 use fln_core::level::Level;
 use fln_core::name::Name;
 use fln_core::options::KVMap;
-use fln_elab::constraint::unify::{UnificationBudget, UnificationError};
+use fln_elab::constraint::unify::{UnificationBudget, UnificationError, UnificationTransparency};
 use fln_elab::mvar::MetavarKind;
 use fln_elab::seed::bootstrap_nat_environment;
 use fln_elab::txn::ElabTxn;
@@ -239,25 +239,35 @@ fn proof_conversion_does_not_erase_an_unsolved_proof() {
 
 #[test]
 fn proof_conversion_retains_its_type_equation_at_the_callers_policy() {
-    for unfold in [false, true] {
-        let mut txn = transaction();
-        let p = local(&mut txn, "P", prop());
-        let alias = FVarId(name("Alias"));
-        txn.lctx
-            .add_let(alias.clone(), alias.0.clone(), prop(), p.clone());
-        let first = local(&mut txn, "first", p.clone());
-        let second = local(&mut txn, "second", Expr::fvar(alias));
-        let (f, g, lhs, rhs) = wrapped_equation(&mut txn, p, first, second);
-        let before = txn.clone();
-        let mut limits = budget();
-        limits.zeta_delta = unfold;
-        let result = txn.unify(&lhs, &rhs, limits);
-        if unfold {
-            result.unwrap();
-            assert_eq!(txn.mvars.get_assigned_expr(&f), Some(&g));
-        } else {
-            assert!(result.is_err());
-            assert_unchanged(&txn, &before);
+    // Cover all three callers of the frozen Default comparison and the
+    // ordinary pending equation at Default itself.
+    for transparency in [
+        UnificationTransparency::Abbreviations,
+        UnificationTransparency::Implicit,
+        UnificationTransparency::Instances,
+        UnificationTransparency::Default,
+    ] {
+        for unfold in [false, true] {
+            let mut txn = transaction();
+            let p = local(&mut txn, "P", prop());
+            let alias = FVarId(name("Alias"));
+            txn.lctx
+                .add_let(alias.clone(), alias.0.clone(), prop(), p.clone());
+            let first = local(&mut txn, "first", p.clone());
+            let second = local(&mut txn, "second", Expr::fvar(alias));
+            let (f, g, lhs, rhs) = wrapped_equation(&mut txn, p, first, second);
+            let before = txn.clone();
+            let mut limits = budget();
+            limits.transparency = transparency;
+            limits.zeta_delta = unfold;
+            let result = txn.unify(&lhs, &rhs, limits);
+            if unfold {
+                result.unwrap();
+                assert_eq!(txn.mvars.get_assigned_expr(&f), Some(&g));
+            } else {
+                assert!(result.is_err(), "{transparency:?}");
+                assert_unchanged(&txn, &before);
+            }
         }
     }
 }

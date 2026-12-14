@@ -251,6 +251,13 @@ const OTHER_DICT: &str = "instance different (α : Type) : Dict (Copy α) where\
 const RELAX_INSTANCE: &str =
     "set_option backward.isDefEq.respectTransparency.instanceSearchTypes false in\n";
 
+fn after_relaxed_instance() -> String {
+    let relaxed = dictionary_assignment(RELAX_INSTANCE, "(Copy α)", "(d : Dict α)");
+    format!(
+        "{relaxed}\ndef restored (α : Type) [d : Dict α] : Need (@Key (Copy α) d) := inferInstance"
+    )
+}
+
 fn ordinary_dictionary() -> String {
     dictionary_assignment("", "(Copy α)", "(d : Dict α)").replacen(
         "selectKey (α : Type) [d : Dict α]",
@@ -294,6 +301,14 @@ fn candidate_dictionary_requires_an_instance_at_the_inferred_carrier() {
         let binder = "(d : Dict α)";
         checked(&base, &dictionary_assignment("", "α", binder));
         checked(&base, &ordinary_dictionary());
+        checked(
+            &base,
+            &dictionary_assignment(RELAX_INSTANCE, "(Copy α)", binder),
+        );
+        // Both declarations share a source file. Only the one under
+        // `set_option ... in` may reuse d without synthesizing Dict (Copy α).
+        assert_instance_failure(&base, &after_relaxed_instance(), "def restored ");
+        assert_eq!(base.logical_root(&KVMap::new()), root);
         let options = KVMap::from_entries(vec![(
             name("backward.isDefEq.respectTransparency.instanceSearchTypes"),
             fln::DataValue::OfBool(false),
@@ -704,6 +719,7 @@ fn exact_pin_agrees_on_relaxed_header_option_and_unknown_name_cases() {
                 dictionary_assignment(RELAX_INSTANCE, "(Copy α)", "(d : Dict α)"),
                 true,
             ),
+            (after_relaxed_instance(), false),
             (
                 dictionary_assignment(OTHER_DICT, "(Copy α)", "(d : Dict α)"),
                 false,

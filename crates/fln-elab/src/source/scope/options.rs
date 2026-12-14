@@ -176,6 +176,12 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "backward.isDefEq.respectTransparency.instanceSearchTypes",
+        Bool(true),
+        "Lean/Meta/ExprDefEq.lean:120",
+        Honored,
+    ),
+    row(
         "backward.match.rowMajor",
         Bool(true),
         "Lean/Meta/Match/Match.lean:74",
@@ -1167,6 +1173,8 @@ mod tests {
         // `backward.isDefEq.implicitBump`: queue_argument and
         // `backward.isDefEq.respectTransparency.types`: assignment_transparency
         // in constraint/unify/application_congruence.rs, exercised by source_relaxed_auto_implicits.
+        // `backward.isDefEq.respectTransparency.instanceSearchTypes` controls
+        // instance_assignment_allowed in constraint/unify/pending.rs.
         // `simprocs`: rewrite/simplify.rs; source_simp_config selects and disables
         // conditional pre-steps with the ordinary ite_true theorem erased.
         // `tactic.skipAssignedInstances`: matching/instance_args.rs;
@@ -1212,6 +1220,7 @@ mod tests {
                 "bootstrap.inductiveCheckResultingUniverse",
                 "backward.isDefEq.implicitBump",
                 "backward.isDefEq.respectTransparency.types",
+                "backward.isDefEq.respectTransparency.instanceSearchTypes",
                 "backward.match.rowMajor",
                 "backward.inferInstanceAs.wrap",
                 "backward.split",
