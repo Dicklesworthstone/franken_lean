@@ -233,6 +233,10 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
         )) => match reason {
             SourceInferenceError::ArithmeticInconclusive(_)
             | SourceInferenceError::NativeEvaluationInconclusive(_) => ("inconclusive", false, 3),
+            // An interpretation this elaborator could neither establish nor rule out: it declines
+            // to choose, which says nothing about whether the pin can.
+            SourceInferenceError::SyntaxChoiceUndetermined { .. }
+            | SourceInferenceError::OverloadUndetermined { .. } => ("capability", false, 5),
             SourceInferenceError::PatternMacroDiagnostic { .. } => ("macro", false, 1),
             SourceInferenceError::TacticMacro(error) => match error {
                 fln_elab::tactic_macros::TacticMacroError::Diagnostic { .. } => ("macro", false, 1),
@@ -2391,6 +2395,59 @@ mod classify_tests {
                 "tactic rejection must keep elaboration exit 1: {rejection:?}"
             );
         }
+    }
+
+    #[test]
+    fn undecided_elaboration_outcomes_classify_as_nonanswer_exit_5() {
+        use fln_elab::constraint::unify::{UnificationDeferred, UnificationError};
+        let inference = |reason: SourceInferenceError| {
+            EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                NatDefinitionElabError::Inference(reason),
+            ))
+        };
+        let deferred = |reason: UnificationDeferred| {
+            inference(SourceInferenceError::Unification(Box::new(
+                UnificationError::Deferred(reason),
+            )))
+        };
+        // A deferred unification keeps the elaboration class: fln's tests stop at these reasons on
+        // programs the pin rejects (`source_delta_inference`, `source_contextual_result_hints`).
+        for reason in [
+            UnificationDeferred::UnsupportedEquation,
+            UnificationDeferred::NotAPattern,
+        ] {
+            assert_eq!(
+                classify(&deferred(reason.clone())),
+                ("elaboration", false, 1),
+                "{reason:?}"
+            );
+        }
+        for undecided in [
+            SourceInferenceError::SyntaxChoiceUndetermined { alternative: 2 },
+            SourceInferenceError::OverloadUndetermined {
+                name: Name::from_components(["pick"]),
+                candidate: Name::from_components(["Q", "Nat", "pick"]),
+            },
+        ] {
+            assert_eq!(
+                classify(&inference(undecided.clone())),
+                ("capability", false, 5),
+                "{undecided:?}"
+            );
+        }
+        // The unifier's own budgets stay resource stops, and a cancellation stays one.
+        assert_eq!(
+            classify(&inference(SourceInferenceError::Unification(Box::new(
+                UnificationError::StepLimit { limit: 1 }
+            )))),
+            ("resource", false, 3)
+        );
+        assert_eq!(
+            classify(&inference(SourceInferenceError::Unification(Box::new(
+                UnificationError::Cancelled
+            )))),
+            ("cancelled", false, 3)
+        );
     }
 
     #[test]

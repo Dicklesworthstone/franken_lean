@@ -181,6 +181,8 @@ fn overloaded_dotted_identifiers_preserve_ambiguity_and_rollback() {
 /// A seed lacks Init's concrete coercion instances. As with ordinary
 /// overloaded names, a dotted spelling must not turn an uncertain alternative
 /// into proof that the other interpretation is the only one Lean can accept.
+/// The pin accepts both programs (measured at v4.36.0), so the refusal is a
+/// nonanswer.
 #[test]
 fn overloaded_dotted_identifiers_keep_uncertain_alternatives() {
     for source in [
@@ -194,8 +196,8 @@ fn overloaded_dotted_identifiers_keep_uncertain_alternatives() {
          def bar : Nat := .pick 1",
     ] {
         let refused = check(source).expect_err(source);
-        let (class, authoritative, _) = refused.disposition();
-        assert_eq!((class, authoritative), ("elaboration", false));
+        let (class, authoritative, exit) = refused.disposition();
+        assert_eq!((class, authoritative, exit), ("capability", false, 5));
         assert!(
             refused.to_string().contains(
                 "the interpretation `Q.Nat.pick` can be neither established nor ruled out"

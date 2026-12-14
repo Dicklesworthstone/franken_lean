@@ -163,15 +163,17 @@ fn names_that_name_one_declaration_are_accepted_as_at_the_pin() {
     }
 }
 
+/// The pin accepts both programs (measured at v4.36.0, with and without `prelude` +
+/// `import Init.Core`); a seed that cannot decide the overload declines, a nonanswer.
 #[test]
 fn a_seed_refuses_rather_than_choose_by_type() {
     for (seed, engine) in seeds() {
         for source in UNDETERMINED_HERE {
             let error = check(&engine, source).expect_err(source);
-            let (class, authority, _) = error.disposition();
+            let (class, authority, exit) = error.disposition();
             assert_eq!(
-                (class, authority),
-                ("elaboration", false),
+                (class, authority, exit),
+                ("capability", false, 5),
                 "{seed}: {error}"
             );
             assert!(
