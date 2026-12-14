@@ -506,6 +506,7 @@ impl SourceModuleRecord {
             fln_elab::source::scope::simp::equations::journal_name(),
             fln_elab::csimp::journal_name(),
             fln_elab::macro_inline::journal_name(),
+            fln_elab::macro_inline::always_inline_journal_name(),
             fln_elab::deprecations::journal_name(),
             fln_elab::implemented_by::journal_name(),
             fln_elab::externs::journal_name(),

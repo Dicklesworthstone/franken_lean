@@ -4307,6 +4307,21 @@ pub(crate) fn compile_checked_source_definition(
     )
     .map_err(DefinitionCompileError::Ir)?;
     let mut alias = definition.into_owned();
+    let (logical_ctor_idx, ctor_idx_work) =
+        crate::runtime::Preparation::new(&signature_runtime.environment, ingress)
+            .with_runtime_initializers(&signature_runtime.runtime_initializers)
+            .checked_logical_ctor_idx_for_impl(name)
+            .map_err(|error| {
+                DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+            })?;
+    meter
+        .charge(ctor_idx_work)
+        .map_err(DefinitionCompileError::Ir)?;
+    if let Some(logical) = logical_ctor_idx {
+        alias.value = logical.value;
+        alias.safety = logical.safety;
+        alias.hints = logical.hints;
+    }
     let alias_root = Name::str(name.clone(), "_fln_compile");
     let mut ordinal = 0_u64;
     loop {

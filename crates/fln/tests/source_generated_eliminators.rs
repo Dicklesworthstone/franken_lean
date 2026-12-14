@@ -377,7 +377,7 @@ fn course_of_values_collisions_refuse_the_whole_command() {
 }
 
 #[test]
-fn source_inductives_publish_ctor_idx_and_to_ctor_idx_with_pin_guards_and_tags() {
+fn source_inductives_publish_ctor_idx_with_pin_guards_and_tags() {
     let base = engine();
     let checked_env = checked(
         &base,
@@ -388,7 +388,7 @@ fn source_inductives_publish_ctor_idx_and_to_ctor_idx_with_pin_guards_and_tags()
            | cons (n : Nat) (head : A) (tail : Vec A n) : Vec A (Nat.succ n)\n\
          inductive ProofChain : Prop where | nil | cons : ProofChain -> ProofChain\n\
          theorem color_idx : Color.ctorIdx Color.green = 1 := rfl\n\
-         theorem color_to_idx : Color.toCtorIdx Color.blue = 2 := rfl\n\
+         theorem color_blue_idx : Color.ctorIdx Color.blue = 2 := rfl\n\
          theorem chain_idx : Chain.ctorIdx (Chain.cons 7 Chain.nil) = 1 := rfl\n\
          theorem vec_idx : Vec.ctorIdx (@Vec.cons Nat 0 7 (@Vec.nil Nat)) = 1 := rfl",
     );
@@ -414,16 +414,10 @@ fn source_inductives_publish_ctor_idx_and_to_ctor_idx_with_pin_guards_and_tags()
             "{idx_name} must not be reducible"
         );
     }
-    let to_idx = name("Color.toCtorIdx");
-    let Some(ConstantInfo::Defn(def)) = env.find(&to_idx) else {
-        panic!("missing Color.toCtorIdx");
-    };
-    assert_eq!(def.hints, ReducibilityHints::Abbrev);
-    assert!(protected.contains(&to_idx));
-    assert!(!tagged.contains(&to_idx));
-    assert_eq!(reducibility.get(&to_idx), Some(Reducibility::Reducible));
 
+    // Lean v4.36.0 removed the deprecated `toCtorIdx` enum alias.
     for absent in [
+        "Color.toCtorIdx",
         "Chain.toCtorIdx",
         "Vec.toCtorIdx",
         "ProofChain.ctorIdx",
@@ -435,10 +429,10 @@ fn source_inductives_publish_ctor_idx_and_to_ctor_idx_with_pin_guards_and_tags()
         );
     }
 
-    // Live VM execution of generated `ctorIdx` and `toCtorIdx`.
+    // Live VM execution of generated `ctorIdx`.
     evaluates(
         "inductive Color where | red | green | blue\n\
-         #eval Color.ctorIdx Color.blue + Color.toCtorIdx Color.green",
+         #eval Color.ctorIdx Color.blue + Color.ctorIdx Color.green",
         "3",
     );
 
@@ -480,7 +474,7 @@ fn source_inductives_publish_ctor_idx_and_to_ctor_idx_with_pin_guards_and_tags()
         !suppressed
             .engine
             .environment()
-            .contains(&name("Color.toCtorIdx"))
+            .contains(&name("Color.ctorIdx._impl"))
     );
 }
 

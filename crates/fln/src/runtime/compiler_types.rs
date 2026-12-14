@@ -13,28 +13,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-/// Types with builtin runtime support that are never unboxed as trivial
-/// single-field structures (`Lean/Compiler/LCNF/Util.lean:40-53`).
-fn is_runtime_builtin_type(decl: &Name) -> bool {
-    matches!(
-        decl.to_display_string().as_str(),
-        "String"
-            | "UInt8"
-            | "UInt16"
-            | "UInt32"
-            | "UInt64"
-            | "USize"
-            | "Float"
-            | "Float32"
-            | "Thunk"
-            | "Task"
-            | "Array"
-            | "ByteArray"
-            | "FloatArray"
-            | "Nat"
-            | "Int"
-    )
-}
+use fln_elab::inductive::auxiliaries::is_runtime_builtin_type;
 
 struct TrivialStructureField {
     ctor_type: Expr,
@@ -157,8 +136,8 @@ pub(crate) fn check_prelude_constructions(
                         }
                         continue;
                     }
-                    if admitted_ctor_idxs.contains(&ctor_idx_name) && inductive.ctors.len() > 1 {
-                        if !has_cond {
+                    if admitted_ctor_idxs.contains(&ctor_idx_name) && inductive.ctors.len() != 1 {
+                        if inductive.ctors.len() > 1 && !has_cond {
                             diagnostics.push(PreludeDiagnostic {
                                 at_decl_name: false,
                                 tag: "error(lean.unknownIdentifier)",

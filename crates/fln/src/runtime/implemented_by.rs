@@ -180,12 +180,12 @@ impl Preparation<'_> {
         Ok(true)
     }
 
-    /// Lean v4.36+ (`Lean/Meta/Constructions/CtorIdx.lean:40-69,131-140`) attaches
-    /// `@[implemented_by T.ctorIdx._impl]` to every non-builtin multi-constructor
-    /// inductive's `T.ctorIdx`, where `T.ctorIdx._impl` is solely the C-runtime
-    /// shortcut `fun params indices (x : T ...) => getObjTagNat x`. When the
-    /// admitted edge, body, and `getObjTagNat` extern match that exact pinned
-    /// construction, retain `T.ctorIdx`'s own safe kernel-checked `T.casesOn`
+    /// Lean v4.36+ (`Lean/Meta/Constructions/CtorIdx.lean:40-69,129-140`) attaches
+    /// `@[implemented_by T.ctorIdx._impl]` to every non-builtin inductive with
+    /// `numCtors != 1` (including 0-constructor inductives), where `T.ctorIdx._impl`
+    /// is solely the C-runtime shortcut `fun params indices (x : T ...) => getObjTagNat x`.
+    /// When the admitted edge, body, and `getObjTagNat` extern match that exact
+    /// pinned construction, retain `T.ctorIdx`'s own safe kernel-checked `T.casesOn`
     /// logical definition instead of failing ingress on `getObjTagNat`.
     fn logical_ctor_idx_implementation(&mut self, requested: &Name) -> Result<bool, IngressError> {
         if !matches!(
@@ -202,7 +202,7 @@ impl Preparation<'_> {
         let Some(ConstantInfo::Induct(ind)) = env.find(&ind_name) else {
             return Ok(false);
         };
-        if ind.is_unsafe || ind.ctors.len() <= 1 {
+        if ind.is_unsafe || ind.ctors.len() == 1 {
             return Ok(false);
         }
         let impl_name = Name::str(requested.clone(), "_impl");
@@ -418,6 +418,30 @@ impl Preparation<'_> {
         Ok(true)
     }
 
+    /// When compiling a module-owned `<T>.ctorIdx._impl` to `.ir`, verify the
+    /// complete pinned `ctorIdx -> ctorIdx._impl -> getObjTagNat` contract and
+    /// return `<T>.ctorIdx`'s safe kernel-checked logical definition whose ABI
+    /// and constructor-tag semantics are provably identical.
+    pub(crate) fn checked_logical_ctor_idx_for_impl(
+        mut self,
+        impl_name: &Name,
+    ) -> Result<(Option<fln_env::constants::DefinitionVal>, usize), IngressError> {
+        if !matches!(
+            impl_name.leaf_view(),
+            fln_core::name::LeafView::Str("_impl")
+        ) {
+            return Ok((None, 0));
+        }
+        let ctor_idx = impl_name.parent();
+        if !self.logical_ctor_idx_implementation(&ctor_idx)? {
+            return Ok((None, self.visited));
+        }
+        let Some(ConstantInfo::Defn(logical)) = self.environment.find(&ctor_idx) else {
+            return Ok((None, self.visited));
+        };
+        Ok((Some(logical.clone()), self.visited))
+    }
+
     /// Lean v4.36+ marks `Bool.and`, `Bool.or`, and `Bool.not` `noncomputable`
     /// with `@[csimp]` theorems equating them to computable `Bool.Internal.{and,or,not}`.
     /// Replace only when the admitted equation theorem and safe computable target exist.
@@ -543,6 +567,15 @@ impl Preparation<'_> {
             || self.logical_ctor_idx_implementation(requested)?
         {
             return Ok(None);
+        }
+        if matches!(
+            requested.leaf_view(),
+            fln_core::name::LeafView::Str("_impl")
+        ) {
+            let ctor_idx = requested.parent();
+            if self.logical_ctor_idx_implementation(&ctor_idx)? {
+                return Ok(Some(ctor_idx));
+            }
         }
         let parent = self.recursive_parent_candidate(requested);
         if self
@@ -1052,6 +1085,47 @@ mod tests {
                     .logical_ctor_idx_implementation(&name("Bool.ctorIdx"))
                     .unwrap()
             );
+
+            // Direct calls to `Bool.ctorIdx._impl` and `.ir` compilation resolve back
+            // to the verified safe logical `Bool.ctorIdx` definition, while mutated
+            // environments refuse to do so.
+            assert_eq!(
+                Preparation::new(environment, IngressLimits::default())
+                    .implementation_target(&name("Bool.ctorIdx._impl"))
+                    .unwrap(),
+                Some(name("Bool.ctorIdx"))
+            );
+            let (resolved, work) = Preparation::new(environment, IngressLimits::default())
+                .checked_logical_ctor_idx_for_impl(&name("Bool.ctorIdx._impl"))
+                .unwrap();
+            assert!(work > 0);
+            assert_eq!(
+                resolved.map(|def| def.base.name),
+                Some(name("Bool.ctorIdx"))
+            );
+            assert_eq!(
+                Preparation::new(&bad_logical_env, IngressLimits::default())
+                    .checked_logical_ctor_idx_for_impl(&name("Bool.ctorIdx._impl"))
+                    .unwrap()
+                    .0,
+                None
+            );
+
+            // Zero-constructor inductives (e.g., `Empty`) also qualify when their
+            // pinned `ctorIdx -> ctorIdx._impl -> getObjTagNat` contract is intact.
+            if environment.contains(&name("Empty.ctorIdx._impl")) {
+                assert!(
+                    Preparation::new(environment, IngressLimits::default())
+                        .logical_ctor_idx_implementation(&name("Empty.ctorIdx"))
+                        .unwrap()
+                );
+                assert_eq!(
+                    Preparation::new(environment, IngressLimits::default())
+                        .implementation_target(&name("Empty.ctorIdx._impl"))
+                        .unwrap(),
+                    Some(name("Empty.ctorIdx"))
+                );
+            }
         });
     }
 }

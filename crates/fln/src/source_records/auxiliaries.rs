@@ -19,7 +19,8 @@ struct AuxiliaryMetadata {
     protected: Vec<Name>,
     constructor_eliminators: Vec<Name>,
     macro_inline: Vec<Name>,
-    deprecated: Vec<fln_elab::deprecations::Deprecation>,
+    always_inline: Vec<Name>,
+    implemented_by: Vec<(Name, Name)>,
 }
 
 #[derive(Default)]
@@ -389,12 +390,32 @@ impl Engine {
                     },
                 )?;
         }
-        if !metadata.deprecated.is_empty() {
-            batch.engine.environment = fln_elab::deprecations::register_module(
+        for name in &metadata.always_inline {
+            batch.engine.environment =
+                fln_elab::macro_inline::register_always_inline(batch.engine.environment(), name)
+                    .map_err(|error| {
+                        frontend(match error {
+                            fln_elab::macro_inline::MacroInlineError::Limit => {
+                                SourceInferenceError::ResourceLimit
+                            }
+                            error => SourceInferenceError::MacroInlineJournal(error),
+                        })
+                    })?;
+        }
+        for (declaration, implementation) in &metadata.implemented_by {
+            batch.engine.environment = fln_elab::implemented_by::register(
                 batch.engine.environment(),
-                &metadata.deprecated,
+                declaration,
+                implementation,
             )
-            .map_err(|error| frontend(SourceInferenceError::DeprecationJournal(error)))?;
+            .map_err(|error| {
+                frontend(match error {
+                    fln_elab::implemented_by::ImplementedByError::Limit => {
+                        SourceInferenceError::ResourceLimit
+                    }
+                    error => SourceInferenceError::ImplementedByJournal(error),
+                })
+            })?;
         }
         Ok(())
     }
@@ -436,13 +457,19 @@ impl Engine {
         metadata
             .macro_inline
             .extend(candidates.metadata.macro_inline);
-        metadata.deprecated.extend(candidates.metadata.deprecated);
+        metadata
+            .always_inline
+            .extend(candidates.metadata.always_inline);
+        metadata
+            .implemented_by
+            .extend(candidates.metadata.implemented_by);
         Ok(Outcome::Complete(()))
     }
 
-    /// Generate and admit `<T>.ctorIdx`, enumeration `<T>.toCtorIdx`, and
+    /// Generate and admit `<T>.ctorIdx`, `<T>.ctorIdx._impl` (for non-builtin
+    /// families with constructor count != 1 once `getObjTagNat` exists), and
     /// `<T>.ctorElimType`/`<T>.ctorElim`/`<ctor>.elim` for newly admitted
-    /// inductive blocks, matching pinned `Lean/Elab/MutualInductive.lean:1552-1553`,
+    /// inductive blocks, matching pinned `Lean/Elab/MutualInductive.lean:1557`,
     /// `Lean/Meta/Constructions/CtorIdx.lean`, and `CtorElim.lean`.
     fn finish_source_inductive_ctor_auxiliaries(
         &self,
@@ -603,8 +630,12 @@ impl Engine {
                 let Some(cands) = generated else {
                     continue;
                 };
-                // `ctorIdx` has regular hints and is protected. Only its
-                // single-constructor form receives macro_inline.
+                // `ctorIdx` has regular hints and is protected. Single-constructor
+                // families receive `@[macro_inline]`; all other non-builtin families
+                // (including 0-constructor inductives) emit unsafe protected
+                // `@[always_inline]` `<T>.ctorIdx._impl` and attach
+                // `@[implemented_by <T>.ctorIdx._impl]` once `getObjTagNat` exists
+                // (`CtorIdx.lean:40-69, 129-139`).
                 if inductive.ctors.len() == 1 {
                     idx_candidates
                         .metadata
@@ -612,19 +643,22 @@ impl Engine {
                         .push(cands.ctor_idx.base.name.clone());
                 }
                 idx_candidates.push(cands.ctor_idx, false, false, true);
-                if let Some(to_ctor_idx) = cands.to_ctor_idx {
-                    // The legacy enum alias is protected, reducible and
-                    // deprecated in favor of ctorIdx (CtorIdx.lean:100-117).
+                if let Some(ctor_idx_impl) = cands.ctor_idx_impl
+                    && batch
+                        .engine
+                        .environment()
+                        .contains(&Name::from_components(["getObjTagNat"]))
+                {
+                    let impl_name = ctor_idx_impl.base.name.clone();
                     idx_candidates
                         .metadata
-                        .deprecated
-                        .push(fln_elab::deprecations::Deprecation {
-                            declaration: to_ctor_idx.base.name.clone(),
-                            new_name: Some(ctor_idx_name),
-                            text: None,
-                            since: Some("2025-08-25".into()),
-                        });
-                    idx_candidates.push(to_ctor_idx, true, false, true);
+                        .always_inline
+                        .push(impl_name.clone());
+                    idx_candidates
+                        .metadata
+                        .implemented_by
+                        .push((ctor_idx_name, impl_name));
+                    idx_candidates.push(ctor_idx_impl, false, false, true);
                 }
             }
             if inductive.ctors.len() > 1 {

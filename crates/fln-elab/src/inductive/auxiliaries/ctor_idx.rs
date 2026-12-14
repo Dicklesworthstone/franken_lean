@@ -1,7 +1,7 @@
-//! Native `ctorIdx` and enum `toCtorIdx` candidates (fln-derived-declaration-frontier-cj7s).
+//! Native `ctorIdx` and `ctorIdx._impl` candidates (fln-derived-declaration-frontier-cj7s).
 //!
-//! Algorithm: the pin's `Lean/Meta/Constructions/CtorIdx.lean::mkCtorIdx` and
-//! `Lean/MonadEnv.lean::isEnumType`.
+//! Algorithm: the pin's `Lean/Meta/Constructions/CtorIdx.lean::mkCtorIdx`,
+//! `mkCtorIdxImpl`, and `Lean/Compiler/LCNF/Util.lean::isRuntimeBuiltinType`.
 //!
 //! Like `recOn`, `casesOn`, `below`, and `brecOn`, these generators confer no
 //! admission or attribute authority: every produced candidate must pass both
@@ -65,11 +65,38 @@ impl CtorIdxConstMeta {
     }
 }
 
-/// Generated `<T>.ctorIdx` and optional enumeration alias `<T>.toCtorIdx`.
+/// Types with builtin runtime support that do not use standard object tags
+/// (`Lean/Compiler/LCNF/Util.lean:40-53`).
+pub fn is_runtime_builtin_type(name: &Name) -> bool {
+    name.parent().is_anonymous()
+        && matches!(
+            name.leaf_view(),
+            LeafView::Str(
+                "String"
+                    | "UInt8"
+                    | "UInt16"
+                    | "UInt32"
+                    | "UInt64"
+                    | "USize"
+                    | "Float"
+                    | "Float32"
+                    | "Thunk"
+                    | "Task"
+                    | "Array"
+                    | "ByteArray"
+                    | "FloatArray"
+                    | "Nat"
+                    | "Int"
+            )
+        )
+}
+
+/// Generated `<T>.ctorIdx` and optional unsafe runtime implementation
+/// `<T>.ctorIdx._impl` (`Lean/Meta/Constructions/CtorIdx.lean:40-142`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtorIdxCandidates {
     pub ctor_idx: DefinitionVal,
-    pub to_ctor_idx: Option<DefinitionVal>,
+    pub ctor_idx_impl: Option<DefinitionVal>,
 }
 
 pub(super) fn is_prop_former(work: &mut Builder, type_: &Expr) -> Result<bool, AuxiliaryError> {
@@ -218,9 +245,10 @@ pub(super) fn is_enum_type(
         && constructors.iter().all(|ctor| ctor.num_fields == 0)
 }
 
-/// Construct `<T>.ctorIdx` (and `<T>.toCtorIdx` for enumeration types) from the
-/// admitted inductive family, its ordered constructors, and its `casesOn`
-/// definition (`Lean/Meta/Constructions/CtorIdx.lean::mkCtorIdx`).
+/// Construct `<T>.ctorIdx` (and `<T>.ctorIdx._impl` for non-builtin types
+/// whose constructor count is not 1) from the admitted inductive family, its
+/// ordered constructors, and its `casesOn` definition
+/// (`Lean/Meta/Constructions/CtorIdx.lean::mkCtorIdx` / `mkCtorIdxImpl`).
 ///
 /// Returns `Ok(None)` when the pin's own guard skips generation (Prop-former
 /// families or families whose `casesOn` does not eliminate into `Type`).
@@ -276,7 +304,16 @@ where
         next: 0,
     };
 
-    let (mut xs, _) = bounded_telescope(&mut build, &inductive.base.type_, total_xs)?;
+    let (mut xs, codomain) = bounded_telescope(&mut build, &inductive.base.type_, total_xs)?;
+    let mut sort_cursor = &codomain;
+    while let ExprNode::MData { expr, .. } = sort_cursor.node() {
+        build.work.tick()?;
+        sort_cursor = expr;
+    }
+    let ExprNode::Sort { level: ind_level } = sort_cursor.node() else {
+        return Err(AuxiliaryError::InvalidTelescope);
+    };
+    let ind_level = ind_level.clone();
     // `withImplicitBinderInfos xs`: every parameter and index binder becomes implicit.
     for local in &mut xs {
         local.binder_info = BinderInfo::Implicit;
@@ -305,7 +342,11 @@ where
     let decl_type = build.close(&xs, arrow, false)?;
 
     // `withLocalDeclD `x indType fun x => ...`
-    let x_local = build.local(Name::from_components(["x"]), ind_type, BinderInfo::Default)?;
+    let x_local = build.local(
+        Name::from_components(["x"]),
+        ind_type.clone(),
+        BinderInfo::Default,
+    )?;
     let body = if constructors.len() == 1 {
         Expr::lit(Literal::Nat(NatLit::from_u64(0)))
     } else {
@@ -334,7 +375,7 @@ where
     };
 
     let mut value_locals = xs;
-    value_locals.push(x_local);
+    value_locals.push(x_local.clone());
     let decl_value = build.close(&value_locals, body, true)?;
 
     build
@@ -366,18 +407,27 @@ where
         all: vec![decl_name.clone()],
     };
 
-    let to_ctor_idx = if is_enum_type(inductive, constructors, prop_former) {
-        let alias_name = Name::str(family.clone(), "toCtorIdx");
+    // `CtorIdx.lean:129-139`: single-constructor families receive `@[macro_inline]`
+    // on `ctorIdx`; all other non-builtin families (including 0-constructor types)
+    // emit `unsafe <T>.ctorIdx._impl := fun params indices x => getObjTagNat x`.
+    let ctor_idx_impl = if constructors.len() != 1 && !is_runtime_builtin_type(family) {
+        let impl_name = Name::str(decl_name, "_impl");
+        let get_obj_tag = Expr::const_(Name::from_components(["getObjTagNat"]), vec![ind_level]);
+        let impl_body = app(get_obj_tag, [ind_type, fv(&x_local)]);
+        let impl_value = build.close(&value_locals, impl_body, true)?;
+        build
+            .work
+            .scan(&impl_value, &HashSet::new(), &Name::anonymous())?;
         Some(DefinitionVal {
             base: ConstantVal {
-                name: alias_name.clone(),
+                name: impl_name.clone(),
                 level_params: inductive.base.level_params.clone(),
                 type_: decl_type,
             },
-            value: Expr::const_(decl_name, us),
-            hints: ReducibilityHints::Abbrev,
-            safety,
-            all: vec![alias_name],
+            value: impl_value,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Unsafe,
+            all: vec![impl_name],
         })
     } else {
         None
@@ -385,6 +435,6 @@ where
 
     Ok(Some(CtorIdxCandidates {
         ctor_idx,
-        to_ctor_idx,
+        ctor_idx_impl,
     }))
 }

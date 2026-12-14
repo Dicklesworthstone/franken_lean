@@ -13,13 +13,50 @@ pub struct Registrations {
     pub bytes_examined: usize,
 }
 
-/// Read only the checked module's new journal suffix, charging before decoding.
+/// Read only the checked module's new `macro_inline` journal suffix, charging before decoding.
 /// `None` refuses an attribute on an imported declaration, as the pin's enum
 /// attributes do. The imported prefix must be unchanged, including its order.
 pub fn registrations(
     base: &Environment,
     result: &Environment,
     max_work: usize,
+) -> Result<Option<Registrations>, MacroInlineError> {
+    registrations_for(
+        base,
+        result,
+        max_work,
+        MAGIC,
+        &journal_name(),
+        &descriptor(),
+        eligible,
+    )
+}
+
+/// Read only the checked module's new `always_inline` journal suffix, charging before decoding.
+pub fn always_inline_registrations(
+    base: &Environment,
+    result: &Environment,
+    max_work: usize,
+) -> Result<Option<Registrations>, MacroInlineError> {
+    registrations_for(
+        base,
+        result,
+        max_work,
+        ALWAYS_INLINE_MAGIC,
+        &always_inline_journal_name(),
+        &always_inline_descriptor(),
+        always_inline_eligible,
+    )
+}
+
+fn registrations_for(
+    base: &Environment,
+    result: &Environment,
+    max_work: usize,
+    magic: &[u8],
+    journal: &Name,
+    desc: &ExtensionDescriptor,
+    check: fn(&Environment, &Name) -> Result<(), MacroInlineError>,
 ) -> Result<Option<Registrations>, MacroInlineError> {
     let empty = || {
         Some(Registrations {
@@ -28,14 +65,14 @@ pub fn registrations(
             bytes_examined: 0,
         })
     };
-    let Some(current) = result.extension(&journal_name()) else {
-        return if base.extension(&journal_name()).is_some() {
+    let Some(current) = result.extension(journal) else {
+        return if base.extension(journal).is_some() {
             Err(MacroInlineError::Malformed)
         } else {
             Ok(empty())
         };
     };
-    if !supports(&current.descriptor) {
+    if &current.descriptor != desc {
         return Err(MacroInlineError::Malformed);
     }
     if current.len() > MAX_ROWS {
@@ -44,7 +81,7 @@ pub fn registrations(
     let mut remaining = max_work;
     let mut bytes_examined = 0;
     let mut entries = current.entries();
-    if let Some(prior) = base.extension(&journal_name()) {
+    if let Some(prior) = base.extension(journal) {
         if prior.descriptor != current.descriptor || prior.len() > current.len() {
             return Err(MacroInlineError::Malformed);
         }
@@ -76,13 +113,13 @@ pub fn registrations(
         }
         let mut bytes = entry
             .payload
-            .strip_prefix(MAGIC)
+            .strip_prefix(magic)
             .ok_or(MacroInlineError::Malformed)?;
         let declaration = read_name(&mut bytes).map_err(codec)?;
         if !bytes.is_empty() || declaration.is_anonymous() {
             return Err(MacroInlineError::Malformed);
         }
-        eligible(result, &declaration)?;
+        check(result, &declaration)?;
         if base.contains(&declaration) {
             return Ok(None);
         }
@@ -225,6 +262,33 @@ mod tests {
         assert_eq!(
             registrations(&Environment::new(), &foreign, usize::MAX),
             Err(MacroInlineError::Malformed)
+        );
+    }
+
+    #[test]
+    fn always_inline_export_keeps_owned_suffix_and_rejects_imported_tags() {
+        let base = register_always_inline(
+            &with_definition(&Environment::new(), "Imported"),
+            &n("Imported"),
+        )
+        .unwrap();
+        let local = with_definition(&base, "Local.ctorIdx._impl");
+        let result = register_always_inline(&local, &n("Local.ctorIdx._impl")).unwrap();
+        let rows = always_inline_registrations(&base, &result, usize::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.declarations, [n("Local.ctorIdx._impl")]);
+        assert!(
+            registrations(&base, &result, usize::MAX)
+                .unwrap()
+                .unwrap()
+                .declarations
+                .is_empty()
+        );
+        let imported_tag = register_always_inline(&local, &n("Imported")).unwrap();
+        assert_eq!(
+            always_inline_registrations(&base, &imported_tag, usize::MAX).unwrap(),
+            None
         );
     }
 }

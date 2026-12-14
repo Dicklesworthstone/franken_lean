@@ -372,6 +372,8 @@ fn the_real_prelude_bool_target_and_late_command_generate_the_enum_auxiliaries()
     // support keeps the Prelude's order: `PULift.noConfusion` eliminates its
     // field's `HEq` with `eq_of_heq`, as the pin's does.
     let support = "\n\
+        @[inline, implicit_reducible] def id {α : Sort u} (a : α) : α := a\n\
+        theorem heq_of_eq {α : Sort u} {a a' : α} (h : Eq a a') : HEq a a' := h.rec (HEq.refl a)\n\
         @[match_pattern] def rfl {α : Sort u} {a : α} : Eq a a := Eq.refl a\n\
         @[macro_inline] def cast {α β : Sort u} (h : Eq α β) (a : α) : β :=\n\
           h.rec a\n\
@@ -386,6 +388,8 @@ fn the_real_prelude_bool_target_and_late_command_generate_the_enum_auxiliaries()
         @[symm] theorem Eq.symm {α : Sort u} {a b : α} (h : Eq a b) : Eq b a := h ▸ rfl\n\
         set_option genCtorIdx false in\n\
         inductive Nat where | zero : Nat | succ (n : Nat) : Nat\n\
+        @[extern \"lean_obj_tag_nat\", tagged_return]\n\
+        unsafe opaque getObjTagNat {α : Sort u} (x : @& α) : Nat := Nat.zero\n\
         @[macro_inline] def cond {α : Sort u} (c : Bool) (x y : α) : α :=\n\
           match c with | true => x | false => y\n\
         def Nat.ble : Nat → Nat → Bool\n\
@@ -418,8 +422,33 @@ fn the_real_prelude_bool_target_and_late_command_generate_the_enum_auxiliaries()
         .unwrap();
     let engine = &result.checked.checked.engine;
     generated(engine, "Bool", &["false", "true"]);
-    let deprecations = fln_elab::deprecations::Deprecations::read(engine.environment()).unwrap();
-    let alias = deprecations.get(&name("Bool.toCtorIdx")).unwrap();
-    assert_eq!(alias.new_name, Some(name("Bool.ctorIdx")));
-    assert_eq!(alias.since.as_deref(), Some("2025-08-25"));
+    let env = engine.environment();
+    assert!(!env.contains(&name("Bool.toCtorIdx")));
+    let Some(ConstantInfo::Defn(impl_def)) = env.find(&name("Bool.ctorIdx._impl")) else {
+        panic!("missing Bool.ctorIdx._impl");
+    };
+    assert_eq!(
+        impl_def.hints,
+        fln_env::constants::ReducibilityHints::Opaque
+    );
+    assert_eq!(
+        impl_def.safety,
+        fln_env::constants::DefinitionSafety::Unsafe
+    );
+    assert!(
+        fln_elab::protected_names::ProtectedNames::read(env)
+            .unwrap()
+            .contains(&name("Bool.ctorIdx._impl"))
+    );
+    assert!(
+        fln_elab::macro_inline::read_always_inline(env)
+            .unwrap()
+            .contains(&name("Bool.ctorIdx._impl"))
+    );
+    assert_eq!(
+        fln_elab::implemented_by::ImplementedByTable::read(env)
+            .unwrap()
+            .get(&name("Bool.ctorIdx")),
+        Some(&name("Bool.ctorIdx._impl"))
+    );
 }

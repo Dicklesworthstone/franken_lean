@@ -1,4 +1,4 @@
-//! Native `ctorIdx` / `toCtorIdx` candidate verification and whole-stdlib
+//! Native `ctorIdx` / `ctorIdx._impl` candidate verification and whole-stdlib
 //! derived-declaration suffix census (fln-derived-declaration-frontier-cj7s).
 #![forbid(unsafe_code)]
 
@@ -33,7 +33,7 @@ fn retained_prelude() -> &'static BTreeMap<Name, ConstantInfo> {
             include_bytes!("../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"),
         ];
         decode_chain_constants_from_parts(parts[0], parts[1], parts[2], ChainLimits::default())
-            .expect("the retained v4.32.0 Prelude chain decodes")
+            .expect("the retained pinned Prelude chain decodes")
             .constants
             .into_iter()
             .map(|info| (info.name().clone(), info))
@@ -166,6 +166,30 @@ fn compare_ctor_idx(actual: &DefinitionVal, expected: &DefinitionVal) -> Result<
     ))
 }
 
+/// `mkCtorIdxImpl` derives its lambda binders via `forallTelescope declType`, so
+/// the final non-dependent arrow binder carries `mkArrow`'s per-module hygiene name
+/// in both `type_` and `value`.
+fn compare_ctor_idx_impl(actual: &DefinitionVal, expected: &DefinitionVal) -> Result<(), String> {
+    let type_ok = expr_eq_mod_binder_names(&actual.base.type_, &expected.base.type_);
+    let value_ok = expr_eq_mod_binder_names(&actual.value, &expected.value);
+    let levels_ok = actual.base.level_params == expected.base.level_params;
+    let name_ok = actual.base.name == expected.base.name;
+    let hints_ok = actual.hints == expected.hints;
+    let safety_ok = actual.safety == expected.safety;
+    let all_ok = actual.all == expected.all;
+    if type_ok && value_ok && levels_ok && name_ok && hints_ok && safety_ok && all_ok {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: type_mod_names={type_ok}, value_mod_names={value_ok}, levels={levels_ok}, name={name_ok}, hints={hints_ok} (actual={:?} expected={:?}), safety={safety_ok} (actual={:?} expected={:?}), all={all_ok}",
+        expected.base.name.to_display_string(),
+        actual.hints,
+        expected.hints,
+        actual.safety,
+        expected.safety,
+    ))
+}
+
 fn collect_constructors(
     constants: &BTreeMap<Name, ConstantInfo>,
     inductive: &InductiveVal,
@@ -216,22 +240,38 @@ fn classify_inductive_suffix(suffix: &str) -> Option<&'static str> {
     }
 }
 
+fn is_private_name(name: &Name) -> bool {
+    let mut cur = name.clone();
+    while !cur.is_anonymous() {
+        if cur.parent().is_anonymous() {
+            return matches!(cur.leaf_view(), LeafView::Str("_private"));
+        }
+        cur = cur.parent();
+    }
+    false
+}
+
 fn compare_ctor_idx_population(
     constants: &BTreeMap<Name, ConstantInfo>,
+    exported_ambient: &BTreeMap<Name, CtorIdxConstMeta>,
     ambient: &BTreeMap<Name, CtorIdxConstMeta>,
 ) -> (usize, usize, Vec<String>) {
     let mut ctor_idx_count = 0;
-    let mut to_ctor_idx_count = 0;
+    let mut ctor_idx_impl_count = 0;
     let mut mismatches = Vec::new();
     for info in constants.values() {
         let ConstantInfo::Defn(expected) = info else {
             continue;
         };
-        let LeafView::Str(suffix @ ("ctorIdx" | "toCtorIdx")) = expected.base.name.leaf_view()
-        else {
-            continue;
+        let (is_impl, family_name) = match expected.base.name.leaf_view() {
+            LeafView::Str("ctorIdx") => (false, expected.base.name.parent()),
+            LeafView::Str("_impl")
+                if expected.base.name.parent().leaf_view() == LeafView::Str("ctorIdx") =>
+            {
+                (true, expected.base.name.parent().parent())
+            }
+            _ => continue,
         };
-        let family_name = expected.base.name.parent();
         let Some(ConstantInfo::Induct(inductive)) = constants.get(&family_name) else {
             continue;
         };
@@ -251,30 +291,38 @@ fn compare_ctor_idx_population(
                 continue;
             }
         };
+        // Match `CtorIdx.lean:78`: `withExporting (isExporting := !isPrivateName indName)`
+        // so public inductives compute `getMaxHeight` against exported `.olean` declarations.
+        let exporting = !is_private_name(&family_name);
         let generated =
             ctor_idx_declarations(inductive, &ctors, cases_on, generation_budget(), |nm| {
-                ambient
-                    .get(nm)
-                    .copied()
-                    .or_else(|| constants.get(nm).map(CtorIdxConstMeta::from_constant))
+                if exporting {
+                    exported_ambient
+                        .get(nm)
+                        .copied()
+                        .or_else(|| ambient.get(nm).copied())
+                } else {
+                    ambient.get(nm).copied()
+                }
+                .or_else(|| constants.get(nm).map(CtorIdxConstMeta::from_constant))
             });
         match generated {
             Ok(Some(candidates)) => {
-                if suffix == "ctorIdx" {
+                if !is_impl {
                     ctor_idx_count += 1;
                     if let Err(err) = compare_ctor_idx(&candidates.ctor_idx, expected) {
                         mismatches.push(err);
                     }
                 } else {
-                    to_ctor_idx_count += 1;
-                    match candidates.to_ctor_idx {
-                        Some(alias) => {
-                            if let Err(err) = compare_ctor_idx(&alias, expected) {
+                    ctor_idx_impl_count += 1;
+                    match candidates.ctor_idx_impl {
+                        Some(impl_def) => {
+                            if let Err(err) = compare_ctor_idx_impl(&impl_def, expected) {
                                 mismatches.push(err);
                             }
                         }
                         None => mismatches.push(format!(
-                            "{}: pin declared toCtorIdx but generator did not classify as enum",
+                            "{}: pin declared ctorIdx._impl but generator skipped it",
                             expected.base.name.to_display_string()
                         )),
                     }
@@ -289,22 +337,17 @@ fn compare_ctor_idx_population(
             }
         }
     }
-    (ctor_idx_count, to_ctor_idx_count, mismatches)
+    (ctor_idx_count, ctor_idx_impl_count, mismatches)
 }
 
 #[test]
-fn retained_prelude_ctor_idx_and_to_ctor_idx_match_pin_exactly() {
+fn retained_prelude_ctor_idx_matches_pin_and_impl_guards_hold() {
     let constants = retained_prelude();
     let ambient: BTreeMap<_, _> = constants
         .iter()
         .map(|(k, v)| (k.clone(), CtorIdxConstMeta::from_constant(v)))
         .collect();
-    for expected_present in [
-        "Nat.ctorIdx",
-        "Bool.ctorIdx",
-        "Bool.toCtorIdx",
-        "List.ctorIdx",
-    ] {
+    for expected_present in ["Nat.ctorIdx", "Bool.ctorIdx", "List.ctorIdx"] {
         assert!(
             matches!(
                 constants.get(&name(expected_present)),
@@ -313,17 +356,58 @@ fn retained_prelude_ctor_idx_and_to_ctor_idx_match_pin_exactly() {
             "retained Prelude must contain {expected_present}"
         );
     }
-    let (ctor_idx_count, to_ctor_idx_count, mismatches) =
-        compare_ctor_idx_population(constants, &ambient);
+    let (ctor_idx_count, ctor_idx_impl_count, mismatches) =
+        compare_ctor_idx_population(constants, &ambient, &ambient);
     eprintln!(
-        "retained Prelude: ctorIdx={ctor_idx_count}, toCtorIdx={to_ctor_idx_count}, mismatches={}",
+        "retained Prelude: ctorIdx={ctor_idx_count}, ctorIdx._impl={ctor_idx_impl_count}, mismatches={}",
         mismatches.len()
     );
     assert!(
-        ctor_idx_count >= 5 && to_ctor_idx_count >= 1,
-        "anti-vacuity: retained Prelude must carry real ctorIdx/toCtorIdx definitions"
+        ctor_idx_count >= 5 && ctor_idx_impl_count >= 5,
+        "anti-vacuity: retained Prelude must carry real ctorIdx and ctorIdx._impl definitions"
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+    // Verify `is_runtime_builtin_type` and 1-ctor guards on retained Prelude families:
+    // `Nat` (builtin) and `PUnit` (1 ctor) emit no `ctorIdx._impl`, while `Bool` and
+    // `Empty` (0 ctors) and `List` (2 ctors) do.
+    for (family_str, expect_impl) in [
+        ("Nat", false),
+        ("PUnit", false),
+        ("Bool", true),
+        ("Empty", true),
+        ("List", true),
+    ] {
+        let Some(ConstantInfo::Induct(ind)) = constants.get(&name(family_str)) else {
+            panic!("missing {family_str}");
+        };
+        let Some(ConstantInfo::Defn(cases_on)) =
+            constants.get(&Name::str(name(family_str), "casesOn"))
+        else {
+            panic!("missing {family_str}.casesOn");
+        };
+        let ctors = collect_constructors(constants, ind).unwrap();
+        let cands = ctor_idx_declarations(ind, &ctors, cases_on, generation_budget(), |nm| {
+            ambient.get(nm).copied()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            cands.ctor_idx_impl.is_some(),
+            expect_impl,
+            "{family_str}.ctorIdx._impl expectation"
+        );
+        if let Some(impl_def) = cands.ctor_idx_impl {
+            assert_eq!(
+                impl_def.hints,
+                fln_env::constants::ReducibilityHints::Opaque
+            );
+            assert_eq!(
+                impl_def.safety,
+                fln_env::constants::DefinitionSafety::Unsafe
+            );
+        }
+    }
 
     // Prop-former families (Eq, False, And) must be skipped by the guard.
     for prop_family in ["Eq", "False", "And"] {
@@ -458,22 +542,24 @@ fn collect_olean_paths(root: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn decode_module(path: &Path) -> Vec<ConstantInfo> {
-    let exported = std::fs::read(path).unwrap();
+fn decode_module(path: &Path) -> (Vec<ConstantInfo>, Vec<ConstantInfo>) {
+    let exported_bytes = std::fs::read(path).unwrap();
+    let view = OleanView::parse(&exported_bytes).unwrap();
+    let exported = DeclDecoder::new(&view, WalkBudget::default())
+        .decode_module_constants()
+        .unwrap();
     if path.with_extension("olean.private").is_file() {
-        decode_chain_constants_from_parts(
-            &exported,
+        let full = decode_chain_constants_from_parts(
+            &exported_bytes,
             &std::fs::read(path.with_extension("olean.server")).unwrap(),
             &std::fs::read(path.with_extension("olean.private")).unwrap(),
             ChainLimits::default(),
         )
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-        .constants
+        .constants;
+        (exported, full)
     } else {
-        let view = OleanView::parse(&exported).unwrap();
-        DeclDecoder::new(&view, WalkBudget::default())
-            .decode_module_constants()
-            .unwrap()
+        (exported.clone(), exported)
     }
 }
 
@@ -502,13 +588,18 @@ fn pinned_stdlib_ctor_idx_and_suffix_census_frontier() {
     // plus record all inductive names and direct child suffixes for the cj7s census.
     let mut per_module: Vec<(PathBuf, BTreeMap<Name, ConstantInfo>)> =
         Vec::with_capacity(files.len());
+    let mut exported_ambient: BTreeMap<Name, CtorIdxConstMeta> = BTreeMap::new();
     let mut ambient: BTreeMap<Name, CtorIdxConstMeta> = BTreeMap::new();
     let mut inductive_count = 0_usize;
     let mut classified_suffixes: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut unclassified_suffixes: BTreeMap<String, usize> = BTreeMap::new();
 
     for path in files {
-        let constants: BTreeMap<Name, ConstantInfo> = decode_module(&path)
+        let (exported, full) = decode_module(&path);
+        for info in &exported {
+            exported_ambient.insert(info.name().clone(), CtorIdxConstMeta::from_constant(info));
+        }
+        let constants: BTreeMap<Name, ConstantInfo> = full
             .into_iter()
             .map(|info| {
                 ambient.insert(info.name().clone(), CtorIdxConstMeta::from_constant(&info));
@@ -548,17 +639,17 @@ fn pinned_stdlib_ctor_idx_and_suffix_census_frontier() {
     }
 
     let mut ctor_idx_total = 0_usize;
-    let mut to_ctor_idx_total = 0_usize;
+    let mut ctor_idx_impl_total = 0_usize;
     let mut mismatches = Vec::new();
     for (path, constants) in &per_module {
-        let (ci, tci, errs) = compare_ctor_idx_population(constants, &ambient);
+        let (ci, impls, errs) = compare_ctor_idx_population(constants, &exported_ambient, &ambient);
         ctor_idx_total += ci;
-        to_ctor_idx_total += tci;
+        ctor_idx_impl_total += impls;
         mismatches.extend(errs.into_iter().map(|e| format!("{}: {e}", path.display())));
     }
 
     eprintln!(
-        "pinned stdlib derived census: modules={}, inductives={}, ctorIdx={ctor_idx_total}, toCtorIdx={to_ctor_idx_total}, mismatches={}",
+        "pinned stdlib derived census: modules={}, inductives={}, ctorIdx={ctor_idx_total}, ctorIdx._impl={ctor_idx_impl_total}, mismatches={}",
         per_module.len(),
         inductive_count,
         mismatches.len()
@@ -574,8 +665,8 @@ fn pinned_stdlib_ctor_idx_and_suffix_census_frontier() {
         }
     );
     assert!(
-        inductive_count >= 500 && ctor_idx_total >= 500,
-        "anti-vacuity: stdlib must contain >= 500 inductives and ctorIdx definitions"
+        inductive_count >= 500 && ctor_idx_total >= 500 && ctor_idx_impl_total >= 500,
+        "anti-vacuity: stdlib must contain >= 500 inductives, ctorIdx, and ctorIdx._impl definitions (got ind={inductive_count}, ctorIdx={ctor_idx_total}, impl={ctor_idx_impl_total})"
     );
     assert!(
         mismatches.is_empty(),

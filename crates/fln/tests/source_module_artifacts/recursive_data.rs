@@ -252,9 +252,11 @@ fn check_recursive_module_consumers(lib: PathBuf) {
         executable_modules.push(ir);
         executable_bytes.push(encoded.bytes);
     }
-    assert!(users.contains(&name("Lib.Color.ctorIdx")));
+    assert!(users.contains(&name("Lib.Color.ctorIdx._impl")));
+    assert!(!users.contains(&name("Lib.Color.ctorIdx")));
     assert!(users.contains(&name("Lib.firstColor")));
-    assert!(users.contains(&name("Lib.Chain.ctorIdx")));
+    assert!(users.contains(&name("Lib.Chain.ctorIdx._impl")));
+    assert!(!users.contains(&name("Lib.Chain.ctorIdx")));
     for logical in [
         "Lib.Color.noConfusionType",
         "Lib.Color.noConfusion",
@@ -404,6 +406,7 @@ fn check_recursive_module_consumers(lib: PathBuf) {
         "  let p := prepend (prepend .stop)\n",
         "  let q := viaNext (invoke (fun t => .next t) p) rfl\n",
         "  IO.println (reprStr (depth two, depth (keep p), depth (tail p), depth q, depth p))\n",
+        "  IO.println (reprStr (Lib.Color.ctorIdx color, Lib.Color.ctorIdx .green, Lib.Chain.ctorIdx .stop, Lib.Chain.ctorIdx two))\n",
         "  IO.println (match color with | .red => \"red\" | .green => \"green\")\n",
     )).unwrap();
     let output = Command::new(lean)
@@ -416,6 +419,6 @@ fn check_recursive_module_consumers(lib: PathBuf) {
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "(2, 2, 1, 3, 2)\nred\n"
+        "(2, 2, 1, 3, 2)\n(0, 1, 0, 1)\nred\n"
     );
 }

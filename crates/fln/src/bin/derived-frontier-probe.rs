@@ -3,7 +3,7 @@
 //! Decodes every `.olean` (with `.olean.server`/`.olean.private` when present) under a
 //! pinned Reference `lib/lean` root, builds the complete suffix histogram over all
 //! inductive families (reporting any unclassified suffix rather than silently skipping it),
-//! and regenerates `recOn`, `casesOn`, `ctorIdx`, `toCtorIdx`, `ctorElimType`, `ctorElim`,
+//! and regenerates `recOn`, `casesOn`, `ctorIdx`, `ctorIdx._impl`, `ctorElimType`, `ctorElim`,
 //! and `<ctor>.elim` via `fln-elab`'s native generators, comparing each against the decoded
 //! pin declaration.
 #![forbid(unsafe_code)]
@@ -841,7 +841,7 @@ fn main() -> ExitCode {
     let mut brec_go_tally = FamilyTally::default();
     let mut brec_on_tally = FamilyTally::default();
     let mut ctor_idx_tally = FamilyTally::default();
-    let mut to_ctor_idx_tally = FamilyTally::default();
+    let mut ctor_idx_impl_tally = FamilyTally::default();
     let mut ctor_elim_type_tally = FamilyTally::default();
     let mut ctor_elim_tally = FamilyTally::default();
     let mut constructor_elim_tally = FamilyTally::default();
@@ -874,7 +874,7 @@ fn main() -> ExitCode {
             &brec_go_tally,
             &brec_on_tally,
             &ctor_idx_tally,
-            &to_ctor_idx_tally,
+            &ctor_idx_impl_tally,
             &ctor_elim_type_tally,
             &ctor_elim_tally,
             &constructor_elim_tally,
@@ -986,26 +986,26 @@ fn main() -> ExitCode {
             }
         }
 
-        // ctorIdx / toCtorIdx
+        // ctorIdx / ctorIdx._impl
         let cases_on_name = Name::str(ind_name.clone(), "casesOn");
         let cases_on_opt = match constants.get(&cases_on_name) {
             Some(ConstantInfo::Defn(def)) => Some(def),
             _ => None,
         };
         let ctor_idx_name = Name::str(ind_name.clone(), "ctorIdx");
-        let to_ctor_idx_name = Name::str(ind_name.clone(), "toCtorIdx");
+        let ctor_idx_impl_name = Name::str(ctor_idx_name.clone(), "_impl");
         let exp_ci = match constants.get(&ctor_idx_name) {
             Some(ConstantInfo::Defn(def)) => Some(def),
             _ => None,
         };
-        let exp_tci = match constants.get(&to_ctor_idx_name) {
+        let exp_impl = match constants.get(&ctor_idx_impl_name) {
             Some(ConstantInfo::Defn(def)) => Some(def),
             _ => None,
         };
-        if (exp_ci.is_some() || exp_tci.is_some())
+        if (exp_ci.is_some() || exp_impl.is_some())
             && let Some(cases_on) = cases_on_opt
         {
-            // Match `CtorIdx.lean:43`: `withExporting (isExporting := !isPrivateName indName)`
+            // Match `CtorIdx.lean:78`: `withExporting (isExporting := !isPrivateName indName)`
             // so public inductives compute `getMaxHeight` against exported `.olean` declarations.
             let exporting = !is_private_name(ind_name);
             match ctor_idx_declarations(inductive, &ctors, cases_on, budget, |n| {
@@ -1020,12 +1020,12 @@ fn main() -> ExitCode {
                     if let Some(exp) = exp_ci {
                         ctor_idx_tally.record_def(&cands.ctor_idx, exp);
                     }
-                    if let Some(exp) = exp_tci {
-                        match &cands.to_ctor_idx {
-                            Some(act) => to_ctor_idx_tally.record_def(act, exp),
-                            None => to_ctor_idx_tally.record_error(
-                                &to_ctor_idx_name,
-                                "generator returned None for pin toCtorIdx".to_owned(),
+                    if let Some(exp) = exp_impl {
+                        match &cands.ctor_idx_impl {
+                            Some(act) => ctor_idx_impl_tally.record_def(act, exp),
+                            None => ctor_idx_impl_tally.record_error(
+                                &ctor_idx_impl_name,
+                                "generator returned None for pin ctorIdx._impl".to_owned(),
                             ),
                         }
                     }
@@ -1158,7 +1158,7 @@ fn main() -> ExitCode {
             &brec_go_tally,
             &brec_on_tally,
             &ctor_idx_tally,
-            &to_ctor_idx_tally,
+            &ctor_idx_impl_tally,
             &ctor_elim_type_tally,
             &ctor_elim_tally,
             &constructor_elim_tally,
@@ -1189,7 +1189,7 @@ fn main() -> ExitCode {
     brec_go_tally.print("brecOn.go");
     brec_on_tally.print("brecOn");
     ctor_idx_tally.print("ctorIdx");
-    to_ctor_idx_tally.print("toCtorIdx");
+    ctor_idx_impl_tally.print("ctorIdx._impl");
     ctor_elim_type_tally.print("ctorElimType");
     ctor_elim_tally.print("ctorElim");
     constructor_elim_tally.print("ctor.elim");
@@ -1250,7 +1250,7 @@ fn main() -> ExitCode {
         ("brecOn.go", brec_go_tally.population, 200),
         ("brecOn", brec_on_tally.population, 200),
         ("ctorIdx", ctor_idx_tally.population, 2500),
-        ("toCtorIdx", to_ctor_idx_tally.population, 150),
+        ("ctorIdx._impl", ctor_idx_impl_tally.population, 500),
         ("ctorElimType", ctor_elim_type_tally.population, 450),
         ("ctorElim", ctor_elim_tally.population, 450),
         ("ctor.elim", constructor_elim_tally.population, 2000),
@@ -1273,7 +1273,7 @@ fn main() -> ExitCode {
         + brec_go_tally.mismatches
         + brec_on_tally.mismatches
         + ctor_idx_tally.mismatches
-        + to_ctor_idx_tally.mismatches
+        + ctor_idx_impl_tally.mismatches
         + ctor_elim_type_tally.mismatches
         + ctor_elim_tally.mismatches
         + constructor_elim_tally.mismatches
