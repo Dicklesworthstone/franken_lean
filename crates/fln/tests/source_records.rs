@@ -52,6 +52,50 @@ fn source_records_generate_constructors_projections_and_real_proofs() {
 }
 
 #[test]
+fn flat_constructor_infers_implicit_parameters_only_on_the_type() {
+    let result = check(
+        &engine(),
+        "structure Visible (A : Type) where\n  field : A\n\
+         structure Inferred {A : Type} where\n  field : A\n\
+         class Wrapper (A : Type) where\n  field : A",
+    );
+    for (owner, expected) in [
+        ("Visible", BinderInfo::Default),
+        ("Inferred", BinderInfo::Implicit),
+        ("Wrapper", BinderInfo::Default),
+    ] {
+        let name = Name::from_components([owner, "mk", "_flat_ctor"]);
+        let Some(fln::ConstantInfo::Defn(flat)) = result.engine.environment().find(&name) else {
+            panic!("missing flat constructor for {owner}");
+        };
+        assert!(
+            matches!(
+                flat.base.type_.node(),
+                ExprNode::ForallE {
+                    binder_info: BinderInfo::Implicit,
+                    ..
+                }
+            ),
+            "{owner} should infer A at a call site"
+        );
+        let ExprNode::Lam {
+            binder_info, body, ..
+        } = flat.value.node()
+        else {
+            panic!("missing parameter lambda for {owner}");
+        };
+        assert_eq!(*binder_info, expected, "{owner} value parameter");
+        assert!(matches!(
+            body.node(),
+            ExprNode::Lam {
+                binder_info: BinderInfo::Default,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn dependent_fields_infer_a_large_enough_record_universe() {
     let base = engine();
     let root = base.logical_root(&KVMap::new());

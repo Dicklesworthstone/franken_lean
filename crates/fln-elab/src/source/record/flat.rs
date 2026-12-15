@@ -753,8 +753,10 @@ impl Context {
                 .close(&spec.parameters, type_, false, true)
                 .map_err(problem)?;
             let value = closer.close(&fields, value, true, false).map_err(problem)?;
+            // Structure.mkFlatCtor infers implicits on the type only.
+            // mkFlatCtorExpr abstracts the original parameter locals.
             let value = closer
-                .close(&spec.parameters, value, true, true)
+                .close(&spec.parameters, value, true, false)
                 .map_err(problem)?;
             let name = Name::str(constructor_name.clone(), "_flat_ctor");
             declarations.insert(
