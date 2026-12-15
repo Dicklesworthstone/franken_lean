@@ -25,7 +25,7 @@ pub(in crate::source) fn parts(
     Ok(Some((name, &args[3])))
 }
 
-pub(super) fn typed_pattern_parts(
+pub(in crate::source) fn typed_pattern_parts(
     syntax: &Syntax,
 ) -> Result<Option<(&Syntax, Option<&Syntax>)>, NatDefinitionElabError> {
     if syntax.kind() != Some(&parser_kind(&["Term", "typeAscription"])) {

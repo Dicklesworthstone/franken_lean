@@ -524,15 +524,29 @@ impl Context {
                 return Err(error(TacticError::ArithmeticInvalidCertificate));
             }
         }
+        let mut used_inputs = vec![false; input_count];
+        for step in &certificate.steps {
+            if let OmegaStep::Input { index } = step
+                && let Some(slot) = used_inputs.get_mut(*index as usize)
+            {
+                *slot = true;
+            }
+        }
+        let used_nodes = normalization.mark_used_nodes(&used_inputs[..normalization.facts.len()]);
         let mut proofs = Proofs::new(limits, budget.produced_nodes);
         proofs.precharge_affines(self, normalization.atom_count())?;
         let atoms = normalization.atoms_expression();
-        let normalized_proofs = normalization.proofs(self, &mut proofs, &atoms)?;
+        let normalized_proofs =
+            normalization.proofs_used(self, &mut proofs, &atoms, &used_nodes)?;
         let mut input_proofs = Vec::new();
         input_proofs
             .try_reserve_exact(input_count)
             .map_err(|_| resource(OmegaResource::Allocation, 0, input_count))?;
         for (index, (root, hypothesis)) in normalization.facts.iter().enumerate() {
+            if !used_inputs[index] {
+                input_proofs.push(usize::MAX);
+                continue;
+            }
             self.tick()?;
             let node = &normalization.nodes[*root];
             proofs.precharge_affines(
@@ -571,7 +585,12 @@ impl Context {
             );
             input_proofs.push(proofs.push(self, row_type(&inputs.roots[index], &atoms), value)?);
         }
-        for input in inputs.branches {
+        for (offset, input) in inputs.branches.iter().enumerate() {
+            let index = normalization.facts.len().saturating_add(offset);
+            if !used_inputs.get(index).copied().unwrap_or(false) {
+                input_proofs.push(usize::MAX);
+                continue;
+            }
             proofs.precharge_affines(self, input.row.coeffs.len().saturating_add(1))?;
             input_proofs.push(proofs.push(
                 self,

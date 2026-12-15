@@ -978,8 +978,7 @@ pub(super) enum ProofAction<'a> {
         goal: ProofGoal,
         args: &'a [Syntax],
         induction: bool,
-        equation: Option<Name>,
-        expression: &'a Syntax,
+        targets: Vec<(Option<Name>, &'a Syntax)>,
     },
     Generalize {
         goal: ProofGoal,
@@ -990,6 +989,7 @@ pub(super) enum ProofAction<'a> {
         goal: ProofGoal,
         name: Name,
         proposition: &'a Syntax,
+        branches: Option<(&'a Syntax, &'a Syntax)>,
     },
     Attempt(backtrack::Spec<'a>),
     AttemptComplete(usize),
@@ -1046,6 +1046,28 @@ impl Context {
             introduced: Vec::new(),
         };
         Ok((hole, goal))
+    }
+
+    pub(super) fn split_decision_goal_with_branches<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        name: Name,
+        proposition: Typed,
+        branches: Option<(&'a Syntax, &'a Syntax)>,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.split_decision_goal(proof, goal, name, proposition)?;
+        if let Some((yes_seq, no_seq)) = branches {
+            let Some(Work::Goal(yes_goal)) = proof.work.pop() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            let Some(Work::Goal(no_goal)) = proof.work.pop() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            self.start_goal_control(proof, no_goal, no_seq, control::Mode::Solve)?;
+            self.start_goal_control(proof, yes_goal, yes_seq, control::Mode::Solve)?;
+        }
+        Ok(())
     }
 
     pub(super) fn start_proof<'a>(
@@ -1564,6 +1586,7 @@ impl Context {
         {
             value = self.lower_constrained_recursive_calls(&value, &plan)?;
         }
+        value = self.lower_deferred_matrix_calls(&value)?;
         for local in goal.introduced.into_iter().rev() {
             self.tick()?;
             let domain = self.instantiate(&local.type_)?;
@@ -2216,6 +2239,63 @@ impl Context {
                 goal,
                 name,
                 proposition,
+                branches: None,
+            }));
+        } else if kind == &parser_kind(&["Tactic", "tacIfThenElse"]) {
+            let [if_kw, proposition, then_kw, yes_seq, else_kw, no_seq] = args.as_slice() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            expect_atom(if_kw, "if", "conditional tactic keyword")?;
+            expect_atom(then_kw, "then", "conditional tactic then")?;
+            expect_atom(else_kw, "else", "conditional tactic else")?;
+            let name = self.fresh_inaccessible(&Name::from_components(["h"]))?;
+            return Ok(Some(ProofAction::Cases {
+                goal,
+                name,
+                proposition,
+                branches: Some((yes_seq, no_seq)),
+            }));
+        } else if kind == &parser_kind(&["Tactic", "tacDepIfThenElse"]) {
+            let [
+                if_kw,
+                binder,
+                colon,
+                proposition,
+                then_kw,
+                yes_seq,
+                else_kw,
+                no_seq,
+            ] = args.as_slice()
+            else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            expect_atom(if_kw, "if", "dependent conditional tactic keyword")?;
+            expect_atom(colon, ":", "dependent conditional tactic colon")?;
+            expect_atom(then_kw, "then", "dependent conditional tactic then")?;
+            expect_atom(else_kw, "else", "dependent conditional tactic else")?;
+            let [binder_inner] = expect_node(
+                binder,
+                &Name::from_components(["Lean", "binderIdent"]),
+                1,
+                "dependent conditional hypothesis name",
+            )?
+            else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            let name = match binder_inner {
+                Syntax::Ident { val, .. } if !val.is_anonymous() && val.parent().is_anonymous() => {
+                    val.clone()
+                }
+                Syntax::Node { kind, .. } if kind == &parser_kind(&["Term", "hole"]) => {
+                    self.fresh_inaccessible(&Name::from_components(["h"]))?
+                }
+                _ => return Err(error(TacticError::MalformedScript)),
+            };
+            return Ok(Some(ProofAction::Cases {
+                goal,
+                name,
+                proposition,
+                branches: Some((yes_seq, no_seq)),
             }));
         } else if kind == &parser_kind(&["Tactic", "falseOrByContra"]) {
             let [keyword] = args.as_slice() else {
@@ -2362,18 +2442,21 @@ impl Context {
             || kind == &parser_kind(&["Tactic", "induction"])
         {
             let induction = kind == &parser_kind(&["Tactic", "induction"]);
-            let (expression, binder) = eliminate::target(args, induction)?;
-            let equation = match binder {
-                None => None,
-                Some(Syntax::Ident { val, .. }) => Some(val.clone()),
-                Some(_) => Some(self.fresh_inaccessible(&Name::from_components(["h"]))?),
-            };
+            let raw_targets = eliminate::targets(args, induction)?;
+            let mut targets = Vec::with_capacity(raw_targets.len());
+            for (expression, binder) in raw_targets {
+                let equation = match binder {
+                    None => None,
+                    Some(Syntax::Ident { val, .. }) => Some(val.clone()),
+                    Some(_) => Some(self.fresh_inaccessible(&Name::from_components(["h"]))?),
+                };
+                targets.push((equation, expression));
+            }
             return Ok(Some(ProofAction::Eliminate {
                 goal,
                 args,
                 induction,
-                equation,
-                expression,
+                targets,
             }));
         } else if kind == &parser_kind(&["Tactic", "simpAll"])
             || kind == &parser_kind(&["Tactic", "simpAllAutoUnfold"])
@@ -2662,6 +2745,8 @@ impl Context {
             self.delta_proof_goal(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "rwa"])
             || kind == &parser_kind(&["Tactic", "rwaAt"])
+            || kind == &parser_kind(&["Tactic", "tacticRwa__"])
+            || kind == &parser_kind(&["Tactic", "rwaAtLegacyLocation"])
         {
             let at = kind == &parser_kind(&["Tactic", "rwaAt"]);
             self.rewrite_and_close(proof, goal, args, at)?;
@@ -3363,6 +3448,8 @@ impl Context {
             instance_start,
             ApplyGoalOrder::NonDependentFirst,
             frame.holes,
+            Some(frame.first_name),
+            Some(frame.tactic_start),
         )
     }
 
@@ -3374,9 +3461,19 @@ impl Context {
         instance_start: usize,
         order: ApplyGoalOrder,
     ) -> Result<(), NatDefinitionElabError> {
-        self.apply_proof_term_with_extra(proof, goal, term, instance_start, order, Vec::new())
+        self.apply_proof_term_with_extra(
+            proof,
+            goal,
+            term,
+            instance_start,
+            order,
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_proof_term_with_extra(
         &mut self,
         proof: &mut ProofState<'_>,
@@ -3385,7 +3482,10 @@ impl Context {
         instance_start: usize,
         order: ApplyGoalOrder,
         synthetic_holes: Vec<(Option<Name>, ProofGoal)>,
+        other_first_name: Option<u64>,
+        tactic_start: Option<usize>,
     ) -> Result<(), NatDefinitionElabError> {
+        let applied_term = term.value.clone();
         let mut arguments = Vec::new();
         let mut binder_infos = Vec::new();
         // The pin's `MVarId.apply` tries only the argument counts from `numArgs` less the
@@ -3486,6 +3586,16 @@ impl Context {
         {
             return Err(error(TacticError::ApplyMismatch));
         }
+        if let Some(tactic_start) = tactic_start {
+            if self.resume_postponed_tactics_from(tactic_start, false)? {
+                self.resolve_instances(false)?;
+                self.flush(false)?;
+            }
+            if self.resume_postponed_tactics_from(tactic_start, true)? {
+                self.resolve_instances(false)?;
+                self.flush(false)?;
+            }
+        }
         let parent = self
             .goal_tags
             .get(&goal.id)
@@ -3530,6 +3640,43 @@ impl Context {
                 self.goal_tags.insert(hole.id.clone(), name);
             }
             extra_goals.push(hole);
+        }
+        // Mirror `otherMVarIds ← getMVarsNoDelayed e` (`Lean/Meta/Tactic/Apply.lean:228-231`):
+        // unassigned natural holes created inside `apply e`'s arguments (such as `_` in
+        // `apply mod_lt _ (zero_lt_of_ne_zero _)`) become subgoals appended after `apply`'s
+        // premise subgoals in deterministic declaration order.
+        if let Some(first_name) = other_first_name {
+            let applied = self.instantiate(&applied_term)?;
+            let mut ids: Vec<_> = self.txn.mvars.collect_mvars(&applied).into_iter().collect();
+            ids.sort_by(|left, right| left.0.cmp(&right.0));
+            let source = Name::from_components(["_fln_source"]);
+            for id in ids {
+                self.tick()?;
+                if !matches!(id.0.leaf_view(), LeafView::Num(index) if index >= first_name)
+                    || id.0.parent() != source
+                    || id == goal.id
+                    || self.txn.mvars.is_assigned(&id)
+                    || arguments.iter().any(|subgoal| subgoal.id == id)
+                    || extra_goals.iter().any(|subgoal| subgoal.id == id)
+                    || self.instance_goals.contains(&id)
+                {
+                    continue;
+                }
+                let Some(declaration) = self.txn.mvars.get_decl(&id).cloned() else {
+                    continue;
+                };
+                if declaration.kind != MetavarKind::Natural || declaration.delayed.is_some() {
+                    continue;
+                }
+                let target = self.instantiate(&declaration.type_)?;
+                extra_goals.push(ProofGoal {
+                    id,
+                    target,
+                    lctx: declaration.lctx,
+                    introduced: Vec::new(),
+                    no_implicit_lambda: false,
+                });
+            }
         }
         proof.work.push(Work::Close(goal, term.value));
         if order == ApplyGoalOrder::Telescope {

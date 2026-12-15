@@ -783,14 +783,31 @@ impl Context {
             return Err(error(TacticError::RenameTooManyNames));
         }
         let mut context = LocalContext::new();
-        for local in goal.lctx.decls() {
+        let mut id_positions: std::collections::HashMap<FVarId, usize> =
+            std::collections::HashMap::new();
+        let mut assigned_positions: std::collections::HashMap<Name, usize> =
+            std::collections::HashMap::new();
+        for (pos, local) in goal.lctx.decls().iter().enumerate() {
             self.tick()?;
+            id_positions.insert(local.id.clone(), pos);
             let mut updated = local.clone();
             if let Some(name) = renamed.get(&local.id) {
                 updated.user_name = name.clone();
+                assigned_positions.insert(name.clone(), pos);
                 // A trace shows the new name, not the hygienic one it replaced.
                 self.trace_local_names.remove(&local.id);
                 self.reverted_match_discriminants.remove(&local.id);
+            } else if let Some(anchor) = self.reverted_match_discriminants.get(&local.id)
+                && let Some(&assigned_pos) = assigned_positions.get(&updated.user_name)
+                && id_positions
+                    .get(anchor)
+                    .is_none_or(|&anchor_pos| assigned_pos >= anchor_pos)
+            {
+                // A match discriminant reverted past a tactic elimination's fields
+                // belongs logically before its anchor; when `case`/`rename_i` gives
+                // an anchored field the same user name, the new binder shadows the
+                // old discriminant rather than the other way around.
+                updated.user_name = self.fresh_inaccessible(&updated.user_name)?;
             }
             eliminate::add_local(&mut context, &updated);
         }

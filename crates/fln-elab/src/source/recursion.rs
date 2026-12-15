@@ -983,7 +983,7 @@ pub(super) struct Predefinition {
 
 enum InitialBody {
     Complete(Typed),
-    Recursive,
+    Recursive { obligation: Option<Typed> },
 }
 
 #[derive(Clone)]
@@ -1033,15 +1033,33 @@ impl Context {
     /// context avoids a full-size temporary in each recursive driver frame.
     fn retry_recursion_from(&mut self, snapshot: &Self) {
         let spent = self.txn.budget.heartbeats_consumed;
+        let cache = self.registry_cache.clone();
+        let proof_cache = self.private_proof_cache.clone();
+        let local_facts_cache = self.txn.local_facts_cache.clone();
+        let nat_sub_model_cache = self.txn.nat_sub_model_cache.clone();
         self.clone_from(snapshot);
         self.txn.budget.heartbeats_consumed = spent;
+        self.registry_cache = cache;
+        self.txn.registry_cache = self.registry_cache.clone();
+        self.private_proof_cache = proof_cache;
+        self.txn.local_facts_cache = local_facts_cache;
+        self.txn.nat_sub_model_cache = nat_sub_model_cache;
     }
 
     /// Consume the checkpoint on the last rollback, without another clone.
     fn restore_recursion_snapshot(&mut self, snapshot: &mut Self) {
         let spent = self.txn.budget.heartbeats_consumed;
+        let cache = self.registry_cache.clone();
+        let proof_cache = self.private_proof_cache.clone();
+        let local_facts_cache = self.txn.local_facts_cache.clone();
+        let nat_sub_model_cache = self.txn.nat_sub_model_cache.clone();
         std::mem::swap(self, snapshot);
         self.txn.budget.heartbeats_consumed = spent;
+        self.registry_cache = cache;
+        self.txn.registry_cache = self.registry_cache.clone();
+        self.private_proof_cache = proof_cache;
+        self.txn.local_facts_cache = local_facts_cache;
+        self.txn.nat_sub_model_cache = nat_sub_model_cache;
     }
 
     /// Roll back a failed body without losing the editor's terminal observation.
@@ -1529,6 +1547,31 @@ impl Context {
     ) -> Result<InitialBody, NatDefinitionElabError> {
         let locals = self.txn.lctx.clone();
         let previous = self.predefinition.clone();
+        let prior_aux_len = self.auxiliary_declarations.len();
+        let prior_matcher_len = self
+            .matcher_state
+            .as_ref()
+            .map_or(0, |state| state.matchers.len());
+        let prior_deferred_len = self.deferred_local_functions.len();
+        let prior_lifting_len = self.local_function_lifting.roots().count();
+        let prior_env_len = self.txn.env.len();
+        let prior_level_params_len = self.level_params.len();
+        let explicit_closed_header = expected
+            .as_ref()
+            .map(|expr| self.instantiate(expr))
+            .transpose()?
+            .is_some_and(|expr| !expr.has_expr_mvar() && !expr.has_level_mvar())
+            && {
+                let mut closed = true;
+                for parameter in parameters {
+                    let ty = self.instantiate(&parameter.type_)?;
+                    if ty.has_expr_mvar() || ty.has_level_mvar() {
+                        closed = false;
+                        break;
+                    }
+                }
+                closed
+            };
         let mut omitted_result = None;
         let result = (|| {
             // Even written lambda domains see a typed auxiliary self. Its
@@ -1569,7 +1612,48 @@ impl Context {
                     || context.elimination_reads(&body.type_)?.contains(&marker))
             })?;
             if recursive {
-                Ok(InitialBody::Recursive)
+                let obligation = if explicit_closed_header
+                    && !self.traces.enabled()
+                    && self.postponed_tactics.is_empty()
+                    && self.auxiliary_declarations.len() == prior_aux_len
+                    && self
+                        .matcher_state
+                        .as_ref()
+                        .map_or(0, |state| state.matchers.len())
+                        == prior_matcher_len
+                    && self.deferred_local_functions.len() == prior_deferred_len
+                    && self.local_function_lifting.roots().count() == prior_lifting_len
+                    && self.txn.env.len() == prior_env_len
+                    && self.level_params.len() == prior_level_params_len
+                    && let Some(domain) = self
+                        .predefinition
+                        .as_ref()
+                        .map(|pre| pre.reference.type_.clone())
+                {
+                    let domain = self.instantiate(&domain)?;
+                    let value = self.instantiate(&body.value)?;
+                    let type_ = self.instantiate(&body.type_)?;
+                    if !domain.has_expr_mvar()
+                        && !domain.has_level_mvar()
+                        && !value.has_expr_mvar()
+                        && !value.has_level_mvar()
+                        && !type_.has_expr_mvar()
+                        && !type_.has_level_mvar()
+                    {
+                        let value = value
+                            .abstract_fvar(&marker, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?;
+                        let type_ = type_
+                            .abstract_fvar(&marker, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?;
+                        Some(self.original_body_obligation(domain, value, type_)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok(InitialBody::Recursive { obligation })
             } else {
                 Ok(InitialBody::Complete(body))
             }
@@ -1668,14 +1752,14 @@ impl Context {
             self.term(syntax, expected.clone())
                 .map(InitialBody::Complete)
         };
-        match initial {
+        let initial_obligation = match initial {
             Ok(InitialBody::Complete(body)) => return Ok(body),
-            Ok(InitialBody::Recursive) => {}
+            Ok(InitialBody::Recursive { obligation }) => obligation,
             Err(problem) => {
                 self.restore_recursion_error(&mut snapshot, &problem);
                 return Err(problem);
             }
-        }
+        };
         self.retry_recursion_from(&snapshot);
         // The body refers to the definition itself: whichever lowering follows,
         // this is a recursive definition.
@@ -1684,6 +1768,10 @@ impl Context {
         let result = (|| {
             let (body, expected, lambdas) =
                 self.open_recursive_lambdas(syntax, expected, &mut parameters, None)?;
+            let precomputed_obligation = lambdas
+                .is_empty()
+                .then_some(initial_obligation.as_ref())
+                .flatten();
             let expected = match expected {
                 Some(expected) => Some(expected),
                 None => {
@@ -1729,6 +1817,7 @@ impl Context {
                         body,
                         expected.clone(),
                         None,
+                        precomputed_obligation,
                     ) {
                         Ok(value) => value,
                         Err(
@@ -1773,7 +1862,14 @@ impl Context {
                         ),
                         _ => None,
                     };
-                    self.structural_definition_body(name, &parameters, body, expected, selected)?
+                    self.structural_definition_body(
+                        name,
+                        &parameters,
+                        body,
+                        expected,
+                        selected,
+                        precomputed_obligation,
+                    )?
                 }
             };
             let mut body = body;
@@ -1801,6 +1897,7 @@ impl Context {
         syntax: &Syntax,
         expected: Option<Expr>,
         hinted_parameter: Option<usize>,
+        precomputed_obligation: Option<&Typed>,
     ) -> Result<Typed, NatDefinitionElabError> {
         let mut snapshot = self.clone();
         let matched_root = match self.contextual_recursive_match(parameters, syntax) {
@@ -1847,11 +1944,46 @@ impl Context {
                                 .expect("prepared structural candidate")
                                 .generalized_parameters = generalized.clone();
                             if course {
-                                self.course_of_values_body(syntax, expected.clone())
+                                self.course_of_values_body(
+                                    syntax,
+                                    expected.clone(),
+                                    precomputed_obligation,
+                                )
                             } else if context.is_empty() {
-                                let obligation = self
-                                    .original_recursive_body_obligation(syntax, expected.clone())?;
-                                let mut value = self.term(syntax, expected.clone())?;
+                                let (obligation, mut value) =
+                                    if let Some(obligation) = precomputed_obligation {
+                                        let value = self.term(syntax, expected.clone())?;
+                                        (obligation.clone(), value)
+                                    } else if expected
+                                        .as_ref()
+                                        .map(|expr| self.instantiate(expr))
+                                        .transpose()?
+                                        .is_some_and(|expr| {
+                                            !expr.has_expr_mvar() && !expr.has_level_mvar()
+                                        })
+                                    {
+                                        let saved_recursion = self.recursion.clone();
+                                        let saved_lctx = self.txn.lctx.clone();
+                                        let value = self.term(syntax, expected.clone())?;
+                                        let after_recursion = self.recursion.clone();
+                                        let after_lctx = self.txn.lctx.clone();
+                                        self.recursion = saved_recursion;
+                                        self.txn.lctx = saved_lctx;
+                                        let obligation = self.original_recursive_body_obligation(
+                                            syntax,
+                                            expected.clone(),
+                                        )?;
+                                        self.recursion = after_recursion;
+                                        self.txn.lctx = after_lctx;
+                                        (obligation, value)
+                                    } else {
+                                        let obligation = self.original_recursive_body_obligation(
+                                            syntax,
+                                            expected.clone(),
+                                        )?;
+                                        let value = self.term(syntax, expected.clone())?;
+                                        (obligation, value)
+                                    };
                                 value.value = Expr::let_e(
                                     structural_obligation_name(parameters.len()),
                                     obligation.type_,
@@ -1986,7 +2118,11 @@ impl Context {
                                 .as_mut()
                                 .expect("prepared course candidate")
                                 .generalized_parameters = generalized.clone();
-                            self.course_of_values_body(syntax, expected.clone())
+                            self.course_of_values_body(
+                                syntax,
+                                expected.clone(),
+                                precomputed_obligation,
+                            )
                         })
                         .or_else(|problem| {
                             if tactics::backtrack::recoverable(&problem) {
@@ -2093,6 +2229,64 @@ impl Context {
             {
                 columns.push((position / 2, position_in_header));
             }
+        }
+        // Prioritize columns that actually split on a constructor/literal pattern
+        // over bare-variable or all-wildcard columns (preserving source left-to-right
+        // order within each tier). Avoids burning heartbeats attempting structural
+        // recursion on wildcard columns like `| _, _, 0 => ... | _, _, _+1 => ...`.
+        if columns.len() > 1
+            && let Ok(alts) = expect_node(
+                &parts[5],
+                &parser_kind(&["Term", "matchAlts"]),
+                1,
+                "recursive match alternatives",
+            )
+            && let Ok(alts) = expect_null_args(&alts[0], "recursive match alternatives")
+        {
+            let mut tiers = vec![2u8; columns.len()];
+            let hole_kind = parser_kind(&["Term", "hole"]);
+            let alt_kind = parser_kind(&["Term", "matchAlt"]);
+            for alt in alts {
+                self.tick()?;
+                let Ok(alt_parts) = expect_node(alt, &alt_kind, 4, "recursive match alt") else {
+                    continue;
+                };
+                let Ok(groups) = expect_null_args(&alt_parts[1], "recursive pattern groups") else {
+                    continue;
+                };
+                for group in groups.iter().step_by(2) {
+                    let Ok(row) = expect_null_args(group, "recursive pattern row") else {
+                        continue;
+                    };
+                    for (slot, (column, _)) in columns.iter().enumerate() {
+                        let Some(pattern) = row.get(column * 2) else {
+                            continue;
+                        };
+                        let tier = match pattern {
+                            Syntax::Node { kind, .. } if kind == &hole_kind => 2u8,
+                            Syntax::Ident { val, .. } => {
+                                let rooted = scope::strip_root_prefix(val);
+                                let lookup = rooted.as_ref().unwrap_or(val);
+                                if matches!(self.txn.env.find(lookup), Some(ConstantInfo::Ctor(_)))
+                                    || val == &Name::from_components(["true"])
+                                    || val == &Name::from_components(["false"])
+                                {
+                                    0u8
+                                } else {
+                                    1u8
+                                }
+                            }
+                            _ => 0u8,
+                        };
+                        if tier < tiers[slot] {
+                            tiers[slot] = tier;
+                        }
+                    }
+                }
+            }
+            let mut ranked: Vec<_> = columns.into_iter().zip(tiers).collect();
+            ranked.sort_by_key(|&(_, tier)| tier);
+            columns = ranked.into_iter().map(|(col, _)| col).collect();
         }
         Ok(columns)
     }

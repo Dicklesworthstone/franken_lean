@@ -623,17 +623,53 @@ impl Normalization {
             .ok_or_else(|| failure(SourceInferenceError::Scope))
     }
 
-    pub(super) fn proofs(
+    pub(super) fn mark_used_nodes(&self, used_facts: &[bool]) -> Vec<bool> {
+        let mut used = vec![false; self.nodes.len()];
+        for (index, (root, _)) in self.facts.iter().enumerate() {
+            if used_facts.get(index).copied().unwrap_or(false) && *root < used.len() {
+                used[*root] = true;
+            }
+        }
+        for index in (0..self.nodes.len()).rev() {
+            if !used[index] {
+                continue;
+            }
+            match &self.nodes[index].recipe {
+                Recipe::Rewrite { child, .. } | Recipe::Neg(child) => {
+                    if *child < used.len() {
+                        used[*child] = true;
+                    }
+                }
+                Recipe::Binary { left, right, .. } => {
+                    if *left < used.len() {
+                        used[*left] = true;
+                    }
+                    if *right < used.len() {
+                        used[*right] = true;
+                    }
+                }
+                Recipe::Constant | Recipe::Atom(_) => {}
+            }
+        }
+        used
+    }
+
+    pub(super) fn proofs_used(
         &self,
         context: &mut Context,
         proofs: &mut Proofs,
         atoms: &Expr,
+        used_nodes: &[bool],
     ) -> Result<Vec<usize>, NatDefinitionElabError> {
         let mut handles = Vec::new();
         handles
             .try_reserve_exact(self.nodes.len())
             .map_err(|_| resource(OmegaResource::Allocation, 0, self.nodes.len()))?;
-        for node in &self.nodes {
+        for (node_index, node) in self.nodes.iter().enumerate() {
+            if !used_nodes.get(node_index).copied().unwrap_or(false) {
+                handles.push(usize::MAX);
+                continue;
+            }
             context.tick()?;
             let mut slots = node.affine.coefficients.len().saturating_add(1);
             match &node.recipe {
@@ -950,7 +986,7 @@ pub(in crate::source::tactics) fn custom_operation(term: &Expr) -> bool {
         && small_arithmetic(term).is_none()
 }
 
-fn binary_expression(expression: &Expr, domain: &str) -> Option<(Binary, Expr, Expr)> {
+pub(super) fn binary_expression(expression: &Expr, domain: &str) -> Option<(Binary, Expr, Expr)> {
     let (head, arguments) = named_application(expression)?;
     let domain_is = |expr: &Expr| named_constant(expr, domain);
     for (operation, field, class, lift, instance) in [

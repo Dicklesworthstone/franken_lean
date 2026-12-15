@@ -1755,15 +1755,12 @@ impl Context {
 
     /// Run the selected decreasing proof: a supplied script once, on every
     /// obligation in order; the default tactic once per obligation.
-    fn prove_decreasing_goals(
+    fn prove_decreasing_goals_inner(
         &mut self,
         prepared: &Syntax,
         goals: Vec<tactics::ProofGoal>,
         supplied: bool,
     ) -> Result<(), NatDefinitionElabError> {
-        // Final cleanup has already inspected the raw InvImage.
-        // Only now expose measure operands and local let values.
-        let goals = self.normalize_decreasing_goals(goals)?;
         if supplied {
             // The user's final script sees all obligations in the
             // original order, after inference has selected a measure.
@@ -1788,6 +1785,90 @@ impl Context {
             }
         }
         Ok(())
+    }
+
+    fn prove_decreasing_goals(
+        &mut self,
+        prepared: &Syntax,
+        goals: Vec<tactics::ProofGoal>,
+        supplied: bool,
+    ) -> Result<(), NatDefinitionElabError> {
+        // Final cleanup has already inspected the raw InvImage.
+        // Only now expose measure operands and local let values.
+        let goals = self.normalize_decreasing_goals(goals)?;
+        if !goals.is_empty()
+            && !self.private_auxiliary_declarations
+            && self.private_decl_world.is_some()
+            && self.allow_auxiliary_declarations
+            && (self.aux_names.is_some() || self.diagnostic_declaration.is_some())
+        {
+            // Termination proofs are `Prop`-valued: inside an `@[expose] public`
+            // recursive definition in a `module` file, Lean 4 exits exporting mode
+            // so privately imported tactics/lemmas (such as `import Init.Omega`)
+            // can prove decreasing obligations, and abstracts each proof behind a
+            // private auxiliary theorem with a public `Axiom` interface.
+            let mut extra_names = Vec::with_capacity(goals.len().saturating_sub(1));
+            for _ in 1..goals.len() {
+                extra_names.push(self.reserve_private_proof_name()?);
+            }
+            let private_state = self.enter_private_proof_tactic(None)?;
+            let mut priv_goals = Vec::with_capacity(goals.len());
+            for goal in &goals {
+                self.tick()?;
+                let name = self.fresh_name()?;
+                let id = MVarId(name.clone());
+                self.txn.mvars.declare(
+                    id.clone(),
+                    name,
+                    goal.target.clone(),
+                    goal.lctx.clone(),
+                    MetavarKind::SyntheticOpaque,
+                    0,
+                    None,
+                );
+                priv_goals.push(tactics::ProofGoal {
+                    id,
+                    target: goal.target.clone(),
+                    lctx: goal.lctx.clone(),
+                    introduced: Vec::new(),
+                    no_implicit_lambda: goal.no_implicit_lambda,
+                });
+            }
+            let solve_result =
+                (|| -> Result<Vec<(LocalContext, Typed)>, NatDefinitionElabError> {
+                    self.prove_decreasing_goals_inner(prepared, priv_goals.clone(), supplied)?;
+                    let mut proofs = Vec::with_capacity(goals.len());
+                    for (orig_goal, priv_goal) in goals.iter().zip(&priv_goals) {
+                        self.tick()?;
+                        let value = self.instantiate(&Expr::mvar(priv_goal.id.clone()))?;
+                        let type_ = self.instantiate(&orig_goal.target)?;
+                        proofs.push((orig_goal.lctx.clone(), Typed { value, type_ }));
+                    }
+                    Ok(proofs)
+                })();
+            let proofs = match solve_result {
+                Ok(proofs) => proofs,
+                Err(problem) => {
+                    self.abort_private_decl(private_state);
+                    return Err(problem);
+                }
+            };
+            let wrapped = self.finish_private_proof_batch(private_state, extra_names, proofs)?;
+            for (orig_goal, term) in goals.into_iter().zip(wrapped) {
+                self.txn
+                    .mvars
+                    .assign(
+                        orig_goal.id,
+                        term.value,
+                        AssignmentJustification::Tactic {
+                            tactic_name: Name::from_components(["decreasing_tactic"]),
+                        },
+                    )
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+            }
+            return Ok(());
+        }
+        self.prove_decreasing_goals_inner(prepared, goals, supplied)
     }
 
     /// Each proved goal, closed over its call's captures, solves the call's
@@ -2380,10 +2461,12 @@ impl Context {
         default: bool,
     ) -> Result<(), NatDefinitionElabError> {
         let snapshot = self.clone();
+        let mut entered_private = false;
         let result = (|| {
             let locals = self.clean_decreasing_context(&goal.lctx, &target)?;
             self.txn.lctx = locals.clone();
             let target = self.reduce_decreasing_comparison(&target, true)?;
+            entered_private = self.enter_private_probe_world()?;
             // A closed GuessLex comparison cannot read any metavariable from
             // the enclosing mutual capture. Isolate it from those dead stores
             // so speculative tactic trials do not clone hundreds of unrelated
@@ -2452,13 +2535,15 @@ impl Context {
         let simp_key_cache = self.simp_key_cache.clone();
         *self = snapshot;
         self.txn.budget.heartbeats_consumed = spent;
-        self.txn.nat_sub_model_cache = model_cache;
-        self.registry_cache = registry_cache;
-        self.alias_cache = alias_cache;
-        self.protected_cache = protected_cache;
-        self.auxiliary_cache = auxiliary_cache;
-        self.deprecation_cache = deprecation_cache;
-        self.simp_key_cache = simp_key_cache;
+        if !entered_private {
+            self.txn.nat_sub_model_cache = model_cache;
+            self.registry_cache = registry_cache;
+            self.alias_cache = alias_cache;
+            self.protected_cache = protected_cache;
+            self.auxiliary_cache = auxiliary_cache;
+            self.deprecation_cache = deprecation_cache;
+            self.simp_key_cache = simp_key_cache;
+        }
         result
     }
 

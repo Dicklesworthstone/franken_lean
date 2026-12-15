@@ -819,7 +819,17 @@ impl Context {
         expr: &Expr,
         pattern: &Expr,
     ) -> Result<Expr, NatDefinitionElabError> {
-        self.kabstract_matching(expr, pattern, |_, candidate, pattern| {
+        let pattern = self.instantiate(pattern)?;
+        if let ExprNode::FVar { id } = pattern.node() {
+            let expr = self.instantiate(expr)?;
+            if expr.has_loose_bvars() {
+                return Err(failure(SourceInferenceError::Scope));
+            }
+            return expr
+                .abstract_fvar(id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope));
+        }
+        self.kabstract_matching(expr, &pattern, |_, candidate, pattern| {
             Ok(candidate == pattern)
         })
     }
@@ -854,6 +864,9 @@ impl Context {
     /// Outside-in abstraction with the caller's occurrence policy. In
     /// particular, substitution may infer equality arguments while structural
     /// eliminator abstraction keeps its existing exact-match behavior.
+    /// Memoizes `(allocation_identity, offset)` and preserves unchanged `Arc`
+    /// subexpressions so DAG-shared proof terms (e.g. `by omega` inside a
+    /// dependent `match` hypothesis) stay linear instead of unrolling into a tree.
     pub(super) fn kabstract_matching(
         &mut self,
         expr: &Expr,
@@ -866,31 +879,41 @@ impl Context {
         }
         enum Work {
             Visit(Expr, u32),
-            App,
-            Binder(bool, Name, BinderInfo),
-            Let(Name, bool),
-            MData(KVMap),
-            Proj(Name, u64),
+            App(Expr, u32),
+            Binder(Expr, u32, bool, Name, BinderInfo),
+            Let(Expr, u32, Name, bool),
+            MData(Expr, u32, KVMap),
+            Proj(Expr, u32, Name, u64),
         }
+        let mut memo: std::collections::HashMap<(usize, u32), Expr> =
+            std::collections::HashMap::new();
         let mut work = vec![Work::Visit(expr, 0)];
         let mut values: Vec<Expr> = Vec::new();
         while let Some(item) = work.pop() {
             self.tick()?;
             match item {
                 Work::Visit(e, offset) => {
+                    let key = (e.allocation_identity(), offset);
+                    if let Some(cached) = memo.get(&key) {
+                        values.push(cached.clone());
+                        continue;
+                    }
                     // A subterm under binders that mentions them cannot be the
                     // closed pattern.
                     if !e.has_loose_bvars() && matches(self, &e, pattern)? {
-                        values.push(
-                            Expr::bvar(offset).map_err(|_| failure(SourceInferenceError::Scope))?,
-                        );
+                        let replaced =
+                            Expr::bvar(offset).map_err(|_| failure(SourceInferenceError::Scope))?;
+                        memo.insert(key, replaced.clone());
+                        values.push(replaced);
                         continue;
                     }
                     match e.node() {
                         ExprNode::App { f, a } => {
-                            work.push(Work::App);
-                            work.push(Work::Visit(a.clone(), offset));
-                            work.push(Work::Visit(f.clone(), offset));
+                            let f = f.clone();
+                            let a = a.clone();
+                            work.push(Work::App(e, offset));
+                            work.push(Work::Visit(a, offset));
+                            work.push(Work::Visit(f, offset));
                         }
                         ExprNode::Lam {
                             binder_name,
@@ -898,9 +921,13 @@ impl Context {
                             body,
                             binder_info,
                         } => {
-                            work.push(Work::Binder(true, binder_name.clone(), *binder_info));
-                            work.push(Work::Visit(body.clone(), offset + 1));
-                            work.push(Work::Visit(binder_type.clone(), offset));
+                            let name = binder_name.clone();
+                            let ty = binder_type.clone();
+                            let body = body.clone();
+                            let info = *binder_info;
+                            work.push(Work::Binder(e, offset, true, name, info));
+                            work.push(Work::Visit(body, offset + 1));
+                            work.push(Work::Visit(ty, offset));
                         }
                         ExprNode::ForallE {
                             binder_name,
@@ -908,9 +935,13 @@ impl Context {
                             body,
                             binder_info,
                         } => {
-                            work.push(Work::Binder(false, binder_name.clone(), *binder_info));
-                            work.push(Work::Visit(body.clone(), offset + 1));
-                            work.push(Work::Visit(binder_type.clone(), offset));
+                            let name = binder_name.clone();
+                            let ty = binder_type.clone();
+                            let body = body.clone();
+                            let info = *binder_info;
+                            work.push(Work::Binder(e, offset, false, name, info));
+                            work.push(Work::Visit(body, offset + 1));
+                            work.push(Work::Visit(ty, offset));
                         }
                         ExprNode::LetE {
                             decl_name,
@@ -919,49 +950,87 @@ impl Context {
                             body,
                             non_dep,
                         } => {
-                            work.push(Work::Let(decl_name.clone(), *non_dep));
-                            work.push(Work::Visit(body.clone(), offset + 1));
-                            work.push(Work::Visit(value.clone(), offset));
-                            work.push(Work::Visit(type_.clone(), offset));
+                            let name = decl_name.clone();
+                            let ty = type_.clone();
+                            let val = value.clone();
+                            let body = body.clone();
+                            let nd = *non_dep;
+                            work.push(Work::Let(e, offset, name, nd));
+                            work.push(Work::Visit(body, offset + 1));
+                            work.push(Work::Visit(val, offset));
+                            work.push(Work::Visit(ty, offset));
                         }
                         ExprNode::MData { data, expr } => {
-                            work.push(Work::MData(data.clone()));
-                            work.push(Work::Visit(expr.clone(), offset));
+                            let data = data.clone();
+                            let inner = expr.clone();
+                            work.push(Work::MData(e, offset, data));
+                            work.push(Work::Visit(inner, offset));
                         }
                         ExprNode::Proj {
                             struct_name,
                             idx,
                             expr,
                         } => {
-                            work.push(Work::Proj(struct_name.clone(), *idx));
-                            work.push(Work::Visit(expr.clone(), offset));
+                            let name = struct_name.clone();
+                            let idx = *idx;
+                            let inner = expr.clone();
+                            work.push(Work::Proj(e, offset, name, idx));
+                            work.push(Work::Visit(inner, offset));
                         }
-                        _ => values.push(e.clone()),
+                        _ => {
+                            memo.insert(key, e.clone());
+                            values.push(e);
+                        }
                     }
                 }
-                Work::App => {
+                Work::App(orig, offset) => {
                     let a = values
                         .pop()
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
                     let f = values
                         .pop()
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
-                    values.push(Expr::app(f, a));
+                    let rebuilt = match orig.node() {
+                        ExprNode::App { f: of, a: oa }
+                            if f.allocation_identity() == of.allocation_identity()
+                                && a.allocation_identity() == oa.allocation_identity() =>
+                        {
+                            orig.clone()
+                        }
+                        _ => Expr::app(f, a),
+                    };
+                    memo.insert((orig.allocation_identity(), offset), rebuilt.clone());
+                    values.push(rebuilt);
                 }
-                Work::Binder(lambda, name, style) => {
+                Work::Binder(orig, offset, lambda, name, style) => {
                     let body = values
                         .pop()
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
                     let domain = values
                         .pop()
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
-                    values.push(if lambda {
-                        Expr::lam(name, domain, body, style)
-                    } else {
-                        Expr::forall_e(name, domain, body, style)
-                    });
+                    let rebuilt = match orig.node() {
+                        ExprNode::Lam {
+                            binder_type: ot,
+                            body: ob,
+                            ..
+                        }
+                        | ExprNode::ForallE {
+                            binder_type: ot,
+                            body: ob,
+                            ..
+                        } if domain.allocation_identity() == ot.allocation_identity()
+                            && body.allocation_identity() == ob.allocation_identity() =>
+                        {
+                            orig.clone()
+                        }
+                        _ if lambda => Expr::lam(name, domain, body, style),
+                        _ => Expr::forall_e(name, domain, body, style),
+                    };
+                    memo.insert((orig.allocation_identity(), offset), rebuilt.clone());
+                    values.push(rebuilt);
                 }
-                Work::Let(name, non_dep) => {
+                Work::Let(orig, offset, name, non_dep) => {
                     let body = values
                         .pop()
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
@@ -971,19 +1040,52 @@ impl Context {
                     let type_ = values
                         .pop()
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
-                    values.push(Expr::let_e(name, type_, value, body, non_dep));
+                    let rebuilt = match orig.node() {
+                        ExprNode::LetE {
+                            type_: ot,
+                            value: ov,
+                            body: ob,
+                            ..
+                        } if type_.allocation_identity() == ot.allocation_identity()
+                            && value.allocation_identity() == ov.allocation_identity()
+                            && body.allocation_identity() == ob.allocation_identity() =>
+                        {
+                            orig.clone()
+                        }
+                        _ => Expr::let_e(name, type_, value, body, non_dep),
+                    };
+                    memo.insert((orig.allocation_identity(), offset), rebuilt.clone());
+                    values.push(rebuilt);
                 }
-                Work::MData(data) => {
+                Work::MData(orig, offset, data) => {
                     let inner = values
                         .pop()
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
-                    values.push(Expr::mdata(data, inner));
+                    let rebuilt = match orig.node() {
+                        ExprNode::MData { expr: oi, .. }
+                            if inner.allocation_identity() == oi.allocation_identity() =>
+                        {
+                            orig.clone()
+                        }
+                        _ => Expr::mdata(data, inner),
+                    };
+                    memo.insert((orig.allocation_identity(), offset), rebuilt.clone());
+                    values.push(rebuilt);
                 }
-                Work::Proj(name, idx) => {
+                Work::Proj(orig, offset, name, idx) => {
                     let inner = values
                         .pop()
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
-                    values.push(Expr::proj(name, idx, inner));
+                    let rebuilt = match orig.node() {
+                        ExprNode::Proj { expr: oi, .. }
+                            if inner.allocation_identity() == oi.allocation_identity() =>
+                        {
+                            orig.clone()
+                        }
+                        _ => Expr::proj(name, idx, inner),
+                    };
+                    memo.insert((orig.allocation_identity(), offset), rebuilt.clone());
+                    values.push(rebuilt);
                 }
             }
         }

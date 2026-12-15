@@ -83,6 +83,12 @@ impl Context {
     ) -> Result<Conversion, NatDefinitionElabError> {
         let actual = self.instantiate(actual)?;
         let expected = self.instantiate(expected)?;
+        // Mirror Lean 4's `isDefEqQuick` (`Lean/Meta/ExprDefEq.lean:2065`): alpha-equivalent
+        // terms are definitionally equal without submitting them to K1 or the unifier.
+        // Final declaration admission still independently typechecks every term in K1 and K2.
+        if actual.is_alpha_equiv(&expected) {
+            return Ok(Conversion::Equal);
+        }
         // Ground equations need no assignments. Use the existing query under
         // Default's unfolding policy before entering the metavariable solver:
         // dependent recursor telescopes can otherwise be repeatedly rebuilt
@@ -206,6 +212,9 @@ impl Context {
             || right.has_level_mvar()
         {
             return Ok(Conversion::Deferred);
+        }
+        if left.is_alpha_equiv(&right) {
+            return Ok(Conversion::Equal);
         }
         let mut needed = self.elimination_reads(&left)?;
         needed.extend(self.elimination_reads(&right)?);
@@ -850,6 +859,9 @@ impl Context {
     ) -> Result<Option<(String, String)>, NatDefinitionElabError> {
         let actual = self.instantiate(actual)?;
         let expected = self.instantiate(expected)?;
+        if actual.is_alpha_equiv(&expected) {
+            return Ok(None);
+        }
         if actual.has_expr_mvar() || expected.has_expr_mvar() {
             return Ok(None);
         }

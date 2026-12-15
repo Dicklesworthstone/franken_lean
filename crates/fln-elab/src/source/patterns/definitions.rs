@@ -360,6 +360,55 @@ impl Context {
     }
 
     /// Returns `true` when `syntax` is a `Term.match` whose patterns contain a
+    /// type-ascribed pattern `(p : S)` in a column whose inductive family is not
+    /// yet known (e.g., a discriminant bound by an enclosing `let`, `fun`, or
+    /// outer `match`) while `CoeT` coercions exist in the environment.
+    pub(in crate::source) fn has_unresolved_coercion_pattern(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if syntax.kind() != Some(&parser_kind(&["Term", "match"]))
+            || !self.has_coercion_class("CoeT")?
+        {
+            return Ok(false);
+        }
+        let parts = expect_node(
+            syntax,
+            &parser_kind(&["Term", "match"]),
+            6,
+            "coercion pattern match",
+        )?;
+        let discriminants = sequence(&parts[3])?;
+        let families = self.pattern_column_families(&discriminants)?;
+        if families.iter().all(Option::is_some) {
+            return Ok(false);
+        }
+        let alts = expect_node(
+            &parts[5],
+            &parser_kind(&["Term", "matchAlts"]),
+            1,
+            "coercion pattern alternatives",
+        )?;
+        let alts = expect_null_args(&alts[0], "coercion pattern alternatives")?;
+        for alt in alts {
+            self.tick()?;
+            let alt = expect_node(alt, &parser_kind(&["Term", "matchAlt"]), 4, "alternative")?;
+            let [row] = expect_null_args(&alt[1], "pattern row")? else {
+                continue;
+            };
+            let columns = sequence(row)?;
+            for (col_idx, pattern) in columns.iter().enumerate() {
+                if families.get(col_idx).and_then(Option::as_ref).is_none()
+                    && syntax_has_type_ascription(pattern)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns `true` when `syntax` is a `Term.match` whose patterns contain a
     /// dotted pattern (`.c`) matching the leaf of some `@[match_pattern]` tag
     /// in a position whose expected inductive family is not yet known (e.g., a
     /// discriminant bound by an enclosing `let`, `fun`, or outer `match`).
@@ -618,7 +667,9 @@ impl Context {
     ) -> Result<Option<Syntax>, NatDefinitionElabError> {
         let tags = crate::match_pattern::read(&self.txn.env)
             .map_err(scope::executable::match_pattern_error)?;
-        if tags.is_empty() {
+        let try_coercions =
+            syntax_has_type_ascription(syntax) && self.has_coercion_class("CoeT")?;
+        if tags.is_empty() && !try_coercions {
             return Ok(None);
         }
         enum Task {
@@ -694,6 +745,24 @@ impl Context {
                         changed = true;
                         pending.push(Task::Visit(expanded, true, None));
                         continue;
+                    }
+                    if try_coercions
+                        && syntax.kind() == Some(&parser_kind(&["Term", "typeAscription"]))
+                        && let Some(target_family) = family.as_ref()
+                        && let Some(ConstantInfo::Induct(induct)) =
+                            self.txn.env.find(target_family).cloned()
+                        && induct.num_params == 0
+                        && induct.num_indices == 0
+                        && induct.base.level_params.is_empty()
+                    {
+                        let target_ty = Expr::const_(target_family.clone(), Vec::new());
+                        if let Some(expanded) =
+                            self.expand_coercion_pattern(&syntax, &target_ty, target_family, &tags)?
+                        {
+                            changed = true;
+                            pending.push(Task::Visit(expanded, true, Some(target_family.clone())));
+                            continue;
+                        }
                     }
                     let child_families = if !arguments.is_empty()
                         && !arguments
@@ -864,6 +933,88 @@ impl Context {
             type_ = self.substitute(&body.clone(), &expression)?;
             value = Expr::app(value, expression);
         }
+        self.rebuild_constructor_pattern(value, &mut symbols, tags)
+    }
+
+    /// Expand a type-ascribed pattern `(p : S)` against an expected target type
+    /// `target_ty` (with inductive family `target_family`) when `S` differs from
+    /// `target_family` and a registered `CoeT` coercion `S → target_ty` reduces
+    /// to a constructor pattern tree (e.g. `(n : Nat)` on `Int` via
+    /// `NatCast.natCast` → `Int.ofNat (n : Nat)`).
+    pub(in crate::source) fn expand_coercion_pattern(
+        &mut self,
+        syntax: &Syntax,
+        target_ty: &Expr,
+        target_family: &Name,
+        tags: &BTreeSet<Name>,
+    ) -> Result<Option<Syntax>, NatDefinitionElabError> {
+        let Some((_, Some(ty_stx))) = named::typed_pattern_parts(syntax)? else {
+            return Ok(None);
+        };
+        if !self.has_coercion_class("CoeT")? {
+            return Ok(None);
+        }
+        let Some(ascribed_ty) = self.pattern_column_trial(|trial| trial.type_term(ty_stx))? else {
+            return Ok(None);
+        };
+        if self.inductive_family_of_type(&ascribed_ty)? == Some(target_family.clone()) {
+            return Ok(None);
+        }
+        let id = FVarId(self.fresh_name()?);
+        let coerced = self.pattern_column_trial(|trial| {
+            trial.txn.lctx.add_param(
+                id.clone(),
+                Name::from_components(["_fln_coe_pat"]),
+                ascribed_ty.clone(),
+                BinderInfo::Default,
+            );
+            let var = Expr::fvar(id.clone());
+            let typed = trial.coerce_expected(
+                Typed {
+                    value: var,
+                    type_: ascribed_ty.clone(),
+                },
+                target_ty,
+            )?;
+            trial.resolve_instances(false)?;
+            trial.flush(false)?;
+            trial.instantiate(&typed.value)
+        })?;
+        let Some(value) = coerced else {
+            return Ok(None);
+        };
+        if matches!(value.node(), ExprNode::FVar { id: same } if *same == id)
+            || value.has_expr_mvar()
+            || value.has_level_mvar()
+        {
+            return Ok(None);
+        }
+        let mut symbols = HashMap::new();
+        symbols.insert(
+            id.clone(),
+            Symbol {
+                source: Some(self.copy_pattern_syntax(syntax)?),
+                accessible: true,
+                used: false,
+            },
+        );
+        match self.rebuild_constructor_pattern(value, &mut symbols, tags) {
+            Ok(rebuilt) if symbols.get(&id).is_some_and(|s| s.used) => Ok(Some(rebuilt)),
+            Ok(_) => Ok(None),
+            Err(NatDefinitionElabError::Inference(SourceInferenceError::Match(
+                matching::MatchError::UnsupportedDefinitionPattern(_)
+                | matching::MatchError::InaccessiblePatternVariable,
+            ))) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn rebuild_constructor_pattern(
+        &mut self,
+        value: Expr,
+        symbols: &mut HashMap<FVarId, Symbol>,
+        tags: &BTreeSet<Name>,
+    ) -> Result<Syntax, NatDefinitionElabError> {
         enum Task {
             Visit(Expr, bool),
             Constructor(Name, Vec<Option<Name>>, usize),
@@ -1050,7 +1201,23 @@ impl Context {
         }
         values.pop().ok_or_else(invalid)
     }
+}
 
+fn syntax_has_type_ascription(syntax: &Syntax) -> bool {
+    let ascription = parser_kind(&["Term", "typeAscription"]);
+    let mut stack = vec![syntax];
+    while let Some(node) = stack.pop() {
+        if node.kind() == Some(&ascription) {
+            return true;
+        }
+        if let Syntax::Node { args, .. } = node {
+            stack.extend(args);
+        }
+    }
+    false
+}
+
+impl Context {
     /// Fields occurring in the constructor's result are determined by its
     /// indices. Only these may retain an inferred implicit alias argument.
     /// The original-pattern replay still has to solve the actual type equation.

@@ -6,6 +6,7 @@ mod replay;
 use super::*;
 use crate::arithmetic::{OmegaLimits, OmegaResource};
 use fln_bignum::int::BigInt;
+use fln_env::constants::ConstantInfo;
 pub(super) use normalize::{Binary, custom_operation, small_arithmetic, small_numeral};
 use replay::{apply, constant, integer, resource};
 use std::collections::{HashSet, VecDeque};
@@ -27,20 +28,27 @@ pub(super) struct Comparison {
 #[derive(Clone)]
 struct Facts {
     pending: VecDeque<(Expr, Expr)>,
+    disjunctions: VecDeque<(Expr, Expr, Expr)>,
     processed: HashSet<Expr>,
     subtractions: HashSet<Expr>,
     /// `Fin.val n i` atoms whose bound `i < n` is already a fact.
     fins: HashSet<Expr>,
+    /// `min`/`max`/`ite` atoms over `Nat`/`Int` whose branch dichotomy is already queued.
+    conditionals: HashSet<Expr>,
     linear: Vec<(Expr, Expr)>,
+    checked_linear_len: usize,
 }
 impl Facts {
     fn new(pending: VecDeque<(Expr, Expr)>) -> Self {
         Self {
             pending,
+            disjunctions: VecDeque::new(),
             processed: HashSet::new(),
             subtractions: HashSet::new(),
             fins: HashSet::new(),
+            conditionals: HashSet::new(),
             linear: Vec::new(),
+            checked_linear_len: 0,
         }
     }
     fn push(&mut self, proposition: Expr, evidence: Expr) -> Result<(), NatDefinitionElabError> {
@@ -261,6 +269,428 @@ pub(super) fn comparison(proposition: &Expr) -> Option<Comparison> {
     None
 }
 
+enum ConditionalKind {
+    Ite,
+    Min { natural: bool, x: Expr, y: Expr },
+    Max { natural: bool, x: Expr, y: Expr },
+}
+
+struct OmegaConditional {
+    alpha: Expr,
+    cond: Expr,
+    dec: Expr,
+    then_val: Expr,
+    else_val: Expr,
+    kind: ConditionalKind,
+}
+
+/// Extract `(α, c, d, t, e)` from a `Nat`/`Int` conditional (`ite`, `min`, or `max`)
+/// whose definition is definitionally equal to `@ite.{1} α c d t e`.
+fn omega_conditional_parts(expr: &Expr) -> Option<OmegaConditional> {
+    let make_minmax = |natural: bool, is_max: bool, x: &Expr, y: &Expr| {
+        let (alpha, le_inst, dec_le) = if natural {
+            (
+                constant("Nat"),
+                constant("instLENat"),
+                constant("Nat.decLe"),
+            )
+        } else {
+            (
+                constant("Int"),
+                constant("Int.instLEInt"),
+                constant("Int.decLe"),
+            )
+        };
+        let cond = apply(
+            Expr::const_(Name::from_components(["LE", "le"]), vec![Level::zero()]),
+            [alpha.clone(), le_inst, x.clone(), y.clone()],
+        );
+        let dec = apply(dec_le, [x.clone(), y.clone()]);
+        let (then_val, else_val, kind) = if is_max {
+            (
+                y.clone(),
+                x.clone(),
+                ConditionalKind::Max {
+                    natural,
+                    x: x.clone(),
+                    y: y.clone(),
+                },
+            )
+        } else {
+            (
+                x.clone(),
+                y.clone(),
+                ConditionalKind::Min {
+                    natural,
+                    x: x.clone(),
+                    y: y.clone(),
+                },
+            )
+        };
+        OmegaConditional {
+            alpha,
+            cond,
+            dec,
+            then_val,
+            else_val,
+            kind,
+        }
+    };
+
+    // Handle projected `Min.0 inst x y` / `Max.0 inst x y` if already reduced past the class proj.
+    let mut projected_head = expr;
+    let mut projected_arguments = Vec::new();
+    loop {
+        match projected_head.node() {
+            ExprNode::App { f, a } if projected_arguments.len() < 2 => {
+                projected_arguments.push(a);
+                projected_head = f;
+            }
+            ExprNode::MData { expr, .. } => projected_head = expr,
+            _ => break,
+        }
+    }
+    if let ExprNode::Proj {
+        struct_name,
+        idx: 0,
+        expr: dictionary,
+    } = projected_head.node()
+        && projected_arguments.len() == 2
+    {
+        let (x, y) = (projected_arguments[1], projected_arguments[0]);
+        if *struct_name == Name::from_components(["Min"]) {
+            if is_constant(dictionary, "instMinNat") {
+                return Some(make_minmax(true, false, x, y));
+            }
+            if is_constant(dictionary, "Int.instMin") {
+                return Some(make_minmax(false, false, x, y));
+            }
+        } else if *struct_name == Name::from_components(["Max"]) {
+            if is_constant(dictionary, "Nat.instMax") {
+                return Some(make_minmax(true, true, x, y));
+            }
+            if is_constant(dictionary, "Int.instMax") {
+                return Some(make_minmax(false, true, x, y));
+            }
+        }
+    }
+
+    let (head, arguments) = application(expr)?;
+    if head == Name::from_components(["ite"])
+        && arguments.len() == 5
+        && (is_constant(&arguments[0], "Nat") || is_constant(&arguments[0], "Int"))
+    {
+        return Some(OmegaConditional {
+            alpha: arguments[0].clone(),
+            cond: arguments[1].clone(),
+            dec: arguments[2].clone(),
+            then_val: arguments[3].clone(),
+            else_val: arguments[4].clone(),
+            kind: ConditionalKind::Ite,
+        });
+    }
+    if arguments.len() == 2 {
+        if head == Name::from_components(["Nat", "min"]) {
+            return Some(make_minmax(true, false, &arguments[0], &arguments[1]));
+        }
+        if head == Name::from_components(["Nat", "max"]) {
+            return Some(make_minmax(true, true, &arguments[0], &arguments[1]));
+        }
+        if head == Name::from_components(["Int", "min"]) {
+            return Some(make_minmax(false, false, &arguments[0], &arguments[1]));
+        }
+        if head == Name::from_components(["Int", "max"]) {
+            return Some(make_minmax(false, true, &arguments[0], &arguments[1]));
+        }
+    }
+    if arguments.len() == 4 {
+        let is_nat = is_constant(&arguments[0], "Nat");
+        let is_int = is_constant(&arguments[0], "Int");
+        if !is_nat && !is_int {
+            return None;
+        }
+        if head == Name::from_components(["Min", "min"]) {
+            let valid = (is_nat && is_constant(&arguments[1], "instMinNat"))
+                || (is_int && is_constant(&arguments[1], "Int.instMin"));
+            if valid {
+                return Some(make_minmax(is_nat, false, &arguments[2], &arguments[3]));
+            }
+        } else if head == Name::from_components(["Max", "max"]) {
+            let valid = (is_nat && is_constant(&arguments[1], "Nat.instMax"))
+                || (is_int && is_constant(&arguments[1], "Int.instMax"));
+            if valid {
+                return Some(make_minmax(is_nat, true, &arguments[2], &arguments[3]));
+            }
+        }
+    }
+    None
+}
+
+/// Inspect linear rows `(rhs - lhs ≥ 0)` and classify each top-level additive atom's
+/// polarity (`pos`, `neg`, strict `<`, equality `=`) so `omega_refute` prioritizes
+/// dichotomies that actually bound active variables instead of splitting irrelevant terms.
+struct LinearPolarity {
+    pos: HashSet<Expr>,
+    neg: HashSet<Expr>,
+    strict_pos: HashSet<Expr>,
+    strict_neg: HashSet<Expr>,
+    in_eq: HashSet<Expr>,
+}
+
+fn is_int_literal(expr: &Expr) -> Option<u64> {
+    if let Some(n) = small_numeral(expr) {
+        return Some(n);
+    }
+    if let Some(inner) = unary(expr, "Int.ofNat") {
+        return small_numeral(&inner);
+    }
+    None
+}
+
+fn collect_additive_atoms(
+    expr: &Expr,
+    positive: bool,
+    pos: &mut HashSet<Expr>,
+    neg: &mut HashSet<Expr>,
+) {
+    let mut stack = vec![(expr.clone(), positive)];
+    while let Some((cur, sign)) = stack.pop() {
+        if let Some((op, l, r)) = normalize::binary_expression(&cur, "Int") {
+            match op {
+                Binary::Add => {
+                    stack.push((l, sign));
+                    stack.push((r, sign));
+                    continue;
+                }
+                Binary::Sub => {
+                    stack.push((l, sign));
+                    stack.push((r, !sign));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(inner) = unary(&cur, "Int.neg") {
+            stack.push((inner, !sign));
+            continue;
+        }
+        if let Some((head, args)) = application(&cur)
+            && head == Name::from_components(["Neg", "neg"])
+            && args.len() == 3
+        {
+            stack.push((args[2].clone(), !sign));
+            continue;
+        }
+        if is_int_literal(&cur).is_some() {
+            continue;
+        }
+        if sign {
+            pos.insert(cur);
+        } else {
+            neg.insert(cur);
+        }
+    }
+}
+
+fn linear_polarity(rows: &[(Expr, Expr)]) -> LinearPolarity {
+    let mut pos = HashSet::new();
+    let mut neg = HashSet::new();
+    let mut strict_pos = HashSet::new();
+    let mut strict_neg = HashSet::new();
+    let mut in_eq = HashSet::new();
+    let mut pairs: HashSet<(Expr, Expr)> = HashSet::new();
+    for (term, _) in rows {
+        if let Some((Binary::Sub, rhs, lhs)) = normalize::binary_expression(term, "Int") {
+            let is_strict = matches!(
+                normalize::binary_expression(&lhs, "Int"),
+                Some((Binary::Add, _, ref c)) if is_int_literal(c) == Some(1)
+            );
+            let mut row_pos = HashSet::new();
+            let mut row_neg = HashSet::new();
+            collect_additive_atoms(&rhs, true, &mut row_pos, &mut row_neg);
+            collect_additive_atoms(&lhs, false, &mut row_pos, &mut row_neg);
+            if is_strict {
+                strict_pos.extend(row_pos.iter().cloned());
+                strict_neg.extend(row_neg.iter().cloned());
+            } else if pairs.contains(&(lhs.clone(), rhs.clone())) {
+                in_eq.extend(row_pos.iter().cloned());
+                in_eq.extend(row_neg.iter().cloned());
+            } else {
+                pairs.insert((rhs, lhs));
+            }
+            pos.extend(row_pos);
+            neg.extend(row_neg);
+        }
+    }
+    LinearPolarity {
+        pos,
+        neg,
+        strict_pos,
+        strict_neg,
+        in_eq,
+    }
+}
+
+fn disjunction_priority(left: &Expr, right: &Expr, pol: &LinearPolarity) -> u8 {
+    if comparison(left).is_some() && comparison(right).is_some() {
+        return 0;
+    }
+    if let Some((_, eq_part)) = binary(left, "And")
+        && let Some(c) = comparison(&eq_part)
+        && matches!(c.relation, Relation::Eq)
+    {
+        if !c.natural
+            && let Some(inner) = unary(&c.left, "Int.ofNat")
+            && let Some((sub_l, sub_r)) = normalize::nat_subtraction(&inner)
+        {
+            if pol.strict_pos.contains(&c.left)
+                || pol.strict_neg.contains(&c.left)
+                || pol.in_eq.contains(&c.left)
+            {
+                return 1;
+            }
+            let cast_l = apply(constant("Int.ofNat"), [sub_l]);
+            let cast_r = apply(constant("Int.ofNat"), [sub_r]);
+            if pol.in_eq.contains(&cast_l) || pol.in_eq.contains(&cast_r) {
+                return 3;
+            }
+            if pol.pos.contains(&c.left) || pol.neg.contains(&c.left) {
+                return 4;
+            }
+            return 5;
+        }
+        if let Some(cond_info) = omega_conditional_parts(&c.left) {
+            let atom = if c.natural {
+                apply(constant("Int.ofNat"), [c.left])
+            } else {
+                c.left
+            };
+            match cond_info.kind {
+                ConditionalKind::Min { .. } => {
+                    // Non-branching `min ≤ x` and `min ≤ y` already supply upper bounds,
+                    // so `D_min` is needed when `min` has a strict upper bound (`min < ...`),
+                    // is purely negatively bounded, or is equated.
+                    if pol.strict_neg.contains(&atom)
+                        || (pol.neg.contains(&atom) && !pol.pos.contains(&atom))
+                    {
+                        return 2;
+                    }
+                    if pol.in_eq.contains(&atom) {
+                        return 3;
+                    }
+                    return 6;
+                }
+                ConditionalKind::Max { .. } => {
+                    // Non-branching `x ≤ max` and `y ≤ max` already supply lower bounds,
+                    // so `D_max` is needed when `max` has a strict lower bound (`... < max`),
+                    // is purely positively bounded, or is equated.
+                    if pol.strict_pos.contains(&atom)
+                        || (pol.pos.contains(&atom) && !pol.neg.contains(&atom))
+                    {
+                        return 2;
+                    }
+                    if pol.in_eq.contains(&atom) {
+                        return 3;
+                    }
+                    return 6;
+                }
+                ConditionalKind::Ite => {
+                    if pol.strict_pos.contains(&atom)
+                        || pol.strict_neg.contains(&atom)
+                        || pol.in_eq.contains(&atom)
+                    {
+                        return 2;
+                    }
+                    return 5;
+                }
+            }
+        }
+    }
+    5
+}
+
+fn select_disjunction(facts: &mut Facts) -> (Expr, Expr, Expr) {
+    if facts.disjunctions.len() <= 1 {
+        return facts
+            .disjunctions
+            .pop_front()
+            .expect("checked non-empty disjunctions");
+    }
+    let pol = linear_polarity(&facts.linear);
+    let mut best_index = 0;
+    let mut best_score = u8::MAX;
+    for (index, (left, right, _)) in facts.disjunctions.iter().enumerate() {
+        let score = disjunction_priority(left, right, &pol);
+        if score < best_score {
+            best_score = score;
+            best_index = index;
+            if score == 0 {
+                break;
+            }
+        }
+    }
+    facts
+        .disjunctions
+        .remove(best_index)
+        .expect("selected disjunction index in bounds")
+}
+
+fn strip_mdata(mut expr: &Expr) -> &Expr {
+    while let ExprNode::MData { expr: inner, .. } = expr.node() {
+        expr = inner;
+    }
+    expr
+}
+
+/// Decompose a `Nat` expression `e` into `(base, offset)` where `e` is
+/// definitionally `Nat.succ^offset base` (`offset <= 8`), peeling only
+/// right-hand `Nat.succ` and `Nat` addition of small numerals (never `k + e`,
+/// which is not definitionally `Nat.succ^k e`).
+fn nat_defeq_offset(expr: &Expr) -> (Expr, u32) {
+    const MAX_OFFSET: u32 = 8;
+    let mut current = strip_mdata(expr).clone();
+    let mut offset = 0u32;
+    loop {
+        if let Some(inner) = unary(&current, "Nat.succ")
+            && offset < MAX_OFFSET
+        {
+            current = strip_mdata(&inner).clone();
+            offset += 1;
+            continue;
+        }
+        if let Some((Binary::Add, left, right)) = normalize::binary_expression(&current, "Nat")
+            && let Some(k) = small_numeral(strip_mdata(&right))
+            && let Ok(k32) = u32::try_from(k)
+            && offset.saturating_add(k32) <= MAX_OFFSET
+        {
+            current = strip_mdata(&left).clone();
+            offset += k32;
+            continue;
+        }
+        break;
+    }
+    (current, offset)
+}
+
+fn nat_succ_chain(mut base: Expr, count: u32) -> Expr {
+    for _ in 0..count {
+        base = apply(constant("Nat.succ"), [base]);
+    }
+    base
+}
+
+fn nat_le_step_chain(lhs: &Expr, rhs_base: &Expr, from_k: u32, to_k: u32, mut proof: Expr) -> Expr {
+    let mut cur_rhs = nat_succ_chain(rhs_base.clone(), from_k);
+    for _ in from_k..to_k {
+        proof = apply(
+            constant("Nat.le.step"),
+            [lhs.clone(), cur_rhs.clone(), proof],
+        );
+        cur_rhs = apply(constant("Nat.succ"), [cur_rhs]);
+    }
+    proof
+}
+
 impl Context {
     fn omega_proposition(&mut self, value: &Expr) -> Result<Expr, NatDefinitionElabError> {
         let mut value = self.instantiate(value)?;
@@ -384,8 +814,143 @@ impl Context {
             }
             pending.push_back((local.type_, Expr::fvar(local.id)));
         }
+        if let Some(proof) = self.try_direct_nat_omega_proof(&goal.target, &pending)? {
+            return self.close_proof_goal(goal, proof);
+        }
         let value = self.omega_proof_from_facts(&goal.target, pending)?;
         self.close_proof_goal(goal, value)
+    }
+
+    /// Construct a direct kernel-checked `Nat` order proof for elementary
+    /// one-step goals (`a ≤ a + k`, `a < a + (k + 1)`, `0 ≤ a`, `0 < a + 1`,
+    /// `h : a < b ⊢ a < b + k`, `h : a ≤ b ⊢ a ≤ b + k`, `h : a < b ⊢ a ≤ b + k`,
+    /// `h : a < b + 1 ⊢ a ≤ b`) before falling back to `Decidable.byContradiction`
+    /// and `Lean.Omega.IntList` certificate replay.
+    fn try_direct_nat_omega_proof(
+        &mut self,
+        target: &Expr,
+        pending: &VecDeque<(Expr, Expr)>,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let Some(goal_cmp) = comparison(target) else {
+            return Ok(None);
+        };
+        if !goal_cmp.natural || !matches!(goal_cmp.relation, Relation::Le | Relation::Lt) {
+            return Ok(None);
+        }
+        if !matches!(
+            self.txn
+                .env
+                .find(&Name::from_components(["Nat", "le", "refl"])),
+            Some(ConstantInfo::Ctor(_))
+        ) || !matches!(
+            self.txn
+                .env
+                .find(&Name::from_components(["Nat", "le", "step"])),
+            Some(ConstantInfo::Ctor(_))
+        ) || !matches!(
+            self.txn.env.find(&Name::from_components(["Nat", "succ"])),
+            Some(ConstantInfo::Ctor(_))
+        ) {
+            return Ok(None);
+        }
+        let (lhs_base, mut lhs_k) = nat_defeq_offset(&goal_cmp.left);
+        let (rhs_base, rhs_k) = nat_defeq_offset(&goal_cmp.right);
+        if matches!(goal_cmp.relation, Relation::Lt) {
+            lhs_k = lhs_k.saturating_add(1);
+        }
+        // `0 ≤ rhs` -> `Nat.zero_le rhs`.
+        if lhs_k == 0
+            && small_numeral(&lhs_base) == Some(0)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "zero_le"]))
+        {
+            return Ok(Some(apply(constant("Nat.zero_le"), [goal_cmp.right])));
+        }
+        // `0 < rhs_base + (k + 1)` -> `Nat.succ_pos (Nat.succ^k rhs_base)`.
+        if lhs_k == 1
+            && rhs_k >= 1
+            && small_numeral(&lhs_base) == Some(0)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "succ_pos"]))
+        {
+            return Ok(Some(apply(
+                constant("Nat.succ_pos"),
+                [nat_succ_chain(rhs_base, rhs_k - 1)],
+            )));
+        }
+        // `base + lhs_k ≤ base + rhs_k` (`lhs_k ≤ rhs_k`) -> `Nat.le.step^(rhs_k - lhs_k) (Nat.le.refl _)`.
+        if lhs_base.is_alpha_equiv(&rhs_base) && lhs_k <= rhs_k {
+            let lhs_expr = nat_succ_chain(lhs_base.clone(), lhs_k);
+            let base_proof = apply(constant("Nat.le.refl"), [lhs_expr.clone()]);
+            return Ok(Some(nat_le_step_chain(
+                &lhs_expr, &rhs_base, lhs_k, rhs_k, base_proof,
+            )));
+        }
+        // Single matching `Nat` order hypothesis in context.
+        for (hyp_ty, hyp_proof) in pending {
+            self.tick()?;
+            let hyp_ty = self.instantiate(hyp_ty)?;
+            let Some(hyp_cmp) = comparison(&hyp_ty) else {
+                continue;
+            };
+            if !hyp_cmp.natural || !matches!(hyp_cmp.relation, Relation::Le | Relation::Lt) {
+                continue;
+            }
+            let (h_lhs_base, mut h_lhs_k) = nat_defeq_offset(&hyp_cmp.left);
+            let (h_rhs_base, h_rhs_k) = nat_defeq_offset(&hyp_cmp.right);
+            if matches!(hyp_cmp.relation, Relation::Lt) {
+                h_lhs_k = h_lhs_k.saturating_add(1);
+            }
+            if !h_lhs_base.is_alpha_equiv(&lhs_base) || !h_rhs_base.is_alpha_equiv(&rhs_base) {
+                continue;
+            }
+            if h_lhs_k == lhs_k && h_rhs_k <= rhs_k {
+                let lhs_expr = nat_succ_chain(lhs_base, lhs_k);
+                return Ok(Some(nat_le_step_chain(
+                    &lhs_expr,
+                    &rhs_base,
+                    h_rhs_k,
+                    rhs_k,
+                    hyp_proof.clone(),
+                )));
+            }
+            if h_lhs_k == lhs_k + 1
+                && h_rhs_k == rhs_k + 1
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "le_of_succ_le_succ"]))
+            {
+                let n_expr = nat_succ_chain(lhs_base, lhs_k);
+                let m_expr = nat_succ_chain(rhs_base, rhs_k);
+                return Ok(Some(apply(
+                    constant("Nat.le_of_succ_le_succ"),
+                    [n_expr, m_expr, hyp_proof.clone()],
+                )));
+            }
+            if h_lhs_k == lhs_k + 1
+                && h_rhs_k <= rhs_k
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "le_of_succ_le"]))
+            {
+                let lhs_expr = nat_succ_chain(lhs_base, lhs_k);
+                let h_rhs_expr = nat_succ_chain(rhs_base.clone(), h_rhs_k);
+                let lifted = apply(
+                    constant("Nat.le_of_succ_le"),
+                    [lhs_expr.clone(), h_rhs_expr, hyp_proof.clone()],
+                );
+                return Ok(Some(nat_le_step_chain(
+                    &lhs_expr, &rhs_base, h_rhs_k, rhs_k, lifted,
+                )));
+            }
+        }
+        Ok(None)
     }
 
     /// The arithmetic theory hook consumes only Nat/Int comparisons, including
@@ -456,6 +1021,7 @@ impl Context {
     ) -> Result<(), NatDefinitionElabError> {
         let mut pending = vec![proposition.clone()];
         let mut visited = HashSet::new();
+        let mut deferred_subtractions = Vec::new();
         while let Some(value) = pending.pop() {
             self.tick()?;
             if !visited.insert(value.clone()) {
@@ -480,14 +1046,247 @@ impl Context {
                             eq(cast(key), integer(&BigInt::zero())),
                         ),
                     );
-                    facts.push(
+                    deferred_subtractions.push((
                         proposition,
                         apply(
                             constant("Lean.Omega.Int.ofNat_sub_dichotomy"),
                             [left, right],
                         ),
-                    )?;
+                    ));
                 }
+            }
+            // `min`/`max`/`ite` over `Nat` or `Int` reduces definitionally to
+            // `@ite α c d t e`, so `Decidable.falseTrueCases` proves both the
+            // non-branching `min`/`max` bounds (`min x y ≤ x`, `min x y ≤ y`,
+            // `x ≤ max x y`, `y ≤ max x y`, matching `OmegaM.lean:226-229`) and
+            // the branch dichotomy `(c ∧ v = t) ∨ (¬c ∧ v = e)` without extra lemmas.
+            if !value.has_loose_bvars()
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Decidable", "falseTrueCases"]))
+                && let Some(OmegaConditional {
+                    alpha,
+                    cond,
+                    dec,
+                    then_val,
+                    else_val,
+                    kind,
+                }) = omega_conditional_parts(&value)
+                && facts.conditionals.insert(value.clone())
+            {
+                let not_c = not(cond.clone());
+                let eq_ty = |lhs: Expr, rhs: Expr| replay::equation(alpha.clone(), lhs, rhs);
+                let d_bvar = Expr::bvar(0).map_err(|_| failure(SourceInferenceError::Scope))?;
+                let ite_bvar = apply(
+                    Expr::const_(Name::from_components(["ite"]), vec![Level::one()]),
+                    [
+                        alpha.clone(),
+                        cond.clone(),
+                        d_bvar,
+                        then_val.clone(),
+                        else_val.clone(),
+                    ],
+                );
+                let h_bvar = Expr::bvar(0).map_err(|_| failure(SourceInferenceError::Scope))?;
+                let is_max = matches!(kind, ConditionalKind::Max { .. });
+                match kind {
+                    ConditionalKind::Min { natural, x, y }
+                    | ConditionalKind::Max { natural, x, y } => {
+                        let (le_name, le_of_eq_name, le_of_lt_name, gt_of_not_le_name) = if natural
+                        {
+                            ("Nat.le", "Nat.le_of_eq", "Nat.le_of_lt", "Nat.gt_of_not_le")
+                        } else {
+                            (
+                                "Int.le",
+                                "Int.le_of_eq",
+                                "Int.le_of_lt",
+                                "Lean.Omega.Int.lt_of_not_le",
+                            )
+                        };
+                        let has_bounds_lemmas = self
+                            .txn
+                            .env
+                            .contains(&Name::from_components(le_of_eq_name.split('.')))
+                            && self
+                                .txn
+                                .env
+                                .contains(&Name::from_components(le_of_lt_name.split('.')))
+                            && self
+                                .txn
+                                .env
+                                .contains(&Name::from_components(gt_of_not_le_name.split('.')));
+                        if has_bounds_lemmas {
+                            let le_op = |lhs: Expr, rhs: Expr| apply(constant(le_name), [lhs, rhs]);
+                            let le_refl = |v: Expr| {
+                                apply(
+                                    constant(le_of_eq_name),
+                                    [
+                                        v.clone(),
+                                        v.clone(),
+                                        apply(
+                                            Expr::const_(
+                                                Name::from_components(["Eq", "refl"]),
+                                                vec![Level::one()],
+                                            ),
+                                            [alpha.clone(), v],
+                                        ),
+                                    ],
+                                )
+                            };
+                            let y_le_x_of_not_le = apply(
+                                constant(le_of_lt_name),
+                                [
+                                    y.clone(),
+                                    x.clone(),
+                                    apply(
+                                        constant(gt_of_not_le_name),
+                                        [x.clone(), y.clone(), h_bvar.clone()],
+                                    ),
+                                ],
+                            );
+                            let mk_bound_proof =
+                                |motive_body: Expr, is_false_body: Expr, is_true_body: Expr| {
+                                    let motive = Expr::lam(
+                                        Name::anonymous(),
+                                        apply(constant("Decidable"), [cond.clone()]),
+                                        motive_body,
+                                        BinderInfo::Default,
+                                    );
+                                    let is_false_proof = Expr::lam(
+                                        Name::anonymous(),
+                                        not_c.clone(),
+                                        is_false_body,
+                                        BinderInfo::Default,
+                                    );
+                                    let is_true_proof = Expr::lam(
+                                        Name::anonymous(),
+                                        cond.clone(),
+                                        is_true_body,
+                                        BinderInfo::Default,
+                                    );
+                                    apply(
+                                        Expr::const_(
+                                            Name::from_components(["Decidable", "falseTrueCases"]),
+                                            vec![Level::zero()],
+                                        ),
+                                        [
+                                            cond.clone(),
+                                            motive,
+                                            is_false_proof,
+                                            is_true_proof,
+                                            dec.clone(),
+                                        ],
+                                    )
+                                };
+                            if is_max {
+                                // `x ≤ max x y` and `y ≤ max x y`
+                                let p1 = mk_bound_proof(
+                                    le_op(x.clone(), ite_bvar.clone()),
+                                    le_refl(x.clone()),
+                                    h_bvar.clone(),
+                                );
+                                facts.push(le_op(x.clone(), value.clone()), p1)?;
+                                let p2 = mk_bound_proof(
+                                    le_op(y.clone(), ite_bvar.clone()),
+                                    y_le_x_of_not_le,
+                                    le_refl(y.clone()),
+                                );
+                                facts.push(le_op(y, value.clone()), p2)?;
+                            } else {
+                                // `min x y ≤ x` and `min x y ≤ y`
+                                let p1 = mk_bound_proof(
+                                    le_op(ite_bvar.clone(), x.clone()),
+                                    y_le_x_of_not_le,
+                                    le_refl(x.clone()),
+                                );
+                                facts.push(le_op(value.clone(), x), p1)?;
+                                let p2 = mk_bound_proof(
+                                    le_op(ite_bvar.clone(), y.clone()),
+                                    le_refl(y.clone()),
+                                    h_bvar.clone(),
+                                );
+                                facts.push(le_op(value.clone(), y), p2)?;
+                            }
+                        }
+                    }
+                    ConditionalKind::Ite => {}
+                }
+                let dichotomy = or(
+                    and(cond.clone(), eq_ty(value.clone(), then_val.clone())),
+                    and(not_c.clone(), eq_ty(value.clone(), else_val.clone())),
+                );
+                let motive = Expr::lam(
+                    Name::anonymous(),
+                    apply(constant("Decidable"), [cond.clone()]),
+                    or(
+                        and(cond.clone(), eq_ty(ite_bvar.clone(), then_val.clone())),
+                        and(not_c.clone(), eq_ty(ite_bvar, else_val.clone())),
+                    ),
+                    BinderInfo::Default,
+                );
+                let is_false_proof = Expr::lam(
+                    Name::anonymous(),
+                    not_c.clone(),
+                    apply(
+                        constant("Or.inr"),
+                        [
+                            and(cond.clone(), eq_ty(else_val.clone(), then_val.clone())),
+                            and(not_c.clone(), eq_ty(else_val.clone(), else_val.clone())),
+                            apply(
+                                constant("And.intro"),
+                                [
+                                    not_c.clone(),
+                                    eq_ty(else_val.clone(), else_val.clone()),
+                                    h_bvar.clone(),
+                                    apply(
+                                        Expr::const_(
+                                            Name::from_components(["Eq", "refl"]),
+                                            vec![Level::one()],
+                                        ),
+                                        [alpha.clone(), else_val.clone()],
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                    BinderInfo::Default,
+                );
+                let is_true_proof = Expr::lam(
+                    Name::anonymous(),
+                    cond.clone(),
+                    apply(
+                        constant("Or.inl"),
+                        [
+                            and(cond.clone(), eq_ty(then_val.clone(), then_val.clone())),
+                            and(not_c.clone(), eq_ty(then_val.clone(), else_val.clone())),
+                            apply(
+                                constant("And.intro"),
+                                [
+                                    cond.clone(),
+                                    eq_ty(then_val.clone(), then_val.clone()),
+                                    h_bvar,
+                                    apply(
+                                        Expr::const_(
+                                            Name::from_components(["Eq", "refl"]),
+                                            vec![Level::one()],
+                                        ),
+                                        [alpha, then_val],
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                    BinderInfo::Default,
+                );
+                let proof = apply(
+                    Expr::const_(
+                        Name::from_components(["Decidable", "falseTrueCases"]),
+                        vec![Level::zero()],
+                    ),
+                    [cond, motive, is_false_proof, is_true_proof, dec],
+                );
+                facts.push(dichotomy, proof)?;
             }
             // The pin's `analyzeAtom` (vendored `Lean/Elab/Tactic/Omega/OmegaM.lean:178-179`): a
             // `Fin.val n i` atom brings its bound `↑i < n`, `Fin.isLt n i`.
@@ -535,6 +1334,12 @@ impl Context {
                 }
                 _ => {}
             }
+        }
+        // Enqueue `Nat.sub` dichotomies after `min`/`max`/`ite` conditionals so
+        // conditional identities collapse equal subterms before case-splitting
+        // truncated subtractions.
+        for (proposition, proof) in deferred_subtractions {
+            facts.push(proposition, proof)?;
         }
         Ok(())
     }
@@ -748,14 +1553,17 @@ impl Context {
                 continue;
             }
             if let Some((left, right)) = binary(&proposition, "Or") {
-                // Both branches inherit the processed original and all generated
-                // dichotomies, so this disjunction cannot regenerate itself.
-                let first = self.omega_branch(facts.clone(), left.clone(), fuel)?;
-                let second = self.omega_branch(facts, right.clone(), fuel)?;
-                return Ok(apply(
-                    constant("Or.elim"),
-                    [left, right, constant("False"), proof, first, second],
-                ));
+                // Defer disjunction splitting until all non-branching facts in
+                // `pending` have been extracted into `linear`. Atomic comparison
+                // dichotomies (such as `m < k ∨ m > k` from `m ≠ k`) go to the
+                // front so tight linear bounds are pruned before expanding
+                // unrelated compound disjunctions.
+                if comparison(&left).is_some() && comparison(&right).is_some() {
+                    facts.disjunctions.push_front((left, right, proof));
+                } else {
+                    facts.disjunctions.push_back((left, right, proof));
+                }
+                continue;
             }
             if let Some(inner) = negated(&proposition) {
                 let inner = self.omega_proposition(&inner)?;
@@ -854,7 +1662,28 @@ impl Context {
                 )?;
             }
         }
-        self.omega_contradiction(facts.linear)
+        if facts.disjunctions.is_empty() {
+            return self.omega_contradiction(facts.linear);
+        }
+        if facts.linear.len() > facts.checked_linear_len {
+            facts.checked_linear_len = facts.linear.len();
+            match self.omega_contradiction(facts.linear.clone()) {
+                Ok(proof) => return Ok(proof),
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                    TacticError::ArithmeticNoContradiction,
+                ))) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let (left, right, proof) = select_disjunction(&mut facts);
+        // Both branches inherit the processed original and all generated
+        // dichotomies, so this disjunction cannot regenerate itself.
+        let first = self.omega_branch(facts.clone(), left.clone(), fuel)?;
+        let second = self.omega_branch(facts, right.clone(), fuel)?;
+        Ok(apply(
+            constant("Or.elim"),
+            [left, right, constant("False"), proof, first, second],
+        ))
     }
 }
 

@@ -221,12 +221,15 @@ impl Context {
         evidence.value = self.instantiate(&evidence.value)?;
         let (level, domain, left, right) =
             equality_target(&evidence.type_).ok_or_else(|| error(TacticError::ExpectedEquality))?;
-        let replacement = if reverse { left.clone() } else { right.clone() };
-        if reverse {
+        let (from, replacement) = if reverse {
             evidence.value =
                 self.symmetric_equality(&level, &domain, &left, &right, evidence.value)?;
-            evidence.type_ = equality::equation(level, domain.clone(), right, left);
-        }
+            evidence.type_ =
+                equality::equation(level.clone(), domain.clone(), right.clone(), left.clone());
+            (right, left)
+        } else {
+            (left, right)
+        };
         if self.rewrite_same(&root, &occurrence)? {
             return Ok((replacement, evidence));
         }
@@ -241,11 +244,87 @@ impl Context {
             type_: result_sort,
         })?;
         let marker = self.equality_local(domain.clone())?;
-        let (template, matched) =
-            self.rewrite_template(&root, &occurrence, &Expr::fvar(marker.id.clone()))?;
+        let witness = FVarId(self.fresh_name()?);
+        let cast_ctx = crate::source::tactics::rewrite::SimpCastContext {
+            u: &level,
+            alpha: &domain,
+            start: &from,
+            witness: &witness,
+        };
+        let (template, matched, used_witness) = self.select_simp_template_with_cast(
+            &root,
+            &occurrence,
+            &marker.id,
+            &domain,
+            &result_type,
+            Some(cast_ctx),
+        )?;
         if !matched {
             return Err(error(TacticError::RewriteNoMatch));
         }
+        if used_witness {
+            let with_witness = template
+                .abstract_fvar(&witness, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let with_witness = self.substitute(&with_witness, &evidence.value)?;
+            let abstracted = with_witness
+                .abstract_fvar(&marker.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let next = self.substitute(&abstracted, &replacement)?;
+            let eq_domain = app(
+                Expr::const_(Name::from_components(["Eq"]), vec![level.clone()]),
+                [domain.clone(), from.clone(), Expr::fvar(marker.id.clone())],
+            );
+            let motive_eq = equality::equation(
+                universe.clone(),
+                result_type.clone(),
+                root.clone(),
+                template,
+            )
+            .abstract_fvar(&witness, 0)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let motive_body = Expr::lam(
+                Name::from_components(["t"]),
+                eq_domain,
+                motive_eq,
+                BinderInfo::Default,
+            )
+            .abstract_fvar(&marker.id, 0)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let motive = Expr::lam(
+                marker.id.0,
+                domain.clone(),
+                motive_body,
+                BinderInfo::Default,
+            );
+            let minor = app(
+                Expr::const_(
+                    Name::from_components(["Eq", "refl"]),
+                    vec![universe.clone()],
+                ),
+                [result_type.clone(), root.clone()],
+            );
+            let value = app(
+                Expr::const_(
+                    Name::from_components(["Eq", "rec"]),
+                    vec![Level::zero(), level],
+                ),
+                [domain, from, motive, minor, replacement, evidence.value],
+            );
+            return Ok((
+                next.clone(),
+                Typed {
+                    value,
+                    type_: equality::equation(universe, result_type, root, next),
+                },
+            ));
+        }
+        let next = {
+            let abstracted = template
+                .abstract_fvar(&marker.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            self.substitute(&abstracted, &replacement)?
+        };
         let selector = self.close_equality_binder(&marker, template, true)?;
         let Some(selector_type) = self.known_type(&selector)? else {
             return Err(error(TacticError::ApplyMismatch));
@@ -259,7 +338,6 @@ impl Context {
         if !self.proof_types_match(&selector_type, &expected)? {
             return Err(error(TacticError::ApplyMismatch));
         }
-        let next = self.rewrite_template(&root, &occurrence, &replacement)?.0;
         let result = self.selector_congruence(&evidence, &result_type, &universe, &selector)?;
         Ok((
             next.clone(),
@@ -1108,6 +1186,178 @@ impl Context {
             self.restore_simp_trial(before);
         }
         result
+    }
+
+    /// True post-order binder descent for a single closed binder node (`Lam`,
+    /// dependent `ForallE`, or non-dep `LetE` whose body references the binder).
+    /// Mirrors Lean 4's `simpLambda`/`simpForall` so subterms inside `∃ b c, ...`
+    /// simplify before post-rules fire on enclosing `Exists`/`Iff`/`And`/`Or`.
+    pub(super) fn simp_post_node_first_single_binder(
+        &mut self,
+        term: &Expr,
+        rules: &[SimpRule<'_>],
+        premise_rules: &[SimpRule<'_>],
+        post_index: &PostRuleIndex,
+        permute: bool,
+        fixed_point_nodes: Option<&HashSet<Expr>>,
+    ) -> Result<NodeFirstExpr, NatDefinitionElabError> {
+        let (binder_type, body, binder_info, value, is_forall) = match term.node() {
+            ExprNode::Lam {
+                binder_type,
+                body,
+                binder_info,
+                ..
+            } if body.has_loose_bvars() => {
+                if self
+                    .txn
+                    .env
+                    .find(&Name::from_components(["funext"]))
+                    .is_none()
+                {
+                    return Ok(NodeFirstExpr::NoClosedMatch);
+                }
+                (binder_type, body, *binder_info, None, false)
+            }
+            ExprNode::ForallE {
+                binder_type,
+                body,
+                binder_info,
+                ..
+            } if body.has_loose_bvars() => (binder_type, body, *binder_info, None, true),
+            ExprNode::LetE {
+                type_,
+                value,
+                body,
+                non_dep: true,
+                ..
+            } if body.has_loose_bvars() => (type_, body, BinderInfo::Default, Some(value), false),
+            _ => return Ok(NodeFirstExpr::NoClosedMatch),
+        };
+        if is_forall && !self.simp_known_proposition(term)? {
+            return Ok(NodeFirstExpr::NoClosedMatch);
+        }
+        let outer = self.txn.lctx.clone();
+        let before = self.rewrite_trial();
+        let mut local = self.equality_local(binder_type.clone())?;
+        local.binder_info = binder_info;
+        local.value = value.cloned();
+        let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
+        eliminate::add_local(&mut self.txn.lctx, &local);
+        let frame = BinderFrame {
+            parent: None,
+            root: term.clone(),
+            binder: term.clone(),
+            local: Some(local),
+            outer: outer.clone(),
+            inner: self.txn.lctx.clone(),
+        };
+        match self.simp_post_node_first_expr_cached(
+            &opened,
+            rules,
+            premise_rules,
+            post_index,
+            permute,
+            None,
+            fixed_point_nodes,
+            true,
+        )? {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                match self
+                    .simp_occurrence_equality(&opened, &occurrence, evidence, reverse)
+                    .and_then(|(next, evidence)| {
+                        self.simp_close_binder_equality(&frame, next, evidence)
+                    }) {
+                    Ok(lifted) => {
+                        self.txn.lctx = outer;
+                        return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                    }
+                    Err(e)
+                        if Self::rewrite_nonmatch(&e)
+                            || matches!(
+                                e,
+                                NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                                    TacticError::ApplyMismatch
+                                ))
+                            ) =>
+                    {
+                        self.restore_simp_trial(before);
+                        return Ok(NodeFirstExpr::FallbackFull);
+                    }
+                    Err(e) => {
+                        self.restore_simp_trial(before);
+                        return Err(e);
+                    }
+                }
+            }
+            NodeFirstExpr::NoClosedMatch => {
+                self.restore_simp_trial(before);
+            }
+            NodeFirstExpr::FallbackFull => {
+                self.restore_simp_trial(before);
+                return Ok(NodeFirstExpr::FallbackFull);
+            }
+        }
+        if is_forall
+            && self.simp_known_proposition(binder_type)?
+            && self.has_canonical_forall_prop_congr_dom()
+        {
+            let before = self.rewrite_trial();
+            let frame = BinderFrame {
+                parent: None,
+                root: term.clone(),
+                binder: term.clone(),
+                local: None,
+                outer: outer.clone(),
+                inner: outer.clone(),
+            };
+            match self.simp_post_node_first_expr_cached(
+                binder_type,
+                rules,
+                premise_rules,
+                post_index,
+                permute,
+                None,
+                fixed_point_nodes,
+                true,
+            )? {
+                NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                    match self
+                        .simp_occurrence_equality(binder_type, &occurrence, evidence, reverse)
+                        .and_then(|(next, evidence)| {
+                            self.simp_close_binder_equality(&frame, next, evidence)
+                        }) {
+                        Ok(lifted) => {
+                            self.txn.lctx = outer;
+                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                        }
+                        Err(e)
+                            if Self::rewrite_nonmatch(&e)
+                                || matches!(
+                                    e,
+                                    NatDefinitionElabError::Inference(
+                                        SourceInferenceError::Tactic(TacticError::ApplyMismatch)
+                                    )
+                                ) =>
+                        {
+                            self.restore_simp_trial(before);
+                            return Ok(NodeFirstExpr::FallbackFull);
+                        }
+                        Err(e) => {
+                            self.restore_simp_trial(before);
+                            return Err(e);
+                        }
+                    }
+                }
+                NodeFirstExpr::NoClosedMatch => {
+                    self.restore_simp_trial(before);
+                }
+                NodeFirstExpr::FallbackFull => {
+                    self.restore_simp_trial(before);
+                    return Ok(NodeFirstExpr::FallbackFull);
+                }
+            }
+        }
+        Ok(NodeFirstExpr::NoClosedMatch)
     }
 
     /// Node-first post-order dispatch beneath binders: opens each visited

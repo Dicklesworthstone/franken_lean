@@ -47,6 +47,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(crate) use checked_locals::CheckedLocals;
 pub(super) use delayed::DelayedConstraint;
+pub(crate) use local_facts::SharedCache as LocalFactsCache;
 pub use pending::{PendingAnswer, PendingSynthesis};
 pub use transparency::UnificationTransparency;
 
@@ -301,7 +302,16 @@ struct Facts {
 
 /// Explicit DAG walks precede core substitution and kernel submission. Keys
 /// live only while the borrowed roots are pinned; no address is persisted.
+#[cfg(test)]
 fn facts(expr: &Expr, meter: &mut Meter<'_>) -> Result<Facts, UnificationError> {
+    facts_with_cache(expr, None, meter)
+}
+
+fn facts_with_cache(
+    expr: &Expr,
+    local_facts: Option<&local_facts::Cache>,
+    meter: &mut Meter<'_>,
+) -> Result<Facts, UnificationError> {
     let mut result = Facts::default();
     let mut seen = HashSet::new();
     let mut seen_levels = HashSet::new();
@@ -326,6 +336,23 @@ fn facts(expr: &Expr, meter: &mut Meter<'_>) -> Result<Facts, UnificationError> 
             && !current.has_level_mvar()
             && !current.has_loose_bvars()
         {
+            continue;
+        }
+        if !current.has_expr_mvar()
+            && !current.has_level_mvar()
+            && let Some((cached_fvars, cached_params)) =
+                local_facts.and_then(|cache| cache.lookup(current))
+        {
+            for local in cached_fvars {
+                meter.node()?;
+                result.fvars.insert(local.clone());
+            }
+            for param in cached_params {
+                meter.node()?;
+                if params.insert(param.clone()) {
+                    result.params.push(param.clone());
+                }
+            }
             continue;
         }
         match current.node() {
@@ -785,7 +812,7 @@ struct Engine<'a> {
     // or a local context. Pin every key's allocation until this batch ends so a
     // freed temporary cannot donate its address to an unrelated expression.
     fact_cache: HashMap<usize, (Expr, Facts)>,
-    local_facts: local_facts::Cache,
+    local_facts: local_facts::SharedCache,
     // Per-generation/policy cache for `eta_neutral_type`, pinning keys and
     // contexts so nested class-projection spines (e.g. `Monad.toApplicative`)
     // are not re-walked across `proof_irrelevance`, `record_eta`, `unit_like_eta`,
@@ -866,10 +893,7 @@ impl Engine<'_> {
             }
             return Ok(found.clone());
         }
-        let found = match self.local_facts.scan_facts(expr, &mut self.meter)? {
-            Some(facts) => facts,
-            None => facts(expr, &mut self.meter)?,
-        };
+        let found = self.local_facts.scan_or_fallback(expr, &mut self.meter)?;
         for id in &found.fvars {
             self.reserve_id(id.clone());
         }
@@ -3454,7 +3478,7 @@ impl ElabTxn {
             checked_assignments: HashSet::new(),
             checked_trail: Vec::new(),
             fact_cache: HashMap::new(),
-            local_facts: local_facts::Cache::default(),
+            local_facts: self.local_facts_cache.clone(),
             eta_type_cache_policy: None,
             eta_type_cache: HashMap::new(),
             nat_literals_valid: None,

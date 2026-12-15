@@ -235,6 +235,12 @@ struct Elimination {
     bounds: Vec<usize>,
 }
 
+enum UnitEqualitySearch {
+    None,
+    Equality(usize, usize),
+    Contradiction(usize, usize),
+}
+
 struct Solver<'a, 'b> {
     meter: &'a mut Meter<'b>,
     inputs: &'a [LinearConstraint],
@@ -347,36 +353,113 @@ impl Solver<'_, '_> {
         Ok(None)
     }
 
+    fn is_negation(a: &BigInt, b: &BigInt) -> bool {
+        (a.is_zero() && b.is_zero())
+            || (a.is_negative() != b.is_negative() && a.magnitude() == b.magnitude())
+    }
+
+    fn rows_opposite_coeffs(&mut self, left: usize, right: usize) -> Attempt<bool> {
+        let a = &self.rows[left].constraint.coeffs;
+        let b = &self.rows[right].constraint.coeffs;
+        for (x, y) in a.iter().zip(b) {
+            self.meter.tick(1)?;
+            if !Self::is_negation(x, y) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Detect a unit equality pair (`+1·v + R ≤ b` and `-1·v - R ≤ -b`), or an
+    /// immediate opposite-coefficient contradiction (`+1·v + R ≤ b1`, `-1·v - R ≤ b2`
+    /// with `b1 + b2 < 0`).
+    fn find_unit_equality(
+        &mut self,
+        positive: &[usize],
+        negative: &[usize],
+        variable: usize,
+    ) -> Attempt<UnitEqualitySearch> {
+        let one = BigNat::from_u64(1);
+        let mut equality = None;
+        for &pos in positive {
+            if self.rows[pos].constraint.coeffs[variable].magnitude() != &one {
+                continue;
+            }
+            for &neg in negative {
+                if self.rows[neg].constraint.coeffs[variable].magnitude() != &one {
+                    continue;
+                }
+                if !self.rows_opposite_coeffs(pos, neg)? {
+                    continue;
+                }
+                let sum = self.meter.add(
+                    &self.rows[pos].constraint.bound,
+                    &self.rows[neg].constraint.bound,
+                )?;
+                if sum.is_negative() {
+                    return Ok(UnitEqualitySearch::Contradiction(pos, neg));
+                }
+                if sum.is_zero() && equality.is_none() {
+                    equality = Some((pos, neg));
+                }
+            }
+        }
+        Ok(match equality {
+            Some((pos, neg)) => UnitEqualitySearch::Equality(pos, neg),
+            None => UnitEqualitySearch::None,
+        })
+    }
+
     fn select(&mut self) -> Attempt<Option<usize>> {
         let mut selected = None;
+        let one = BigNat::from_u64(1);
         for variable in 0..self.dimensions {
             let (mut positive, mut negative) = (0usize, 0usize);
             let (mut positive_unit, mut negative_unit) = (true, true);
+            let (mut unit_pos, mut unit_neg) = (Vec::new(), Vec::new());
             for &id in &self.active {
                 self.meter.tick(1)?;
                 let coefficient = &self.rows[id].constraint.coeffs[variable];
                 if coefficient.is_zero() {
                     continue;
                 }
-                let unit = coefficient.magnitude() == &BigNat::from_u64(1);
+                let unit = coefficient.magnitude() == &one;
                 if coefficient.is_negative() {
                     negative += 1;
                     negative_unit &= unit;
+                    if unit && unit_neg.len() < 16 {
+                        unit_neg.push(id);
+                    }
                 } else {
                     positive += 1;
                     positive_unit &= unit;
+                    if unit && unit_pos.len() < 16 {
+                        unit_pos.push(id);
+                    }
                 }
             }
             if positive == 0 && negative == 0 {
                 continue;
             }
             let pairs = positive.saturating_mul(negative);
-            let score = (
-                pairs != 0,
-                !(positive_unit || negative_unit),
-                pairs,
-                variable,
-            );
+            let has_unit_equality = if !unit_pos.is_empty()
+                && !unit_neg.is_empty()
+                && unit_pos.len().saturating_mul(unit_neg.len()) <= 64
+            {
+                !matches!(
+                    self.find_unit_equality(&unit_pos, &unit_neg, variable)?,
+                    UnitEqualitySearch::None
+                )
+            } else {
+                false
+            };
+            let work = if has_unit_equality {
+                positive.saturating_add(negative)
+            } else {
+                pairs
+            };
+            let unit_elim = positive_unit || negative_unit || (has_unit_equality && work < pairs);
+            let score = (pairs != 0, !unit_elim, work, variable);
             if selected.as_ref().is_none_or(|(best, _)| score < *best) {
                 selected = Some((score, variable));
             }
@@ -443,13 +526,53 @@ impl Solver<'_, '_> {
         bounds.extend_from_slice(&negative);
         self.meter.reserve(&mut self.eliminations, 1)?;
         self.eliminations.push(Elimination { variable, bounds });
-        for &left in &positive {
-            for &right in &negative {
+        // Gaussian substitution for unit equalities: if `eq_pos` (`v + R ≤ b`)
+        // and `eq_neg` (`-v - R ≤ -b`) hold simultaneously, `v = b - R ∈ ℤ`
+        // uniquely, so combining only against `(eq_pos, eq_neg)` is exact over ℤ
+        // in `O(p + n)` instead of `O(p * n)` Fourier-Motzkin cross-products.
+        match self.find_unit_equality(&positive, &negative, variable)? {
+            UnitEqualitySearch::Contradiction(left, right) => {
                 self.meter.tick(1)?;
                 let id = self.combine(left, right, variable)?;
                 let id = self.normalize(id)?;
                 if let Some(contradiction) = self.insert(id, &mut next)? {
                     return Ok(Some(contradiction));
+                }
+            }
+            UnitEqualitySearch::Equality(eq_pos, eq_neg) => {
+                for &left in &positive {
+                    if left == eq_pos {
+                        continue;
+                    }
+                    self.meter.tick(1)?;
+                    let id = self.combine(left, eq_neg, variable)?;
+                    let id = self.normalize(id)?;
+                    if let Some(contradiction) = self.insert(id, &mut next)? {
+                        return Ok(Some(contradiction));
+                    }
+                }
+                for &right in &negative {
+                    if right == eq_neg {
+                        continue;
+                    }
+                    self.meter.tick(1)?;
+                    let id = self.combine(eq_pos, right, variable)?;
+                    let id = self.normalize(id)?;
+                    if let Some(contradiction) = self.insert(id, &mut next)? {
+                        return Ok(Some(contradiction));
+                    }
+                }
+            }
+            UnitEqualitySearch::None => {
+                for &left in &positive {
+                    for &right in &negative {
+                        self.meter.tick(1)?;
+                        let id = self.combine(left, right, variable)?;
+                        let id = self.normalize(id)?;
+                        if let Some(contradiction) = self.insert(id, &mut next)? {
+                            return Ok(Some(contradiction));
+                        }
+                    }
                 }
             }
         }

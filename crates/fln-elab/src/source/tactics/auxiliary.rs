@@ -17,6 +17,53 @@ struct CachedLemma {
     private: bool,
 }
 
+/// Per-declaration cache for closed `Prop`-valued `by ...` proofs already
+/// elaborated and kernel-checked in the private world at a specific original
+/// source span. Reused across recursion elaboration retries (`ordinary`,
+/// `course`, `obligation`, `capture_equation_info`) so expensive private
+/// proofs (e.g. `by simp [...]` inside `@[expose] public` recursive defs)
+/// are not re-run from scratch on every pass while still verifying every
+/// admitted declaration through the kernel.
+#[derive(Clone, Default)]
+pub(in crate::source) struct PrivateProofCache(Vec<CachedPrivateProof>);
+
+#[derive(Clone)]
+struct CachedPrivateProof {
+    span: (usize, usize),
+    type_: Expr,
+    levels: Vec<Name>,
+    value: Expr,
+}
+
+fn syntax_original_span(syntax: &Syntax) -> Option<(usize, usize)> {
+    let mut stack = vec![syntax];
+    let mut first: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    while let Some(node) = stack.pop() {
+        match node {
+            Syntax::Missing => return None,
+            Syntax::Node { args, .. } => {
+                for child in args.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            Syntax::Atom { info, .. } | Syntax::Ident { info, .. } => {
+                let fln_syntax::source::SourceInfo::Original { pos, end_pos, .. } = *info else {
+                    return None;
+                };
+                if first.is_none() {
+                    first = Some(pos.0);
+                }
+                last = Some(end_pos.0);
+            }
+        }
+    }
+    match (first, last) {
+        (Some(start), Some(end)) if start <= end => Some((start, end)),
+        _ => None,
+    }
+}
+
 impl Context {
     /// A child proof owns one fresh goal. Its sibling work and outer control
     /// barriers remain on the ordinary term task stack until this child closes.
@@ -228,7 +275,7 @@ impl Context {
         &mut self,
         infer_head_implicits: bool,
     ) -> Result<PrivateDeclState, NatDefinitionElabError> {
-        self.enter_private_decl_inner(false, infer_head_implicits)
+        self.enter_private_decl_inner(false, infer_head_implicits, None)
     }
 
     /// Reserve a public `_private` auxiliary name while still in the public world.
@@ -254,19 +301,198 @@ impl Context {
         aux_name_result
     }
 
+    /// Reuse an already-elaborated, target-closed private proof for the exact
+    /// same original `by ...` syntax span and closed goal type across retries
+    /// of the same declaration (e.g. structural/course-of-values/equation passes),
+    /// still admitting and kernel-checking both the private `Thm` and its public
+    /// `Axiom` interface.
+    pub(in crate::source) fn try_reuse_private_proof_tactic(
+        &mut self,
+        syntax: &Syntax,
+        expected: Option<&Expr>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        use fln_env::constants::AxiomVal;
+
+        if self.private_proof_cache.0.is_empty() {
+            return Ok(None);
+        }
+        let Some(span) = syntax_original_span(syntax) else {
+            return Ok(None);
+        };
+        if !self
+            .private_proof_cache
+            .0
+            .iter()
+            .any(|entry| entry.span == span)
+        {
+            return Ok(None);
+        }
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        if !self.allow_auxiliary_declarations
+            || (self.aux_names.is_none() && self.diagnostic_declaration.is_none())
+            || self.private_decl_world.is_none()
+        {
+            return Ok(None);
+        }
+        let mut target = self.instantiate(expected)?;
+        if target.has_expr_mvar() || target.has_level_mvar() {
+            self.flush(false)?;
+            self.resolve_instances(false)?;
+            target = self.instantiate(expected)?;
+        }
+        if target.has_expr_mvar() || target.has_level_mvar() {
+            return Ok(None);
+        }
+        let mut sig_sources = Vec::new();
+        for source in decision::level_sources_in_order(&target, || self.tick())? {
+            if matches!(source, decision::LevelSource::MVar(_)) {
+                return Ok(None);
+            }
+            if !sig_sources.contains(&source) {
+                sig_sources.push(source);
+            }
+        }
+        let mut reads = self.elimination_reads(&target)?;
+        let lctx = self.txn.lctx.clone();
+        let mut captures = Vec::new();
+        for local in lctx.decls().iter().rev() {
+            self.tick()?;
+            if !reads.remove(&local.id) {
+                continue;
+            }
+            if local.value.is_some() {
+                return Ok(None);
+            }
+            let mut local = local.clone();
+            local.type_ = self.instantiate(&local.type_)?;
+            if local.type_.has_expr_mvar() || local.type_.has_level_mvar() {
+                return Ok(None);
+            }
+            reads.extend(self.elimination_reads(&local.type_)?);
+            for source in decision::level_sources_in_order(&local.type_, || self.tick())? {
+                if matches!(source, decision::LevelSource::MVar(_)) {
+                    return Ok(None);
+                }
+                if !sig_sources.contains(&source) {
+                    sig_sources.push(source);
+                }
+            }
+            captures.push(local);
+        }
+        if !reads.is_empty() {
+            return Ok(None);
+        }
+        let arguments: Vec<_> = captures
+            .iter()
+            .rev()
+            .map(|local| Expr::fvar(local.id.clone()))
+            .collect();
+        let mut closed_type = target.clone();
+        for local in captures {
+            self.tick()?;
+            closed_type = Expr::forall_e(
+                local.user_name,
+                local.type_,
+                closed_type
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                local.binder_info,
+            );
+        }
+        if closed_type.has_fvar() || closed_type.has_loose_bvars() {
+            return Ok(None);
+        }
+        let levels: Vec<_> = sig_sources
+            .iter()
+            .enumerate()
+            .map(|(index, _)| Name::str(Name::anonymous(), format!("u_{}", index + 1)))
+            .collect();
+        let old_params: Vec<_> = sig_sources
+            .iter()
+            .map(|source| match source {
+                decision::LevelSource::Param(name) => name.clone(),
+                decision::LevelSource::MVar(_) => unreachable!(),
+            })
+            .collect();
+        let new_param_levels: Vec<_> = levels.iter().cloned().map(Level::param).collect();
+        if !old_params.is_empty() {
+            closed_type = self.instantiate_params(&closed_type, &old_params, &new_param_levels)?;
+        }
+        let mut cached_value = None;
+        for index in 0..self.private_proof_cache.0.len() {
+            self.tick()?;
+            let entry = &self.private_proof_cache.0[index];
+            if entry.span == span && entry.type_ == closed_type && entry.levels == levels {
+                cached_value = Some(entry.value.clone());
+                break;
+            }
+        }
+        let Some(cached_value) = cached_value else {
+            return Ok(None);
+        };
+        let aux_name = self.reserve_private_proof_name()?;
+        let base = ConstantVal {
+            name: aux_name.clone(),
+            level_params: levels,
+            type_: closed_type,
+        };
+        let full_decl = Declaration::Thm(TheoremVal {
+            base: base.clone(),
+            value: cached_value,
+            all: vec![aux_name.clone()],
+        });
+        if let Some((mut raw_priv_env, _)) = self.private_decl_world.clone() {
+            let existing: Vec<_> = self.auxiliary_declarations.clone();
+            for decl in existing {
+                if declaration_name(&decl).is_some_and(|name| !raw_priv_env.contains(name)) {
+                    raw_priv_env = self.admit_auxiliary_into_env(&raw_priv_env, decl)?;
+                }
+            }
+            raw_priv_env = self.admit_auxiliary_into_env(&raw_priv_env, full_decl.clone())?;
+            if let Some((stored_env, _)) = self.private_decl_world.as_mut() {
+                *stored_env = raw_priv_env;
+            }
+        } else {
+            return Ok(None);
+        }
+        let interface = Declaration::Axiom(AxiomVal {
+            base,
+            is_unsafe: false,
+        });
+        let public_env = self.txn.env.clone();
+        self.txn.env = self.admit_auxiliary_into_env(&public_env, interface)?;
+        self.auxiliary_declarations.push(full_decl);
+        self.auxiliary_visibility
+            .private_bridge
+            .insert(aux_name.clone());
+        let call_levels: Vec<_> = old_params.into_iter().map(Level::param).collect();
+        let value = arguments
+            .into_iter()
+            .fold(Expr::const_(aux_name, call_levels), Expr::app);
+        Ok(Some(Typed {
+            value,
+            type_: target,
+        }))
+    }
+
     /// Exit exporting mode for a `Prop`-valued `by ...` proof tactic inside a public
     /// declaration (`Lean/Elab/SyntheticMVars.lean:474-528`), abstracting the proof
     /// into a kernel-checked auxiliary theorem on exit.
     pub(in crate::source) fn enter_private_proof_tactic(
         &mut self,
+        syntax: Option<&Syntax>,
     ) -> Result<PrivateDeclState, NatDefinitionElabError> {
-        self.enter_private_decl_inner(true, false)
+        let span = syntax.and_then(syntax_original_span);
+        self.enter_private_decl_inner(true, false, span)
     }
 
     fn enter_private_decl_inner(
         &mut self,
         for_proof_tactic: bool,
         infer_head_implicits: bool,
+        syntax_span: Option<(usize, usize)>,
     ) -> Result<PrivateDeclState, NatDefinitionElabError> {
         if !self.allow_auxiliary_declarations
             || (self.aux_names.is_none() && self.diagnostic_declaration.is_none())
@@ -325,6 +551,7 @@ impl Context {
             aux_name,
             for_proof_tactic,
             infer_head_implicits,
+            syntax_span,
             aux_start: self.auxiliary_declarations.len(),
             saved_env: std::mem::replace(&mut self.txn.env, priv_with_reducibility),
             saved_instance_scopes: std::mem::replace(
@@ -345,6 +572,57 @@ impl Context {
         self.private_auxiliary_declarations = true;
         self.clear_world_caches();
         Ok(state)
+    }
+
+    /// Restore the public world cleanly after an aborted private proof attempt,
+    /// discarding any nested auxiliaries created during the failed attempt while
+    /// keeping spent heartbeats.
+    pub(in crate::source) fn abort_private_decl(&mut self, state: PrivateDeclState) {
+        self.txn.env = state.saved_env;
+        self.source_scope.instance_scopes = state.saved_instance_scopes;
+        self.source_scope.local_reducibility = state.saved_local_reducibility;
+        self.source_scope.computability = state.saved_computability;
+        self.native = state.saved_native;
+        self.private_auxiliary_declarations = false;
+        self.txn.lctx = state.saved_lctx;
+        self.auxiliary_declarations.truncate(state.aux_start);
+        self.clear_world_caches();
+    }
+
+    /// Enter the private module world for a speculative probe whose snapshot will
+    /// be discarded afterwards (e.g. GuessLex termination-measure probing), without
+    /// reserving an auxiliary declaration name. Returns `true` if the world changed.
+    pub(in crate::source) fn enter_private_probe_world(
+        &mut self,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if self.private_auxiliary_declarations {
+            return Ok(false);
+        }
+        let Some((mut priv_env, priv_scope)) = self.private_decl_world.clone() else {
+            return Ok(false);
+        };
+        let existing: Vec<_> = self.auxiliary_declarations.clone();
+        for decl in existing {
+            if declaration_name(&decl).is_some_and(|name| !priv_env.contains(name)) {
+                priv_env = self.admit_auxiliary_into_env(&priv_env, decl)?;
+            }
+        }
+        let priv_with_reducibility = priv_scope
+            .local_reducibility
+            .environment(&priv_env)
+            .map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Reducibility(error),
+                )))
+            })?;
+        self.txn.env = priv_with_reducibility;
+        self.source_scope.instance_scopes = priv_scope.instance_scopes;
+        self.source_scope.local_reducibility = priv_scope.local_reducibility;
+        self.source_scope.computability = priv_scope.computability;
+        self.native = priv_scope.native;
+        self.private_auxiliary_declarations = true;
+        self.clear_world_caches();
+        Ok(true)
     }
 
     /// Exit `private_decl% e`: close the privately elaborated term over captured locals,
@@ -443,13 +721,19 @@ impl Context {
                 val_sources.push(source);
             }
         }
-        let mut reads = self.elimination_reads(&term.type_)?;
+        let mut type_closure_reads = self.elimination_reads(&term.type_)?;
+        let mut reads = type_closure_reads.clone();
         reads.extend(self.elimination_reads(&term.value)?);
+        let mut target_only_captures = true;
         let mut captures = Vec::new();
         for local in state.saved_lctx.decls().iter().rev() {
             self.tick()?;
             if !reads.remove(&local.id) {
                 continue;
+            }
+            let in_type_closure = type_closure_reads.remove(&local.id);
+            if !in_type_closure || local.value.is_some() {
+                target_only_captures = false;
             }
             let mut local = local.clone();
             local.type_ = self.instantiate(&local.type_)?;
@@ -458,7 +742,11 @@ impl Context {
                     "unresolved local dependencies in private_decl%",
                 )));
             }
-            reads.extend(self.elimination_reads(&local.type_)?);
+            let local_type_reads = self.elimination_reads(&local.type_)?;
+            if in_type_closure {
+                type_closure_reads.extend(local_type_reads.iter().cloned());
+            }
+            reads.extend(local_type_reads);
             for source in decision::level_sources_in_order(&local.type_, || self.tick())? {
                 if !sig_sources.contains(&source) {
                     sig_sources.push(source);
@@ -541,6 +829,12 @@ impl Context {
         // Any open level mvar appearing ONLY inside the proof value is defaulted
         // to `0` so proof-internal holes never leak extra universe parameters
         // into public theorem signatures.
+        let levels_from_sig_only = sig_sources
+            .iter()
+            .all(|source| matches!(source, decision::LevelSource::Param(_)))
+            && val_sources.iter().all(|source| {
+                !matches!(source, decision::LevelSource::Param(_)) || sig_sources.contains(source)
+            });
         let mut sources = sig_sources;
         let mut proof_only_mvars = Vec::new();
         for source in val_sources {
@@ -639,6 +933,7 @@ impl Context {
         // Any auxiliaries generated inside `private_decl%` (before the bridge itself)
         // stay strictly private to the private world.
         let nested_aux: Vec<_> = self.auxiliary_declarations[state.aux_start..].to_vec();
+        let nested_aux_empty = nested_aux.is_empty();
         for decl in &nested_aux {
             if let Some(name) = declaration_name(decl) {
                 self.auxiliary_visibility.private_only.insert(name.clone());
@@ -674,6 +969,27 @@ impl Context {
         });
         let public_env = self.txn.env.clone();
         self.txn.env = self.admit_auxiliary_into_env(&public_env, interface)?;
+        if let (Some(span), Declaration::Thm(thm)) = (state.syntax_span, &full_decl)
+            && state.for_proof_tactic
+            && is_prop
+            && target_only_captures
+            && levels_from_sig_only
+            && nested_aux_empty
+            && parameters.is_empty()
+            && self.private_proof_cache.0.len() < MAX_AUXILIARY_LEMMAS
+            && !self.private_proof_cache.0.iter().any(|entry| {
+                entry.span == span
+                    && entry.type_ == thm.base.type_
+                    && entry.levels == thm.base.level_params
+            })
+        {
+            self.private_proof_cache.0.push(CachedPrivateProof {
+                span,
+                type_: thm.base.type_.clone(),
+                levels: thm.base.level_params.clone(),
+                value: thm.value.clone(),
+            });
+        }
         self.auxiliary_declarations.push(full_decl);
         self.auxiliary_visibility
             .private_bridge
@@ -723,6 +1039,42 @@ impl Context {
         extra_names: Vec<Name>,
         proofs: Vec<(LocalContext, Typed)>,
     ) -> Result<Vec<Typed>, NatDefinitionElabError> {
+        let aux_name = state.aux_name.clone();
+        let aux_start = state.aux_start;
+        let build = self.prepare_private_proof_batch(aux_name, aux_start, extra_names, proofs);
+        let (prepared, full_decls, public_interfaces) = match build {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.abort_private_decl(state);
+                return Err(err);
+            }
+        };
+        self.txn.env = state.saved_env;
+        self.source_scope.instance_scopes = state.saved_instance_scopes;
+        self.source_scope.local_reducibility = state.saved_local_reducibility;
+        self.source_scope.computability = state.saved_computability;
+        self.native = state.saved_native;
+        self.private_auxiliary_declarations = false;
+        self.txn.lctx = state.saved_lctx;
+        self.clear_world_caches();
+        for (aux_name, interface) in public_interfaces {
+            let public_env = self.txn.env.clone();
+            self.txn.env = self.admit_auxiliary_into_env(&public_env, interface)?;
+            self.auxiliary_visibility.private_bridge.insert(aux_name);
+        }
+        self.auxiliary_declarations.extend(full_decls);
+        Ok(prepared)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_private_proof_batch(
+        &mut self,
+        first_aux_name: Name,
+        aux_start: usize,
+        extra_names: Vec<Name>,
+        proofs: Vec<(LocalContext, Typed)>,
+    ) -> Result<(Vec<Typed>, Vec<Declaration>, Vec<(Name, Declaration)>), NatDefinitionElabError>
+    {
         use fln_env::constants::AxiomVal;
 
         if proofs.len() != extra_names.len() + 1 {
@@ -730,9 +1082,7 @@ impl Context {
         }
         self.flush(false)?;
         self.resolve_instances(false)?;
-        let names: Vec<Name> = std::iter::once(state.aux_name.clone())
-            .chain(extra_names)
-            .collect();
+        let names: Vec<Name> = std::iter::once(first_aux_name).chain(extra_names).collect();
         let mut prepared = Vec::with_capacity(proofs.len());
         let mut full_decls = Vec::new();
         let mut public_interfaces = Vec::new();
@@ -945,7 +1295,7 @@ impl Context {
                 type_: call_type,
             });
         }
-        let nested_aux: Vec<_> = self.auxiliary_declarations[state.aux_start..].to_vec();
+        let nested_aux: Vec<_> = self.auxiliary_declarations[aux_start..].to_vec();
         for decl in &nested_aux {
             if let Some(name) = declaration_name(decl) {
                 self.auxiliary_visibility.private_only.insert(name.clone());
@@ -970,21 +1320,7 @@ impl Context {
                     self.admit_auxiliary_into_env(&priv_checked_env, full_decl.clone())?;
             }
         }
-        self.txn.env = state.saved_env;
-        self.source_scope.instance_scopes = state.saved_instance_scopes;
-        self.source_scope.local_reducibility = state.saved_local_reducibility;
-        self.source_scope.computability = state.saved_computability;
-        self.native = state.saved_native;
-        self.private_auxiliary_declarations = false;
-        self.txn.lctx = state.saved_lctx;
-        self.clear_world_caches();
-        for (aux_name, interface) in public_interfaces {
-            let public_env = self.txn.env.clone();
-            self.txn.env = self.admit_auxiliary_into_env(&public_env, interface)?;
-            self.auxiliary_visibility.private_bridge.insert(aux_name);
-        }
-        self.auxiliary_declarations.extend(full_decls);
-        Ok(prepared)
+        Ok((prepared, full_decls, public_interfaces))
     }
 
     /// Mirror Lean 4's `abstractNestedProofs` (`Lean/Meta/AbstractNestedProofs.lean`)
@@ -2207,6 +2543,7 @@ pub(in crate::source) struct PrivateDeclState {
     aux_name: Name,
     for_proof_tactic: bool,
     infer_head_implicits: bool,
+    syntax_span: Option<(usize, usize)>,
     aux_start: usize,
     saved_env: Environment,
     saved_instance_scopes: crate::instances::scoped::ActiveScopes,

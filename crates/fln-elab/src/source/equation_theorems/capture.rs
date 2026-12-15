@@ -165,6 +165,9 @@ impl Context {
         sections: usize,
     ) -> Result<Option<Captured>, NatDefinitionElabError> {
         let body = under_lambdas(body);
+        if crate::source::syntax_quot::has_quotation_patterns(body) {
+            return Ok(None);
+        }
         let Some((discriminants, mut alternatives)) = match_parts_with_eqs(body) else {
             return Ok(None);
         };
@@ -192,6 +195,8 @@ impl Context {
         scope.variables = Default::default();
         scope.tactic_macros = None;
         let mut cx = Context::scoped(&self.txn.env, self.kernel, &scope)?;
+        cx.registry_cache = self.registry_cache.clone();
+        cx.txn.registry_cache = self.registry_cache.clone();
         cx.allow_auxiliary_declarations = self.allow_auxiliary_declarations;
         cx.generated_name_environment = self.generated_name_environment.clone();
         cx.diagnostic_declaration = self.diagnostic_declaration.clone();
@@ -201,6 +206,7 @@ impl Context {
         cx.aux_names = self.aux_names.clone();
         cx.header_aux_names = self.header_aux_names.clone();
         cx.aux_lemma_cache = self.aux_lemma_cache.clone();
+        cx.private_proof_cache = self.private_proof_cache.clone();
         cx.private_auxiliary_declarations = self.private_auxiliary_declarations;
         cx.auxiliary_visibility = self.auxiliary_visibility.clone();
         cx.allow_inline_matchers = self.allow_inline_matchers;
@@ -208,6 +214,7 @@ impl Context {
         let prior_aux_len = self.auxiliary_declarations.len();
         cx.auxiliary_declarations = self.auxiliary_declarations.clone();
         cx.txn.budget = self.txn.budget.clone();
+        cx.txn.local_facts_cache = self.txn.local_facts_cache.clone();
         cx.txn.lctx = LocalContext::new();
         cx.level_params = definition.base.level_params.clone();
         let result = cx.capture(
@@ -219,6 +226,7 @@ impl Context {
         );
         let work = cx.charge_equation_macro_work();
         self.txn.budget.heartbeats_consumed = cx.txn.budget.heartbeats_consumed;
+        self.txn.local_facts_cache = cx.txn.local_facts_cache.clone();
         let result = super::macro_replay::capture_result(result)?;
         work?;
         let mut captured = result
@@ -734,6 +742,7 @@ impl Context {
         recorded: Option<std::sync::Arc<super::macro_replay::Row>>,
     ) -> Result<Option<Alternative>, NatDefinitionElabError> {
         let mut builder = PatternBuilder::default();
+        let fields_start = self.txn.lctx.len();
         let mut slots: Vec<Option<Expr>> = vec![None; discriminants.len()];
         for (w_idx, syntax) in patterns.iter().enumerate() {
             let column = prepended_count + w_idx;
@@ -784,6 +793,17 @@ impl Context {
                     return Ok(None);
                 }
                 for (&idx_col, idx_pat) in spec.prepended_cols.iter().zip(idx_patterns) {
+                    if let Some(pos) = discriminants[idx_col].parameter
+                        && !builder.refine_index(
+                            self,
+                            fields_start,
+                            &parameters[pos],
+                            &idx_pat,
+                            &mut slots,
+                        )?
+                    {
+                        return Ok(None);
+                    }
                     slots[idx_col] = Some(idx_pat);
                 }
                 slots[column] = Some(pattern);
@@ -1067,6 +1087,29 @@ impl Context {
             }
             if let Some((alias, inner)) = super::super::patterns::named::parts(syntax)? {
                 aliases.push(alias);
+                syntax = inner;
+                continue;
+            }
+            if let Some((inner, ty_stx)) =
+                super::super::patterns::named::typed_pattern_parts(syntax)?
+            {
+                if ty_stx.is_some()
+                    && let Some(target_family) = self.inductive_family_of_type(expected)?
+                {
+                    let tags = crate::match_pattern::read(&self.txn.env)
+                        .map_err(super::super::scope::executable::match_pattern_error)?;
+                    if let Some(coerced) =
+                        self.expand_coercion_pattern(syntax, expected, &target_family, &tags)?
+                    {
+                        let Some(value) = self.pattern(builder, &coerced, expected, name)? else {
+                            return Ok(None);
+                        };
+                        for alias in aliases.into_iter().rev() {
+                            builder.named.push((alias, value.clone()));
+                        }
+                        return Ok(Some(value));
+                    }
+                }
                 syntax = inner;
                 continue;
             }
@@ -2319,18 +2362,29 @@ impl Context {
             };
             let (binder_name, binder_type, body) =
                 (binder_name.clone(), binder_type.clone(), body.clone());
+            let mut for_domain = None;
             let field = if *binder_info == BinderInfo::Default {
                 let Some(argument) = remaining.next() else {
                     return Ok(None);
                 };
-                match self.pattern(builder, argument, &binder_type, &binder_name)? {
-                    Some(field) => field,
-                    None => return Ok(None),
+                let Some(field) = self.pattern(builder, argument, &binder_type, &binder_name)?
+                else {
+                    return Ok(None);
+                };
+                // A written offset is compiled as a successor pattern, but
+                // later fields (e.g. the proof in Fin.mk) retain its source
+                // spelling in their types. An explicit Nat.succ stays one.
+                let offset = is_kind(argument, &parser_kind(&["Term", "flnOffsetSucc"]))
+                    || matches!(node_args(argument, &Name::from_components(["term_+_"])),
+                        Some([_, _, k]) if numeral(k) == Some(1));
+                if offset && body.has_loose_bvars() {
+                    for_domain = self.nat_add_one_expr(&field);
                 }
+                field
             } else {
                 builder.variable(self, binder_name, binder_type, true)?
             };
-            type_ = self.substitute(&body, &field)?;
+            type_ = self.substitute(&body, for_domain.as_ref().unwrap_or(&field))?;
             value = Expr::app(value, field);
         }
         if remaining.next().is_some() {
@@ -2432,6 +2486,68 @@ pub(in crate::source) struct PatternBuilder {
 }
 
 impl PatternBuilder {
+    /// In `⟨i+1, h⟩, cons x xs` the second column solves the length in
+    /// the first column's bound proof. Refine the pattern and its locals
+    /// together, before the RHS can use either the proof or a named pattern.
+    fn refine_index(
+        &mut self,
+        cx: &mut Context,
+        start: usize,
+        index: &FVarId,
+        value: &Expr,
+        slots: &mut [Option<Expr>],
+    ) -> Result<bool, NatDefinitionElabError> {
+        let refine = |expr: &mut Expr| -> Result<(), NatDefinitionElabError> {
+            if mentions(expr, index) {
+                *expr = replace_fvar(expr, index, value)
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            }
+            Ok(())
+        };
+        for pattern in slots.iter_mut().flatten() {
+            refine(pattern)?;
+        }
+        for (_, alias) in &mut self.named {
+            refine(alias)?;
+        }
+        let Some(locals) = cx.txn.lctx.decls().get(start..) else {
+            return Ok(false);
+        };
+        if !locals.iter().any(|d| mentions(&d.type_, index)) {
+            return Ok(true);
+        }
+        if locals.len() != self.fields.len() {
+            return Ok(false);
+        }
+        let mut pending = Vec::with_capacity(locals.len());
+        for (local, (id, name)) in locals.iter().zip(&self.fields) {
+            if &local.id != id || local.value.is_some() {
+                return Ok(false);
+            }
+            let mut local = local.clone();
+            refine(&mut local.type_)?;
+            pending.push((local, name.clone()));
+        }
+        // A later constructor field may now precede a proof that depends on
+        // it. Preserve written order among available binders and distinguish
+        // the inaccessible elaboration names from the public field names.
+        self.fields.clear();
+        cx.txn.lctx.truncate(start);
+        while !pending.is_empty() {
+            cx.tick()?;
+            let Some(next) = pending
+                .iter()
+                .position(|(local, _)| !pending.iter().any(|(d, _)| mentions(&local.type_, &d.id)))
+            else {
+                return Ok(false);
+            };
+            let (local, name) = pending.remove(next);
+            tactics::eliminate::add_local(&mut cx.txn.lctx, &local);
+            self.fields.push((local.id, name));
+        }
+        Ok(true)
+    }
+
     fn variable(
         &mut self,
         cx: &mut Context,

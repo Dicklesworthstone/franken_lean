@@ -768,23 +768,27 @@ impl Context {
         let mut selected = None;
         let mut constructors = matrix.recursive_root;
         let mut has_bind = false;
-        let mut all_nat_zero = true;
+        let mut all_small_nat = true;
         for row in &matrix.rows {
             self.tick()?;
             match &arena[row.patterns[0]] {
                 Pattern::Literal(literal) => {
                     selected.get_or_insert(row.patterns[0]);
-                    if !matches!(&literal.value, Value::Nat(n) if n.limbs_le().is_empty()) {
-                        all_nat_zero = false;
+                    if !matches!(
+                        &literal.value,
+                        Value::Nat(n) if n.limbs_le().is_empty()
+                            || (n.limbs_le().len() == 1 && n.limbs_le()[0] <= 16)
+                    ) {
+                        all_small_nat = false;
                     }
                 }
                 Pattern::Constructor(_) => {
                     constructors = true;
-                    all_nat_zero = false;
+                    all_small_nat = false;
                 }
                 Pattern::Bind(_) => {
                     has_bind = true;
-                    all_nat_zero = false;
+                    all_small_nat = false;
                 }
                 Pattern::Named { .. } | Pattern::Typed { .. } => return Err(invalid()),
             }
@@ -792,10 +796,12 @@ impl Context {
         let Some(selected) = selected else {
             return Ok(None);
         };
-        // A column containing only `0` with no fallback (e.g. `eq_zero_of_add_eq_zero`)
-        // must split `Nat` as a constructor so the omitted `Nat.succ` branch exposes
-        // its constructor refinement (`n + succ m = 0`) to impossible-branch discharge.
-        if !has_bind && all_nat_zero {
+        // A column containing only small `Nat` literals with no fallback (e.g. `0` in
+        // `eq_zero_of_add_eq_zero`, or `0` and `1` in `mod_two_eq_zero_or_one`)
+        // must split `Nat` as constructors so the omitted `Nat.succ` branch exposes
+        // its constructor refinement (`n + succ m = 0`, `succ (succ k) < 2`) to
+        // impossible-branch discharge, matching Lean 4's `Match.lean` `toCtorIfLit`.
+        if !has_bind && all_small_nat {
             constructors = true;
         }
         let Pattern::Literal(literal) = &arena[selected] else {

@@ -2,13 +2,13 @@
 //!
 //! Selected declarations are ordinary admitted constants; every branch and
 //! application term passes through the normal proof-state and kernel checkers.
-use super::eliminate::{CaseBranches, PreTactic, add_local};
+use super::eliminate::{CaseBranches, PreTactic, PreTacticBody, add_local};
 use super::*;
 use std::collections::{HashMap, HashSet};
 
 struct CustomAlternative<'a> {
     names: Vec<Name>,
-    body: &'a Syntax,
+    body: PreTacticBody<'a>,
 }
 
 impl Context {
@@ -18,7 +18,7 @@ impl Context {
         proof: &mut ProofState<'a>,
         goal: ProofGoal,
         elim_name: &Name,
-        major: &LocalDecl,
+        majors: &[LocalDecl],
         explicit: &'a [Syntax],
         scoped: bool,
         pre_tactic: Option<&'a Syntax>,
@@ -64,10 +64,10 @@ impl Context {
             };
             slot_types.push(binder_type.clone());
             let arg = if target_positions.contains(&pos) && *binder_info == BinderInfo::Default {
-                explicit_targets_seen += 1;
-                if explicit_targets_seen > 1 {
+                let Some(major) = majors.get(explicit_targets_seen) else {
                     return Err(error(TacticError::UnsupportedEliminator));
-                }
+                };
+                explicit_targets_seen += 1;
                 let major_type = self.instantiate(&major.type_)?;
                 if !self.proof_types_match(binder_type, &major_type)? {
                     return Err(error(TacticError::UnsupportedEliminator));
@@ -86,7 +86,7 @@ impl Context {
             slot_exprs.push(arg.clone());
             cursor = self.substitute(body, &arg)?;
         }
-        if explicit_targets_seen != 1 {
+        if explicit_targets_seen != majors.len() {
             return Err(error(TacticError::UnsupportedEliminator));
         }
 
@@ -269,12 +269,20 @@ impl Context {
             if sides.is_empty() {
                 return Err(error(TacticError::MalformedScript));
             }
-            let [arrow, body] = expect_null_args(&alternative[1], "alternative body")? else {
-                return Err(error(TacticError::MalformedScript));
+            let body = match expect_null_args(&alternative[1], "alternative body")? {
+                [] => PreTacticBody::Open,
+                [arrow, body] => {
+                    if !matches!(arrow, Syntax::Atom { val, .. } if val == "=>" || val == "↦") {
+                        return Err(error(TacticError::MalformedScript));
+                    }
+                    if body.kind() == Some(&parser_kind(&["Term", "hole"])) {
+                        PreTacticBody::Open
+                    } else {
+                        PreTacticBody::Script(body)
+                    }
+                }
+                _ => return Err(error(TacticError::MalformedScript)),
             };
-            if !matches!(arrow, Syntax::Atom { val, .. } if val == "=>" || val == "↦") {
-                return Err(error(TacticError::MalformedScript));
-            }
             for lhs in sides {
                 self.tick()?;
                 if fallback.is_some() {
@@ -429,14 +437,23 @@ impl Context {
 
             // Only alternatives concluding in `motive ...` reintroduce reverted locals.
             if alt.proves_motive {
+                let first_introduced_field =
+                    branch.introduced.first().map(|local| local.id.clone());
                 for old in &reverted {
                     self.tick()?;
                     let current = self.instantiate(&branch.target)?;
-                    let user_name = if user_names.contains(&old.user_name) {
-                        Name::anonymous()
-                    } else {
-                        old.user_name.clone()
-                    };
+                    let eliminated_matrix_alias = self.matrix_aliases.get(&old.id).is_some_and(
+                        |target| matches!(target.node(), ExprNode::FVar { id } if target_ids.contains(id)),
+                    ) && matches!(
+                        old.value.as_ref().map(Expr::node),
+                        Some(ExprNode::FVar { id }) if target_ids.contains(id)
+                    );
+                    let user_name =
+                        if user_names.contains(&old.user_name) || eliminated_matrix_alias {
+                            Name::anonymous()
+                        } else {
+                            old.user_name.clone()
+                        };
                     if old.value.is_some() {
                         let ExprNode::LetE {
                             type_, value, body, ..
@@ -446,6 +463,27 @@ impl Context {
                         };
                         let id = FVarId(self.fresh_name()?);
                         let type_ = self.beta_telescope_result(type_)?;
+                        if self.excluded_local_instances.contains(&old.id) {
+                            self.excluded_local_instances.insert(id.clone());
+                        }
+                        if self.match_reintroduced_discriminants.contains(&old.id) {
+                            self.match_reintroduced_discriminants.insert(id.clone());
+                            if let Some(existing) =
+                                self.reverted_match_discriminants.get(&old.id).cloned()
+                                && self.txn.lctx.find(&existing).is_some()
+                            {
+                                self.reverted_match_discriminants
+                                    .insert(id.clone(), existing);
+                            } else if let Some(anchor) = &first_introduced_field {
+                                self.reverted_match_discriminants
+                                    .insert(id.clone(), anchor.clone());
+                            }
+                        }
+                        if self.matrix_aliases.contains_key(&old.id)
+                            && matches!(value.node(), ExprNode::FVar { .. })
+                        {
+                            self.matrix_aliases.insert(id.clone(), value.clone());
+                        }
                         let local = LocalDecl {
                             id: id.clone(),
                             user_name,
@@ -474,6 +512,9 @@ impl Context {
                         };
                         let id = FVarId(self.fresh_name()?);
                         let type_ = self.beta_telescope_result(binder_type)?;
+                        if self.excluded_local_instances.contains(&old.id) {
+                            self.excluded_local_instances.insert(id.clone());
+                        }
                         let local = LocalDecl {
                             id: id.clone(),
                             user_name,
@@ -509,7 +550,12 @@ impl Context {
                 )
             } else {
                 match alternative {
-                    Some(alt) => Work::Script(branch, self.proof_instructions(alt.body)?),
+                    Some(alt) => match alt.body {
+                        PreTacticBody::Script(body) => {
+                            Work::Script(branch, self.proof_instructions(body)?)
+                        }
+                        PreTacticBody::Open => Work::Goal(branch),
+                    },
                     None => Work::Goal(branch),
                 }
             };

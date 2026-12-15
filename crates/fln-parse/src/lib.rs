@@ -3092,46 +3092,70 @@ fn push_bitvec_literal(
         expected: NatDefinitionExpectation::ScalarValue,
     };
     let touching = |a: usize, b: usize| tokens[a].extent.end() == tokens[b].extent.start();
-    if index == 0
-        || index + 1 >= end
-        || !touching(index - 1, index)
-        || !touching(index, index + 1)
-        || !matches!(
-            &tokens[index - 1].kind,
-            TokenKind::Literal(LiteralKind::Nat)
-        )
+    if index == 0 || index + 1 >= end || !touching(index - 1, index) || !touching(index, index + 1)
     {
         return Err(refuse());
     }
-    let width_end = match &tokens[index + 1].kind {
-        TokenKind::Ident(_) | TokenKind::Literal(LiteralKind::Nat) => index + 2,
-        TokenKind::Symbol(s) if s == "(" => {
-            let mut depth = 0usize;
-            let mut close = None;
-            for (at, token) in tokens.iter().enumerate().take(end).skip(index + 1) {
-                if let TokenKind::Symbol(s) = &token.kind {
-                    match canonical_bracket(s.as_str()) {
-                        "(" | "[" | "{" | ".{" | "⦃" | "⟨" => depth += 1,
-                        ")" | "]" | "}" | "⦄" | "⟩" => {
-                            depth = depth.checked_sub(1).ok_or_else(refuse)?;
-                            if depth == 0 {
-                                close = Some(at);
-                                break;
+    let in_quotation = quotations::inside();
+    let frame = frames.last_mut().expect("an application frame");
+    let valid_lhs = matches!(
+        &tokens[index - 1].kind,
+        TokenKind::Literal(LiteralKind::Nat)
+    ) || (in_quotation
+        && frame.application.last().is_some_and(|(node, _)| {
+            matches!(
+                node.kind(),
+                Some(k)
+                    if *k == Name::from_components(["num", "antiquot"])
+                        || *k == Name::from_components(["term", "pseudo", "antiquot"])
+            )
+        }));
+    if !valid_lhs {
+        return Err(refuse());
+    }
+    let (width, width_end) = if in_quotation
+        && let Some((antiquot, next)) = quotations::antiquotation(
+            leaves,
+            view,
+            tokens,
+            index + 1,
+            end,
+            quotations::Position::Term,
+        )? {
+        (antiquot, next)
+    } else {
+        let width_end = match &tokens[index + 1].kind {
+            TokenKind::Ident(_) | TokenKind::Literal(LiteralKind::Nat) => index + 2,
+            TokenKind::Symbol(s) if s == "(" => {
+                let mut depth = 0usize;
+                let mut close = None;
+                for (at, token) in tokens.iter().enumerate().take(end).skip(index + 1) {
+                    if let TokenKind::Symbol(s) = &token.kind {
+                        match canonical_bracket(s.as_str()) {
+                            "(" | "[" | "{" | ".{" | "⦃" | "⟨" => depth += 1,
+                            ")" | "]" | "}" | "⦄" | "⟩" => {
+                                depth = depth.checked_sub(1).ok_or_else(refuse)?;
+                                if depth == 0 {
+                                    close = Some(at);
+                                    break;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
+                close.ok_or_else(refuse)? + 1
             }
-            close.ok_or_else(refuse)? + 1
-        }
-        _ => return Err(refuse()),
+            _ => return Err(refuse()),
+        };
+        (
+            nested_term(leaves, view, tokens, index + 1..width_end)?,
+            width_end,
+        )
     };
-    let frame = frames.last_mut().expect("an application frame");
     let Some((numeral, at)) = frame.application.pop() else {
         return Err(refuse());
     };
-    let width = nested_term(leaves, view, tokens, index + 1..width_end)?;
     frame.application.push((
         Syntax::node(
             Name::from_components(["BitVec", "term__#__"]),

@@ -3577,18 +3577,64 @@ impl Expander {
         if depth > MAX_EXPANSION_DEPTH {
             return Err("notation expands past the expansion depth");
         }
+        fn is_quotation_node(kind: &Name) -> bool {
+            *kind == crate::parser_kind(&["Term", "quot"])
+                || *kind == crate::parser_kind(&["Term", "quotSeq"])
+                || *kind == crate::parser_kind(&["Term", "dynamicQuot"])
+                || *kind == crate::parser_kind(&["Tactic", "quot"])
+                || *kind == crate::parser_kind(&["Tactic", "quotSeq"])
+                || *kind == crate::parser_kind(&["Command", "quot"])
+        }
         // A macro sees the original syntax of its arguments, not their expansions.
         // Ordinary (non-macro) children are still walked on an explicit stack.
+        // Inside syntax quotations (`quot_depth > 0`), macros never expand quoted
+        // template syntax; only nested antiquotation expressions (`$(e)`) step
+        // back out by one quotation level.
         enum Task<'a> {
-            Visit(&'a Syntax, atoms::Position),
-            Build(fln_syntax::source::SourceInfo, &'a Name, usize),
+            Visit(&'a Syntax, atoms::Position, usize),
+            Build(fln_syntax::source::SourceInfo, &'a Name, usize, usize),
         }
         let atom_rules = self.rules.keys().any(atoms::is_kind);
-        let mut tasks = vec![Task::Visit(syntax, atoms::Position::Term)];
+        let mut tasks = vec![Task::Visit(syntax, atoms::Position::Term, 0)];
         let mut built: Vec<Syntax> = Vec::new();
         while let Some(task) = tasks.pop() {
             match task {
-                Task::Visit(syntax, position)
+                Task::Visit(syntax, _, quot_depth) if quot_depth > 0 => match syntax {
+                    Syntax::Node { info, kind, args } => {
+                        if is_quotation_node(kind) {
+                            tasks.push(Task::Build(*info, kind, args.len(), quot_depth));
+                            tasks.extend(args.iter().rev().map(|child| {
+                                Task::Visit(child, atoms::Position::Term, quot_depth + 1)
+                            }));
+                        } else if *kind == Name::from_components(["antiquotNestedExpr"])
+                            && args.len() == 3
+                        {
+                            tasks.push(Task::Build(*info, kind, 3, quot_depth));
+                            tasks.push(Task::Visit(&args[2], atoms::Position::Term, quot_depth));
+                            tasks.push(Task::Visit(
+                                &args[1],
+                                atoms::Position::Term,
+                                quot_depth - 1,
+                            ));
+                            tasks.push(Task::Visit(&args[0], atoms::Position::Term, quot_depth));
+                        } else {
+                            tasks.push(Task::Build(*info, kind, args.len(), quot_depth));
+                            tasks.extend(args.iter().rev().map(|child| {
+                                Task::Visit(child, atoms::Position::Term, quot_depth)
+                            }));
+                        }
+                    }
+                    leaf => built.push(leaf.clone()),
+                },
+                Task::Visit(Syntax::Node { info, kind, args }, _, 0) if is_quotation_node(kind) => {
+                    tasks.push(Task::Build(*info, kind, args.len(), 0));
+                    tasks.extend(
+                        args.iter()
+                            .rev()
+                            .map(|child| Task::Visit(child, atoms::Position::Term, 1)),
+                    );
+                }
+                Task::Visit(syntax, position, 0)
                     if atom_rules
                         && (position == atoms::Position::Raw
                             || syntax.kind().is_some_and(atoms::raw_node)
@@ -3599,7 +3645,7 @@ impl Expander {
                 {
                     built.push(syntax.clone());
                 }
-                Task::Visit(syntax @ Syntax::Ident { .. }, _) => {
+                Task::Visit(syntax @ Syntax::Ident { .. }, _, 0) => {
                     let kind = Name::from_components(["ident"]);
                     let args = std::slice::from_ref(syntax);
                     let mut expansion = None;
@@ -3611,7 +3657,7 @@ impl Expander {
                         None => syntax.clone(),
                     });
                 }
-                Task::Visit(syntax @ Syntax::Node { info, kind, args }, position) => {
+                Task::Visit(syntax @ Syntax::Node { info, kind, args }, position, 0) => {
                     if let Some(rule) = self.rules.get(kind) {
                         let operands = if atoms::is_kind(kind) {
                             std::slice::from_ref(syntax)
@@ -3643,20 +3689,20 @@ impl Expander {
                         built.push(self.expand_at(&expansion, depth + 1)?);
                         continue;
                     }
-                    tasks.push(Task::Build(*info, kind, args.len()));
+                    tasks.push(Task::Build(*info, kind, args.len(), 0));
                     tasks.extend(args.iter().enumerate().rev().map(|(index, child)| {
                         let position = if atom_rules {
                             atoms::child(kind, index, position)
                         } else {
                             atoms::Position::Term
                         };
-                        Task::Visit(child, position)
+                        Task::Visit(child, position, 0)
                     }));
                 }
-                Task::Visit(leaf, _) => built.push(leaf.clone()),
-                Task::Build(info, kind, count) => {
+                Task::Visit(leaf, _, _) => built.push(leaf.clone()),
+                Task::Build(info, kind, count, quot_depth) => {
                     let args = built.split_off(built.len() - count);
-                    if kind == &crate::parser_kind(&["Term", "dbgTrace"]) {
+                    if quot_depth == 0 && kind == &crate::parser_kind(&["Term", "dbgTrace"]) {
                         built.push(self.expand_debug_trace(args)?);
                     } else {
                         built.push(Syntax::Node {

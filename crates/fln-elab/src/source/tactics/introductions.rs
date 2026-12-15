@@ -291,6 +291,19 @@ impl Context {
                         expect_atom(child, ",", "constructor introduction separator")?;
                     }
                 }
+            } else if kind == &Name::from_components(["num"])
+                || kind == &Name::from_components(["str"])
+                || kind == &Name::from_components(["char"])
+                || kind == &parser_kind(&["Term", "dotIdent"])
+            {
+                // Literal and dotted nullary constructor patterns (`intro ⟨0, _⟩`,
+                // `intro .none`) delegate directly to the pattern-matching lambda
+                // elaborator and kernel checker.
+                continue;
+            } else if kind == &parser_kind(&["Term", "namedPattern"]) && args.len() == 4 {
+                pending.push(&args[3]);
+            } else if kind == &parser_kind(&["Term", "typeAscription"]) && args.len() == 5 {
+                pending.push(&args[1]);
             } else {
                 return Err(error(TacticError::UnsupportedTactic(kind.clone())));
             }

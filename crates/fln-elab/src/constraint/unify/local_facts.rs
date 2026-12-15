@@ -2,7 +2,7 @@
 //! Metavariable-bearing expressions keep the parent's ordered two-phase traversal.
 //! This is syntax analysis only: assignments and local definitions are not read.
 use super::*;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 // Small transient constraints cost less to scan directly. This only selects
 // an optional optimization; every ineligible shape uses the original walk.
@@ -17,6 +17,43 @@ type Entry = (Expr, Arc<[FVarId]>, Arc<[Name]>);
 pub(super) struct Cache {
     entries: HashMap<usize, Entry>,
     identities: usize,
+}
+
+/// Per-`ElabTxn` shared memo table of pure structural syntax facts (free locals
+/// and universe parameters) for immutable, hole-free `Expr` allocations.
+/// Cloning shares the same handle in O(1) with zero map cloning across trials
+/// and unification engines; each `ElabTxn::new` starts fresh for per-declaration
+/// isolation (`FL-INV-01`).
+#[derive(Default, Clone)]
+pub(crate) struct SharedCache(Arc<Mutex<Cache>>);
+
+impl std::fmt::Debug for SharedCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("LocalFactsCache")
+            .field("entries", &guard.entries.len())
+            .field("identities", &guard.identities)
+            .finish()
+    }
+}
+
+impl SharedCache {
+    pub(super) fn scan_or_fallback(
+        &self,
+        expr: &Expr,
+        meter: &mut Meter<'_>,
+    ) -> Result<Facts, UnificationError> {
+        let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get_cached(expr, meter)? {
+            return Ok(cached);
+        }
+        if cache.can_cache(expr)
+            && let Some(facts) = cache.scan_facts(expr, meter)?
+        {
+            return Ok(facts);
+        }
+        facts_with_cache(expr, Some(&*cache), meter)
+    }
 }
 
 fn collect_level_params(
@@ -51,6 +88,51 @@ fn collect_level_params(
 }
 
 impl Cache {
+    pub(super) fn lookup(&self, expr: &Expr) -> Option<(&[FVarId], &[Name])> {
+        self.entries
+            .get(&expr.allocation_identity())
+            .map(|(_, locals, params)| (locals.as_ref(), params.as_ref()))
+    }
+
+    pub(super) fn can_cache(&self, root: &Expr) -> bool {
+        root.approx_depth() >= MIN_DEPTH
+            && root.has_fvar()
+            && !root.has_expr_mvar()
+            && !root.has_level_mvar()
+            && !matches!(root.node(), ExprNode::FVar { .. })
+            && self.entries.len() < MAX_ENTRIES
+            && self.identities < MAX_IDENTITIES
+    }
+
+    pub(super) fn get_cached(
+        &self,
+        root: &Expr,
+        meter: &mut Meter<'_>,
+    ) -> Result<Option<Facts>, UnificationError> {
+        if root.has_expr_mvar() || root.has_level_mvar() {
+            return Ok(None);
+        }
+        let Some((_, locals, params)) = self.entries.get(&root.allocation_identity()) else {
+            return Ok(None);
+        };
+        meter.node()?;
+        let mut fvars = HashSet::new();
+        for local in locals.iter() {
+            meter.node()?;
+            fvars.insert(local.clone());
+        }
+        let mut out_params = Vec::with_capacity(params.len());
+        for param in params.iter() {
+            meter.node()?;
+            out_params.push(param.clone());
+        }
+        Ok(Some(Facts {
+            fvars,
+            params: out_params,
+            uvars: Vec::new(),
+        }))
+    }
+
     #[cfg(test)]
     pub(super) fn scan(
         &mut self,
@@ -68,15 +150,10 @@ impl Cache {
         root: &Expr,
         meter: &mut Meter<'_>,
     ) -> Result<Option<Facts>, UnificationError> {
-        if root.approx_depth() < MIN_DEPTH
-            || !root.has_fvar()
-            || root.has_expr_mvar()
-            || root.has_level_mvar()
-            || matches!(root.node(), ExprNode::FVar { .. })
-        {
-            return Ok(None);
+        if let Some(hit) = self.get_cached(root, meter)? {
+            return Ok(Some(hit));
         }
-        if self.entries.len() >= MAX_ENTRIES || self.identities >= MAX_IDENTITIES {
+        if !self.can_cache(root) {
             return Ok(None);
         }
         let mut staged: HashMap<usize, Entry> = HashMap::new();

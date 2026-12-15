@@ -61,6 +61,72 @@ struct Search {
     events: usize,
     key_units: usize,
     root_telescope: Vec<LocalDecl>,
+    /// Ground `(lhs, rhs)` pairs already checked by K1 at `Default` unfolding
+    /// inside this search's fixed `ambient` local context (`true` = refuted,
+    /// `false` = equal/deferred), skipping repeated `Instances`-transparency
+    /// unification of reflexive candidates (`instCoeT`, `instCoeHTCT`,
+    /// `instCoeHTC`, `instCoeOTC`, `instCoeTC`, `HAppend`, etc.).
+    reflexive_refuted: HashMap<(Expr, Expr), bool>,
+}
+
+/// If `candidate` is a global instance whose conclusion applies the same
+/// bound variable to two distinct argument positions (e.g. `instCoeT`,
+/// `instCoeHTCT`, `instCoeHTC`, `instCoeOTC`, `instCoeTC`), and the matching
+/// positions in `target` are distinct ground expressions, return those pairs.
+fn reflexive_candidate_pairs(
+    env: &Environment,
+    candidate: &Candidate,
+    target: &Expr,
+) -> Vec<(Expr, Expr)> {
+    let Candidate::Global(name) = candidate else {
+        return Vec::new();
+    };
+    let Some(info) = env.find(name) else {
+        return Vec::new();
+    };
+    let mut cursor = &info.constant_val().type_;
+    let mut depth = 0usize;
+    while let ExprNode::ForallE { body, .. } = cursor.node() {
+        if depth >= 32 {
+            return Vec::new();
+        }
+        depth += 1;
+        cursor = body;
+    }
+    let (cand_head, cand_args) = operators::spine(cursor);
+    let (target_head, target_args) = operators::spine(target);
+    let (ExprNode::Const { name: cn, .. }, ExprNode::Const { name: tn, .. }) =
+        (cand_head.node(), target_head.node())
+    else {
+        return Vec::new();
+    };
+    if cn != tn || cand_args.len() != target_args.len() {
+        return Vec::new();
+    }
+    let mut pairs = Vec::new();
+    for i in 0..cand_args.len() {
+        let ExprNode::BVar { idx: bi } = cand_args[i].node() else {
+            continue;
+        };
+        let ti = &target_args[i];
+        if ti.has_expr_mvar() || ti.has_level_mvar() || ti.has_loose_bvars() {
+            continue;
+        }
+        for j in (i + 1)..cand_args.len() {
+            let ExprNode::BVar { idx: bj } = cand_args[j].node() else {
+                continue;
+            };
+            if bi != bj {
+                continue;
+            }
+            let tj = &target_args[j];
+            if tj == ti || tj.has_expr_mvar() || tj.has_level_mvar() || tj.has_loose_bvars() {
+                continue;
+            }
+            pairs.push((ti.clone(), tj.clone()));
+        }
+    }
+    pairs
 }
 
 fn restore(context: &mut Context, saved: &Context) {
@@ -333,6 +399,36 @@ impl Search {
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
         restore(context, &frame.base);
+        if frame.binders.is_empty() && frame.base.txn.lctx.len() == ambient.len() {
+            let eq_pairs = reflexive_candidate_pairs(&context.txn.env, &candidate, &frame.target);
+            if !eq_pairs.is_empty() {
+                for (lhs, rhs) in eq_pairs {
+                    let cached = self
+                        .reflexive_refuted
+                        .get(&(lhs.clone(), rhs.clone()))
+                        .or_else(|| self.reflexive_refuted.get(&(rhs.clone(), lhs.clone())))
+                        .copied();
+                    let refuted = match cached {
+                        Some(refuted) => refuted,
+                        None => {
+                            // `Instances` transparency unfolds a strict subset of `Default`.
+                            // When K1 positively refutes `lhs =?= rhs` at `Default` unfolding,
+                            // no `Instances`-transparency unification of this reflexive
+                            // candidate can ever succeed.
+                            let refuted = matches!(
+                                context.kernel_conversion(lhs.clone(), rhs.clone(), false)?,
+                                coercions::Conversion::Refuted(_)
+                            );
+                            self.reflexive_refuted.insert((lhs, rhs), refuted);
+                            refuted
+                        }
+                    };
+                    if refuted {
+                        return Ok(Progress::Continue);
+                    }
+                }
+            }
+        }
         let expansion = match context.expand_instance(&candidate, &frame.target, false, registry) {
             Ok(Some(expansion)) => expansion,
             Ok(None) => return Ok(Progress::Continue),

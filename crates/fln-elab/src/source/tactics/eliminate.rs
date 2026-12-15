@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone)]
 enum AlternativeBody<'a> {
     Script(&'a Syntax),
+    Open,
     Term(&'a Syntax),
     NestedAnonymous {
         rest_name: Name,
@@ -27,13 +28,18 @@ struct Alternative<'a> {
     whole: Option<Name>,
     nat_offset: bool,
 }
+#[derive(Clone, Copy)]
+pub(super) enum PreTacticBody<'a> {
+    Script(&'a Syntax),
+    Open,
+}
 /// The pin runs the optional `with` tactic on one introduced minor premise, then runs its
 /// alternative on each remaining goal. A named alternative must still have work to do; a
 /// wildcard may cover a premise that this tactic closes (`ElimApp.applyAltStx`).
 #[derive(Clone, Copy)]
 pub(super) struct PreTactic<'a> {
     pub(super) syntax: &'a Syntax,
-    pub(super) body: Option<&'a Syntax>,
+    pub(super) body: Option<PreTacticBody<'a>>,
     pub(super) named: bool,
     pub(super) scoped: bool,
 }
@@ -94,22 +100,20 @@ struct EliminationContext<'a> {
 
 /// The pinned `elimTarget` production retains an optional equation binder and
 /// the original term tree. It is not a name-lookup shortcut for expressions.
-pub(super) fn target(
+pub(super) fn targets(
     args: &[Syntax],
     induction: bool,
-) -> Result<(&Syntax, Option<&Syntax>), NatDefinitionElabError> {
+) -> Result<Vec<(&Syntax, Option<&Syntax>)>, NatDefinitionElabError> {
     let parts = tactic_parts(args, induction)?;
-    Ok((parts.target, parts.binder))
+    Ok(parts.targets)
 }
 
 /// The slots of a `cases`/`induction` tactic as the pin builds them (`Init/Tactics.lean`):
 /// `"cases" sepBy1(elimTarget, ", ") (" using " ident)? (inductionAlts)?`, and for `induction`
-/// also `("generalizing" term:max+)?` before the alternatives. One target and the default
-/// eliminator are read; the optional `with` tactic retains its original syntax.
+/// also `("generalizing" term:max+)?` before the alternatives.
 pub(super) struct TacticParts<'a> {
-    pub(super) target: &'a Syntax,
-    /// The equation's name (`cases h : e`): an identifier or a `_` hole.
-    pub(super) binder: Option<&'a Syntax>,
+    pub(super) targets: Vec<(&'a Syntax, Option<&'a Syntax>)>,
+    pub(super) using: Option<&'a Syntax>,
     pub(super) generalized: &'a [Syntax],
     pub(super) scoped: bool,
     pub(super) pre_tactic: Option<&'a Syntax>,
@@ -121,7 +125,7 @@ pub(super) fn tactic_parts(
     induction: bool,
 ) -> Result<TacticParts<'_>, NatDefinitionElabError> {
     let malformed = || error(TacticError::MalformedScript);
-    let (keyword, targets, using, generalizing, alternatives) = match (args, induction) {
+    let (keyword, targets_node, using_node, generalizing, alternatives) = match (args, induction) {
         ([keyword, targets, using, alternatives], false) => {
             (keyword, targets, using, None, alternatives)
         }
@@ -135,38 +139,60 @@ pub(super) fn tactic_parts(
         if induction { "induction" } else { "cases" },
         "elimination tactic",
     )?;
-    expect_empty_null(using, "default eliminator")?;
-    let [target] = expect_null_args(targets, "elimination targets")? else {
-        return Err(malformed());
-    };
-    let parts = expect_node(
-        target,
-        &parser_kind(&["Tactic", "elimTarget"]),
-        2,
-        "elimination target",
-    )?;
-    let binder = match expect_null_args(&parts[0], "elimination equation")? {
+    let using = match expect_null_args(using_node, "eliminator")? {
         [] => None,
-        [name, colon] => {
-            let [name] = expect_node(
-                name,
-                &Name::from_components(["Lean", "binderIdent"]),
-                1,
-                "elimination equation name",
-            )?
-            else {
-                return Err(malformed());
-            };
-            let hole = matches!(name, Syntax::Node { kind, .. }
-                if kind == &parser_kind(&["Term", "hole"]));
-            if !hole && !matches!(name, Syntax::Ident { val, .. } if !val.is_anonymous()) {
+        [kw, ident] => {
+            expect_atom(kw, "using", "using keyword")?;
+            if !matches!(ident, Syntax::Ident { val, .. } if !val.is_anonymous()) {
                 return Err(malformed());
             }
-            expect_atom(colon, ":", "elimination equation colon")?;
-            Some(name)
+            Some(ident)
         }
         _ => return Err(malformed()),
     };
+    let raw_targets = expect_null_args(targets_node, "elimination targets")?;
+    if raw_targets.is_empty() || raw_targets.len() % 2 == 0 {
+        return Err(malformed());
+    }
+    let mut targets = Vec::with_capacity(raw_targets.len().div_ceil(2));
+    for (index, item) in raw_targets.iter().enumerate() {
+        if index % 2 == 1 {
+            expect_atom(item, ",", "elimination target separator")?;
+            continue;
+        }
+        let parts = expect_node(
+            item,
+            &parser_kind(&["Tactic", "elimTarget"]),
+            2,
+            "elimination target",
+        )?;
+        let binder = match expect_null_args(&parts[0], "elimination equation")? {
+            [] => None,
+            [name, colon] => {
+                let [name] = expect_node(
+                    name,
+                    &Name::from_components(["Lean", "binderIdent"]),
+                    1,
+                    "elimination equation name",
+                )?
+                else {
+                    return Err(malformed());
+                };
+                let hole = matches!(name, Syntax::Node { kind, .. }
+                    if kind == &parser_kind(&["Term", "hole"]));
+                if !hole && !matches!(name, Syntax::Ident { val, .. } if !val.is_anonymous()) {
+                    return Err(malformed());
+                }
+                expect_atom(colon, ":", "elimination equation colon")?;
+                Some(name)
+            }
+            _ => return Err(malformed()),
+        };
+        targets.push((&parts[1], binder));
+    }
+    if using.is_none() && targets.len() != 1 {
+        return Err(malformed());
+    }
     let generalized = match generalizing {
         None => &[][..],
         Some(slot) => match expect_null_args(slot, "generalized locals")? {
@@ -207,8 +233,8 @@ pub(super) fn tactic_parts(
             _ => return Err(malformed()),
         };
     Ok(TacticParts {
-        target: &parts[1],
-        binder,
+        targets,
+        using,
         generalized,
         scoped,
         pre_tactic,
@@ -244,7 +270,7 @@ impl Context {
         let mut found = HashSet::new();
         while let Some(expr) = pending.pop() {
             self.tick()?;
-            if !visited.insert(expr.allocation_identity()) {
+            if !expr.has_fvar() || !visited.insert(expr.allocation_identity()) {
                 continue;
             }
             match expr.node() {
@@ -596,7 +622,15 @@ impl Context {
             } else if trace_pattern.is_some() {
                 trace_reintroduced.push((old.id.clone(), id.clone()));
             }
-            let name = if names.contains(&old.user_name) {
+            let eliminated_matrix_alias = !source_match
+                && self.matrix_aliases.get(&old.id).is_some_and(
+                    |target| matches!(target.node(), ExprNode::FVar { id } if *id == major.id),
+                )
+                && matches!(
+                    old.value.as_ref().map(Expr::node),
+                    Some(ExprNode::FVar { id }) if *id == major.id
+                );
+            let name = if names.contains(&old.user_name) || eliminated_matrix_alias {
                 Name::anonymous()
             } else {
                 old.user_name.clone()
@@ -723,42 +757,97 @@ impl Context {
         Ok((branch, tracked, source))
     }
 
-    pub(in crate::source) fn eliminate_proof_term<'a>(
+    pub(in crate::source) fn eliminate_proof_terms<'a>(
         &mut self,
         proof: &mut ProofState<'a>,
-        goal: ProofGoal,
+        mut goal: ProofGoal,
         args: &'a [Syntax],
         induction: bool,
-        equation: Option<Name>,
-        term: Typed,
+        targets: Vec<(Option<Name>, Typed)>,
     ) -> Result<(), NatDefinitionElabError> {
-        // A plain local retains the original dependency-aware behavior. In
-        // particular, dependent hypotheses are specialized with the branches.
-        if equation.is_none()
-            && let ExprNode::FVar { id } = term.value.node()
-        {
-            return self.eliminate_proof_goal_with_indices(
-                proof,
-                goal,
-                &EliminationSyntax::Tactic(args),
-                induction,
-                Some(id),
-                None,
-            );
+        let mut selected = Vec::with_capacity(targets.len());
+        for (equation, term) in targets {
+            self.tick()?;
+            // A plain local retains the original dependency-aware behavior. In
+            // particular, dependent hypotheses are specialized with the branches.
+            if equation.is_none()
+                && let ExprNode::FVar { id } = term.value.node()
+            {
+                selected.push(id.clone());
+            } else {
+                // Generalize a computed term (or a named equation) before elimination.
+                // The equation is a dependent local: the ordinary motive reverts and
+                // reintroduces it as `e = constructor ...` in each branch. The parent
+                // specializes the universal proof with the actual term and Eq.refl.
+                let name = self.fresh_name()?;
+                let (next_goal, discriminant) =
+                    self.generalized_proof_goal(proof, goal, name, equation, term)?;
+                goal = next_goal;
+                selected.push(discriminant);
+            }
         }
-        // Generalize a computed term (or a named equation) before elimination.
-        // The equation is a dependent local: the ordinary motive reverts and
-        // reintroduces it as `e = constructor ...` in each branch. The parent
-        // specializes the universal proof with the actual term and Eq.refl.
-        let name = self.fresh_name()?;
-        let (goal, discriminant) =
-            self.generalized_proof_goal(proof, goal, name, equation, term)?;
+        let parts = tactic_parts(args, induction)?;
+        if let Some(using_syntax) = parts.using {
+            self.txn.lctx = goal.lctx.clone();
+            self.resolve_instances(false)?;
+            self.flush(false)?;
+            let Syntax::Ident { val, .. } = using_syntax else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            let (Some(elim_name), _) = self.resolve_unambiguous_identifier_name(using_syntax)?
+            else {
+                return Err(failure(SourceInferenceError::UnknownConstant(val.clone())));
+            };
+            let mut majors = Vec::with_capacity(selected.len());
+            for id in &selected {
+                self.tick()?;
+                let mut major = self
+                    .txn
+                    .lctx
+                    .find(id)
+                    .cloned()
+                    .ok_or_else(|| error(TacticError::EliminationLocal))?;
+                if induction {
+                    let mut aliases = HashSet::new();
+                    while let Some(value) = &major.value {
+                        self.tick()?;
+                        let ExprNode::FVar { id } = value.node() else {
+                            break;
+                        };
+                        if !aliases.insert(major.id.clone()) {
+                            return Err(error(TacticError::EliminationLocal));
+                        }
+                        let Some(local) = self.txn.lctx.find(id) else {
+                            break;
+                        };
+                        major = local.clone();
+                    }
+                }
+                majors.push(major);
+            }
+            return self
+                .eliminate_with_custom_eliminator(
+                    proof,
+                    goal,
+                    &elim_name,
+                    &majors,
+                    parts.generalized,
+                    parts.scoped,
+                    parts.pre_tactic,
+                    parts.rows,
+                    induction,
+                )
+                .map(|_| ());
+        }
+        let [discriminant] = selected.as_slice() else {
+            return Err(error(TacticError::MalformedScript));
+        };
         self.eliminate_proof_goal_with_indices(
             proof,
             goal,
             &EliminationSyntax::Tactic(args),
             induction,
-            Some(&discriminant),
+            Some(discriminant),
             None,
         )
     }
@@ -1143,8 +1232,8 @@ impl Context {
         let (target_name, explicit, scoped, pre_tactic, rows) = match input {
             EliminationSyntax::Tactic(args) => {
                 let parts = tactic_parts(args, induction)?;
-                let name = match parts.target {
-                    Syntax::Ident { val, .. } => val.clone(),
+                let name = match parts.targets.first().map(|(target, _)| *target) {
+                    Some(Syntax::Ident { val, .. }) => val.clone(),
                     _ if selected.is_some() => Name::anonymous(),
                     _ => return Err(error(TacticError::EliminationLocal)),
                 };
@@ -1223,7 +1312,15 @@ impl Context {
                 .map_err(super::scope::eliminators::custom_error)?
             {
                 return self.eliminate_with_custom_eliminator(
-                    proof, goal, &elim_name, &major, explicit, scoped, pre_tactic, rows, induction,
+                    proof,
+                    goal,
+                    &elim_name,
+                    std::slice::from_ref(&major),
+                    explicit,
+                    scoped,
+                    pre_tactic,
+                    rows,
+                    induction,
                 );
             }
         }
@@ -1493,13 +1590,22 @@ impl Context {
             }
             let mut reads = self.elimination_reads(&effective_type)?;
             let type_reads_seed = reads.iter().any(|id| dependency_seeds.contains(id));
+            // When a dependent match column aliases a local already being reverted
+            // in the same elimination (e.g. `_c1 := P` in `match n, P, H`), keep the
+            // `let` alias intact instead of promoting it to a fresh opaque parameter
+            // disconnected from `P` and from later hypotheses such as `H : Decidable (P ...)`.
+            let value_is_reverted_fvar = matches!(
+                local.value.as_ref().map(Expr::node),
+                Some(ExprNode::FVar { id }) if removed.contains(id)
+            );
             let promoted = local.value.is_some()
                 && (type_rewritten
-                    || (type_reads_seed && self.is_matrix_input_column(&local.user_name))
-                    || (non_generalizing_match
-                        && reads
-                            .iter()
-                            .any(|id| index_ids.contains(id) && !removed.contains(id))));
+                    || (!value_is_reverted_fvar
+                        && ((type_reads_seed && self.is_matrix_input_column(&local.user_name))
+                            || (non_generalizing_match
+                                && reads
+                                    .iter()
+                                    .any(|id| index_ids.contains(id) && !removed.contains(id))))));
             if !promoted && let Some(value) = &local.value {
                 reads.extend(self.elimination_reads(value)?);
             }
@@ -1767,12 +1873,23 @@ impl Context {
             if sides.is_empty() {
                 return Err(error(TacticError::MalformedScript));
             }
-            let [arrow, body] = expect_null_args(&alternative[1], "alternative body")? else {
-                return Err(error(TacticError::MalformedScript));
+            let alt_body = match expect_null_args(&alternative[1], "alternative body")? {
+                // `| intro k p` without `=> body` expands to `| intro k p => _` in Lean 4
+                // (`Lean/Elab/Tactic/Induction.lean` `expandAlt?`), naming the fields and
+                // leaving the branch goal open for subsequent tactics.
+                [] => AlternativeBody::Open,
+                [arrow, body] => {
+                    if !matches!(arrow, Syntax::Atom { val, .. } if val == "=>" || val == "↦") {
+                        return Err(error(TacticError::MalformedScript));
+                    }
+                    if body.kind() == Some(&parser_kind(&["Term", "hole"])) {
+                        AlternativeBody::Open
+                    } else {
+                        AlternativeBody::Script(body)
+                    }
+                }
+                _ => return Err(error(TacticError::MalformedScript)),
             };
-            if !matches!(arrow, Syntax::Atom { val, .. } if val == "=>" || val == "↦") {
-                return Err(error(TacticError::MalformedScript));
-            }
             for lhs in sides {
                 self.tick()?;
                 // `checkAltNames` checks the expanded left-hand sides: a wildcard is the
@@ -1808,7 +1925,7 @@ impl Context {
                     }
                     fallback = Some(Alternative {
                         names,
-                        body: AlternativeBody::Script(body),
+                        body: alt_body.clone(),
                         explicit_fields: true,
                         exact_fields: false,
                         whole: None,
@@ -1861,7 +1978,7 @@ impl Context {
                         ctor,
                         Alternative {
                             names,
-                            body: AlternativeBody::Script(body),
+                            body: alt_body.clone(),
                             explicit_fields: !has_explicit_at,
                             exact_fields: false,
                             whole: None,
@@ -2121,7 +2238,8 @@ impl Context {
                 let body = alternative.map(|alt| alt.body.clone());
                 proof.work.push(if let Some(syntax) = pre_tactic {
                     let body = match body {
-                        Some(AlternativeBody::Script(body)) => Some(body),
+                        Some(AlternativeBody::Script(body)) => Some(PreTacticBody::Script(body)),
+                        Some(AlternativeBody::Open) => Some(PreTacticBody::Open),
                         None => None,
                         Some(
                             AlternativeBody::Term(_) | AlternativeBody::NestedAnonymous { .. },
@@ -2160,7 +2278,7 @@ impl Context {
                                 .clone();
                             Work::NestedAnonymous(branch, rest_id, nested, generalizing)
                         }
-                        None => Work::Goal(branch),
+                        Some(AlternativeBody::Open) | None => Work::Goal(branch),
                     }
                 });
             } else if script.is_some() {
@@ -2266,8 +2384,10 @@ impl Context {
                         continue;
                     }
                     match finish.body {
-                        Some(body) => Work::Script(goal, self.proof_instructions(body)?),
-                        None => Work::Goal(goal),
+                        Some(PreTacticBody::Script(body)) => {
+                            Work::Script(goal, self.proof_instructions(body)?)
+                        }
+                        Some(PreTacticBody::Open) | None => Work::Goal(goal),
                     }
                 }
                 other => other,

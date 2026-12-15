@@ -870,6 +870,179 @@ impl Context {
         })
     }
 
+    /// Replace leading inline `let rec`/`where` helper bindings whose lifted global
+    /// helper `definition.name.<helper>` is already in `env` and definitionally equal
+    /// to the inline binding under K1. Matches the pin's body shape so equation
+    /// theorems (`eq_1`, `eq_def`, `eq_unfold`) name the lifted helper instead of
+    /// refusing on the inline recursor/matcher.
+    fn replace_lifted_local_functions(
+        &mut self,
+        definition: &DefinitionVal,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let saved = self.txn.lctx.clone();
+        let result = (|| {
+            let mut value = definition.value.clone();
+            let mut locals = Vec::new();
+            while let ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = value.node()
+            {
+                self.tick()?;
+                let id = FVarId(self.fresh_name()?);
+                self.txn.lctx.add_param(
+                    id.clone(),
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    *binder_info,
+                );
+                let local = Expr::fvar(id.clone());
+                value = self.substitute(body, &local)?;
+                locals.push(id);
+            }
+            let mut changed = false;
+            loop {
+                self.tick()?;
+                let (binder_name, let_ty, let_val, inner) = match value.node() {
+                    ExprNode::App { f, a } => match f.node() {
+                        ExprNode::Lam {
+                            binder_name,
+                            binder_type,
+                            body,
+                            ..
+                        } => (
+                            binder_name.clone(),
+                            binder_type.clone(),
+                            a.clone(),
+                            body.clone(),
+                        ),
+                        _ => break,
+                    },
+                    ExprNode::LetE {
+                        decl_name,
+                        type_,
+                        value: let_val,
+                        body,
+                        ..
+                    } => (
+                        decl_name.clone(),
+                        type_.clone(),
+                        let_val.clone(),
+                        body.clone(),
+                    ),
+                    _ => break,
+                };
+                if binder_name.is_anonymous() {
+                    break;
+                }
+                let helper_name = definition.base.name.append_core(&binder_name);
+                let Some(helper_def) = safe_definition(&self.txn.env, &helper_name).cloned() else {
+                    break;
+                };
+                if !helper_def
+                    .base
+                    .level_params
+                    .iter()
+                    .all(|lp| definition.base.level_params.contains(lp))
+                {
+                    break;
+                }
+                let mut reads = self.elimination_reads(&let_val)?;
+                reads.extend(self.elimination_reads(&let_ty)?);
+                let mut captures = Vec::new();
+                let decls = self.txn.lctx.decls().to_vec();
+                for local in decls.iter().rev() {
+                    self.tick()?;
+                    if reads.contains(&local.id) {
+                        reads.extend(self.elimination_reads(&local.type_)?);
+                        if let Some(val) = &local.value {
+                            reads.extend(self.elimination_reads(val)?);
+                        }
+                        captures.push(local.id.clone());
+                    }
+                }
+                captures.reverse();
+                let helper_levels: Vec<Level> = helper_def
+                    .base
+                    .level_params
+                    .iter()
+                    .cloned()
+                    .map(Level::param)
+                    .collect();
+                let helper_call = app_n(
+                    Expr::const_(helper_name, helper_levels),
+                    captures.into_iter().map(Expr::fvar),
+                );
+                let closed_helper = self.close_locals(&locals, helper_call.clone(), false)?;
+                let closed_inline = self.close_locals(&locals, let_val, false)?;
+                if closed_helper.has_fvar()
+                    || closed_inline.has_fvar()
+                    || closed_helper.has_expr_mvar()
+                    || closed_inline.has_expr_mvar()
+                {
+                    break;
+                }
+                let remaining = if self.txn.budget.max_heartbeats == 0 {
+                    u64::MAX
+                } else {
+                    self.txn
+                        .budget
+                        .max_heartbeats
+                        .saturating_sub(self.txn.budget.heartbeats_consumed)
+                };
+                let outcome = fln_kernel::check_def_eq(
+                    &self.txn.env,
+                    &definition.base.level_params,
+                    &closed_helper,
+                    &closed_inline,
+                    self.kernel
+                        .narrowed(self.kernel.steps.min(remaining), self.kernel.depth),
+                );
+                let consumed = match &outcome {
+                    Outcome::Complete(Verdict::Accepted { consumption })
+                    | Outcome::Complete(Verdict::Rejected { consumption, .. }) => {
+                        consumption.steps_used
+                    }
+                    Outcome::Inconclusive(problem) => match &problem.cause {
+                        fln_core::outcome::InconclusiveCause::ResourceExhausted { usage }
+                            if matches!(
+                                usage.reason,
+                                fln_core::diag::ResourceReason::ExecutionSteps
+                            ) =>
+                        {
+                            usage.observed
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                self.txn.budget.heartbeats_consumed =
+                    self.txn.budget.heartbeats_consumed.saturating_add(consumed);
+                match outcome {
+                    Outcome::Complete(Verdict::Accepted { .. }) => {
+                        value = self.substitute(&inner, &helper_call)?;
+                        changed = true;
+                    }
+                    Outcome::Complete(Verdict::Rejected { .. }) => break,
+                    outcome => {
+                        return Err(failure(SourceInferenceError::TypeObligation(Box::new(
+                            outcome,
+                        ))));
+                    }
+                }
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let rewritten = self.close_locals(&locals, value, false)?;
+            Ok(Some(rewritten))
+        })();
+        self.txn.lctx = saved;
+        result
+    }
+
     /// `f.eq_1` of a definition with no `match` to split (`mkEqns declName #[]`).
     fn simple_equation(
         &mut self,
@@ -916,6 +1089,470 @@ impl Context {
         })();
         self.txn.lctx = saved;
         result
+    }
+
+    /// Well-founded recursion equations (`f.eq_1`, `f.eq_def`, `f.eq_unfold`)
+    /// proved directly from `WellFounded.Nat.fix_eq` / `WellFounded.fix_eq`.
+    /// Returns `Ok(None)` (falling back to `Unsupported::WellFounded`) for any
+    /// shape outside single-definition packed-`PSigma` fixpoints without a
+    /// compiled match in the unfolded body, or if K1 does not accept the proof.
+    fn well_founded_equation_theorems(
+        &mut self,
+        definition: &DefinitionVal,
+        suffix: Suffix,
+    ) -> Result<Option<Vec<Declaration>>, NatDefinitionElabError> {
+        let saved = self.txn.lctx.clone();
+        let result = self.well_founded_equation_theorems_inner(definition, suffix);
+        self.txn.lctx = saved;
+        result
+    }
+
+    fn well_founded_equation_theorems_inner(
+        &mut self,
+        definition: &DefinitionVal,
+        suffix: Suffix,
+    ) -> Result<Option<Vec<Declaration>>, NatDefinitionElabError> {
+        let telescope = self.equation_telescope(definition, definition.value.clone())?;
+        let (head, fix_args) = spine_args(&telescope.body);
+        let ExprNode::Const {
+            name: fix_name,
+            levels: fix_levels,
+        } = head.node()
+        else {
+            return Ok(None);
+        };
+        let fix_eq_name = if *fix_name == Name::from_components(["WellFounded", "Nat", "fix"])
+            && fix_args.len() == 5
+        {
+            Name::from_components(["WellFounded", "Nat", "fix_eq"])
+        } else if *fix_name == Name::from_components(["WellFounded", "fix"]) && fix_args.len() == 6
+        {
+            Name::from_components(["WellFounded", "fix_eq"])
+        } else {
+            return Ok(None);
+        };
+        if !self.txn.env.contains(&fix_eq_name) {
+            return Ok(None);
+        }
+        let functional = &fix_args[fix_args.len() - 2];
+        let current = &fix_args[fix_args.len() - 1];
+        let packed_vars = unpack_psigma_all(current);
+        let mut varying_indices = Vec::with_capacity(packed_vars.len());
+        for var in &packed_vars {
+            let ExprNode::FVar { id } = var.node() else {
+                return Ok(None);
+            };
+            let Some(index) = telescope.locals.iter().position(|local| local == id) else {
+                return Ok(None);
+            };
+            if varying_indices.contains(&index) {
+                return Ok(None);
+            }
+            varying_indices.push(index);
+        }
+        if varying_indices.is_empty() {
+            return Ok(None);
+        }
+        let pack_depth = varying_indices.len() - 1;
+        let Some((cont_id, body)) =
+            self.unwrap_wf_functional(functional, &telescope.locals, &varying_indices)?
+        else {
+            return Ok(None);
+        };
+        let levels: Vec<Level> = definition
+            .base
+            .level_params
+            .iter()
+            .cloned()
+            .map(Level::param)
+            .collect();
+        let def_const = Expr::const_(definition.base.name.clone(), levels);
+        let has_ite = self.txn.env.contains(&Name::from_components(["ite"]));
+        let Some(rhs) = self.rewrite_wf_equation_rhs(
+            &body,
+            &cont_id,
+            &def_const,
+            &telescope.locals,
+            &varying_indices,
+            pack_depth,
+            has_ite,
+        )?
+        else {
+            return Ok(None);
+        };
+        if compiled_match(&self.txn.env, &rhs) || mentions_well_founded(&rhs) {
+            return Ok(None);
+        }
+        let fix_eq_proof = app_n(
+            Expr::const_(fix_eq_name, fix_levels.clone()),
+            fix_args.iter().cloned(),
+        );
+        let value = self.close_locals(&telescope.locals, fix_eq_proof, false)?;
+        let verify_thm =
+            |this: &mut Self, decl: &Declaration| -> Result<bool, NatDefinitionElabError> {
+                let remaining = if this.txn.budget.max_heartbeats == 0 {
+                    u64::MAX
+                } else {
+                    this.txn
+                        .budget
+                        .max_heartbeats
+                        .saturating_sub(this.txn.budget.heartbeats_consumed)
+                };
+                let outcome = fln_kernel::check(
+                    &this.txn.env,
+                    decl,
+                    this.kernel
+                        .narrowed(this.kernel.steps.min(remaining), this.kernel.depth),
+                );
+                let consumed = match &outcome {
+                    Outcome::Complete(Verdict::Accepted { consumption })
+                    | Outcome::Complete(Verdict::Rejected { consumption, .. }) => {
+                        consumption.steps_used
+                    }
+                    Outcome::Inconclusive(problem) => match &problem.cause {
+                        fln_core::outcome::InconclusiveCause::ResourceExhausted { usage }
+                            if matches!(
+                                usage.reason,
+                                fln_core::diag::ResourceReason::ExecutionSteps
+                            ) =>
+                        {
+                            usage.observed
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                this.txn.budget.heartbeats_consumed =
+                    this.txn.budget.heartbeats_consumed.saturating_add(consumed);
+                match outcome {
+                    Outcome::Complete(Verdict::Accepted { .. }) => Ok(true),
+                    Outcome::Complete(Verdict::Rejected { .. }) => Ok(false),
+                    outcome => Err(failure(SourceInferenceError::TypeObligation(Box::new(
+                        outcome,
+                    )))),
+                }
+            };
+        match suffix {
+            Suffix::Equation => {
+                let rhs_eq = expand_head(rhs)?;
+                let statement = self.equality(&telescope, rhs_eq);
+                let type_ = self.close_locals(&telescope.locals, statement, true)?;
+                let thm = self.theorem(
+                    equation_name(&definition.base.name, 1),
+                    definition,
+                    type_,
+                    value,
+                );
+                Ok(verify_thm(self, &thm)?.then(|| vec![thm]))
+            }
+            Suffix::Def => {
+                let statement = self.equality(&telescope, rhs);
+                let type_ = self.close_locals(&telescope.locals, statement, true)?;
+                let type_ = self.let_to_have(&type_, &definition.base.level_params)?;
+                let thm = self.theorem(
+                    Name::str(definition.base.name.clone(), "eq_def"),
+                    definition,
+                    type_,
+                    value,
+                );
+                Ok(verify_thm(self, &thm)?.then(|| vec![thm]))
+            }
+            Suffix::Unfold => {
+                let eq_def_name = Name::str(definition.base.name.clone(), "eq_def");
+                let mut declarations = Vec::new();
+                let eq_def_type = match self.txn.env.find(&eq_def_name) {
+                    Some(info) => info.constant_val().type_.clone(),
+                    None => {
+                        let statement = self.equality(&telescope, rhs);
+                        let type_ = self.close_locals(&telescope.locals, statement, true)?;
+                        let type_ = self.let_to_have(&type_, &definition.base.level_params)?;
+                        let thm =
+                            self.theorem(eq_def_name.clone(), definition, type_.clone(), value);
+                        if !verify_thm(self, &thm)? {
+                            return Ok(None);
+                        }
+                        declarations.push(thm);
+                        type_
+                    }
+                };
+                declarations.push(self.const_unfold(
+                    definition,
+                    &eq_def_type,
+                    Some(eq_def_name),
+                )?);
+                Ok(Some(declarations))
+            }
+        }
+    }
+
+    /// Unwrap `uncurry_well_founded_value`'s `PSigma.casesOn` layers and outer
+    /// continuation lambda, substituting the original telescope locals for the
+    /// unpacked varying parameters.
+    fn unwrap_wf_functional(
+        &mut self,
+        functional: &Expr,
+        locals: &[FVarId],
+        varying_indices: &[usize],
+    ) -> Result<Option<(FVarId, Expr)>, NatDefinitionElabError> {
+        let mut cursor = functional.clone();
+        if varying_indices.len() == 1 {
+            let ExprNode::Lam { body, .. } = cursor.node() else {
+                return Ok(None);
+            };
+            cursor = self.substitute(body, &Expr::fvar(locals[varying_indices[0]].clone()))?;
+        } else {
+            let psigma_cases = Name::from_components(["PSigma", "casesOn"]);
+            for step in 0..(varying_indices.len() - 1) {
+                self.tick()?;
+                let ExprNode::Lam { body: outer, .. } = cursor.node() else {
+                    return Ok(None);
+                };
+                let tail_id = FVarId(self.fresh_name()?);
+                let opened = self.substitute(outer, &Expr::fvar(tail_id.clone()))?;
+                let (head, args) = spine_args(&opened);
+                if !matches!(head.node(), ExprNode::Const { name, .. } if *name == psigma_cases)
+                    || args.len() != 5
+                {
+                    return Ok(None);
+                }
+                if !matches!(args[3].node(), ExprNode::FVar { id } if *id == tail_id) {
+                    return Ok(None);
+                }
+                let minor = &args[4];
+                if minor
+                    .abstract_fvar(&tail_id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?
+                    .has_loose_bvar(0)
+                {
+                    return Ok(None);
+                }
+                let ExprNode::Lam {
+                    body: after_fst, ..
+                } = minor.node()
+                else {
+                    return Ok(None);
+                };
+                let after_fst = self.substitute(
+                    after_fst,
+                    &Expr::fvar(locals[varying_indices[step]].clone()),
+                )?;
+                if step + 2 == varying_indices.len() {
+                    let ExprNode::Lam {
+                        body: after_snd, ..
+                    } = after_fst.node()
+                    else {
+                        return Ok(None);
+                    };
+                    cursor = self.substitute(
+                        after_snd,
+                        &Expr::fvar(locals[varying_indices[step + 1]].clone()),
+                    )?;
+                } else {
+                    cursor = after_fst;
+                }
+            }
+        }
+        let ExprNode::Lam { body, .. } = cursor.node() else {
+            return Ok(None);
+        };
+        let cont_id = FVarId(self.fresh_name()?);
+        let body = self.substitute(body, &Expr::fvar(cont_id.clone()))?;
+        Ok(Some((cont_id, body)))
+    }
+
+    /// Rewrite well-founded continuation calls `cont packed proof` back into
+    /// recursive calls `f args...`, strip WF conditional `MData`, and collapse
+    /// non-dependent `dite` wrappers back to `ite`.
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_wf_equation_rhs(
+        &mut self,
+        root: &Expr,
+        cont_id: &FVarId,
+        def_const: &Expr,
+        locals: &[FVarId],
+        varying_indices: &[usize],
+        pack_depth: usize,
+        has_ite: bool,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        enum Task {
+            Visit(Expr),
+            BuildApp,
+            BuildRecCall(usize),
+            BuildLam(Name, BinderInfo),
+            BuildForall(Name, BinderInfo),
+            BuildLet(Name, bool),
+            BuildProj(Name, u64),
+        }
+        let mut tasks = vec![Task::Visit(root.clone())];
+        let mut built: Vec<Expr> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            self.tick()?;
+            match task {
+                Task::Visit(mut expr) => {
+                    while let ExprNode::MData { expr: inner, .. } = expr.node() {
+                        expr = inner.clone();
+                    }
+                    match expr.node() {
+                        ExprNode::FVar { id } if id == cont_id => return Ok(None),
+                        ExprNode::App { f, a } => {
+                            if let ExprNode::App {
+                                f: cont_head,
+                                a: packed_arg,
+                            } = f.node()
+                                && matches!(cont_head.node(), ExprNode::FVar { id } if id == cont_id)
+                            {
+                                let Some(unpacked) = unpack_psigma_depth(packed_arg, pack_depth)
+                                else {
+                                    return Ok(None);
+                                };
+                                let count = unpacked.len();
+                                tasks.push(Task::BuildRecCall(count));
+                                for arg in unpacked.into_iter().rev() {
+                                    tasks.push(Task::Visit(arg));
+                                }
+                                continue;
+                            }
+                            tasks.push(Task::BuildApp);
+                            tasks.push(Task::Visit(a.clone()));
+                            tasks.push(Task::Visit(f.clone()));
+                        }
+                        ExprNode::Lam {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => {
+                            tasks.push(Task::BuildLam(binder_name.clone(), *binder_info));
+                            tasks.push(Task::Visit(body.clone()));
+                            tasks.push(Task::Visit(binder_type.clone()));
+                        }
+                        ExprNode::ForallE {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => {
+                            tasks.push(Task::BuildForall(binder_name.clone(), *binder_info));
+                            tasks.push(Task::Visit(body.clone()));
+                            tasks.push(Task::Visit(binder_type.clone()));
+                        }
+                        ExprNode::LetE {
+                            decl_name,
+                            type_,
+                            value,
+                            body,
+                            non_dep,
+                        } => {
+                            tasks.push(Task::BuildLet(decl_name.clone(), *non_dep));
+                            tasks.push(Task::Visit(body.clone()));
+                            tasks.push(Task::Visit(value.clone()));
+                            tasks.push(Task::Visit(type_.clone()));
+                        }
+                        ExprNode::Proj {
+                            struct_name,
+                            idx,
+                            expr,
+                        } => {
+                            tasks.push(Task::BuildProj(struct_name.clone(), *idx));
+                            tasks.push(Task::Visit(expr.clone()));
+                        }
+                        _ => built.push(expr),
+                    }
+                }
+                Task::BuildRecCall(count) => {
+                    let start = built
+                        .len()
+                        .checked_sub(count)
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let varying_args = built.split_off(start);
+                    let mut all_args: Vec<Expr> = locals.iter().cloned().map(Expr::fvar).collect();
+                    for (slot, arg) in varying_indices.iter().zip(varying_args) {
+                        all_args[*slot] = arg;
+                    }
+                    built.push(app_n(def_const.clone(), all_args));
+                }
+                Task::BuildApp => {
+                    let a = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let f = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let mut rebuilt = Expr::app(f, a);
+                    if has_ite {
+                        let (head, args) = spine_args(&rebuilt);
+                        if let ExprNode::Const { name, levels } = head.node()
+                            && *name == Name::from_components(["dite"])
+                            && args.len() == 5
+                            && let ExprNode::Lam {
+                                body: then_body, ..
+                            } = args[3].node()
+                            && let ExprNode::Lam {
+                                body: else_body, ..
+                            } = args[4].node()
+                            && !then_body.has_loose_bvar(0)
+                            && !else_body.has_loose_bvar(0)
+                        {
+                            let dummy = Expr::sort(Level::zero());
+                            let then_val = then_body
+                                .subst_loose(0, std::slice::from_ref(&dummy))
+                                .map_err(|_| failure(SourceInferenceError::Scope))?;
+                            let else_val = else_body
+                                .subst_loose(0, std::slice::from_ref(&dummy))
+                                .map_err(|_| failure(SourceInferenceError::Scope))?;
+                            rebuilt = app_n(
+                                Expr::const_(Name::from_components(["ite"]), levels.clone()),
+                                [
+                                    args[0].clone(),
+                                    args[1].clone(),
+                                    args[2].clone(),
+                                    then_val,
+                                    else_val,
+                                ],
+                            );
+                        }
+                    }
+                    built.push(rebuilt);
+                }
+                Task::BuildLam(name, info) => {
+                    let body = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let ty = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    built.push(Expr::lam(name, ty, body, info));
+                }
+                Task::BuildForall(name, info) => {
+                    let body = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let ty = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    built.push(Expr::forall_e(name, ty, body, info));
+                }
+                Task::BuildLet(name, non_dep) => {
+                    let body = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let val = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let ty = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    built.push(Expr::let_e(name, ty, val, body, non_dep));
+                }
+                Task::BuildProj(struct_name, idx) => {
+                    let inner = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    built.push(Expr::proj(struct_name, idx, inner));
+                }
+            }
+        }
+        Ok(built.pop())
     }
 
     /// The source matcher supplies only the right-hand side. Split the
@@ -1080,6 +1717,51 @@ impl Context {
         let sort = self.whnf(&sort)?;
         Ok(matches!(sort.node(), ExprNode::Sort { level } if level == &Level::zero()))
     }
+}
+
+fn unpack_psigma_all(mut expr: &Expr) -> Vec<Expr> {
+    let psigma_mk = Name::from_components(["PSigma", "mk"]);
+    let mut parts = Vec::new();
+    loop {
+        while let ExprNode::MData { expr: inner, .. } = expr.node() {
+            expr = inner;
+        }
+        let (head, args) = spine_args(expr);
+        if matches!(head.node(), ExprNode::Const { name, .. } if *name == psigma_mk)
+            && args.len() == 4
+        {
+            parts.push(args[2].clone());
+            if let ExprNode::App { a, .. } = expr.node() {
+                expr = a;
+                continue;
+            }
+        }
+        parts.push(expr.clone());
+        return parts;
+    }
+}
+
+fn unpack_psigma_depth(mut expr: &Expr, depth: usize) -> Option<Vec<Expr>> {
+    let psigma_mk = Name::from_components(["PSigma", "mk"]);
+    let mut parts = Vec::with_capacity(depth + 1);
+    for _ in 0..depth {
+        while let ExprNode::MData { expr: inner, .. } = expr.node() {
+            expr = inner;
+        }
+        let (head, args) = spine_args(expr);
+        if !matches!(head.node(), ExprNode::Const { name, .. } if *name == psigma_mk)
+            || args.len() != 4
+        {
+            return None;
+        }
+        parts.push(args[2].clone());
+        let ExprNode::App { a, .. } = expr.node() else {
+            return None;
+        };
+        expr = a;
+    }
+    parts.push(expr.clone());
+    Some(parts)
 }
 
 fn contains_dependent_let(expr: &Expr) -> bool {
@@ -1339,11 +2021,23 @@ pub fn realize(
     if context.proposition_typed(&definition)? {
         return Ok(Vec::new());
     }
+    let definition = match context.replace_lifted_local_functions(&definition)? {
+        Some(rewritten) => DefinitionVal {
+            value: rewritten,
+            ..definition
+        },
+        None => definition,
+    };
     if let Some(mut reason) = unsupported_reason(env, &declaration, &definition.value) {
         // A definition by pattern matching, non-recursive or structural: its equations from
         // its recorded `match`.
         let well_founded = mentions_well_founded(&definition.value);
         if matches!(reason, Unsupported::CompiledMatch | Unsupported::Recursive) && well_founded {
+            if let Some(declarations) =
+                context.well_founded_equation_theorems(&definition, suffix)?
+            {
+                return Ok(declarations);
+            }
             reason = Unsupported::WellFounded;
         }
         if matches!(reason, Unsupported::CompiledMatch | Unsupported::Recursive) {
@@ -1449,14 +2143,23 @@ pub fn simple_equation_candidate(
     let Some(definition) = safe_definition(env, declaration).cloned() else {
         return Ok(None);
     };
-    if is_matcher_name(declaration)
-        || unsupported_reason(env, declaration, &definition.value).is_some()
-        || applies_local_matcher(env, &definition.value)
-    {
+    if is_matcher_name(declaration) {
         return Ok(None);
     }
     let mut context = Context::new(env, kernel);
     if context.proposition_typed(&definition)? {
+        return Ok(None);
+    }
+    let definition = match context.replace_lifted_local_functions(&definition)? {
+        Some(rewritten) => DefinitionVal {
+            value: rewritten,
+            ..definition
+        },
+        None => definition,
+    };
+    if unsupported_reason(env, declaration, &definition.value).is_some()
+        || applies_local_matcher(env, &definition.value)
+    {
         return Ok(None);
     }
     context.simple_equation(&definition).map(Some)

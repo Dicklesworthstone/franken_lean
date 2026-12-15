@@ -42,6 +42,7 @@ type NamedSimpSelection = (Vec<scope::simp::SimpEntry>, BTreeSet<Name>);
 
 struct SimpaCompletion {
     evidence: Typed,
+    deferred_evidence: Option<Typed>,
     holes: Vec<MVarId>,
     prior_holes: HashSet<MVarId>,
     use_reducible: bool,
@@ -750,13 +751,86 @@ impl Context {
         }
         if !trial.equations.is_empty()
             || !trial.postponed_eliminators.is_empty()
-            || term.value.has_expr_mvar()
             || term.value.has_level_mvar()
-            || term.type_.has_expr_mvar()
             || term.type_.has_level_mvar()
         {
             return Ok(None);
         }
+        // Mirror Lean 4's `elabSimpTheorem` (`abstractMVars`): abstract fresh
+        // unassigned placeholder metavariables (such as `_` in
+        // `simp [(Nat.succ_ne_self _).symm]`) into implicit binders so the rule
+        // is closed, indexed by head in `PostRuleIndex`, and never re-elaborated
+        // from syntax at every subterm.
+        let term = if term.value.has_expr_mvar() || term.type_.has_expr_mvar() {
+            let mut mvar_set = trial.txn.mvars.collect_mvars(&term.type_);
+            mvar_set.extend(trial.txn.mvars.collect_mvars(&term.value));
+            let mut mvars: Vec<MVarId> = mvar_set.into_iter().collect();
+            mvars.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut binders: Vec<(FVarId, Name, Expr)> = Vec::new();
+            for id in mvars {
+                if self.txn.mvars.get_decl(&id).is_some() {
+                    return Ok(None);
+                }
+                let Some(decl) = trial.txn.mvars.get_decl(&id).cloned() else {
+                    return Ok(None);
+                };
+                if decl.kind == MetavarKind::SyntheticOpaque || decl.delayed.is_some() {
+                    return Ok(None);
+                }
+                let mvar_type = trial.instantiate(&decl.type_)?;
+                if mvar_type.has_expr_mvar() || mvar_type.has_level_mvar() {
+                    return Ok(None);
+                }
+                if !collect_expr_fvars(&[&mvar_type])
+                    .iter()
+                    .all(|fvar| self.txn.lctx.find(fvar).is_some())
+                {
+                    return Ok(None);
+                }
+                let fresh = FVarId(trial.fresh_name()?);
+                if trial
+                    .txn
+                    .assign_mvar(
+                        id,
+                        Expr::fvar(fresh.clone()),
+                        AssignmentJustification::Tactic {
+                            tactic_name: Name::from_components(["simp_abstract_mvars"]),
+                        },
+                    )
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                binders.push((fresh, decl.user_name, mvar_type));
+            }
+            let mut value = trial.instantiate(&term.value)?;
+            let mut type_ = trial.instantiate(&term.type_)?;
+            for (fresh, user_name, mvar_type) in binders.into_iter().rev() {
+                let Ok(abs_val) = value.abstract_fvar(&fresh, 0) else {
+                    return Ok(None);
+                };
+                let Ok(abs_ty) = type_.abstract_fvar(&fresh, 0) else {
+                    return Ok(None);
+                };
+                value = Expr::lam(
+                    user_name.clone(),
+                    mvar_type.clone(),
+                    abs_val,
+                    BinderInfo::Implicit,
+                );
+                type_ = Expr::forall_e(user_name, mvar_type, abs_ty, BinderInfo::Implicit);
+            }
+            if value.has_expr_mvar()
+                || value.has_level_mvar()
+                || type_.has_expr_mvar()
+                || type_.has_level_mvar()
+            {
+                return Ok(None);
+            }
+            Typed { value, type_ }
+        } else {
+            term
+        };
         let Ok(table) = crate::reducibility::table(&self.txn.env) else {
             return Ok(None);
         };
@@ -3241,7 +3315,16 @@ impl Context {
         post_index: &PostRuleIndex,
         permute: bool,
     ) -> Result<NodeFirstExpr, NatDefinitionElabError> {
-        self.simp_post_node_first_expr_cached(expr, rules, premise_rules, post_index, permute, None)
+        self.simp_post_node_first_expr_cached(
+            expr,
+            rules,
+            premise_rules,
+            post_index,
+            permute,
+            None,
+            None,
+            false,
+        )
     }
 
     fn simp_can_cache_no_match(&self, lctx: &LocalContext, rules: &[SimpRule<'_>]) -> bool {
@@ -3272,7 +3355,8 @@ impl Context {
     /// Like [`Self::simp_post_node_first_expr`], reusing a per-call set of closed
     /// subterms already proven to match no rule in `post_index` under the fixed
     /// local context (avoiding O(steps × nodes) re-matching of unchanged subtrees).
-    fn simp_post_node_first_expr_cached(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn simp_post_node_first_expr_cached(
         &mut self,
         expr: &Expr,
         rules: &[SimpRule<'_>],
@@ -3280,6 +3364,8 @@ impl Context {
         post_index: &PostRuleIndex,
         permute: bool,
         mut no_match: Option<&mut HashSet<(Expr, bool)>>,
+        fixed_point_nodes: Option<&HashSet<Expr>>,
+        enter_binders: bool,
     ) -> Result<NodeFirstExpr, NatDefinitionElabError> {
         if expr.has_expr_mvar() || expr.has_level_mvar() {
             return Ok(NodeFirstExpr::FallbackFull);
@@ -3292,7 +3378,7 @@ impl Context {
         let mut pending = vec![(expr, false, false)];
         let mut visited = HashSet::new();
         let mut root_apps: HashMap<Name, Vec<Vec<SimpArgKey>>> = HashMap::new();
-        let mut candidates: Vec<usize> = Vec::new();
+        let mut candidates: Vec<(usize, Option<&SimpKey>)> = Vec::new();
         let mut position = 0usize;
         while let Some((term, exit, prefix_only)) = pending.pop() {
             self.tick()?;
@@ -3344,6 +3430,34 @@ impl Context {
             if term.has_loose_bvars() {
                 continue;
             }
+            if fixed_point_nodes.is_some_and(|frozen| frozen.contains(term)) {
+                continue;
+            }
+            if enter_binders
+                && !prefix_only
+                && matches!(
+                    term.node(),
+                    ExprNode::Lam { body, .. }
+                        | ExprNode::ForallE { body, .. }
+                        | ExprNode::LetE {
+                            non_dep: true,
+                            body,
+                            ..
+                        } if body.has_loose_bvars()
+                )
+            {
+                match self.simp_post_node_first_single_binder(
+                    term,
+                    rules,
+                    premise_rules,
+                    post_index,
+                    permute,
+                    fixed_point_nodes,
+                )? {
+                    NodeFirstExpr::NoClosedMatch => {}
+                    hit => return Ok(hit),
+                }
+            }
             root_apps.clear();
             if !self.simp_root_index_into(term, &table, &mut root_apps)? {
                 return Ok(NodeFirstExpr::FallbackFull);
@@ -3354,14 +3468,14 @@ impl Context {
                     || !simp_rigid_app_arity(&self.txn.env, &table, &self.txn.lctx, term, min_arity)
                         .is_some_and(|arity| arity < min_arity)
                 {
-                    candidates.push(rule_idx);
+                    candidates.push((rule_idx, None));
                 }
             }
             for head in root_apps.keys() {
                 if let Some(bucket) = post_index.by_head.get(head) {
                     for (rule_idx, key) in bucket {
                         if SimpTargetIndex::admits_map(&root_apps, key) {
-                            candidates.push(*rule_idx);
+                            candidates.push((*rule_idx, Some(key)));
                         }
                     }
                 }
@@ -3375,13 +3489,53 @@ impl Context {
                 continue;
             }
             if candidates.len() > 1 {
-                candidates.sort_unstable();
-                candidates.dedup();
+                // Order candidates ahead of time by Lean 4's `rewrite?` / `DiscrTree`
+                // precedence: earlier theorem set, higher priority, wildcard-first
+                // key path (so e.g. `Nat.mul_add` precedes `Nat.add_mul` on
+                // `(b + 1) * (k + 1)`), then rule index. When `!permute`, the very
+                // first matching candidate wins immediately with zero wasted trials.
+                let priority_of = |idx: usize| match &rules[idx] {
+                    SimpRule::Global(entry) => entry.priority,
+                    _ => 1000,
+                };
+                candidates.sort_unstable_by(|&(a_idx, a_key), &(b_idx, b_key)| {
+                    post_index.groups[a_idx]
+                        .cmp(&post_index.groups[b_idx])
+                        .then_with(|| priority_of(b_idx).cmp(&priority_of(a_idx)))
+                        .then_with(|| match (a_key, b_key) {
+                            (Some(ak), Some(bk)) => ak.discr_cmp(bk),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        })
+                        .then_with(|| a_idx.cmp(&b_idx))
+                });
+                candidates.dedup_by_key(|(idx, _)| *idx);
             }
-            type ChosenNodeMatch = (Box<Context>, usize, usize, (Typed, Expr, bool), SimpPlace);
+            type ChosenNodeMatch = (
+                Box<Context>,
+                usize,
+                usize,
+                u32,
+                (Typed, Expr, bool),
+                SimpPlace,
+            );
             let mut chosen: Option<ChosenNodeMatch> = None;
-            for &rule_idx in &candidates {
+            for &(rule_idx, _) in &candidates {
                 let rule = &rules[rule_idx];
+                let rule_group = post_index.groups[rule_idx];
+                let rule_priority = match rule {
+                    SimpRule::Global(entry) => entry.priority,
+                    _ => 1000,
+                };
+                if let Some((_, _, chosen_group, chosen_priority, _, _)) = &chosen {
+                    if rule_group > *chosen_group {
+                        break;
+                    }
+                    if rule_group == *chosen_group && rule_priority < *chosen_priority {
+                        continue;
+                    }
+                }
                 if !self.simp_rule_may_rewrite(rule, term)? {
                     continue;
                 }
@@ -3422,10 +3576,9 @@ impl Context {
                     self.txn.budget.heartbeats_consumed = spent;
                     return Ok(NodeFirstExpr::Matched(hit.0, hit.1, hit.2));
                 }
-                let rule_group = post_index.groups[rule_idx];
                 let earlier = match &chosen {
                     None => true,
-                    Some((_, chosen_idx, chosen_group, _, chosen_place)) => {
+                    Some((_, chosen_idx, chosen_group, _, _, chosen_place)) => {
                         let result = trial.simp_place_precedes(
                             rules,
                             rule_idx,
@@ -3439,10 +3592,10 @@ impl Context {
                     }
                 };
                 if earlier {
-                    chosen = Some((trial, rule_idx, rule_group, hit, place));
+                    chosen = Some((trial, rule_idx, rule_group, rule_priority, hit, place));
                 }
             }
-            if let Some((winner, _, _, (evidence, occurrence, reverse), _)) = chosen {
+            if let Some((winner, _, _, _, (evidence, occurrence, reverse), _)) = chosen {
                 let spent = self.txn.budget.heartbeats_consumed;
                 *self = *winner;
                 self.txn.budget.heartbeats_consumed = spent;
@@ -3468,6 +3621,7 @@ impl Context {
         target_index: Option<&SimpTargetIndex>,
         permute: bool,
         no_match: Option<&mut HashSet<(Expr, bool)>>,
+        fixed_point_nodes: Option<&HashSet<Expr>>,
     ) -> Result<NodeFirstStep, NatDefinitionElabError> {
         if post_index.has_auto_unfold || target.has_expr_mvar() || target.has_level_mvar() {
             return Ok(NodeFirstStep::FallbackFull);
@@ -3476,7 +3630,9 @@ impl Context {
             && let Some((evidence, occurrence)) = self.simp_decide_evidence(target)?
         {
             match self.rewrite_transport(goal, evidence, &occurrence, false, false) {
-                Ok((next_goal, value)) => return Ok(NodeFirstStep::Matched(next_goal, value)),
+                Ok((next_goal, value)) => {
+                    return Ok(NodeFirstStep::Matched(next_goal, value, None));
+                }
                 Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
                     TacticError::RewriteNoMatch,
                 ))) => {}
@@ -3505,7 +3661,7 @@ impl Context {
             match self.unfold_simp_rule(rule, target)? {
                 UnfoldResult::Changed(next_target) => {
                     let (child, next_goal) = self.proof_goal(next_target)?;
-                    return Ok(NodeFirstStep::Matched(next_goal, child));
+                    return Ok(NodeFirstStep::Matched(next_goal, child, None));
                 }
                 UnfoldResult::Unchanged | UnfoldResult::NotDefinition => {}
             }
@@ -3518,17 +3674,27 @@ impl Context {
             post_index,
             permute,
             no_match,
+            fixed_point_nodes,
+            true,
         );
         self.charge_rewrite_trial(&trial);
         match hit? {
             NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                let replacement = trial
+                    .whnf(&evidence.type_)
+                    .ok()
+                    .and_then(|ty| equality_target(&ty))
+                    .and_then(|(_, _, from, to)| {
+                        trial.instantiate(if reverse { &from } else { &to }).ok()
+                    });
                 match trial.rewrite_transport(goal, evidence, &occurrence, reverse, false) {
                     Ok((next_goal, value)) => {
                         self.charge_rewrite_trial(&trial);
                         let spent = self.txn.budget.heartbeats_consumed;
                         *self = *trial;
                         self.txn.budget.heartbeats_consumed = spent;
-                        return Ok(NodeFirstStep::Matched(next_goal, value));
+                        let step_rewrite = replacement.map(|result| (occurrence, result));
+                        return Ok(NodeFirstStep::Matched(next_goal, value, step_rewrite));
                     }
                     Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
                         TacticError::RewriteNoMatch,
@@ -3565,7 +3731,7 @@ impl Context {
                         let spent = self.txn.budget.heartbeats_consumed;
                         *self = *binder_trial;
                         self.txn.budget.heartbeats_consumed = spent;
-                        Ok(NodeFirstStep::Matched(next_goal, value))
+                        Ok(NodeFirstStep::Matched(next_goal, value, None))
                     }
                     Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
                         TacticError::RewriteNoMatch,
@@ -3593,6 +3759,8 @@ impl Context {
         let (root, mut goal) = self.proof_goal(target.clone())?;
         let mut parents = Vec::new();
         let mut history = vec![target.clone()];
+        let mut step_rewrites: Vec<Option<(Expr, Expr)>> = Vec::new();
+        let mut fixed_point_nodes: HashSet<Expr> = HashSet::new();
         let permute = self.simp_rules_permute(rules)?;
         let mut no_match = self
             .simp_can_cache_no_match(&goal.lctx, rules)
@@ -3605,6 +3773,7 @@ impl Context {
                 if let Some(cache) = no_match.as_mut() {
                     cache.clear();
                 }
+                fixed_point_nodes.clear();
                 cached_lctx_len = goal.lctx.len();
             }
             let target = self.instantiate(&goal.target)?;
@@ -3624,6 +3793,7 @@ impl Context {
             } else {
                 None
             };
+            let mut step_rewrite = None;
             let transition = if pre.is_some() {
                 pre
             } else {
@@ -3641,8 +3811,10 @@ impl Context {
                         index.as_ref(),
                         permute,
                         no_match.as_mut(),
+                        Some(&fixed_point_nodes),
                     )? {
-                        NodeFirstStep::Matched(next_goal, value) => {
+                        NodeFirstStep::Matched(next_goal, value, rw) => {
+                            step_rewrite = rw;
                             (Some((0, (next_goal, value))), false)
                         }
                         NodeFirstStep::NoTheoremMatch => (None, true),
@@ -3696,12 +3868,28 @@ impl Context {
                     return Err(failure(SourceInferenceError::ResourceLimit));
                 }
                 let next_target = self.instantiate(&next_goal.target)?;
-                for previous in &history {
+                let mut cycle_index = None;
+                for (idx, previous) in history.iter().enumerate() {
                     self.tick()?;
                     if self.rewrite_same(previous, &next_target)? {
-                        return Err(error(TacticError::SimplificationCycle));
+                        cycle_index = Some(idx);
+                        break;
                     }
                 }
+                if let Some(idx) = cycle_index {
+                    if let Some(frozen) =
+                        simp_proper_subterm_fixed_point(&step_rewrites, idx, step_rewrite.as_ref())
+                        && fixed_point_nodes.insert(frozen)
+                    {
+                        history.truncate(idx + 1);
+                        step_rewrites.truncate(idx);
+                        parents.push((goal, value));
+                        goal = next_goal;
+                        continue;
+                    }
+                    return Err(error(TacticError::SimplificationCycle));
+                }
+                step_rewrites.push(step_rewrite);
                 history.push(next_target);
                 parents.push((goal, value));
                 goal = next_goal;
@@ -4002,6 +4190,8 @@ impl Context {
         completion: Option<&SimpaCompletion>,
     ) -> Result<(), NatDefinitionElabError> {
         let mut history = vec![self.instantiate(&goal.target)?];
+        let mut step_rewrites: Vec<Option<(Expr, Expr)>> = Vec::new();
+        let mut fixed_point_nodes: HashSet<Expr> = HashSet::new();
         let permute = self.simp_rules_permute(rules)?;
         let post_index = if !self.simp_single_pass {
             Some(self.build_post_rule_index(rules)?)
@@ -4020,6 +4210,7 @@ impl Context {
                 if let Some(cache) = no_match.as_mut() {
                     cache.clear();
                 }
+                fixed_point_nodes.clear();
                 cached_lctx_len = goal.lctx.len();
             }
             let mut advanced = false;
@@ -4051,6 +4242,7 @@ impl Context {
                         return Err(error(TacticError::SimplificationCycle));
                     }
                 }
+                step_rewrites.push(None);
                 history.push(next_target);
                 proof.work.push(Work::Close(goal, value));
                 goal = next_goal;
@@ -4067,6 +4259,7 @@ impl Context {
                         return Err(error(TacticError::SimplificationCycle));
                     }
                 }
+                step_rewrites.push(None);
                 history.push(normalized.clone());
                 let (value, next_goal) = self.proof_goal(normalized)?;
                 proof.work.push(Work::Close(goal, value));
@@ -4078,6 +4271,7 @@ impl Context {
                 Some(idx) => Some(idx),
                 None => self.simp_visited_target_index(&target)?,
             };
+            let mut step_rewrite = None;
             let (node_hit, procedures_only) = if let Some(post_index) = post_index.as_ref() {
                 match self.simp_post_node_first_step(
                     &goal,
@@ -4088,8 +4282,10 @@ impl Context {
                     index.as_ref(),
                     permute,
                     no_match.as_mut(),
+                    Some(&fixed_point_nodes),
                 )? {
-                    NodeFirstStep::Matched(next_goal, value) => {
+                    NodeFirstStep::Matched(next_goal, value, rw) => {
+                        step_rewrite = rw;
                         (Some((0, (next_goal, value))), false)
                     }
                     NodeFirstStep::NoTheoremMatch => (None, true),
@@ -4138,12 +4334,29 @@ impl Context {
                     return Err(failure(SourceInferenceError::ResourceLimit));
                 }
                 let next_target = self.instantiate(&next_goal.target)?;
-                for previous in &history {
+                let mut cycle_index = None;
+                for (idx, previous) in history.iter().enumerate() {
                     self.tick()?;
                     if self.rewrite_same(previous, &next_target)? {
-                        return Err(error(TacticError::SimplificationCycle));
+                        cycle_index = Some(idx);
+                        break;
                     }
                 }
+                if let Some(idx) = cycle_index {
+                    if let Some(frozen) =
+                        simp_proper_subterm_fixed_point(&step_rewrites, idx, step_rewrite.as_ref())
+                        && fixed_point_nodes.insert(frozen)
+                    {
+                        history.truncate(idx + 1);
+                        step_rewrites.truncate(idx);
+                        proof.work.push(Work::Close(goal, value));
+                        goal = next_goal;
+                        steps += 1;
+                        continue;
+                    }
+                    return Err(error(TacticError::SimplificationCycle));
+                }
+                step_rewrites.push(step_rewrite);
                 history.push(next_target);
                 proof.work.push(Work::Close(goal, value));
                 goal = next_goal;
@@ -4170,6 +4383,7 @@ impl Context {
                     }
                 }
                 if !seen {
+                    step_rewrites.push(None);
                     history.push(next_target);
                     proof.work.push(Work::Close(goal, value));
                     goal = next_goal;
@@ -4193,6 +4407,7 @@ impl Context {
                     }
                 }
                 if !seen {
+                    step_rewrites.push(None);
                     history.push(next_target);
                     proof.work.push(Work::Close(goal, value));
                     goal = next_goal;
@@ -4227,6 +4442,7 @@ impl Context {
                             if steps >= MAX_SIMPLIFICATION_STEPS {
                                 return Err(failure(SourceInferenceError::ResourceLimit));
                             }
+                            step_rewrites.push(None);
                             history.push(next_target.clone());
                             let (value, next_goal) = self.proof_goal(next_target)?;
                             proof.work.push(Work::Close(goal, value));
@@ -4325,6 +4541,13 @@ impl Context {
             return Err(failure(SourceInferenceError::UnresolvedHoles {
                 count: unresolved.len(),
             }));
+        }
+        if let Some(original_evidence) = &completion.deferred_evidence {
+            let instantiated_evidence = Typed {
+                type_: self.instantiate(&original_evidence.type_)?,
+                value: self.instantiate(&original_evidence.value)?,
+            };
+            self.validate_simpa_evidence(&instantiated_evidence)?;
         }
         let value = self.instantiate(&instantiated.value)?;
         self.close_proof_goal(goal, value)
@@ -4453,6 +4676,77 @@ enum SimpArgKey {
 const SIMP_KEY_LEVELS: usize = 2;
 
 impl SimpArgKey {
+    fn discr_rank(&self) -> u8 {
+        match self {
+            Self::Any => 0,
+            Self::Other => 1,
+            Self::Sort => 2,
+            Self::ArrowAny => 3,
+            Self::Arrow(_, _) => 4,
+            Self::Lam => 5,
+            Self::LamOther => 6,
+            Self::LamHead(_) | Self::LamApp(_, _) => 7,
+            Self::Lit(_) => 8,
+            Self::Const(_) | Self::App(_, _) => 9,
+        }
+    }
+
+    fn discr_cmp_args(a: &[Self], b: &[Self]) -> std::cmp::Ordering {
+        let len = a.len().max(b.len());
+        for i in 0..len {
+            let lhs = a.get(i).unwrap_or(&Self::Any);
+            let rhs = b.get(i).unwrap_or(&Self::Any);
+            let ord = lhs.discr_cmp(rhs);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    /// Strict total order matching Lean 4's `DiscrTree` wildcard-first traversal:
+    /// `Any` (star) precedes concrete keys at the first differing argument position.
+    fn discr_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Any, Self::Any)
+            | (Self::Other, Self::Other)
+            | (Self::Sort, Self::Sort)
+            | (Self::ArrowAny, Self::ArrowAny)
+            | (Self::Lam, Self::Lam)
+            | (Self::LamOther, Self::LamOther) => Ordering::Equal,
+            (Self::Arrow(d1, b1), Self::Arrow(d2, b2)) => {
+                d1.discr_cmp(d2).then_with(|| b1.discr_cmp(b2))
+            }
+            (Self::Lit(a), Self::Lit(b)) => a
+                .limbs_le()
+                .len()
+                .cmp(&b.limbs_le().len())
+                .then_with(|| a.limbs_le().iter().rev().cmp(b.limbs_le().iter().rev())),
+            (Self::LamHead(n1), Self::LamHead(n2)) => n1.cmp(n2),
+            (Self::LamHead(n1), Self::LamApp(n2, a2)) => {
+                n1.cmp(n2).then_with(|| Self::discr_cmp_args(&[], a2))
+            }
+            (Self::LamApp(n1, a1), Self::LamHead(n2)) => {
+                n1.cmp(n2).then_with(|| Self::discr_cmp_args(a1, &[]))
+            }
+            (Self::LamApp(n1, a1), Self::LamApp(n2, a2)) => {
+                n1.cmp(n2).then_with(|| Self::discr_cmp_args(a1, a2))
+            }
+            (Self::Const(n1), Self::Const(n2)) => n1.cmp(n2),
+            (Self::Const(n1), Self::App(n2, a2)) => {
+                n1.cmp(n2).then_with(|| Self::discr_cmp_args(&[], a2))
+            }
+            (Self::App(n1, a1), Self::Const(n2)) => {
+                n1.cmp(n2).then_with(|| Self::discr_cmp_args(a1, &[]))
+            }
+            (Self::App(n1, a1), Self::App(n2, a2)) => {
+                n1.cmp(n2).then_with(|| Self::discr_cmp_args(a1, a2))
+            }
+            _ => self.discr_rank().cmp(&other.discr_rank()),
+        }
+    }
+
     fn admits(&self, target: &Self) -> bool {
         match (self, target) {
             (Self::Any, _) | (_, Self::Any) => true,
@@ -4499,6 +4793,15 @@ pub(super) struct SimpKey {
     args: Vec<SimpArgKey>,
 }
 
+impl SimpKey {
+    fn discr_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.head
+            .cmp(&other.head)
+            .then_with(|| self.arity.cmp(&other.arity))
+            .then_with(|| SimpArgKey::discr_cmp_args(&self.args, &other.args))
+    }
+}
+
 /// Post-order theorem rules indexed by head symbol for O(node_candidates)
 /// node-first dispatch. Built once per `simplify_goal_with_rules` call.
 pub(super) struct PostRuleIndex {
@@ -4520,9 +4823,84 @@ pub(super) enum NodeFirstExpr {
 }
 
 enum NodeFirstStep {
-    Matched(ProofGoal, Expr),
+    Matched(ProofGoal, Expr, Option<(Expr, Expr)>),
     NoTheoremMatch,
     FallbackFull,
+}
+
+fn strip_outer_mdata(mut expr: &Expr) -> &Expr {
+    while let ExprNode::MData { expr: inner, .. } = expr.node() {
+        expr = inner;
+    }
+    expr
+}
+
+fn expr_contains_subterm(haystack: &Expr, needle: &Expr) -> bool {
+    let needle = strip_outer_mdata(needle);
+    let mut pending = vec![strip_outer_mdata(haystack)];
+    let mut seen = HashSet::new();
+    while let Some(expr) = pending.pop() {
+        let expr = strip_outer_mdata(expr);
+        if !seen.insert(expr.allocation_identity()) {
+            continue;
+        }
+        if expr == needle {
+            return true;
+        }
+        match expr.node() {
+            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => pending.extend([binder_type, body]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => pending.extend([type_, value, body]),
+            ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => pending.push(expr),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_strictly_contains_subterm(haystack: &Expr, needle: &Expr) -> bool {
+    let haystack = strip_outer_mdata(haystack);
+    let needle = strip_outer_mdata(needle);
+    haystack != needle && expr_contains_subterm(haystack, needle)
+}
+
+/// Lean 4's `visitPostContinue` stops re-entering `simpLoop` when rewriting `e_0` to `e_1`
+/// and simplifying proper subterms of `e_1` yields back `e_0` (`e == r.expr`, vendored
+/// `Lean/Meta/Tactic/Simp/Main.lean:710`). Recognize that exact fixed point so we freeze
+/// `e_0` and move on to sibling/ancestor nodes while still refusing genuine root cycles
+/// (such as `h : x = y`, `k : y = x`).
+fn simp_proper_subterm_fixed_point(
+    step_rewrites: &[Option<(Expr, Expr)>],
+    cycle_index: usize,
+    closing_step: Option<&(Expr, Expr)>,
+) -> Option<Expr> {
+    let (e0, e1) = step_rewrites.get(cycle_index)?.as_ref()?;
+    let mut prior_results: Vec<&Expr> = Vec::new();
+    let mut count = 0usize;
+    for step in step_rewrites[cycle_index + 1..]
+        .iter()
+        .map(Option::as_ref)
+        .chain(std::iter::once(closing_step))
+    {
+        let (occ, res) = step?;
+        let strictly_inside = expr_strictly_contains_subterm(e1, occ)
+            || prior_results
+                .iter()
+                .any(|prior| expr_contains_subterm(prior, occ));
+        if !strictly_inside {
+            return None;
+        }
+        prior_results.push(res);
+        count += 1;
+    }
+    (count > 0).then(|| e0.clone())
 }
 
 /// A target's applications by rigid head, with the environment they were read in.

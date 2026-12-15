@@ -192,18 +192,6 @@ impl Context {
     }
 
     fn located_rule_term(&mut self, syntax: &Syntax) -> Result<Typed, NatDefinitionElabError> {
-        // One bounded re-entry into the term driver, as for simp rules. Direct
-        // Syntax clients cannot smuggle another proof driver into this frame.
-        let mut pending = vec![syntax];
-        while let Some(term) = pending.pop() {
-            self.tick()?;
-            if let Syntax::Node { kind, args, .. } = term {
-                if kind == &parser_kind(&["Term", "byTactic"]) {
-                    return Err(error(TacticError::MalformedScript));
-                }
-                pending.extend(args);
-            }
-        }
         self.term(syntax, None)
     }
 
@@ -540,8 +528,29 @@ impl Context {
         args: &[Syntax],
         at: bool,
     ) -> Result<(), NatDefinitionElabError> {
-        let (keyword, sequence, hypothesis) = match (at, args) {
-            (false, [kw, rules]) => (kw, rules, None),
+        let (keyword, sequence, locations, single_hypothesis) = match (at, args) {
+            (false, [kw, rules]) => (
+                kw,
+                rules,
+                RewriteLocations {
+                    hypotheses: Vec::new(),
+                    target: true,
+                    all: false,
+                },
+                false,
+            ),
+            (false, [kw, rules, location]) => {
+                self.txn.lctx = initial.lctx.clone();
+                let locations = self
+                    .rewrite_locations(location)?
+                    .unwrap_or(RewriteLocations {
+                        hypotheses: Vec::new(),
+                        target: true,
+                        all: false,
+                    });
+                let single = !locations.target && !locations.all && locations.hypotheses.len() == 1;
+                (kw, rules, locations, single)
+            }
             (true, [kw, rules, loc, term]) => {
                 expect_atom(loc, "at", "rwa location")?;
                 // The grammar accepts a term. Resolve it in the original
@@ -565,22 +574,26 @@ impl Context {
                 {
                     return Err(error(TacticError::RewriteLocation));
                 }
-                (kw, rules, Some(&local.user_name))
+                (
+                    kw,
+                    rules,
+                    RewriteLocations {
+                        hypotheses: vec![local.user_name.clone()],
+                        target: false,
+                        all: false,
+                    },
+                    true,
+                )
             }
             _ => return Err(error(TacticError::MalformedScript)),
         };
         expect_atom(keyword, "rwa", "rwa keyword")?;
         let rules = self.rewrite_rule_sequence(sequence)?;
-        let locations = RewriteLocations {
-            hypotheses: hypothesis.into_iter().cloned().collect(),
-            target: hypothesis.is_none(),
-            all: false,
-        };
         let boundary = proof.work.len();
         let goal = self.rewrite_explicit_locations(proof, initial, rules, &locations)?;
         self.txn.lctx = goal.lctx.clone();
         if !self.rewrite_reflexivity(&goal)? {
-            let value = if let Some(name) = locations.hypotheses.first() {
+            let value = if single_hypothesis && let Some(name) = locations.hypotheses.first() {
                 let local = goal
                     .lctx
                     .find_by_user_name(name)
@@ -644,12 +657,13 @@ impl Context {
             let RewriteMatch {
                 rule: term,
                 occurrence,
-                premises,
+                mut premises,
                 pre_abstracted,
                 ..
             } = self
                 .instantiate_rewrite_rule_occs(term, &target, reverse, false, &[], occs)?
                 .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
+            self.settle_rewrite_postponed_tactics(&mut premises)?;
             let replacement = self.rewrite_hypothesis_value_with_template(
                 &local,
                 term,
@@ -675,12 +689,13 @@ impl Context {
             let RewriteMatch {
                 rule: term,
                 occurrence,
-                premises,
+                mut premises,
                 pre_abstracted,
                 ..
             } = self
                 .instantiate_rewrite_rule_occs(term, &target, reverse, false, &[], occs)?
                 .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
+            self.settle_rewrite_postponed_tactics(&mut premises)?;
             let (next, value) = self.rewrite_transport_with_template(
                 &goal,
                 term,
@@ -772,7 +787,7 @@ impl Context {
                     let Some(RewriteMatch {
                         rule: term,
                         occurrence,
-                        premises,
+                        mut premises,
                         pre_abstracted,
                         ..
                     }) = trial.instantiate_rewrite_rule_occs(
@@ -786,6 +801,7 @@ impl Context {
                     else {
                         return Ok(None);
                     };
+                    trial.settle_rewrite_postponed_tactics(&mut premises)?;
                     let replacement = trial.rewrite_hypothesis_value_with_template(
                         &local,
                         term,
@@ -823,7 +839,7 @@ impl Context {
                 let Some(RewriteMatch {
                     rule: term,
                     occurrence,
-                    premises,
+                    mut premises,
                     pre_abstracted,
                     ..
                 }) = trial.instantiate_rewrite_rule_occs(
@@ -837,6 +853,7 @@ impl Context {
                 else {
                     return Ok(None);
                 };
+                trial.settle_rewrite_postponed_tactics(&mut premises)?;
                 let (next, value) = trial.rewrite_transport_with_template(
                     &goal,
                     term,

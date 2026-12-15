@@ -30,10 +30,10 @@ pub(in crate::source) struct RewriteMatch {
 /// earlier argument is rewritten.
 #[derive(Clone, Copy)]
 pub(super) struct SimpCastContext<'a> {
-    u: &'a Level,
-    alpha: &'a Expr,
-    start: &'a Expr,
-    witness: &'a FVarId,
+    pub(in crate::source::tactics::rewrite) u: &'a Level,
+    pub(in crate::source::tactics::rewrite) alpha: &'a Expr,
+    pub(in crate::source::tactics::rewrite) start: &'a Expr,
+    pub(in crate::source::tactics::rewrite) witness: &'a FVarId,
 }
 
 use super::*;
@@ -477,6 +477,21 @@ impl Context {
                 || crate::seed::has_nat_add_seed_dependencies(&self.txn.env))
     }
 
+    pub(super) fn settle_rewrite_postponed_tactics(
+        &mut self,
+        premises: &mut Vec<ProofGoal>,
+    ) -> Result<(), NatDefinitionElabError> {
+        if !self.postponed_tactics.is_empty() {
+            self.resolve_instances(false)?;
+            self.flush(false)?;
+            self.resume_postponed_tactics_from(0, false)?;
+            self.resolve_instances(false)?;
+            self.flush(false)?;
+            premises.retain(|premise| !self.txn.mvars.is_assigned(&premise.id));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::source) fn rewrite_proof_term<'a>(
         &mut self,
@@ -494,12 +509,13 @@ impl Context {
         let RewriteMatch {
             rule,
             occurrence,
-            premises,
+            mut premises,
             pre_abstracted,
             ..
         } = self
             .instantiate_rewrite_rule_occs(rule, &original_target, reverse, false, &[], occs)?
             .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
+        self.settle_rewrite_postponed_tactics(&mut premises)?;
         let (next_goal, value) = self.rewrite_transport_with_template(
             &goal,
             rule,
@@ -534,12 +550,13 @@ impl Context {
         let RewriteMatch {
             rule,
             occurrence,
-            premises,
+            mut premises,
             pre_abstracted,
             ..
         } = self
             .instantiate_rewrite_rule_occs(rule, &target, reverse, false, &[], occs)?
             .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
+        self.settle_rewrite_postponed_tactics(&mut premises)?;
         let (next, proof) = self.conv_congr_arg_step_with_template(
             &target,
             rule,
@@ -1048,7 +1065,7 @@ impl Context {
         Ok((template, matched))
     }
 
-    pub(super) fn select_simp_template_with_cast(
+    pub(in crate::source::tactics::rewrite) fn select_simp_template_with_cast(
         &mut self,
         target: &Expr,
         pattern: &Expr,

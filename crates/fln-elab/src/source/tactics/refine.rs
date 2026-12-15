@@ -15,9 +15,9 @@ pub(in crate::source) struct RefinementFrame {
     placeholders: bool,
     /// The first fresh name this refinement's elaboration can take: a hole named from it on
     /// was made by the refinement (the pin's `mvarCounterSaved`).
-    first_name: u64,
+    pub(in crate::source) first_name: u64,
     /// Postponed `by ...` tactics pushed during this refinement.
-    tactic_start: usize,
+    pub(in crate::source) tactic_start: usize,
 }
 
 impl Context {
@@ -219,10 +219,26 @@ impl Context {
         let existing = name
             .as_ref()
             .and_then(|name| self.named_refinement_holes.get(name).cloned());
+        // Compare exactly the telescope captured by a fresh hole. A private
+        // recursive self omitted at creation must not make the same context
+        // look unrelated when a named hole leaves a lambda.
+        let mut locals = Vec::new();
+        for local in self.txn.lctx.decls().to_vec() {
+            self.tick()?;
+            if self.private_self_ids.contains(&local.id)
+                && !type_
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?
+                    .has_loose_bvar(0)
+            {
+                continue;
+            }
+            locals.push(local);
+        }
         let goal = if let Some(goal) = existing {
             // The pin first reuses a hole whose captured context is a prefix.
             // A name never silently becomes fresh in another branch/frame.
-            if !self.txn.lctx.decls().starts_with(goal.lctx.decls()) {
+            if !locals.starts_with(goal.lctx.decls()) {
                 // An assigned value may retain locals shared with this scope. Our
                 // representation applies a closed telescope to captured locals,
                 // so expose that value before checking whether it still captures.
@@ -238,7 +254,7 @@ impl Context {
                     let actual = self.instantiate(&goal.target)?;
                     let mut scoped_value = value.clone();
                     let mut scoped_type = actual.clone();
-                    for local in self.txn.lctx.decls().to_vec() {
+                    for local in &locals {
                         self.tick()?;
                         scoped_value = scoped_value
                             .abstract_fvar(&local.id, 0)
@@ -254,7 +270,7 @@ impl Context {
                             type_: actual,
                         });
                     }
-                } else if goal.lctx.decls().starts_with(self.txn.lctx.decls())
+                } else if goal.lctx.decls().starts_with(&locals)
                     && self
                         .txn
                         .mvars
@@ -289,33 +305,9 @@ impl Context {
             }
             goal
         } else {
-            let mut locals = Vec::new();
             let mut goal_lctx = LocalContext::new();
-            for local in self.txn.lctx.decls().to_vec() {
-                self.tick()?;
-                if self.private_self_ids.contains(&local.id)
-                    && !type_
-                        .abstract_fvar(&local.id, 0)
-                        .is_ok_and(|expr| expr.has_loose_bvar(0))
-                {
-                    continue;
-                }
-                if let Some(value) = &local.value {
-                    goal_lctx.add_let(
-                        local.id.clone(),
-                        local.user_name.clone(),
-                        local.type_.clone(),
-                        value.clone(),
-                    );
-                } else {
-                    goal_lctx.add_param(
-                        local.id.clone(),
-                        local.user_name.clone(),
-                        local.type_.clone(),
-                        local.binder_info,
-                    );
-                }
-                locals.push(local);
+            for local in &locals {
+                eliminate::add_local(&mut goal_lctx, local);
             }
             let mut closed_type = type_.clone();
             for local in locals.iter().rev() {
@@ -922,6 +914,15 @@ impl Context {
         self.flush(false)?;
         self.ensure_tactic_term_type(&term.type_, &goal.target)?;
         if self.resume_postponed_tactics_from(frame.tactic_start, false)? {
+            self.resolve_instances_with_defaults()?;
+            self.flush(false)?;
+        }
+        // Mirror `elabTermWithHoles`'s `synthesizeSyntheticMVars (postpone := .no)`:
+        // postponed `by ...` / `‹...›` tactics inside `refine` (such as `‹_›` in
+        // `refine mt (Nat.le_trans ?_) ‹_›`) must run even while their target still
+        // contains natural holes so `assumption` can unify those holes before
+        // `refuse_new_natural_holes` checks for unassigned placeholders.
+        if self.resume_postponed_tactics_from(frame.tactic_start, true)? {
             self.resolve_instances_with_defaults()?;
             self.flush(false)?;
         }

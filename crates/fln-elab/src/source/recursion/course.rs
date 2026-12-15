@@ -24,6 +24,14 @@ pub(in crate::source) struct Build {
     num_nested: u32,
 }
 
+enum CourseObligation<'a> {
+    Ready(Typed),
+    Deferred {
+        syntax: &'a Syntax,
+        original_recursion: Box<Recursion>,
+    },
+}
+
 impl Context {
     /// The pin builds the motive and the functional from the value's
     /// lambdas. Each equation column is an explicit `@fun`, even when its
@@ -153,8 +161,31 @@ impl Context {
         &mut self,
         syntax: &Syntax,
         expected: Option<Expr>,
+        precomputed_obligation: Option<&Typed>,
     ) -> Result<Typed, NatDefinitionElabError> {
         let expected = expected.ok_or_else(|| error(RecursionError::ResultTypeRequired))?;
+        if let Some(obligation) = precomputed_obligation {
+            let build = self.start_course_of_values(expected.clone())?;
+            let term = self.term(syntax, Some(expected))?;
+            return self.finish_course_of_values(build, obligation.clone(), term);
+        }
+        let expected_inst = self.instantiate(&expected)?;
+        if !expected_inst.has_expr_mvar() && !expected_inst.has_level_mvar() {
+            let original_recursion = self
+                .recursion
+                .clone()
+                .expect("prepared structural candidate");
+            let build = self.start_course_of_values(expected.clone())?;
+            let term = self.term(syntax, Some(expected))?;
+            return self.finish_course_of_values_inner(
+                build,
+                CourseObligation::Deferred {
+                    syntax,
+                    original_recursion: Box::new(original_recursion),
+                },
+                term,
+            );
+        }
         let obligation = self.original_recursive_body_obligation(syntax, Some(expected.clone()))?;
         let build = self.start_course_of_values(expected.clone())?;
         let term = self.term(syntax, Some(expected))?;
@@ -364,6 +395,15 @@ impl Context {
         obligation: Typed,
         term: Typed,
     ) -> Result<Typed, NatDefinitionElabError> {
+        self.finish_course_of_values_inner(build, CourseObligation::Ready(obligation), term)
+    }
+
+    fn finish_course_of_values_inner(
+        &mut self,
+        build: Build,
+        obligation: CourseObligation<'_>,
+        term: Typed,
+    ) -> Result<Typed, NatDefinitionElabError> {
         let Build {
             recursion,
             expected,
@@ -427,6 +467,16 @@ impl Context {
             );
         }
         self.txn.lctx = saved;
+        let obligation = match obligation {
+            CourseObligation::Ready(obligation) => obligation,
+            CourseObligation::Deferred {
+                syntax,
+                original_recursion,
+            } => {
+                self.recursion = Some(*original_recursion);
+                self.original_recursive_body_obligation(syntax, Some(expected.clone()))?
+            }
+        };
         self.recursion = Some(recursion.clone());
         let functional =
             self.extract_course_functional(&recursion, indices.len() + 2, value, functional_type)?;
@@ -838,6 +888,7 @@ impl Context {
             &Name::str(recursion.family.as_ref().unwrap().0.clone(), "below"),
             0,
             parameters,
+            recursion.indices.len(),
             &requested,
         )?;
         for position in &recursion.varying {
@@ -862,6 +913,7 @@ impl Context {
         expected_below: &Name,
         target: usize,
         parameters: usize,
+        caller_indices: usize,
         requested: &[Expr],
     ) -> Result<Expr, NatDefinitionElabError> {
         let (head, mut args) = self.course_spine(&below.type_)?;
@@ -881,7 +933,9 @@ impl Context {
             .saturating_add(dictionary_family.num_nested as usize);
         if target >= motives
             || dictionary_family.num_params as usize != parameters
-            || args.len() != parameters + motives + dictionary_family.num_indices as usize + 1
+            || args.len() != parameters + motives + caller_indices + 1
+            || (name == &Name::str(owner.clone(), "below")
+                && dictionary_family.num_indices as usize != caller_indices)
         {
             return Err(error(RecursionError::NotDecreasing));
         }
@@ -895,9 +949,6 @@ impl Context {
             {
                 return Err(error(RecursionError::NotDecreasing));
             }
-        } else if requested.len() != 1 {
-            // The mutual planner admits only nonindexed nested motives.
-            return Err(error(RecursionError::NotDecreasing));
         }
         // The available dictionary belongs to the caller's family. Its entries can
         // contain results for any sibling; mark the callee's motive, not the caller's.
@@ -907,6 +958,19 @@ impl Context {
         let motive_type = self
             .known_type(&args[motive])?
             .ok_or_else(|| error(RecursionError::NotDecreasing))?;
+        // A nested family's telescope belongs to the motive, not the
+        // inductive that owns below_i. Require the entire indexed key.
+        let mut result = &motive_type;
+        for _ in requested {
+            self.tick()?;
+            let ExprNode::ForallE { body, .. } = result.node() else {
+                return Err(error(RecursionError::NotDecreasing));
+            };
+            result = body;
+        }
+        if requested.is_empty() || !matches!(result.node(), ExprNode::Sort { .. }) {
+            return Err(error(RecursionError::NotDecreasing));
+        }
         let saved = self.txn.lctx.clone();
         let canary = FVarId(self.fresh_name()?);
         self.txn.lctx.add_param(

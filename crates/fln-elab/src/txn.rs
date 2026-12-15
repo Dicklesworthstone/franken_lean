@@ -278,6 +278,7 @@ pub struct ElabTxn {
     pub allow_unsafe: bool,
     pub(crate) checked_locals: Option<std::sync::Arc<crate::constraint::unify::CheckedLocals>>,
     pub(crate) nat_sub_model_cache: crate::constraint::unify::NatSubModelCache,
+    pub(crate) local_facts_cache: crate::constraint::unify::LocalFactsCache,
     pub(crate) registry_cache: crate::instances::RegistryCache,
 }
 
@@ -304,6 +305,7 @@ impl PartialEq for ElabTxn {
             allow_unsafe,
             checked_locals: _,
             nat_sub_model_cache: _,
+            local_facts_cache: _,
             registry_cache: _,
         } = self;
         env == &other.env
@@ -342,6 +344,7 @@ impl ElabTxn {
             allow_unsafe: false,
             checked_locals: None,
             nat_sub_model_cache: crate::constraint::unify::NatSubModelCache::default(),
+            local_facts_cache: crate::constraint::unify::LocalFactsCache::default(),
             registry_cache: crate::instances::RegistryCache::default(),
         }
     }
@@ -535,6 +538,7 @@ impl ElabTxn {
                 self.exposed_candidate = child.exposed_candidate;
                 self.checked_locals = child.checked_locals;
                 self.nat_sub_model_cache = child.nat_sub_model_cache;
+                self.local_facts_cache = child.local_facts_cache;
                 self.registry_cache = child.registry_cache;
                 None
             }

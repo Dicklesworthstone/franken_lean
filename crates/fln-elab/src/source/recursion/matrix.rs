@@ -117,14 +117,40 @@ impl Context {
             instantiated.push(self.instantiate(&argument)?);
         }
         // Implicit arguments up through the decreasing parameter (e.g.
-        // `Nat.mul_pos (Nat.pow_pos h) h`) may still be unsolved holes until
-        // the enclosing application unifies with the branch goal. Leave the
-        // marker intact for the branch's post-flush lowering pass rather than
-        // rejecting an unsolved hole as `NotDecreasing`.
+        // `Nat.mul_pos (Nat.pow_pos h) h` or `simp only [le_log2 (Nat.ne_of_gt n0)]`)
+        // may still be unsolved holes or abstracted bound variables until the
+        // enclosing application or simp rule instantiates them. Even before
+        // deferring, check any already-ground non-decreasing arguments so fixed
+        // parameters that changed request generalization immediately rather than
+        // repeating the whole branch on every pass.
         if instantiated[..=recursion.decreasing]
             .iter()
-            .any(Expr::has_expr_mvar)
+            .any(|arg| arg.has_expr_mvar() || arg.has_loose_bvars())
         {
+            if recursion.course_name.is_some() {
+                let active = self.recursion.replace(recursion.clone());
+                let check = (|| -> Result<(), NatDefinitionElabError> {
+                    for (position, parameter) in recursion.parameters.iter().enumerate() {
+                        self.tick()?;
+                        if position != recursion.decreasing
+                            && !recursion.varying.contains(&position)
+                            && !recursion.indices.contains(&position)
+                            && let Some(arg) = instantiated.get(position)
+                            && !arg.has_expr_mvar()
+                            && !arg.has_loose_bvars()
+                            && !self.fixed_recursive_argument(arg, parameter)?
+                        {
+                            return Err(error(RecursionError::GeneralizeParameter {
+                                owner: recursion.parameters[recursion.decreasing].id.clone(),
+                                position,
+                            }));
+                        }
+                    }
+                    Ok(())
+                })();
+                self.recursion = active;
+                check?;
+            }
             return Ok(value.clone());
         }
         let marker = recursion.marker.clone();
@@ -168,9 +194,29 @@ impl Context {
         result
     }
 
+    fn expr_mentions_deferred_marker(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !expr.has_fvar() {
+            return Ok(false);
+        }
+        let reads = self.elimination_reads(expr)?;
+        Ok(self
+            .recursion
+            .iter()
+            .chain(self.enclosing_recursions.iter())
+            .any(|recursion| {
+                !recursion.pending
+                    && (!recursion.matrix_hypotheses.is_empty() || recursion.course_name.is_some())
+                    && reads.contains(&recursion.marker)
+            }))
+    }
+
     /// Lower recursive calls that [`Self::lower_matrix_call`] deferred while
     /// implicit arguments through the decreasing parameter still contained
-    /// metavariables, before an inner match closes its generalized hypotheses.
+    /// metavariables, before an inner match or tactic goal closes its
+    /// generalized hypotheses / `below` dictionary.
     pub(in crate::source) fn lower_deferred_matrix_calls(
         &mut self,
         value: &Expr,
@@ -247,7 +293,23 @@ impl Context {
                 Task::Node(expr) => {
                     let child = |e: &Expr| done[&e.allocation_identity()].clone();
                     let result = match expr.node() {
-                        ExprNode::App { f, a } => Expr::app(child(f), child(a)),
+                        ExprNode::App { f, a } => {
+                            let f = child(f);
+                            let a = child(a);
+                            // When a tactic such as `simp only [le_log2 (Nat.ne_of_gt n0)]`
+                            // abstracts an implicit decreasing hole into a lambda and then
+                            // applies it to the structural subterm, beta-reduce the redex
+                            // carrying the recursion marker so the call lowers while the
+                            // branch's `below` dictionary is still in scope.
+                            if let ExprNode::Lam { body, .. } = f.node()
+                                && self.expr_mentions_deferred_marker(body)?
+                            {
+                                let reduced = self.substitute(body, &a)?;
+                                self.lower_deferred_matrix_calls(&reduced)?
+                            } else {
+                                Expr::app(f, a)
+                            }
+                        }
                         ExprNode::Lam {
                             binder_name,
                             binder_type,
@@ -276,13 +338,16 @@ impl Context {
                             value,
                             body,
                             non_dep,
-                        } => Expr::let_e(
-                            decl_name.clone(),
-                            child(type_),
-                            child(value),
-                            child(body),
-                            *non_dep,
-                        ),
+                        } => {
+                            let v = child(value);
+                            let b = child(body);
+                            if self.expr_mentions_deferred_marker(&v)? {
+                                let reduced = self.substitute(&b, &v)?;
+                                self.lower_deferred_matrix_calls(&reduced)?
+                            } else {
+                                Expr::let_e(decl_name.clone(), child(type_), v, b, *non_dep)
+                            }
+                        }
                         ExprNode::MData { data, expr } => Expr::mdata(data.clone(), child(expr)),
                         ExprNode::Proj {
                             struct_name,

@@ -143,14 +143,20 @@ impl Context {
         Ok(name)
     }
 
-    fn auto_string(&mut self, value: &str) -> Result<Expr, NatDefinitionElabError> {
+    pub(in crate::source) fn auto_string(
+        &mut self,
+        value: &str,
+    ) -> Result<Expr, NatDefinitionElabError> {
         for _ in value.as_bytes() {
             self.tick()?;
         }
         Ok(Expr::lit(Literal::Str(value.to_owned())))
     }
 
-    fn auto_name(&mut self, name: &Name) -> Result<Expr, NatDefinitionElabError> {
+    pub(in crate::source) fn auto_name(
+        &mut self,
+        name: &Name,
+    ) -> Result<Expr, NatDefinitionElabError> {
         let mut parts = Vec::new();
         let mut cursor = name.clone();
         while !cursor.is_anonymous() {
@@ -178,7 +184,7 @@ impl Context {
         Ok(value)
     }
 
-    fn auto_list(
+    pub(in crate::source) fn auto_list(
         &mut self,
         type_: Expr,
         values: Vec<Expr>,
@@ -196,7 +202,7 @@ impl Context {
         Ok(list)
     }
 
-    fn auto_preresolved(
+    pub(in crate::source) fn auto_preresolved(
         &mut self,
         entries: &[Preresolved],
     ) -> Result<Expr, NatDefinitionElabError> {
@@ -225,7 +231,10 @@ impl Context {
         self.auto_list(constant(&["Lean", "Syntax", "Preresolved"]), values)
     }
 
-    fn auto_raw_identifier(&mut self, name: &Name) -> Result<Expr, NatDefinitionElabError> {
+    pub(in crate::source) fn auto_raw_identifier(
+        &mut self,
+        name: &Name,
+    ) -> Result<Expr, NatDefinitionElabError> {
         let remaining = if self.txn.budget.max_heartbeats == 0 {
             usize::MAX
         } else {

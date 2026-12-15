@@ -107,7 +107,11 @@ fn replayable_target(context: &mut Context, frame: &Frame) -> Result<bool, NatDe
     }
 }
 
-fn ground_locals(context: &mut Context, saved: &Context) -> Result<bool, NatDefinitionElabError> {
+fn instantiated_ground_locals(
+    context: &mut Context,
+    saved: &Context,
+) -> Result<Option<LocalContext>, NatDefinitionElabError> {
+    let mut out = LocalContext::new();
     for local in saved.txn.lctx.decls() {
         context.tick()?;
         // An inferred declaration's private self parameter has a provisional
@@ -116,13 +120,53 @@ fn ground_locals(context: &mut Context, saved: &Context) -> Result<bool, NatDefi
         // The complete local context, including this parameter, stays in the
         // key; all user locals must still be ground before answers are shared.
         if saved.is_private_self(&local.id) && local.value.is_none() {
+            out.add_param(
+                local.id.clone(),
+                local.user_name.clone(),
+                local.type_.clone(),
+                local.binder_info,
+            );
             continue;
         }
-        if !ground(&local.type_) || local.value.as_ref().is_some_and(|value| !ground(value)) {
-            return Ok(false);
+        let inst_type = if ground(&local.type_) {
+            local.type_.clone()
+        } else {
+            saved
+                .txn
+                .instantiate_expr(&local.type_)
+                .map_err(|error| failure(SourceInferenceError::Universe(error)))?
+        };
+        if !ground(&inst_type) {
+            return Ok(None);
+        }
+        if let Some(value) = &local.value {
+            let inst_value = if ground(value) {
+                value.clone()
+            } else {
+                saved
+                    .txn
+                    .instantiate_expr(value)
+                    .map_err(|error| failure(SourceInferenceError::Universe(error)))?
+            };
+            if !ground(&inst_value) {
+                return Ok(None);
+            }
+            out.add_let(
+                local.id.clone(),
+                local.user_name.clone(),
+                inst_type,
+                inst_value,
+            );
+        } else {
+            out.add_param(
+                local.id.clone(),
+                local.user_name.clone(),
+                inst_type,
+                local.binder_info,
+            );
         }
     }
-    Ok(true)
+    Ok(Some(out))
 }
 
 /// Fresh output names are not progress. Variant checks preserve the complete
@@ -136,11 +180,16 @@ pub(super) fn same_goal(
     if left.key == right.key {
         return Ok(true);
     }
-    if !left.binders.is_empty()
-        || !right.binders.is_empty()
-        || left.base.txn.lctx != right.base.txn.lctx
-        || !ground_locals(context, &left.base)?
-    {
+    if !left.binders.is_empty() || !right.binders.is_empty() {
+        return Ok(false);
+    }
+    let Some(left_locals) = instantiated_ground_locals(context, &left.base)? else {
+        return Ok(false);
+    };
+    let Some(right_locals) = instantiated_ground_locals(context, &right.base)? else {
+        return Ok(false);
+    };
+    if left_locals != right_locals {
         return Ok(false);
     }
     let Some(left) = outputs::cycle_key(context, left)? else {
@@ -205,10 +254,12 @@ pub(super) fn shared_key(
         || !frame.base.equations.is_empty()
         || frame.base.txn.lctx.len() >= MAX_KEY_UNITS
         || !replayable_target(context, frame)?
-        || !ground_locals(context, &frame.base)?
     {
         return Ok(None);
     }
+    let Some(locals) = instantiated_ground_locals(context, &frame.base)? else {
+        return Ok(None);
+    };
     if !frame.binders.is_empty() && !independent_ground_target(context, frame, &frame.binders)? {
         return Ok(None);
     }
@@ -229,7 +280,7 @@ pub(super) fn shared_key(
         expected: canonical.expected,
         output_types: canonical.types,
         syntax_units: canonical.units,
-        locals: frame.base.txn.lctx.clone(),
+        locals,
         root_telescope: frame.binders.clone(),
         ancestors: Vec::new(),
     };
@@ -273,13 +324,12 @@ fn key(
     if !replayable_target(context, frame)? {
         return Ok(None);
     }
-    let locals = &frame.base.txn.lctx;
-    if 1 + locals.len() + ancestors.len() > MAX_KEY_UNITS {
+    if 1 + frame.base.txn.lctx.len() + ancestors.len() > MAX_KEY_UNITS {
         return Ok(None);
     }
-    if !ground_locals(context, &frame.base)? {
+    let Some(locals) = instantiated_ground_locals(context, &frame.base)? else {
         return Ok(None);
-    }
+    };
     let Some(canonical) = outputs::canonical_with_ancestors(context, frame, ancestors)? else {
         return Ok(None);
     };
@@ -313,7 +363,7 @@ fn key(
         expected: canonical.expected,
         output_types: canonical.types,
         syntax_units,
-        locals: locals.clone(),
+        locals,
         root_telescope: Vec::new(),
         ancestors: path,
     }))

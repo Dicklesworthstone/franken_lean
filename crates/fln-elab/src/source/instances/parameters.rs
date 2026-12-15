@@ -256,10 +256,15 @@ impl Context {
                 ParameterMode::Input => {
                     if argument.has_expr_mvar() {
                         let mut head = &argument;
+                        let mut arg_spine = Vec::new();
                         loop {
                             self.tick()?;
                             match head.node() {
-                                ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } => {
+                                ExprNode::App { f, a } => {
+                                    arg_spine.push(a);
+                                    head = f;
+                                }
+                                ExprNode::MData { expr: f, .. } => {
                                     head = f;
                                 }
                                 _ => break,
@@ -272,6 +277,14 @@ impl Context {
                                 | ExprNode::ForallE { .. }
                         ) {
                             return Ok(None);
+                        }
+                        if *name == Name::from_components(["Decidable"]) {
+                            arg_spine.reverse();
+                            if decidable_predicate_has_bare_mvar_carrier(head, &arg_spine)
+                                && !self.lctx_may_provide_decidable(registry)?
+                            {
+                                return Ok(None);
+                            }
                         }
                         input_mvars.extend(self.txn.mvars.collect_mvars(&argument));
                     }
@@ -332,6 +345,58 @@ impl Context {
             input_mvars,
         }))
     }
+
+    fn lctx_may_provide_decidable(
+        &mut self,
+        registry: &InstanceRegistry,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let decidable = Name::from_components(["Decidable"]);
+        let decls = self.txn.lctx.decls().to_vec();
+        for decl in decls {
+            self.tick()?;
+            if decl.binder_info == BinderInfo::InstImplicit
+                || self
+                    .local_instance_class(&decl.type_, registry)?
+                    .is_some_and(|class| class == decidable)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn peel_mdata(mut expr: &Expr) -> &Expr {
+    while let ExprNode::MData { expr: inner, .. } = expr.node() {
+        expr = inner;
+    }
+    expr
+}
+
+fn decidable_predicate_has_bare_mvar_carrier(head: &Expr, args: &[&Expr]) -> bool {
+    let ExprNode::Const { name, .. } = head.node() else {
+        return false;
+    };
+    let is_eq = *name == Name::from_components(["Eq"]) || *name == Name::from_components(["Ne"]);
+    if is_eq {
+        return args
+            .first()
+            .is_some_and(|arg| matches!(peel_mdata(arg).node(), ExprNode::MVar { .. }));
+    }
+    let is_rel = *name == Name::from_components(["LE", "le"])
+        || *name == Name::from_components(["LT", "lt"])
+        || *name == Name::from_components(["GE", "ge"])
+        || *name == Name::from_components(["GT", "gt"])
+        || *name == Name::from_components(["Dvd", "dvd"]);
+    if is_rel {
+        return args
+            .first()
+            .is_some_and(|arg| matches!(peel_mdata(arg).node(), ExprNode::MVar { .. }))
+            || args
+                .get(1)
+                .is_some_and(|arg| matches!(peel_mdata(arg).node(), ExprNode::MVar { .. }));
+    }
+    false
 }
 
 #[cfg(test)]

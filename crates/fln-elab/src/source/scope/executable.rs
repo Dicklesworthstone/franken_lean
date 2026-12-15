@@ -24,6 +24,7 @@ pub enum Attribute {
     Export(Name),
     SuggestFor(Vec<Name>),
     InheritDoc(Name),
+    AppUnexpander(Name),
 }
 
 impl Attribute {
@@ -44,6 +45,7 @@ impl Attribute {
                 | Self::Export(_)
                 | Self::SuggestFor(_)
                 | Self::InheritDoc(_)
+                | Self::AppUnexpander(_)
         )
     }
 
@@ -212,6 +214,16 @@ pub(in crate::source) fn attribute(
                     return Err(refused("a named inherit_doc target"));
                 }
                 Attribute::InheritDoc(val.clone())
+            } else if val == &Name::from_components(["app_unexpander"]) {
+                let [Syntax::Ident { val, .. }] =
+                    expect_null_args(argument, "app_unexpander target")?
+                else {
+                    return Err(refused("one app_unexpander target declaration name"));
+                };
+                if val.is_anonymous() {
+                    return Err(refused("a named app_unexpander target"));
+                }
+                Attribute::AppUnexpander(val.clone())
             } else if val == &Name::from_components(["suggest_for"]) {
                 let [Syntax::Ident { val, .. }] = expect_null_args(argument, "suggest_for target")?
                 else {
@@ -819,6 +831,23 @@ fn apply_inner(
                 }
                 if resolve(&result, scope, target)?.is_none() {
                     return Err(refused("a known inherit_doc target declaration"));
+                }
+                result
+            }
+            Attribute::AppUnexpander(target) => {
+                let Some(ConstantInfo::Defn(defn)) = result.find(declaration) else {
+                    return Err(refused("a definition for app_unexpander"));
+                };
+                if defn.base.type_
+                    != Expr::const_(
+                        Name::from_components(["Lean", "PrettyPrinter", "Unexpander"]),
+                        Vec::new(),
+                    )
+                {
+                    return Err(refused("a Lean.PrettyPrinter.Unexpander definition"));
+                }
+                if resolve(&result, scope, target)?.is_none() {
+                    return Err(refused("a known app_unexpander target declaration"));
                 }
                 result
             }

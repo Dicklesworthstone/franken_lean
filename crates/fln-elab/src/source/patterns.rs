@@ -169,6 +169,9 @@ fn complex(syntax: &Syntax, environment: &Environment) -> bool {
     if kind != &parser_kind(&["Term", "match"]) || args.len() != 6 {
         return false;
     }
+    if super::syntax_quot::has_quotation_patterns(syntax) {
+        return false;
+    }
     let Ok(discriminants) = expect_null_args(&args[3], "discriminants") else {
         return false;
     };
@@ -646,6 +649,9 @@ impl Context {
         syntax: &Syntax,
         allow_speculative: bool,
     ) -> Result<bool, NatDefinitionElabError> {
+        if super::syntax_quot::has_quotation_patterns(syntax) {
+            return Ok(false);
+        }
         if complex(syntax, &self.txn.env) {
             return Ok(true);
         }
@@ -2127,6 +2133,7 @@ impl Context {
             self.tick()?;
             if node.kind() == Some(&parser_kind(&["Term", "localRecValue"]))
                 || node.kind() == Some(&parser_kind(&["Term", "binderTactic"]))
+                || super::syntax_quot::is_quotation_syntax(node)
                 || overload::syntax_alternatives(node).is_some()
             {
                 continue;
@@ -2204,6 +2211,7 @@ impl Context {
                 Task::Visit(node, _)
                     if node.kind() == Some(&parser_kind(&["Term", "localRecValue"]))
                         || node.kind() == Some(&parser_kind(&["Term", "binderTactic"]))
+                        || super::syntax_quot::is_quotation_syntax(node)
                         || overload::syntax_alternatives(node).is_some() =>
                 {
                     built.push(self.copy_pattern_syntax(node)?);
@@ -2272,7 +2280,8 @@ impl Context {
                     } else if self.complex_pattern_match(&node)?
                         && !self.should_defer_for_inline_matcher(&node, original)
                         && (std::ptr::eq(original, root)
-                            || !self.has_unresolved_dot_definition_pattern(&node)?)
+                            || (!self.has_unresolved_dot_definition_pattern(&node)?
+                                && !self.has_unresolved_coercion_pattern(&node)?))
                     {
                         let column = if std::ptr::eq(original, root) {
                             self.recursion.as_mut().filter(|r| r.pending).map(|r| {
