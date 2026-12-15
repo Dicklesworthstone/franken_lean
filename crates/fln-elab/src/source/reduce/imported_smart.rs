@@ -331,11 +331,16 @@ impl Context {
                             return Ok(None);
                         }
                         let position = arguments.len() - major - 1;
-                        let mut major_head = self.reduce_source_head(
+                        let mut major_head = match super::super::pattern_typing::offset_major(
                             &arguments[position],
-                            transparency,
-                            zeta_delta,
-                        )?;
+                        ) {
+                            Some(major) => major,
+                            None => self.reduce_source_head(
+                                &arguments[position],
+                                transparency,
+                                zeta_delta,
+                            )?,
+                        };
                         let mut major_arguments = Vec::new();
                         while let ExprNode::App { f, a } = major_head.node() {
                             self.tick()?;

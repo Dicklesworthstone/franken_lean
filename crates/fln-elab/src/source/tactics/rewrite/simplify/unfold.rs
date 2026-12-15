@@ -355,6 +355,178 @@ impl Context {
         Ok(done[&root.allocation_identity()].clone())
     }
 
+    /// Whether the current context has any compiler-generated pattern-matrix alias
+    /// `let`s (either named `matrix_aliases` or numeric match-column FVar `let`s).
+    pub(in crate::source) fn has_matrix_aliases(&self) -> bool {
+        !self.matrix_aliases.is_empty()
+            || self.txn.lctx.decls().iter().any(|local| {
+                local
+                    .value
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.node(), ExprNode::FVar { .. }))
+                    && local.user_name.parent().is_anonymous()
+                    && matches!(local.user_name.leaf_view(), LeafView::Num(_))
+            })
+    }
+
+    fn is_matrix_alias_fvar(&self, id: &FVarId) -> bool {
+        self.matrix_aliases.contains_key(id)
+            || self.txn.lctx.find(id).is_some_and(|local| {
+                local
+                    .value
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.node(), ExprNode::FVar { .. }))
+                    && local.user_name.parent().is_anonymous()
+                    && matches!(local.user_name.leaf_view(), LeafView::Num(_))
+            })
+    }
+
+    /// Replace compiler-generated pattern-matrix aliases (`self.matrix_aliases` and
+    /// numeric match-column FVar `let`s) with their underlying checked local column
+    /// definitions, leaving all user-written `let` bindings untouched. At the pin a
+    /// match branch renames the discriminant local rather than adding an alias `let`,
+    /// so `simp` (`zetaDelta := false`) matches `ih` against the goal directly.
+    pub(in crate::source) fn without_matrix_aliases(
+        &mut self,
+        root: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        if !root.has_fvar() || !self.has_matrix_aliases() {
+            return Ok(root.clone());
+        }
+        let mut done: HashMap<usize, Expr> = HashMap::new();
+        let mut retained = Vec::new();
+        let mut work = vec![(root.clone(), false)];
+        while let Some((term, exit)) = work.pop() {
+            self.tick()?;
+            let key = term.allocation_identity();
+            if done.contains_key(&key) {
+                continue;
+            }
+            if !term.has_fvar() {
+                done.insert(key, term.clone());
+                retained.push(term);
+                continue;
+            }
+            if !exit {
+                work.push((term.clone(), true));
+                work.extend(
+                    children(&term)
+                        .into_iter()
+                        .rev()
+                        .flatten()
+                        .map(|child| (child.clone(), false)),
+                );
+                continue;
+            }
+            let child = |term: &Expr| done[&term.allocation_identity()].clone();
+            let rebuilt = match term.node() {
+                ExprNode::FVar { id } if self.is_matrix_alias_fvar(id) => {
+                    let mut current = term.clone();
+                    let mut seen = HashSet::new();
+                    while let ExprNode::FVar { id: cur_id } = current.node()
+                        && self.is_matrix_alias_fvar(cur_id)
+                        && seen.insert(cur_id.clone())
+                        && let Some(value) = self
+                            .txn
+                            .lctx
+                            .find(cur_id)
+                            .and_then(|local| local.value.clone())
+                    {
+                        self.tick()?;
+                        current = value;
+                    }
+                    current
+                }
+                ExprNode::App { f, a } => {
+                    let nf = child(f);
+                    let na = child(a);
+                    if nf.allocation_identity() == f.allocation_identity()
+                        && na.allocation_identity() == a.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::app(nf, na)
+                    }
+                }
+                ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => {
+                    let nd = child(binder_type);
+                    let nb = child(body);
+                    if nd.allocation_identity() == binder_type.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::lam(binder_name.clone(), nd, nb, *binder_info)
+                    }
+                }
+                ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => {
+                    let nd = child(binder_type);
+                    let nb = child(body);
+                    if nd.allocation_identity() == binder_type.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::forall_e(binder_name.clone(), nd, nb, *binder_info)
+                    }
+                }
+                ExprNode::LetE {
+                    decl_name,
+                    type_,
+                    value,
+                    body,
+                    non_dep,
+                } => {
+                    let nt = child(type_);
+                    let nv = child(value);
+                    let nb = child(body);
+                    if nt.allocation_identity() == type_.allocation_identity()
+                        && nv.allocation_identity() == value.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::let_e(decl_name.clone(), nt, nv, nb, *non_dep)
+                    }
+                }
+                ExprNode::MData { data, expr } => {
+                    let ne = child(expr);
+                    if ne.allocation_identity() == expr.allocation_identity() {
+                        term.clone()
+                    } else {
+                        Expr::mdata(data.clone(), ne)
+                    }
+                }
+                ExprNode::Proj {
+                    struct_name,
+                    idx,
+                    expr,
+                } => {
+                    let ne = child(expr);
+                    if ne.allocation_identity() == expr.allocation_identity() {
+                        term.clone()
+                    } else {
+                        Expr::proj(struct_name.clone(), *idx, ne)
+                    }
+                }
+                _ => term.clone(),
+            };
+            done.insert(key, rebuilt);
+            retained.push(term);
+        }
+        Ok(done[&root.allocation_identity()].clone())
+    }
+
     /// `target` beta-, zeta- and iota-reduced at every node, as the pin's simp reduces before
     /// rewriting (`Simp.Config.beta`, `zeta`, `iota`, `proj`), or `None` where that changes
     /// nothing but source ascriptions. This happened here only while unfolding a selected

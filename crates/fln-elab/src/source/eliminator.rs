@@ -514,15 +514,25 @@ impl Context {
             if subst_progressed {
                 self.flush(false)?;
             }
+            let tactic_progressed = self.resume_postponed_tactics_from(0, false)?;
+            if tactic_progressed {
+                self.resolve_instances(false)?;
+                self.flush(false)?;
+            }
             let pending = std::mem::take(&mut self.postponed_eliminators);
             if pending.is_empty() {
                 if final_pass && self.finish_postponed_substs()? {
                     continue;
                 }
+                if final_pass && self.resume_postponed_tactics_from(0, true)? {
+                    self.resolve_instances(false)?;
+                    self.flush(false)?;
+                    continue;
+                }
                 return Ok(());
             }
             let mut waiting = Vec::new();
-            let mut progressed = subst_progressed;
+            let mut progressed = subst_progressed || tactic_progressed;
             for record in pending {
                 let expected = self.instantiate(&record.expected)?;
                 if expected_unavailable(&expected) {

@@ -31,6 +31,15 @@ impl Context {
                 holes.remove(pending);
             }
         }
+        if let Some(depth) = self.where_finally_refinement_depth
+            && let Some(frames) = self.refinements.get(depth..)
+        {
+            for frame in frames {
+                for (_, goal) in &frame.holes {
+                    holes.remove(&goal.id);
+                }
+            }
+        }
         if holes.is_empty() {
             Ok(())
         } else {

@@ -508,9 +508,11 @@ impl ArtifactData {
         meter.work(named_simps.work)?;
         meter.bytes(named_simps.bytes_examined)?;
         for row in named_simps.entries {
-            metadata
-                .method_specs_simp
-                .push(artifact_simp_entry(row.kind, row.scope, meter)?);
+            if row.set == Name::from_components(["method_specs_simp"]) {
+                metadata
+                    .method_specs_simp
+                    .push(artifact_simp_entry(row.kind, row.scope, meter)?);
+            }
         }
         let remaining = meter.limits.max_work.saturating_sub(meter.work);
         let defaults = fln_elab::instances::defaults::registrations(base, checked, remaining)

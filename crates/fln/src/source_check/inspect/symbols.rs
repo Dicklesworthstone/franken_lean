@@ -345,6 +345,7 @@ impl SourceModuleSession {
                         }
                         None
                     }
+                    ScopeCommand::RecommendedSpelling(_) => None,
                     control => {
                         observe_scope(&mut scopes, &mut grammar, control, entry, index, base)?;
                         None

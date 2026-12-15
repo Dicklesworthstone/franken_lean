@@ -22,6 +22,10 @@ pub enum ScopeCommand {
     /// Documentation has the same validation-only policy as declaration docs;
     /// the source driver must still check resolution and current-file ownership.
     AddDeclDoc(Name),
+    /// The builtin `recommended_spelling` documentation command
+    /// (`Lean/Elab/RecommendedSpelling.lean`). Validates every listed global
+    /// constant uniquely without overload (including imported declarations).
+    RecommendedSpelling(Vec<Name>),
     Namespace(Name),
     Section(Option<Name>),
     /// The pin's `sectionHeader` public and exposure defaults. These are lexical
@@ -966,6 +970,80 @@ pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError
             return Err(refusal);
         }
         return Ok(Some(ScopeCommand::Trivia));
+    }
+    if view.normalized().span_str(first.extent) == Some("recommended_spelling")
+        || (matches!(&first.kind, TokenKind::Symbol(s) if s == "/--")
+            && tokens.get(1).is_some_and(|token| {
+                view.normalized().span_str(token.extent) == Some("recommended_spelling")
+            }))
+    {
+        let parsed = crate::parse_source_command(source)?;
+        if crate::extensions::is_active_command_macro(parsed.syntax()) {
+            return Ok(None);
+        }
+        if let Syntax::Node { kind, args, .. } = parsed.syntax()
+            && kind == &parser_kind(&["Command", "recommended_spelling"])
+            && let [
+                doc,
+                Syntax::Atom { val: kw, .. },
+                spelling,
+                Syntax::Atom { val: for_kw, .. },
+                notation,
+                Syntax::Atom { val: in_kw, .. },
+                Syntax::Atom { val: open, .. },
+                decls,
+                Syntax::Atom { val: close, .. },
+            ] = args.as_slice()
+            && kw == "recommended_spelling"
+            && for_kw == "for"
+            && in_kw == "in"
+            && open == "["
+            && close == "]"
+            && spelling.kind() == Some(&Name::from_components(["str"]))
+            && notation.kind() == Some(&Name::from_components(["str"]))
+            && let Syntax::Node {
+                kind: doc_kind,
+                args: doc_args,
+                ..
+            } = doc
+            && doc_kind == &Name::from_components(["null"])
+            && (doc_args.is_empty()
+                || matches!(
+                    doc_args.as_slice(),
+                    [comment] if comment.kind() == Some(&parser_kind(&["Command", "docComment"]))
+                ))
+            && let Syntax::Node {
+                kind: decls_kind,
+                args: decl_items,
+                ..
+            } = decls
+            && decls_kind == &Name::from_components(["null"])
+        {
+            if !doc_args.is_empty()
+                && let Some(refusal) = unvalidated_manual_link(&view, first)
+            {
+                return Err(refusal);
+            }
+            let mut names = Vec::new();
+            let mut valid = !decl_items.is_empty();
+            for (index, item) in decl_items.iter().enumerate() {
+                if index % 2 == 1 {
+                    if !matches!(item, Syntax::Atom { val, .. } if val == ",") {
+                        valid = false;
+                        break;
+                    }
+                } else if let Syntax::Ident { val, .. } = item {
+                    names.push(val.clone());
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && !names.is_empty() {
+                return Ok(Some(ScopeCommand::RecommendedSpelling(names)));
+            }
+        }
+        return Ok(None);
     }
     let TokenKind::Symbol(keyword) = &first.kind else {
         return Ok(None);

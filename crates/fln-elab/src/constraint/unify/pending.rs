@@ -94,6 +94,14 @@ impl<'a> PendingState<'a> {
             .as_deref()
             .is_some_and(|owner| owner.owns_pending(goal))
     }
+
+    pub(super) fn has_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    pub(super) fn is_declined(&self, goal: &MVarId, generation: usize) -> bool {
+        self.generation == Some(generation) && self.declined.contains(goal)
+    }
 }
 
 impl Engine<'_> {

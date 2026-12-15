@@ -344,7 +344,7 @@ pub(super) fn compiled_match(env: &Environment, expr: &Expr) -> bool {
             ExprNode::Const { name, .. } => {
                 if internal(name)
                     || matches!(env.find(name), Some(ConstantInfo::Rec(_)))
-                    || is_matcher_name(name)
+                    || (is_matcher_name(name) && !local_matcher(env, name))
                     || matches!(
                         name.leaf_view(),
                         LeafView::Str("casesOn" | "recOn" | "brecOn" | "binductionOn")

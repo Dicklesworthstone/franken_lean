@@ -129,6 +129,15 @@ impl ExposureAttributes {
 /// individual visibility semantics are not implemented by this source door.
 /// Returns whether the top-level data declaration is `protected`.
 pub(in crate::source) fn data_modifiers(syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+    data_modifiers_inner(syntax, false)
+}
+
+/// Top-level structure/class modifiers, additionally permitting `@[ext]`.
+pub(in crate::source) fn record_modifiers(syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+    data_modifiers_inner(syntax, true)
+}
+
+fn data_modifiers_inner(syntax: &Syntax, allow_ext: bool) -> Result<bool, NatDefinitionElabError> {
     let parts = expect_node(
         syntax,
         &parser_kind(&["Command", "declModifiers"]),
@@ -139,6 +148,7 @@ pub(in crate::source) fn data_modifiers(syntax: &Syntax) -> Result<bool, NatDefi
     for attribute in attributes(&parts[1])? {
         if exposure_attribute(attribute)? != Some(true)
             && !executable::attribute(attribute)?.is_some_and(|attribute| attribute.is_tag())
+            && !(allow_ext && super::ext::attribute(attribute)?.is_some())
         {
             if simp::method_specs_simp_attribute(attribute)? {
                 return Err(NatDefinitionElabError::InvalidModifier {

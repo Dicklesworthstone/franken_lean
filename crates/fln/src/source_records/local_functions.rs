@@ -33,11 +33,13 @@ impl SourceDeclarationAdmission {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_local_function_batch(
         &self,
         batch: DeclarationBatchAdmission,
         helpers: &[Declaration],
         helper_reducibilities: &[(Name, fln_elab::reducibility::Reducibility)],
+        helper_equations: &[fln_elab::source::equation_theorems::journal::Record],
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
@@ -45,6 +47,7 @@ impl Engine {
             batch,
             helpers,
             helper_reducibilities,
+            helper_equations,
             options,
             limits,
             false,
@@ -54,11 +57,13 @@ impl Engine {
     /// A hidden public owner receives its metadata in the later atomic public
     /// replay. Carry only its noncomputable classification to the private helpers
     /// now, without inserting the owner's journal entry twice.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_local_function_batch_with_noncomputable(
         &self,
         mut batch: DeclarationBatchAdmission,
         helpers: &[Declaration],
         helper_reducibilities: &[(Name, fln_elab::reducibility::Reducibility)],
+        helper_equations: &[fln_elab::source::equation_theorems::journal::Record],
         options: &KVMap,
         limits: EngineAdmissionLimits,
         owner_noncomputable: bool,
@@ -167,14 +172,22 @@ impl Engine {
                 }
                 admitted.result_logical_root = admitted.engine.logical_root(options);
             }
-            if let Declaration::Defn(definition) = &admitted.declaration
-                && let Some((_, status)) = helper_reducibilities
+            if let Declaration::Defn(definition) = &admitted.declaration {
+                if let Some((_, status)) = helper_reducibilities
                     .iter()
                     .find(|(name, _)| *name == definition.base.name)
-            {
-                admitted.engine.environment =
-                    set_reducibility(&admitted.engine, &definition.base.name, *status)?;
-                admitted.result_logical_root = admitted.engine.logical_root(options);
+                {
+                    admitted.engine.environment =
+                        set_reducibility(&admitted.engine, &definition.base.name, *status)?;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if let Some(record) = helper_equations
+                    .iter()
+                    .find(|record| record.declaration == definition.base.name)
+                {
+                    record_equation_info(&mut admitted.engine, &admitted.declaration, record)?;
+                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
             }
             batch.engine = admitted.engine.clone();
             batch.admissions.push(admitted);
@@ -183,11 +196,13 @@ impl Engine {
         Ok(Outcome::Complete(batch))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_local_function_admission(
         &self,
         primary: DeclarationAdmission,
         helpers: &[Declaration],
         helper_reducibilities: &[(Name, fln_elab::reducibility::Reducibility)],
+        helper_equations: &[fln_elab::source::equation_theorems::journal::Record],
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<SourceDeclarationAdmission>, EngineExecutionError> {
@@ -206,7 +221,14 @@ impl Engine {
             congr_theorems: Vec::new(),
         };
         Ok(self
-            .finish_local_function_batch(batch, helpers, helper_reducibilities, options, limits)?
+            .finish_local_function_batch(
+                batch,
+                helpers,
+                helper_reducibilities,
+                helper_equations,
+                options,
+                limits,
+            )?
             .map_complete(|batch| SourceDeclarationAdmission {
                 engine: batch.engine,
                 declaration,

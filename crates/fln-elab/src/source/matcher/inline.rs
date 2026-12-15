@@ -504,6 +504,7 @@ impl Context {
             }
             if pat.kind() == Some(&Name::from_components(["num"]))
                 || pat.kind() == Some(&Name::from_components(["term_+_"]))
+                || pat.kind() == Some(&parser_kind(&["Term", "flnOffsetSucc"]))
             {
                 self.constrain_type(discriminant_type, &nat_type())?;
                 self.flush(false)?;

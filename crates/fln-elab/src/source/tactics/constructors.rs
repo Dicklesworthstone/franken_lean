@@ -1168,6 +1168,9 @@ impl Context {
         if let Some(term) = self.unequal_nat_literals(&evidence, &alpha, &left, &right, target)? {
             return Ok(Some(term));
         }
+        if let Some(term) = self.refute_acyclic_nat(&evidence, &alpha, &left, &right, target)? {
+            return Ok(Some(term));
+        }
         let Some(family) = self.reasoning_family(&alpha, true)? else {
             return Ok(None);
         };
@@ -1259,6 +1262,120 @@ impl Context {
         )
     }
 
+    /// Acyclic `Nat` equality refutation (`Lean/Meta/Tactic/Acyclic.lean` for
+    /// `n = n + k` / `n + k = n` with `k >= 1`): build `Nat.le (succ n) (succ^k n)`
+    /// from `Nat.le.refl` + `Nat.le.step`, transport against `Nat.lt_irrefl n`,
+    /// and eliminate `False` into `target`.
+    fn refute_acyclic_nat(
+        &mut self,
+        equality: &Typed,
+        alpha: &Expr,
+        left: &Expr,
+        right: &Expr,
+        target: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+        if *alpha != nat {
+            return Ok(None);
+        }
+        let nat_le = Name::from_components(["Nat", "le"]);
+        let nat_le_refl = Name::from_components(["Nat", "le", "refl"]);
+        let nat_le_step = Name::from_components(["Nat", "le", "step"]);
+        let nat_succ = Name::from_components(["Nat", "succ"]);
+        let nat_lt_irrefl = Name::from_components(["Nat", "lt_irrefl"]);
+        let false_name = Name::from_components(["False"]);
+        if !matches!(self.txn.env.find(&nat_le), Some(ConstantInfo::Induct(_)))
+            || !matches!(self.txn.env.find(&nat_le_refl), Some(ConstantInfo::Ctor(_)))
+            || !matches!(self.txn.env.find(&nat_le_step), Some(ConstantInfo::Ctor(_)))
+            || !matches!(self.txn.env.find(&nat_succ), Some(ConstantInfo::Ctor(_)))
+            || !matches!(
+                self.txn.env.find(&nat_lt_irrefl),
+                Some(ConstantInfo::Thm(_) | ConstantInfo::Defn(_) | ConstantInfo::Axiom(_))
+            )
+            || !matches!(
+                self.txn.env.find(&false_name),
+                Some(ConstantInfo::Induct(_))
+            )
+        {
+            return Ok(None);
+        }
+        let peel_succ_to_fvar = |this: &mut Self,
+                                 var: &FVarId,
+                                 mut expr: Expr|
+         -> Result<Option<usize>, NatDefinitionElabError> {
+            let mut steps = 0usize;
+            while steps < 64 {
+                this.tick()?;
+                let reduced = this.whnf(&expr)?;
+                match reduced.node() {
+                    ExprNode::App { f, a }
+                        if matches!(
+                            f.node(),
+                            ExprNode::Const { name, levels }
+                                if name == &nat_succ && levels.is_empty()
+                        ) =>
+                    {
+                        steps += 1;
+                        expr = a.clone();
+                    }
+                    ExprNode::FVar { id } if id == var && steps > 0 => return Ok(Some(steps)),
+                    _ => return Ok(None),
+                }
+            }
+            Ok(None)
+        };
+        let (var_expr, steps, lhs_is_var) = if let ExprNode::FVar { id } = left.node()
+            && let Some(steps) = peel_succ_to_fvar(self, id, right.clone())?
+        {
+            (left.clone(), steps, true)
+        } else if let ExprNode::FVar { id } = right.node()
+            && let Some(steps) = peel_succ_to_fvar(self, id, left.clone())?
+        {
+            (right.clone(), steps, false)
+        } else {
+            return Ok(None);
+        };
+        let succ_const = Expr::const_(nat_succ, Vec::new());
+        let le_const = Expr::const_(nat_le, Vec::new());
+        let succ_var = Expr::app(succ_const.clone(), var_expr.clone());
+        let mut hlt = Expr::app(Expr::const_(nat_le_refl, Vec::new()), succ_var.clone());
+        let mut cur = succ_var.clone();
+        for _ in 1..steps {
+            self.tick()?;
+            hlt = apps(
+                Expr::const_(nat_le_step.clone(), Vec::new()),
+                [succ_var.clone(), cur.clone(), hlt],
+            );
+            cur = Expr::app(succ_const.clone(), cur);
+        }
+        let lt_irrefl = Expr::app(Expr::const_(nat_lt_irrefl, Vec::new()), var_expr);
+        let false_type = Expr::const_(false_name, Vec::new());
+        let endpoint = self.equality_local(nat)?;
+        let le_endpoint = apps(le_const, [succ_var, Expr::fvar(endpoint.id.clone())]);
+        let false_proof = if lhs_is_var {
+            let pred = Expr::forall_e(
+                Name::anonymous(),
+                le_endpoint,
+                false_type.clone(),
+                BinderInfo::Default,
+            );
+            let motive = self.close_equality_binder(&endpoint, pred, true)?;
+            let neg = self.equality_transport(equality, &motive, lt_irrefl, Level::zero())?;
+            Expr::app(neg, hlt)
+        } else {
+            let motive = self.close_equality_binder(&endpoint, le_endpoint, true)?;
+            let lt_self = self.equality_transport(equality, &motive, hlt, Level::zero())?;
+            Expr::app(lt_irrefl, lt_self)
+        };
+        self.empty_evidence(
+            &Typed {
+                value: false_proof,
+                type_: false_type,
+            },
+            target,
+        )
+    }
+
     pub(super) fn contradict_proof_goal(
         &mut self,
         goal: ProofGoal,
@@ -1275,7 +1392,31 @@ impl Context {
                 type_: local.type_.clone(),
             })
             .collect();
-        self.contradict_evidence_goal(goal, original)
+        match self.contradict_evidence_goal(goal.clone(), original.clone()) {
+            Ok(()) => Ok(()),
+            Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                TacticError::NoContradiction,
+            ))) => {
+                // Mirror `Contradiction.lean:217-221` (`elimEmptyInductive` for non-Eq/HEq
+                // hypotheses, such as `h : i < 0` i.e. `Nat.le (i + 1) 0` or `x : Fin 0`).
+                let mut non_eq = Vec::new();
+                self.txn.lctx = goal.lctx.clone();
+                for item in original {
+                    self.tick()?;
+                    let ty = self.whnf(&item.type_)?;
+                    if equality_target(&ty).is_none()
+                        && super::equality::heterogeneous_target(&ty).is_none()
+                    {
+                        non_eq.push(item);
+                    }
+                }
+                if self.close_indexed_empty_leaf(goal, &non_eq)? {
+                    return Ok(());
+                }
+                Err(error(TacticError::NoContradiction))
+            }
+            Err(problem) => Err(problem),
+        }
     }
 
     /// Contradiction from an explicit set of checked evidence. Empty matches

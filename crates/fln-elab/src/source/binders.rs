@@ -1307,18 +1307,7 @@ impl Context {
         expect_atom(&plus, "+", "offset pattern")?;
         for _ in 0..offset {
             self.tick()?;
-            result = Syntax::node(
-                parser_kind(&["Term", "app"]),
-                vec![
-                    Syntax::Ident {
-                        info: SourceInfo::None,
-                        raw_val: fln_syntax::source::ByteSpan::default().into(),
-                        val: Name::from_components(["Nat", "succ"]),
-                        preresolved: Vec::new(),
-                    },
-                    Syntax::node(Name::from_components(["null"]), vec![result]),
-                ],
-            );
+            result = Syntax::node(parser_kind(&["Term", "flnOffsetSucc"]), vec![result]);
         }
         Ok(result)
     }

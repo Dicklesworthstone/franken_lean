@@ -29,6 +29,7 @@ pub(in crate::source) struct Lifting {
     pub(super) closed: Vec<Closed>,
     pub(super) body_syntaxes: HashMap<Name, Syntax>,
     pub(in crate::source) reducibilities: Vec<(Name, crate::reducibility::Reducibility)>,
+    pub(in crate::source) equation_infos: Vec<equation_theorems::journal::Record>,
 }
 
 #[derive(Clone)]
@@ -253,7 +254,6 @@ impl Context {
                     && self.allow_auxiliary_declarations
                     && !self.private_definition_body
                     && !self.private_instance_body
-                    && !self.auxiliary_declarations_are_private()
                     && !helper_def.base.name.to_display_string().starts_with("_fln")
                     && let Some(body_syntax) = body_syntaxes.get(&helper_def.base.name)
                 {
@@ -261,20 +261,24 @@ impl Context {
                     let captured =
                         self.capture_equation_info(&helper_def, body_syntax, capture_count);
                     self.equation_macros = saved_macros;
-                    if let Some(captured) = captured?
-                        && let Some(built) = captured.matcher
-                    {
-                        let mut admitted = true;
-                        if let Some(decl) = &built.matcher.declaration {
-                            let mut base_env = self.txn.env.clone();
-                            let mut sparse_ok = true;
-                            for sparse in &built.matcher.sparse_cases {
-                                match self.admit_auxiliary_into_env(
-                                    &base_env,
-                                    Declaration::Defn(sparse.clone()),
-                                ) {
-                                    Ok(next) => {
-                                        let next = crate::reducibility::register(
+                    if let Some(captured) = captured? {
+                        if let Some(record) = captured.record {
+                            self.local_function_lifting.equation_infos.push(record);
+                        }
+                        if !self.auxiliary_declarations_are_private()
+                            && let Some(built) = captured.matcher
+                        {
+                            let mut admitted = true;
+                            if let Some(decl) = &built.matcher.declaration {
+                                let mut base_env = self.txn.env.clone();
+                                let mut sparse_ok = true;
+                                for sparse in &built.matcher.sparse_cases {
+                                    match self.admit_auxiliary_into_env(
+                                        &base_env,
+                                        Declaration::Defn(sparse.clone()),
+                                    ) {
+                                        Ok(next) => {
+                                            let next = crate::reducibility::register(
                                             &next,
                                             &sparse.base.name,
                                             crate::reducibility::Reducibility::Reducible,
@@ -288,7 +292,7 @@ impl Context {
                                                 )),
                                             )
                                         })?;
-                                        base_env = crate::eliminator_tags::register_module(
+                                            base_env = crate::eliminator_tags::register_module(
                                             &next,
                                             crate::eliminator_tags::TagKind::SparseCasesOn,
                                             std::slice::from_ref(&sparse.base.name),
@@ -301,39 +305,39 @@ impl Context {
                                                 other => SourceInferenceError::EliminatorTags(other),
                                             })
                                         })?;
-                                    }
-                                    Err(err)
-                                        if equation_theorems::macro_replay::capture_stopped(
-                                            &err,
-                                        ) =>
-                                    {
-                                        return Err(err);
-                                    }
-                                    Err(_) => {
-                                        sparse_ok = false;
-                                        break;
+                                        }
+                                        Err(err)
+                                            if equation_theorems::macro_replay::capture_stopped(
+                                                &err,
+                                            ) =>
+                                        {
+                                            return Err(err);
+                                        }
+                                        Err(_) => {
+                                            sparse_ok = false;
+                                            break;
+                                        }
                                     }
                                 }
-                            }
-                            if !sparse_ok {
-                                admitted = false;
-                            } else {
-                                match self.admit_auxiliary_into_env(
-                                    &base_env,
-                                    Declaration::Defn(decl.clone()),
-                                ) {
-                                    Ok(next) => {
-                                        let status = if decl
-                                            .base
-                                            .name
-                                            .to_display_string()
-                                            .starts_with("_private")
-                                        {
-                                            crate::reducibility::Reducibility::Semireducible
-                                        } else {
-                                            crate::reducibility::Reducibility::InstanceReducible
-                                        };
-                                        let next = crate::reducibility::register(
+                                if !sparse_ok {
+                                    admitted = false;
+                                } else {
+                                    match self.admit_auxiliary_into_env(
+                                        &base_env,
+                                        Declaration::Defn(decl.clone()),
+                                    ) {
+                                        Ok(next) => {
+                                            let status = if decl
+                                                .base
+                                                .name
+                                                .to_display_string()
+                                                .starts_with("_private")
+                                            {
+                                                crate::reducibility::Reducibility::Semireducible
+                                            } else {
+                                                crate::reducibility::Reducibility::InstanceReducible
+                                            };
+                                            let next = crate::reducibility::register(
                                             &next,
                                             &decl.base.name,
                                             status,
@@ -347,35 +351,36 @@ impl Context {
                                                 )),
                                             )
                                         })?;
-                                        let next =
-                                            matcher::journal::push(&next, &built.matcher.info)?;
-                                        self.txn.env = next;
-                                    }
-                                    Err(err)
-                                        if equation_theorems::macro_replay::capture_stopped(
-                                            &err,
-                                        ) =>
-                                    {
-                                        return Err(err);
-                                    }
-                                    Err(_) => {
-                                        admitted = false;
+                                            let next =
+                                                matcher::journal::push(&next, &built.matcher.info)?;
+                                            self.txn.env = next;
+                                        }
+                                        Err(err)
+                                            if equation_theorems::macro_replay::capture_stopped(
+                                                &err,
+                                            ) =>
+                                        {
+                                            return Err(err);
+                                        }
+                                        Err(_) => {
+                                            admitted = false;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if admitted {
-                            if !captured.recursive {
-                                helper_def.value = built.value;
-                            } else {
-                                helper_sunfold_matcher =
-                                    Some((built.value, built.matcher.info.clone()));
-                            }
-                            if built.matcher.declaration.is_some() {
-                                self.matcher_state
-                                    .get_or_insert_with(|| Box::new(MatcherState::default()))
-                                    .matchers
-                                    .push(built.matcher);
+                            if admitted {
+                                if !captured.recursive {
+                                    helper_def.value = built.value;
+                                } else {
+                                    helper_sunfold_matcher =
+                                        Some((built.value, built.matcher.info.clone()));
+                                }
+                                if built.matcher.declaration.is_some() {
+                                    self.matcher_state
+                                        .get_or_insert_with(|| Box::new(MatcherState::default()))
+                                        .matchers
+                                        .push(built.matcher);
+                                }
                             }
                         }
                     }
@@ -493,5 +498,11 @@ impl Context {
         &mut self,
     ) -> Vec<(Name, crate::reducibility::Reducibility)> {
         std::mem::take(&mut self.local_function_lifting.reducibilities)
+    }
+
+    pub(in crate::source) fn take_local_function_equation_infos(
+        &mut self,
+    ) -> Vec<equation_theorems::journal::Record> {
+        std::mem::take(&mut self.local_function_lifting.equation_infos)
     }
 }

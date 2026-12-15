@@ -333,6 +333,9 @@ impl Engine<'_> {
                                 }
                                 let value = definition.value.clone();
                                 let parameters = definition.base.level_params.clone();
+                                if self.nat_op_has_pending_mvar(&head, &args)? {
+                                    break;
+                                }
                                 // Unfolding `Nat.add` or `Nat.sub` takes its smart-unfolding step instead.
                                 if let Some(step) = self.nat_literal_step(&head, &args, locals)? {
                                     head = step;
@@ -810,10 +813,16 @@ impl Engine<'_> {
         {
             return Ok(None);
         }
+        let parameters = definition.base.level_params.clone();
+        let value = definition.value.clone();
+        let hints = definition.hints;
         let status = crate::reducibility::table(&self.work.env)
             .map_err(UnificationError::Reducibility)?
             .status(name);
         if status == crate::reducibility::Reducibility::Irreducible {
+            return Ok(None);
+        }
+        if self.nat_op_has_pending_mvar(head, &arguments)? {
             return Ok(None);
         }
         for _ in levels {
@@ -821,11 +830,11 @@ impl Engine<'_> {
         }
         Ok(Some(DeltaCandidate {
             name: name.clone(),
-            parameters: definition.base.level_params.clone(),
+            parameters,
             levels: levels.clone(),
-            value: definition.value.clone(),
+            value,
             arguments,
-            hints: definition.hints,
+            hints,
             reducible: status == crate::reducibility::Reducibility::Reducible,
         }))
     }
@@ -1053,10 +1062,21 @@ impl Engine<'_> {
                 left.clone(),
                 self.unfold_delta(right_candidate, locals)?,
             ))),
-            std::cmp::Ordering::Equal => Ok(Some((
-                self.unfold_delta(left_candidate, locals)?,
-                self.unfold_delta(right_candidate, locals)?,
-            ))),
+            std::cmp::Ordering::Equal => {
+                // `unfoldComparingHeadsDefEq` (`Lean/Meta/ExprDefEq.lean:1727-1760`):
+                // when distinct definitions tie (or contain metavariables), prefer
+                // unfolding whichever side exposes the other side's head constant
+                // (e.g. `Nat.ble ?n ?m =?= Nat.blt x y` unfolds only `Nat.blt`).
+                let left_unfolded = self.unfold_delta(left_candidate, locals)?;
+                if !same_name && same_head_const(&left_unfolded, right) {
+                    return Ok(Some((left_unfolded, right.clone())));
+                }
+                let right_unfolded = self.unfold_delta(right_candidate, locals)?;
+                if !same_name && same_head_const(left, &right_unfolded) {
+                    return Ok(Some((left.clone(), right_unfolded)));
+                }
+                Ok(Some((left_unfolded, right_unfolded)))
+            }
         }
     }
 
@@ -1611,4 +1631,86 @@ impl Engine<'_> {
             fields,
         )))
     }
+
+    /// True when `head` applied to `arguments` is a native-evaluable `Nat`
+    /// arithmetic operation whose operands still mention an unassigned,
+    /// not-yet-declined pending opaque instance hole (for example
+    /// `Nat.pow 2 (OfNat.ofNat Nat 32 ?inst)` before `synthPending` solves
+    /// `?inst := instOfNatNat 32`). Keeping the operation folded until
+    /// `synthesize_pending` resolves `?inst` prevents premature delta unfolding
+    /// into exponential `Nat.brecOn` / Peano recursor bodies.
+    fn nat_op_has_pending_mvar(
+        &mut self,
+        head: &Expr,
+        arguments: &[Expr],
+    ) -> Result<bool, UnificationError> {
+        if !self.pending.has_owner()
+            || self.budget.transparency < UnificationTransparency::Implicit
+            || !arguments.iter().any(|arg| arg.has_expr_mvar())
+        {
+            return Ok(false);
+        }
+        let Some(op) = self.nat_operation_signature(head, arguments.len())? else {
+            return Ok(false);
+        };
+        if matches!(op, nat::NatOperation::Succ) {
+            return Ok(false);
+        }
+        let generation = self.generation();
+        let mut stack = Vec::new();
+        for arg in arguments {
+            if arg.has_expr_mvar() {
+                stack.push(self.instantiate(arg)?);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut kept = Vec::new();
+        while let Some(current) = stack.pop() {
+            if !current.has_expr_mvar() || !seen.insert(current.allocation_identity()) {
+                continue;
+            }
+            self.meter.node()?;
+            if let ExprNode::MVar { id } = current.node() {
+                if !self.work.mvars.is_assigned(id)
+                    && self.pending.owns_pending(id)
+                    && !self.pending.is_declined(id, generation)
+                    && self.work.mvars.get_decl(id).is_some_and(|decl| {
+                        decl.kind == MetavarKind::SyntheticOpaque
+                            && decl.depth <= self.budget.max_metavar_depth
+                    })
+                {
+                    return Ok(true);
+                }
+                continue;
+            }
+            stack.extend(children(&current).into_iter().flatten().cloned());
+            kept.push(current);
+        }
+        Ok(false)
+    }
+}
+
+/// The pin's `sameHeadSymbol` (`Lean/Meta/ExprDefEq.lean:1716-1719`): whether both
+/// expressions have the same head constant (ignoring outer `MData` wrappers and
+/// head beta redexes left by `unfold_delta` when `budget.beta` is enabled).
+fn same_head_const(left: &Expr, right: &Expr) -> bool {
+    fn head_const(mut expr: &Expr) -> Option<&Name> {
+        let mut pending_args = 0usize;
+        loop {
+            match expr.node() {
+                ExprNode::App { f, .. } => {
+                    pending_args += 1;
+                    expr = f;
+                }
+                ExprNode::MData { expr: inner, .. } => expr = inner,
+                ExprNode::Lam { body, .. } if pending_args > 0 => {
+                    pending_args -= 1;
+                    expr = body;
+                }
+                ExprNode::Const { name, .. } => return Some(name),
+                _ => return None,
+            }
+        }
+    }
+    matches!((head_const(left), head_const(right)), (Some(a), Some(b)) if a == b)
 }

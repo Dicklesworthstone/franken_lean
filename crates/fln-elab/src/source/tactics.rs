@@ -248,6 +248,9 @@ pub enum TacticError {
     CaseTagNotFound(Name),
     /// Every original goal rejected `any_goals`' body, including an empty frontier.
     AnyGoalsFailed,
+    /// `repeat1'` made no progress on any goal (`Lean.Meta.repeat1'`, vendored
+    /// src/Lean/Meta/Tactic/Repeat.lean:68).
+    Repeat1PrimeFailed,
     /// A conv tactic on a goal that is not an equation (the pin's "Internal error:
     /// Conversion-mode tactic found an invalid `conv` goal", vendored
     /// src/Lean/Elab/Tactic/Conv/Basic.lean).
@@ -657,6 +660,7 @@ impl std::fmt::Display for TacticError {
                 write!(f, "Case tag `{}` not found.", tag.to_display_string())
             }
             Self::AnyGoalsFailed => write!(f, "Tactic failed on all goals"),
+            Self::Repeat1PrimeFailed => write!(f, "`repeat1'` made no progress"),
             Self::SpecializeRequiresLocal => write!(
                 f,
                 "'specialize' requires a term of the form `h x_1 .. x_n` where `h` appears in the local context"
@@ -1256,16 +1260,25 @@ impl Context {
         right: &Expr,
         mut budget: UnificationBudget,
     ) -> Result<bool, NatDefinitionElabError> {
-        let stripped = if let Some(config) = self.simp_reductions {
+        let strip_ascriptions = if let Some(config) = self.simp_reductions {
             config.configure(&mut budget);
-            if !config.zeta {
-                Some((
-                    self.without_source_ascriptions(left)?,
-                    self.without_source_ascriptions(right)?,
-                ))
-            } else {
-                None
+            !config.zeta
+        } else {
+            false
+        };
+        let strip_aliases = !budget.zeta_delta && self.has_matrix_aliases();
+        let stripped = if strip_ascriptions || strip_aliases {
+            let mut left = left.clone();
+            let mut right = right.clone();
+            if strip_ascriptions {
+                left = self.without_source_ascriptions(&left)?;
+                right = self.without_source_ascriptions(&right)?;
             }
+            if strip_aliases {
+                left = self.without_matrix_aliases(&left)?;
+                right = self.without_matrix_aliases(&right)?;
+            }
+            Some((left, right))
         } else {
             None
         };
@@ -1277,7 +1290,7 @@ impl Context {
                 assert!(report.awakened.is_empty(), "private source queue");
                 Ok(true)
             }
-            Err(UnificationError::Deferred(_)) => Ok(false),
+            Err(UnificationError::Deferred(_) | UnificationError::NatOffsetMismatch) => Ok(false),
             Err(UnificationError::AssignmentCheck { outcome, .. })
                 if matches!(*outcome, Outcome::Complete(Verdict::Rejected { .. })) =>
             {
@@ -2038,6 +2051,15 @@ impl Context {
                 control::is_cdot(kind) && matches!(keyword, Syntax::Atom { val, .. } if val == ".");
             if !ascii_cdot {
                 expect_atom(keyword, mode.keyword(), "goal control keyword")?;
+            }
+            match mode {
+                control::Mode::RepeatPrime => {
+                    self.require_declared_tactic(&["Lean", "Parser", "Tactic", "repeat'"])?;
+                }
+                control::Mode::Repeat1Prime => {
+                    self.require_declared_tactic(&["Lean", "Parser", "Tactic", "repeat1'"])?;
+                }
+                _ => {}
             }
             self.start_goal_control(proof, goal, sequence, mode)?;
         } else if kind == &parser_kind(&["Tactic", "tacticHave__"])
@@ -3150,6 +3172,10 @@ impl Context {
         self.resolve_instances_with_defaults()?;
         self.resume_postponed_eliminators(false)?;
         self.flush(false)?;
+        if self.resume_postponed_tactics_from(0, false)? {
+            self.resolve_instances_with_defaults()?;
+            self.flush(false)?;
+        }
         let value = Typed {
             value: self.instantiate(&value.value)?,
             type_: self.instantiate(&value.type_)?,

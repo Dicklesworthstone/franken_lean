@@ -94,6 +94,17 @@ impl Context {
                 self.tick()?;
                 pattern = inner;
             }
+            if let Syntax::Node { kind, args, .. } = pattern
+                && kind == &parser_kind(&["Term", "flnOffsetSucc"])
+                && args.len() == 1
+            {
+                let nat_name = Name::from_components(["Nat"]);
+                if let Some(ConstantInfo::Induct(_)) = self.txn.env.find(&nat_name) {
+                    self.constrain_type(discriminant_type, &Expr::const_(nat_name, Vec::new()))?;
+                    self.flush(false)?;
+                    return Ok(());
+                }
+            }
             let head = match pattern {
                 Syntax::Node { kind, args, .. }
                     if kind == &parser_kind(&["Term", "app"])

@@ -1097,6 +1097,11 @@ impl Scopes {
             ScopeCommand::AddDeclDoc(_) => {
                 return Err("declaration documentation requires checked target ownership".into());
             }
+            ScopeCommand::RecommendedSpelling(_) => {
+                return Err(
+                    "recommended_spelling requires checked global constant resolution".into(),
+                );
+            }
             ScopeCommand::InitQuot => {
                 return Err("quotient initialization requires checked block admission".into());
             }

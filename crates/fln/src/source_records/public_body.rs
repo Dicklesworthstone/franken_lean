@@ -370,6 +370,7 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        let local_function_equations = candidate.local_function_equations.clone();
         let public = match auxiliaries
             .public
             .engine
@@ -381,6 +382,7 @@ impl Engine {
                 candidate.noncomputable,
                 candidate.local_functions,
                 candidate.local_function_reducibilities,
+                candidate.local_function_equations,
                 options,
                 limits,
                 public_scope,
@@ -398,7 +400,7 @@ impl Engine {
             .collect();
         // The owner already has its own private receipt. Admit only the later
         // local helpers and generated equations, keeping their original order.
-        let private =
+        let mut private =
             match private_owner
                 .engine
                 .admit_auxiliary_prefix(&declarations, options, limits)?
@@ -407,6 +409,17 @@ impl Engine {
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
+        for record in &local_function_equations {
+            if let Some(ConstantInfo::Defn(def)) = private
+                .engine
+                .environment()
+                .find(&record.declaration)
+                .cloned()
+            {
+                record_equation_info(&mut private.engine, &Declaration::Defn(def), record)?;
+                private.result_logical_root = private.engine.logical_root(options);
+            }
+        }
         // PublicWorld replays the owner's metadata after both successors have
         // succeeded. Reapplying it here would duplicate instance/simp histories.
         let public = prepend_auxiliaries(public, auxiliaries.public);
@@ -577,6 +590,7 @@ impl Engine {
                     compiled_sunfold: None,
                     local_functions: Vec::new(),
                     local_function_reducibilities: Vec::new(),
+                    local_function_equations: Vec::new(),
                     irreducible: false,
                     noncomputable,
                 },
@@ -637,6 +651,7 @@ impl Engine {
                 false,
                 None,
                 noncomputable,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 options,
@@ -703,7 +718,7 @@ impl Engine {
                 .map_err(EngineExecutionError::Frontend)?
                 .is_some(),
             candidate.irreducible,
-            None,
+            candidate.equation_info.as_ref(),
             options,
         )?;
         // PublicWorld replays the public owner's attributes exactly once into
@@ -719,6 +734,7 @@ impl Engine {
             private_implementation,
             &candidate.local_functions,
             &candidate.local_function_reducibilities,
+            &candidate.local_function_equations,
             options,
             limits,
             noncomputable,
@@ -796,6 +812,7 @@ impl Engine {
                     false,
                     None,
                     candidate.noncomputable,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     options,

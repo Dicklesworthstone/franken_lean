@@ -178,6 +178,7 @@ pub fn elaborate_definition(
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
     let local_function_reducibilities = context.take_local_function_reducibilities();
+    let local_function_equations = context.take_local_function_equation_infos();
     let traces = context.observations()?;
     let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     let mut candidate = ElaboratedDeclaration {
@@ -190,6 +191,7 @@ pub fn elaborate_definition(
         compiled_sunfold,
         local_functions,
         local_function_reducibilities,
+        local_function_equations,
         irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
     };

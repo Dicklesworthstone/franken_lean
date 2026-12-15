@@ -45,6 +45,7 @@ pub(super) fn operation(
         return Ok(None);
     }
     Ok(rule.map(|rule| ImportedNamedSimpRule {
+        set: Name::from_components(["method_specs_simp"]),
         rule,
         namespace: row.scope.clone(),
         post,

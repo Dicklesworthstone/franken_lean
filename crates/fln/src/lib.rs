@@ -1490,6 +1490,16 @@ impl EngineBuilder {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        // OfNat.ofNat has an Abbrev kernel hint but the semireducible
+        // source default. Without that distinction a reducible rewrite
+        // can select a Nat.rec branch on an unselected numeral.
+        engine.environment = fln_elab::reducibility::register_default(
+            &engine.environment,
+            &Name::from_components(["OfNat", "ofNat"]),
+        )
+        .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+            detail: "numeral projection reducibility registration failed",
+        })?;
         engine.register_seed_structures(
             ["And", "Iff", "Inhabited", "PProd"]
                 .map(|name| Name::from_components([name]))
@@ -2861,6 +2871,7 @@ impl Engine {
                     admitted,
                     &elaborated.local_functions,
                     &elaborated.local_function_reducibilities,
+                    &elaborated.local_function_equations,
                     options,
                     limits,
                 )? {
@@ -4161,6 +4172,7 @@ impl Engine {
                             ScopeCommand::Namespace(_)
                             | ScopeCommand::InitQuot
                             | ScopeCommand::AddDeclDoc(_)
+                            | ScopeCommand::RecommendedSpelling(_)
                             | ScopeCommand::Section(_)
                             | ScopeCommand::SectionWithModifiers { .. }
                             | ScopeCommand::End(_)
@@ -4759,6 +4771,7 @@ impl Engine {
                                     limits.admission(),
                                     &public_scope,
                                     &private_scope,
+                                    &file_base,
                                 ),
                                 None => public.admit_command(
                                     &engine,
@@ -4767,6 +4780,7 @@ impl Engine {
                                     limits.admission(),
                                     &public_scope,
                                     &private_scope,
+                                    &file_base,
                                 ),
                             })
                             .map_err(|error| {
@@ -5694,6 +5708,7 @@ impl Engine {
                                         compiled_sunfold: None,
                                         local_functions: Vec::new(),
                                         local_function_reducibilities: Vec::new(),
+                                        local_function_equations: Vec::new(),
                                         irreducible: false,
                                         noncomputable: false,
                                     },
@@ -5951,6 +5966,7 @@ impl Engine {
                         compiled_sunfold: _,
                         local_functions,
                         local_function_reducibilities,
+                        local_function_equations,
                         irreducible,
                         noncomputable,
                     } = elaborated;
@@ -6298,6 +6314,7 @@ impl Engine {
                                 admission,
                                 &local_functions,
                                 &local_function_reducibilities,
+                                &local_function_equations,
                                 options,
                                 limits.admission(),
                             )
@@ -6557,6 +6574,33 @@ impl Engine {
                             Some(&grammar.notations()),
                         )
                     })?;
+                    for record in &local_function_equations {
+                        if let Some(ConstantInfo::Defn(def)) = execution
+                            .engine
+                            .environment()
+                            .find(&record.declaration)
+                            .cloned()
+                        {
+                            source_records::record_equation_info(
+                                &mut execution.engine,
+                                &Declaration::Defn(def),
+                                record,
+                            )
+                            .map_err(|error| {
+                                batch_command_error(
+                                    command_index,
+                                    original_offset,
+                                    error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                )
+                            })?;
+                            execution.result_logical_root = execution
+                                .engine
+                                .logical_root(scoped_options.as_ref().unwrap_or(options));
+                        }
+                    }
                     if !is_evaluation {
                         let equation_scope = scope
                             .for_declaration(parsed.syntax())
@@ -8046,6 +8090,21 @@ impl Engine {
                             execution.result_logical_root = execution.engine.logical_root(options);
                         }
                     }
+                    for record in &elaborated.local_function_equations {
+                        if let Some(ConstantInfo::Defn(def)) = execution
+                            .engine
+                            .environment()
+                            .find(&record.declaration)
+                            .cloned()
+                        {
+                            source_records::record_equation_info(
+                                &mut execution.engine,
+                                &Declaration::Defn(def),
+                                record,
+                            )?;
+                            execution.result_logical_root = execution.engine.logical_root(options);
+                        }
+                    }
                     let scope = scope
                         .for_declaration(parsed.syntax())
                         .map_err(DefinitionFrontendError::Elaborate)
@@ -8895,6 +8954,7 @@ impl Engine {
         let admission = match self.finish_local_function_admission(
             admission,
             helpers,
+            &[],
             &[],
             options,
             limits.admission(),

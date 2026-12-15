@@ -288,13 +288,25 @@ impl Context {
                 )?;
                 expect_atom(&lhs[0], "|", "elimination alternative")?;
                 if lhs[1].kind() == Some(&parser_kind(&["Term", "hole"])) {
-                    if !expect_null_args(&lhs[2], "elimination binders")?.is_empty() {
-                        return Err(error(TacticError::EliminationArity));
+                    let mut names = Vec::new();
+                    let mut unique = HashSet::new();
+                    for field in expect_null_args(&lhs[2], "elimination binders")? {
+                        self.tick()?;
+                        let name = match field {
+                            Syntax::Ident { val, .. } => val.clone(),
+                            Syntax::Node { kind, .. }
+                                if kind == &parser_kind(&["Term", "hole"]) =>
+                            {
+                                Name::anonymous()
+                            }
+                            _ => return Err(error(TacticError::MalformedScript)),
+                        };
+                        if !name.is_anonymous() && !unique.insert(name.clone()) {
+                            return Err(error(TacticError::EliminationArity));
+                        }
+                        names.push(name);
                     }
-                    fallback = Some(CustomAlternative {
-                        names: Vec::new(),
-                        body,
-                    });
+                    fallback = Some(CustomAlternative { names, body });
                     continue;
                 }
                 let constructor = expect_node(

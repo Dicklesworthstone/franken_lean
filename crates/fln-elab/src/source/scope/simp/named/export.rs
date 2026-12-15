@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
+    pub set: Name,
     pub scope: Option<Name>,
     pub kind: Kind,
 }
@@ -134,6 +135,7 @@ pub fn registrations(
                 theorem.origin_reverse = row.origin_reverse;
             }
             Entry {
+                set: row.set,
                 scope: row.namespace,
                 kind,
             }
@@ -211,6 +213,7 @@ mod tests {
         assert_eq!(
             exported.entries,
             vec![Entry {
+                set: n("method_specs_simp"),
                 scope: Some(n("Rules")),
                 kind: Kind::Unfold(n("second")),
             }]

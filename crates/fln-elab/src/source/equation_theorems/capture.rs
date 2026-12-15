@@ -203,6 +203,7 @@ impl Context {
         cx.aux_lemma_cache = self.aux_lemma_cache.clone();
         cx.private_auxiliary_declarations = self.private_auxiliary_declarations;
         cx.auxiliary_visibility = self.auxiliary_visibility.clone();
+        cx.allow_inline_matchers = self.allow_inline_matchers;
         cx.inline_matcher_as_auxiliary = self.inline_matcher_as_auxiliary;
         let prior_aux_len = self.auxiliary_declarations.len();
         cx.auxiliary_declarations = self.auxiliary_declarations.clone();
@@ -348,7 +349,7 @@ impl Context {
         let mut positions = Vec::new();
         let mut all_param_discrs = true;
         for discr in discriminants {
-            if let Syntax::Ident { val, .. } = discr.term
+            if let Syntax::Ident { val, .. } = unwrap_explicit(discr.term)
                 && let Some(position) = parameters.iter().rposition(|id| {
                     self.txn
                         .lctx
@@ -1145,6 +1146,18 @@ impl Context {
                 );
             }
             return Ok(Some(value));
+        }
+        if let Some([inner]) = node_args(syntax, &parser_kind(&["Term", "flnOffsetSucc"])) {
+            if !self.is_nat(expected)? {
+                return Ok(None);
+            }
+            let Some(value) = self.pattern(builder, inner, expected, name)? else {
+                return Ok(None);
+            };
+            return Ok(Some(Expr::app(
+                Expr::const_(Name::from_components(["Nat", "succ"]), Vec::new()),
+                value,
+            )));
         }
         let app = parser_kind(&["Term", "app"]);
         if let Some([head, arguments]) = node_args(syntax, &app) {
@@ -2728,11 +2741,29 @@ fn named_lambda_binder(syntax: &Syntax) -> bool {
         })
 }
 
-/// The written body under ordinary lambdas, including typed and implicit groups.
-/// Capture opens the checked value's lambdas, retaining every checked domain
-/// and binder name. The ordinary elaborator validates all written annotations.
+/// Peel `@` explicit wrappers around a term (`let_equations_as_value` wraps
+/// equation-expanded `let rec` lambdas and discriminants in `@` to preserve
+/// implicit binder values).
+fn unwrap_explicit(mut syntax: &Syntax) -> &Syntax {
+    while let Some([Syntax::Atom { val, .. }, inner]) =
+        node_args(syntax, &parser_kind(&["Term", "explicit"]))
+        && val == "@"
+    {
+        syntax = inner;
+    }
+    syntax
+}
+
+/// The written body under ordinary lambdas, including typed, implicit, and
+/// `@fun` groups (as emitted for `letEqnsDecl`). Capture opens the checked
+/// value's lambdas, retaining every checked domain and binder name. The
+/// ordinary elaborator validates all written annotations.
 pub(in crate::source) fn under_lambdas(mut body: &Syntax) -> &Syntax {
-    while let Some([keyword, basic]) = node_args(body, &parser_kind(&["Term", "fun"])) {
+    loop {
+        let candidate = unwrap_explicit(body);
+        let Some([keyword, basic]) = node_args(candidate, &parser_kind(&["Term", "fun"])) else {
+            break;
+        };
         let Some([binders, type_, arrow, inner]) =
             node_args(basic, &parser_kind(&["Term", "basicFun"]))
         else {
@@ -2748,6 +2779,12 @@ pub(in crate::source) fn under_lambdas(mut body: &Syntax) -> &Syntax {
             break;
         }
         body = inner;
+    }
+    if let Syntax::Node { kind, args, .. } = body
+        && kind == &parser_kind(&["Term", "localRecValue"])
+        && let Some(first) = args.first()
+    {
+        body = first;
     }
     body
 }

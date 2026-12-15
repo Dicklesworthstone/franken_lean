@@ -589,6 +589,132 @@ impl Engine {
             options,
             scope,
         )?;
-        Ok(result)
+        self.finish_source_record_ext(result, syntax, &record.name, options, limits, scope)
+    }
+
+    /// Handle `@[ext]` on a newly admitted `structure` or `class`: synthesize and
+    /// dual-kernel-admit `protected theorem <struct>.ext` (and `<struct>.ext_iff`
+    /// unless `iff := false`), and register `<struct>.ext` in the ext registry.
+    fn finish_source_record_ext(
+        &self,
+        result: Outcome<DeclarationBatchAdmission>,
+        syntax: &fln_syntax::tree::Syntax,
+        struct_name: &Name,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &SourceScope,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        let ext = fln_elab::source::scope::ext::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        if ext.is_empty() {
+            return Ok(result);
+        }
+        let Outcome::Complete(mut batch) = result else {
+            return Ok(result);
+        };
+        let flat = !ext.iter().any(|request| request.flat_false);
+        let ext_name = Name::str(struct_name.clone(), "ext");
+        let ext_candidate =
+            match elaboration_outcome(fln_elab::source::scope::ext::synthesize_structure_ext(
+                batch.engine.environment(),
+                scope,
+                struct_name,
+                flat,
+                limits.kernel,
+            ))? {
+                Outcome::Complete(candidate) => candidate,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        if let Some(ext_decl) = ext_candidate {
+            let admitted = match batch
+                .engine
+                .admit_declarations(std::slice::from_ref(&ext_decl), options, limits)
+                .map_err(EngineExecutionError::from)?
+            {
+                Outcome::Complete(admitted) => admitted,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            batch.engine = admitted.engine;
+            batch.admissions.extend(admitted.admissions);
+            batch.engine.environment = fln_elab::protected_names::register_module(
+                batch.engine.environment(),
+                std::slice::from_ref(&ext_name),
+            )
+            .map_err(|error| {
+                frontend(fln_elab::source::SourceInferenceError::ProtectedJournal(
+                    error,
+                ))
+            })?;
+        }
+        if !batch.engine.environment().contains(&ext_name) {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "extensionality theorem synthesis for this structure layout",
+            });
+        }
+        let theorem_requests: Vec<_> = ext
+            .iter()
+            .map(|request| fln_elab::source::scope::ext::Request {
+                flat_false: false,
+                ..*request
+            })
+            .collect();
+        let mut ext_scope = scope.clone();
+        let (environment, local) = match elaboration_outcome(fln_elab::source::scope::ext::apply(
+            batch.engine.environment(),
+            &mut ext_scope,
+            &ext_name,
+            &theorem_requests,
+            limits.kernel,
+            false,
+        ))? {
+            Outcome::Complete(value) => value,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        batch.engine.environment = environment;
+        batch.local_ext.extend(local);
+        if ext.iter().any(|request| request.iff) {
+            let iff_candidate =
+                match elaboration_outcome(fln_elab::source::scope::ext::synthesize_ext_iff(
+                    batch.engine.environment(),
+                    &ext_scope,
+                    &ext_name,
+                    limits.kernel,
+                ))? {
+                    Outcome::Complete(candidate) => candidate,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+            if let Some(iff_decl) = iff_candidate {
+                let iff_name = declared_name(&iff_decl).cloned();
+                let admitted = match batch
+                    .engine
+                    .admit_declarations(std::slice::from_ref(&iff_decl), options, limits)
+                    .map_err(EngineExecutionError::from)?
+                {
+                    Outcome::Complete(admitted) => admitted,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                batch.engine = admitted.engine;
+                batch.admissions.extend(admitted.admissions);
+                if let Some(iff_name) = iff_name {
+                    batch.engine.environment = fln_elab::protected_names::register_module(
+                        batch.engine.environment(),
+                        std::slice::from_ref(&iff_name),
+                    )
+                    .map_err(|error| {
+                        frontend(fln_elab::source::SourceInferenceError::ProtectedJournal(
+                            error,
+                        ))
+                    })?;
+                }
+            }
+        }
+        batch.result_logical_root = batch.engine.logical_root(options);
+        Ok(Outcome::Complete(batch))
     }
 }

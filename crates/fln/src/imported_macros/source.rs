@@ -594,6 +594,7 @@ impl<'a> FileSession<'a> {
             ScopeCommand::Namespace(_) => "namespace",
             ScopeCommand::InitQuot => "init_quot",
             ScopeCommand::AddDeclDoc(_) => "addDocString",
+            ScopeCommand::RecommendedSpelling(_) => "recommended_spelling",
             ScopeCommand::Section(_) | ScopeCommand::SectionWithModifiers { .. } => "section",
             ScopeCommand::End(_) => "end",
             ScopeCommand::Open(_)

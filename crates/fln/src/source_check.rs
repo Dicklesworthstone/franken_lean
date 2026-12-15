@@ -479,6 +479,29 @@ pub(crate) fn apply_control_command(
                 });
             }
         }
+        ScopeCommand::RecommendedSpelling(requested) => {
+            // `elabRecommendedSpelling` (vendored Lean/Elab/RecommendedSpelling.lean:18-28)
+            // resolves every listed global constant uniquely without overload (including
+            // imported declarations and generated notation `ParserDescr` constants).
+            for ident in requested {
+                fln_elab::source::scope::executable::resolve(engine.environment(), scope, &ident)
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)
+                    .map_err(|error| {
+                        command_error(file, command, fln_parse::BytePos(offset), error)
+                    })?
+                    .filter(|name| engine.environment().contains(name))
+                    .ok_or_else(|| SourceCheckError::Scope {
+                        file,
+                        command,
+                        offset,
+                        message: format!(
+                            "unknown recommended_spelling declaration `{}`",
+                            ident.to_display_string()
+                        ),
+                    })?;
+            }
+        }
         ScopeCommand::InitQuot => {
             // BuiltinCommand.elabInitQuot submits Declaration.quotDecl. Reuse
             // the canonical candidate builder, then require both admission
@@ -717,7 +740,10 @@ pub(crate) fn apply_module_control_command(
     // Documentation resolves in the actual lexical world, even in a public
     // section that documents an earlier private declaration. It exports no
     // declaration or metadata suffix under the existing doc-validation policy.
-    if matches!(control, ScopeCommand::AddDeclDoc(_)) {
+    if matches!(
+        control,
+        ScopeCommand::AddDeclDoc(_) | ScopeCommand::RecommendedSpelling(_)
+    ) {
         return apply_control_command(
             engine,
             &mut scopes.current,
@@ -1902,6 +1928,7 @@ impl Engine {
                                 limits.admission,
                                 &scope,
                                 &scopes.current,
+                                &file_base,
                             )
                         } else {
                             public
@@ -1959,6 +1986,7 @@ impl Engine {
                                     limits.admission,
                                     &scope,
                                     &scopes.current,
+                                    &file_base,
                                 )
                         })
                         .map_err(|error| {

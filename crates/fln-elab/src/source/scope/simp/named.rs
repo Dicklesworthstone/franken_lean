@@ -39,10 +39,20 @@ pub struct NamedSimpEntry {
     pub post: bool,
 }
 
+/// Builtin named simp sets backed by this checked journal:
+/// - `method_specs_simp` (`Lean/Meta/MethodSpecs.lean`)
+/// - `bitvec_to_nat` (`Lean/Elab/Tactic/Omega/Frontend.lean:712`)
+/// - `bool_to_prop` (`Lean/Elab/Tactic/BoolToPropSimps.lean:16`)
+const BUILTIN_NAMED_SIMP_SETS: [&str; 3] = ["method_specs_simp", "bitvec_to_nat", "bool_to_prop"];
+
 /// Only names whose builtin attribute has an implemented native meaning are
 /// exposed. A spelling which has not been registered is not an empty simp set.
 pub fn is_set(name: &Name) -> bool {
-    name == &Name::from_components(["method_specs_simp"])
+    name.parent().is_anonymous()
+        && matches!(
+            name.leaf_view(),
+            fln_core::name::LeafView::Str(text) if BUILTIN_NAMED_SIMP_SETS.contains(&text)
+        )
 }
 
 pub(super) fn attribute(
@@ -55,13 +65,24 @@ pub(super) fn attribute(
         2,
         "attribute instance",
     )?;
-    let simple = matches!(&instance[1], Syntax::Node { kind, args, .. }
-        if kind == &parser_kind(&["Attr", "simple"])
-            && matches!(args.as_slice(), [Syntax::Ident { val, .. }, _] if is_set(val)));
-    let extended = instance[1].kind() == Some(&parser_kind(&["Attr", "method_specs_simp"]));
-    if !simple && !extended {
-        return Ok(None);
-    }
+    let simple_set = match &instance[1] {
+        Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Attr", "simple"]) => {
+            match args.as_slice() {
+                [Syntax::Ident { val, .. }, _] if is_set(val) => Some(val.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let extended_set = BUILTIN_NAMED_SIMP_SETS
+        .iter()
+        .copied()
+        .find(|set| instance[1].kind() == Some(&parser_kind(&["Attr", set])));
+    let (set, simple) = match (simple_set, extended_set) {
+        (Some(set), _) => (set, true),
+        (None, Some(set)) => (Name::from_components([set]), false),
+        (None, None) => return Ok(None),
+    };
     let scope = expect_node(
         &instance[0],
         &parser_kind(&["Term", "attrKind"]),
@@ -92,7 +113,7 @@ pub(super) fn attribute(
         }
     };
     let mut registration = Registration {
-        set: Name::from_components(["method_specs_simp"]),
+        set: set.clone(),
         priority: 1000,
         reverse: false,
         post: true,
@@ -107,17 +128,14 @@ pub(super) fn attribute(
         )?;
         &parts[1]
     } else {
+        let set_text = extended_set.expect("checked extended named simp set");
         let parts = expect_node(
             &instance[1],
-            &parser_kind(&["Attr", "method_specs_simp"]),
+            &parser_kind(&["Attr", set_text]),
             4,
             "named simp attribute",
         )?;
-        expect_atom(
-            &parts[0],
-            "method_specs_simp",
-            "named simp attribute keyword",
-        )?;
+        expect_atom(&parts[0], set_text, "named simp attribute keyword")?;
         registration.post = match expect_null_args(&parts[1], "named simp phase")? {
             [] => true,
             [phase] if phase.kind() == Some(&parser_kind(&["Tactic", "simpPre"])) => {

@@ -22,10 +22,12 @@ pub fn elaborate_public_definition(
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     let mut context = Context::public_definition(syntax, worlds, kernel)?;
     context.allow_auxiliary_declarations = true;
+    context.allow_inline_matchers = context.source_scope.expose_definitions;
     context.native = worlds.public_scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
     let local_function_reducibilities = context.take_local_function_reducibilities();
+    let local_function_equations = context.take_local_function_equation_infos();
     let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     let mut elaborated = ElaboratedDeclaration {
         declaration,
@@ -37,6 +39,7 @@ pub fn elaborate_public_definition(
         compiled_sunfold,
         local_functions,
         local_function_reducibilities,
+        local_function_equations,
         irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
     };

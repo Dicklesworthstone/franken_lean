@@ -266,12 +266,14 @@ impl<'a> PublicWorld<'a> {
                     "source-module/private-equations",
                 )));
             }
-            let origin = match request {
-                Request::Equations(origin) => Some(origin),
-                Request::Name(name) => equations::target(private.environment(), &name)
-                    .and_then(|(origin, suffix)| (suffix == Suffix::Equation).then_some(origin)),
+            let origin = match &request {
+                Request::Equations(origin) => Some((origin.clone(), true)),
+                Request::Name(name) => equations::target(private.environment(), name)
+                    .map(|(origin, suffix)| (origin, suffix == Suffix::Equation)),
             };
-            let Some(origin) = origin else { continue };
+            let Some((origin, is_equation_family)) = origin else {
+                continue;
+            };
             if source_base.is_some_and(|base| base.contains(&origin))
                 || self.initial.contains(&origin)
             {
@@ -287,70 +289,144 @@ impl<'a> PublicWorld<'a> {
             ) {
                 continue;
             }
-            let candidate = match crate::source_records::elaboration_outcome(
-                simp_equations::prepare_owned(public.environment(), &origin, limits.kernel),
-            )? {
-                Outcome::Complete(simp_equations::Preparation::Ready(candidate)) => candidate,
-                Outcome::Complete(
-                    simp_equations::Preparation::NotRequired
-                    | simp_equations::Preparation::Unsupported,
-                ) => continue,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-            if candidate.existing {
-                continue;
-            }
-            let status = |environment: &Environment| {
-                fln_elab::reducibility::table(environment)
-                    .map(|table| table.status(&origin))
-                    .map_err(|error| {
-                        fln_elab::NatDefinitionElabError::Inference(
-                            fln_elab::source::SourceInferenceError::Unification(Box::new(
-                                fln_elab::constraint::unify::UnificationError::Reducibility(error),
-                            )),
-                        )
-                    })
-            };
-            match crate::source_records::elaboration_outcome(
-                status(public.environment()).and_then(|exported| {
-                    status(private.environment()).map(|local| exported == local)
-                }),
-            )? {
-                Outcome::Complete(true) => {}
-                Outcome::Complete(false) => continue,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            }
-            // A private reducibility attribute can differ without changing
-            // the constant record. Require the private realization policy and
-            // candidate too before moving a public equation into that world.
-            match crate::source_records::elaboration_outcome(simp_equations::prepare_owned(
-                private.environment(),
-                &origin,
-                limits.kernel,
-            ))? {
-                Outcome::Complete(simp_equations::Preparation::Ready(local))
-                    if local == candidate => {}
-                Outcome::Complete(_) => continue,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            }
-            let admitted =
-                match public.admit_declaration(candidate.declaration.clone(), options, limits)? {
+            let prepared =
+                if is_equation_family {
+                    match crate::source_records::elaboration_outcome(
+                        simp_equations::prepare_owned(public.environment(), &origin, limits.kernel),
+                    )? {
+                        Outcome::Complete(simp_equations::Preparation::Ready(candidate)) => {
+                            Some(candidate)
+                        }
+                        Outcome::Complete(
+                            simp_equations::Preparation::NotRequired
+                            | simp_equations::Preparation::Unsupported,
+                        ) => None,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
+                } else {
+                    None
+                };
+            if let Some(candidate) = prepared {
+                if candidate.existing {
+                    continue;
+                }
+                let status = |environment: &Environment| {
+                    fln_elab::reducibility::table(environment)
+                        .map(|table| table.status(&origin))
+                        .map_err(|error| {
+                            fln_elab::NatDefinitionElabError::Inference(
+                                fln_elab::source::SourceInferenceError::Unification(Box::new(
+                                    fln_elab::constraint::unify::UnificationError::Reducibility(
+                                        error,
+                                    ),
+                                )),
+                            )
+                        })
+                };
+                match crate::source_records::elaboration_outcome(
+                    status(public.environment()).and_then(|exported| {
+                        status(private.environment()).map(|local| exported == local)
+                    }),
+                )? {
+                    Outcome::Complete(true) => {}
+                    Outcome::Complete(false) => continue,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                }
+                // A private reducibility attribute can differ without changing
+                // the constant record. Require the private realization policy and
+                // candidate too before moving a public equation into that world.
+                match crate::source_records::elaboration_outcome(simp_equations::prepare_owned(
+                    private.environment(),
+                    &origin,
+                    limits.kernel,
+                ))? {
+                    Outcome::Complete(simp_equations::Preparation::Ready(local))
+                        if local == candidate => {}
+                    Outcome::Complete(_) => continue,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                }
+                let admitted = match public.admit_declaration(
+                    candidate.declaration.clone(),
+                    options,
+                    limits,
+                )? {
                     Outcome::Complete(admitted) => admitted,
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
-            public = admitted.engine.clone();
-            public.environment = match crate::source_records::elaboration_outcome(
-                simp_equations::finish(public.environment(), &candidate, limits.kernel),
-            )? {
-                Outcome::Complete(environment) => environment,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-            equations.push(admitted);
+                public = admitted.engine.clone();
+                public.environment = match crate::source_records::elaboration_outcome(
+                    simp_equations::finish(public.environment(), &candidate, limits.kernel),
+                )? {
+                    Outcome::Complete(environment) => environment,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                equations.push(admitted);
+            } else {
+                // Multi-equation pattern-matched definitions and `eq_def`/`eq_unfold`
+                // requests for exposed public definitions use the shared equation
+                // realizer when both worlds agree on the exact generated theorems.
+                let public_decls =
+                    match equations::realize(public.environment(), &request, limits.kernel) {
+                        Ok(declarations) => Ok(declarations),
+                        Err(fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::EquationTheorem(_),
+                        )) => continue,
+                        Err(error) => Err(error),
+                    };
+                let public_decls = match crate::source_records::elaboration_outcome(public_decls)? {
+                    Outcome::Complete(declarations) => declarations,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                if public_decls.is_empty() {
+                    continue;
+                }
+                let private_decls =
+                    match equations::realize(private.environment(), &request, limits.kernel) {
+                        Ok(declarations) => Ok(declarations),
+                        Err(fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::EquationTheorem(_),
+                        )) => continue,
+                        Err(error) => Err(error),
+                    };
+                match crate::source_records::elaboration_outcome(private_decls)? {
+                    Outcome::Complete(local) if local == public_decls => {}
+                    Outcome::Complete(_) => continue,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                }
+                for decl in public_decls {
+                    let admitted = match public.admit_declaration(decl, options, limits)? {
+                        Outcome::Complete(admitted) => admitted,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    public = admitted.engine.clone();
+                    if let Declaration::Thm(theorem) = &admitted.declaration {
+                        public.environment = match crate::source_records::elaboration_outcome(
+                            fln_elab::source::scope::simp::defeq::infer_generated(
+                                public.environment(),
+                                &theorem.base.name,
+                                limits.kernel,
+                            ),
+                        )? {
+                            Outcome::Complete(environment) => environment,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                    }
+                    equations.push(admitted);
+                }
+            }
         }
         let declarations: Vec<_> = equations
             .iter()
@@ -596,6 +672,7 @@ impl<'a> PublicWorld<'a> {
         limits: EngineAdmissionLimits,
         public_scope: &fln_elab::source::scope::SourceScope,
         private_scope: &fln_elab::source::scope::SourceScope,
+        source_base: &Environment,
     ) -> Result<Outcome<(Engine, DeclarationBatchAdmission)>, EngineExecutionError> {
         if self
             .cancellation
@@ -613,6 +690,7 @@ impl<'a> PublicWorld<'a> {
             limits,
             public_scope,
             private_scope,
+            source_base,
             crate::source_records::may_name_equation_theorems(source),
         )
     }
@@ -629,6 +707,7 @@ impl<'a> PublicWorld<'a> {
         limits: EngineAdmissionLimits,
         public_scope: &fln_elab::source::scope::SourceScope,
         private_scope: &fln_elab::source::scope::SourceScope,
+        source_base: &Environment,
     ) -> Result<Outcome<(Engine, DeclarationBatchAdmission)>, EngineExecutionError> {
         self.admit_command_parsed(
             private,
@@ -638,6 +717,7 @@ impl<'a> PublicWorld<'a> {
             limits,
             public_scope,
             private_scope,
+            source_base,
             true,
         )
     }
@@ -652,6 +732,7 @@ impl<'a> PublicWorld<'a> {
         limits: EngineAdmissionLimits,
         public_scope: &fln_elab::source::scope::SourceScope,
         private_scope: &fln_elab::source::scope::SourceScope,
+        source_base: &Environment,
         discover_equations: bool,
     ) -> Result<Outcome<(Engine, DeclarationBatchAdmission)>, EngineExecutionError> {
         if self
@@ -700,6 +781,29 @@ impl<'a> PublicWorld<'a> {
                 (options, limits),
                 (public_scope, private_scope),
             );
+        }
+        // Private and hidden-body definitions (such as `let rec` helpers or
+        // non-exposed `public def`s) are absent from `equations.public`, so
+        // `stage_command_equations` skips them. Realize their equation theorems
+        // in `equations.private` so public theorem proofs and hidden/private
+        // bodies can rewrite with them without leaking them into `public`.
+        let private_equations = if syntaxes.is_empty() {
+            None
+        } else {
+            match equations.private.realize_equation_theorems(
+                &syntaxes,
+                private_scope,
+                options,
+                limits,
+                Some(source_base),
+            )? {
+                Outcome::Complete(batch) => batch,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        if let Some(batch) = &private_equations {
+            equations.private = batch.engine.clone();
         }
         let (parsed, marker) = phase::prepare_marker(parsed)?;
         let mut staged = match equations.private.admit_public_scoped_command_syntax(
@@ -837,9 +941,13 @@ impl<'a> PublicWorld<'a> {
                 checked.congr_theorems.push(item);
             }
         }
-        if !equations.admissions.is_empty() {
-            equations.admissions.append(&mut checked.admissions);
-            checked.admissions = equations.admissions;
+        if !equations.admissions.is_empty() || private_equations.is_some() {
+            let mut prefix = equations.admissions;
+            if let Some(mut priv_eqs) = private_equations {
+                prefix.append(&mut priv_eqs.admissions);
+            }
+            prefix.append(&mut checked.admissions);
+            checked.admissions = prefix;
             checked.base_logical_root = private.logical_root(options);
         }
         Ok(self

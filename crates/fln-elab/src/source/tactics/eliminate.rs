@@ -5,6 +5,7 @@
 //! are generalized in the motive and specialized back in each branch. Only
 //! induction exposes recursive hypotheses to tactics or instance search.
 use super::*;
+use fln_core::expr::NatLit;
 use fln_env::constants::{ConstantInfo, ConstructorVal};
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +25,7 @@ struct Alternative<'a> {
     explicit_fields: bool,
     exact_fields: bool,
     whole: Option<Name>,
+    nat_offset: bool,
 }
 /// The pin runs the optional `with` tactic on one introduced minor premise, then runs its
 /// alternative on each remaining goal. A named alternative must still have work to do; a
@@ -381,6 +383,77 @@ impl Context {
         goal.introduced.push(local.clone());
         Ok(local)
     }
+    /// Build `m + 1` (`@HAdd.hAdd.{0,0,0} Nat Nat Nat (@instHAdd.{0} Nat instAddNat) m
+    /// (@OfNat.ofNat.{0} Nat 1 (instOfNatNat 1))`) for a `Nat.succ m` constructor value
+    /// when the written match pattern was an offset pattern `m + 1`.
+    pub(in crate::source) fn nat_add_one_expr(&self, ctor: &Expr) -> Option<Expr> {
+        let ExprNode::App { f, a: pred } = ctor.node() else {
+            return None;
+        };
+        if !matches!(
+            f.node(),
+            ExprNode::Const { name, levels }
+                if *name == Name::from_components(["Nat", "succ"]) && levels.is_empty()
+        ) {
+            return None;
+        }
+        let nat_name = Name::from_components(["Nat"]);
+        let hadd_name = Name::from_components(["HAdd", "hAdd"]);
+        let inst_hadd_name = Name::from_components(["instHAdd"]);
+        let inst_add_nat_name = Name::from_components(["instAddNat"]);
+        let of_nat_name = Name::from_components(["OfNat", "ofNat"]);
+        let inst_of_nat_nat_name = Name::from_components(["instOfNatNat"]);
+        if !matches!(self.txn.env.find(&nat_name), Some(ConstantInfo::Induct(_)))
+            || self
+                .txn
+                .env
+                .find(&hadd_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 3)
+            || self
+                .txn
+                .env
+                .find(&inst_hadd_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 1)
+            || self
+                .txn
+                .env
+                .find(&inst_add_nat_name)
+                .is_none_or(|c| !c.constant_val().level_params.is_empty())
+            || self
+                .txn
+                .env
+                .find(&of_nat_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 1)
+            || self
+                .txn
+                .env
+                .find(&inst_of_nat_nat_name)
+                .is_none_or(|c| !c.constant_val().level_params.is_empty())
+        {
+            return None;
+        }
+        let nat = Expr::const_(nat_name, Vec::new());
+        let one_lit = Expr::lit(Literal::Nat(NatLit::from_limbs_le(vec![1])));
+        let one = [
+            nat.clone(),
+            one_lit.clone(),
+            Expr::app(Expr::const_(inst_of_nat_nat_name, Vec::new()), one_lit),
+        ]
+        .into_iter()
+        .fold(Expr::const_(of_nat_name, vec![Level::zero()]), Expr::app);
+        let hadd_inst = [nat.clone(), Expr::const_(inst_add_nat_name, Vec::new())]
+            .into_iter()
+            .fold(Expr::const_(inst_hadd_name, vec![Level::zero()]), Expr::app);
+        Some(
+            [nat.clone(), nat.clone(), nat, hadd_inst, pred.clone(), one]
+                .into_iter()
+                .fold(
+                    Expr::const_(hadd_name, vec![Level::zero(), Level::zero(), Level::zero()]),
+                    Expr::app,
+                ),
+        )
+    }
+
     fn elimination_branch(
         &mut self,
         mut branch: ProofGoal,
@@ -493,12 +566,19 @@ impl Context {
             parameters.len(),
             indices.len(),
         )?;
+        let branch_ctor = if alternative.is_some_and(|alt| alt.nat_offset)
+            && constructor.base.name == Name::from_components(["Nat", "succ"])
+        {
+            self.nat_add_one_expr(&ctor).unwrap_or_else(|| ctor.clone())
+        } else {
+            ctor.clone()
+        };
         let mut replacements: Vec<_> = indices
             .iter()
             .zip(result_indices)
             .map(|(local, value)| (local.id.clone(), value))
             .collect();
-        replacements.push((major.id.clone(), ctor.clone()));
+        replacements.push((major.id.clone(), branch_ctor.clone()));
         let first_introduced_field = branch.introduced.first().map(|local| local.id.clone());
         let mut trace_inputs = HashSet::new();
         let mut trace_reintroduced = Vec::new();
@@ -575,7 +655,7 @@ impl Context {
                 id: FVarId(self.fresh_name()?),
                 user_name: major.user_name.clone(),
                 type_: ctor_type.clone(),
-                value: Some(ctor.clone()),
+                value: Some(branch_ctor.clone()),
                 binder_info: BinderInfo::Default,
                 index: self.txn.lctx.len(),
             };
@@ -612,7 +692,7 @@ impl Context {
                 id: FVarId(self.fresh_name()?),
                 user_name: whole.clone(),
                 type_: ctor_type,
-                value: Some(ctor.clone()),
+                value: Some(branch_ctor),
                 binder_info: BinderInfo::Default,
                 index: self.txn.lctx.len(),
             };
@@ -1634,7 +1714,9 @@ impl Context {
                 .map(|(index, ctor)| (ctor, index))
                 .collect();
             match_positions = Some((positions, fallback_position));
+            let nat_succ_name = Name::from_components(["Nat", "succ"]);
             for (ctor, (fields, body)) in patterns.constructors {
+                let nat_offset = patterns.nat_offset_succ && ctor == nat_succ_name;
                 scripts.insert(
                     ctor,
                     Alternative {
@@ -1657,6 +1739,7 @@ impl Context {
                         explicit_fields: false,
                         exact_fields: true,
                         whole: None,
+                        nat_offset,
                     },
                 );
             }
@@ -1666,6 +1749,7 @@ impl Context {
                 explicit_fields: true,
                 exact_fields: false,
                 whole,
+                nat_offset: false,
             });
         }
         for row in rows {
@@ -1704,15 +1788,31 @@ impl Context {
                 )?;
                 expect_atom(&lhs[0], "|", "elimination alternative")?;
                 if lhs[1].kind() == Some(&parser_kind(&["Term", "hole"])) {
-                    if !expect_null_args(&lhs[2], "elimination binders")?.is_empty() {
-                        return Err(error(TacticError::EliminationArity));
+                    let mut names = Vec::new();
+                    let mut unique = HashSet::new();
+                    for field in expect_null_args(&lhs[2], "elimination binders")? {
+                        self.tick()?;
+                        let name = match field {
+                            Syntax::Ident { val, .. } => val.clone(),
+                            Syntax::Node { kind, .. }
+                                if kind == &parser_kind(&["Term", "hole"]) =>
+                            {
+                                Name::anonymous()
+                            }
+                            _ => return Err(error(TacticError::MalformedScript)),
+                        };
+                        if !name.is_anonymous() && !unique.insert(name.clone()) {
+                            return Err(error(TacticError::EliminationArity));
+                        }
+                        names.push(name);
                     }
                     fallback = Some(Alternative {
-                        names: Vec::new(),
+                        names,
                         body: AlternativeBody::Script(body),
-                        explicit_fields: false,
+                        explicit_fields: true,
                         exact_fields: false,
                         whole: None,
+                        nat_offset: false,
                     });
                     continue;
                 }
@@ -1765,6 +1865,7 @@ impl Context {
                             explicit_fields: !has_explicit_at,
                             exact_fields: false,
                             whole: None,
+                            nat_offset: false,
                         },
                     )
                     .is_some()

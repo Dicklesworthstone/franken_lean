@@ -182,7 +182,24 @@ impl<'a> Checkpoint<'a> {
         values: usize,
     ) -> Result<Option<Self>, NatDefinitionElabError> {
         let expected = context.instantiate(&expected)?;
-        if !expected.has_expr_mvar() {
+        let mut has_open_mvar = expected.has_expr_mvar();
+        if !has_open_mvar {
+            let local_types: Vec<Expr> = context
+                .txn
+                .lctx
+                .decls()
+                .iter()
+                .filter(|decl| decl.type_.has_expr_mvar())
+                .map(|decl| decl.type_.clone())
+                .collect();
+            for ty in local_types {
+                if context.instantiate(&ty)?.has_expr_mvar() {
+                    has_open_mvar = true;
+                    break;
+                }
+            }
+        }
+        if !has_open_mvar {
             return Ok(None);
         }
         Ok(Some(Self {

@@ -47,6 +47,10 @@ pub struct Request {
     pub kind: Kind,
     pub modifier: Modifier,
     pub min_indexable: bool,
+    /// `true` for `@[lia ...]` / `@[lia! ...]` (`Lean.Meta.Grind.liaExt`,
+    /// vendored Lean/Meta/Tactic/Grind/Attr.lean:271): validated with the
+    /// exact same rules as `@[grind ...]`, without leaking into `grindExt`.
+    pub lia: bool,
 }
 
 fn refused(expected: &'static str) -> NatDefinitionElabError {
@@ -190,10 +194,14 @@ pub(in crate::source) fn attribute(
     let Syntax::Node { kind, args, .. } = &parts[1] else {
         return Ok(None);
     };
-    let min_indexable = if kind == &parser_kind(&["Attr", "grind"]) {
-        false
+    let (min_indexable, lia) = if kind == &parser_kind(&["Attr", "grind"]) {
+        (false, false)
     } else if kind == &parser_kind(&["Attr", "grind!"]) {
-        true
+        (true, false)
+    } else if kind == &parser_kind(&["Attr", "lia"]) {
+        (false, true)
+    } else if kind == &parser_kind(&["Attr", "lia!"]) {
+        (true, true)
     } else {
         return Ok(None);
     };
@@ -235,6 +243,7 @@ pub(in crate::source) fn attribute(
         kind,
         modifier,
         min_indexable,
+        lia,
     }))
 }
 
@@ -1014,7 +1023,7 @@ pub fn apply_with_kind_env(
             _ => unreachable!("handled above"),
         }
 
-        if request.kind == Kind::Global && contiguous_data_prefix && !used_gen {
+        if !request.lia && request.kind == Kind::Global && contiguous_data_prefix && !used_gen {
             for group in &pattern_groups {
                 if let Some(row) =
                     try_build_native_row(&next, declaration, &locals, data_params, group)?

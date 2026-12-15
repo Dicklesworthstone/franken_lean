@@ -231,6 +231,29 @@ impl Context {
         self.enter_private_decl_inner(false, infer_head_implicits)
     }
 
+    /// Reserve a public `_private` auxiliary name while still in the public world.
+    pub(in crate::source) fn reserve_private_proof_name(
+        &mut self,
+    ) -> Result<Name, NatDefinitionElabError> {
+        let temporary_names = self.aux_names.is_none();
+        if temporary_names {
+            let owner = self
+                .diagnostic_declaration
+                .clone()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            self.aux_names = Some(
+                self.header_aux_names
+                    .take()
+                    .unwrap_or_else(|| tactics::AuxNames::new(owner, false)),
+            );
+        }
+        let aux_name_result = self.aux_decl_name(&Name::from_components(["_private"]));
+        if temporary_names {
+            self.header_aux_names = self.aux_names.take();
+        }
+        aux_name_result
+    }
+
     /// Exit exporting mode for a `Prop`-valued `by ...` proof tactic inside a public
     /// declaration (`Lean/Elab/SyntheticMVars.lean:474-528`), abstracting the proof
     /// into a kernel-checked auxiliary theorem on exit.
@@ -687,6 +710,281 @@ impl Context {
             value,
             type_: call_type,
         })
+    }
+
+    /// Exit private proof mode for a batch of `Prop`-valued goals solved together
+    /// (such as `where finally` inside an `@[expose] public def`): admit each
+    /// non-trivial proof as a private auxiliary theorem in the private world,
+    /// restore the public world once, and admit each public `Axiom` interface
+    /// there so no private constant can leak into an exposed signature or body.
+    pub(in crate::source) fn finish_private_proof_batch(
+        &mut self,
+        state: PrivateDeclState,
+        extra_names: Vec<Name>,
+        proofs: Vec<(LocalContext, Typed)>,
+    ) -> Result<Vec<Typed>, NatDefinitionElabError> {
+        use fln_env::constants::AxiomVal;
+
+        if proofs.len() != extra_names.len() + 1 {
+            return Err(failure(SourceInferenceError::Scope));
+        }
+        self.flush(false)?;
+        self.resolve_instances(false)?;
+        let names: Vec<Name> = std::iter::once(state.aux_name.clone())
+            .chain(extra_names)
+            .collect();
+        let mut prepared = Vec::with_capacity(proofs.len());
+        let mut full_decls = Vec::new();
+        let mut public_interfaces = Vec::new();
+        for ((goal_lctx, raw_term), aux_name) in proofs.into_iter().zip(names) {
+            self.txn.lctx = goal_lctx.clone();
+            let mut term = self.finish_open_universes(raw_term)?;
+            if !term.type_.has_expr_mvar()
+                && matches!(
+                    term.value.node(),
+                    ExprNode::FVar { id } if goal_lctx.find(id).is_some()
+                )
+            {
+                prepared.push(term);
+                continue;
+            }
+            if term.value.has_expr_mvar() || term.type_.has_expr_mvar() {
+                return Err(error(TacticError::AuxLemmaUnsupported(
+                    "unresolved expression metavariables in private where-finally proof",
+                )));
+            }
+            let call_type = term.type_.clone();
+            let mut sig_sources = Vec::new();
+            for source in decision::level_sources_in_order(&term.type_, || self.tick())? {
+                if !sig_sources.contains(&source) {
+                    sig_sources.push(source);
+                }
+            }
+            let mut val_sources = Vec::new();
+            for source in decision::level_sources_in_order(&term.value, || self.tick())? {
+                if !val_sources.contains(&source) {
+                    val_sources.push(source);
+                }
+            }
+            let mut reads = self.elimination_reads(&term.type_)?;
+            reads.extend(self.elimination_reads(&term.value)?);
+            let mut captures = Vec::new();
+            for local in goal_lctx.decls().iter().rev() {
+                self.tick()?;
+                if !reads.remove(&local.id) {
+                    continue;
+                }
+                let mut local = local.clone();
+                local.type_ = self.instantiate(&local.type_)?;
+                if local.type_.has_expr_mvar() {
+                    return Err(error(TacticError::AuxLemmaUnsupported(
+                        "unresolved local dependencies in private where-finally proof",
+                    )));
+                }
+                reads.extend(self.elimination_reads(&local.type_)?);
+                for source in decision::level_sources_in_order(&local.type_, || self.tick())? {
+                    if !sig_sources.contains(&source) {
+                        sig_sources.push(source);
+                    }
+                }
+                if let Some(val) = local.value.as_mut() {
+                    *val = self.instantiate(val)?;
+                    if val.has_expr_mvar() {
+                        return Err(error(TacticError::AuxLemmaUnsupported(
+                            "unresolved let dependencies in private where-finally proof",
+                        )));
+                    }
+                    reads.extend(self.elimination_reads(val)?);
+                    for source in decision::level_sources_in_order(val, || self.tick())? {
+                        if !sig_sources.contains(&source) {
+                            sig_sources.push(source);
+                        }
+                    }
+                }
+                captures.push(local);
+            }
+            if !reads.is_empty() {
+                return Err(error(TacticError::AuxLemmaUnsupported(
+                    "a local dependency outside the captured telescope in private where-finally proof",
+                )));
+            }
+            let arguments: Vec<_> = captures
+                .iter()
+                .rev()
+                .filter(|local| local.value.is_none())
+                .map(|local| Expr::fvar(local.id.clone()))
+                .collect();
+            for local in captures {
+                self.tick()?;
+                if let Some(val) = local.value {
+                    term.value = Expr::let_e(
+                        local.user_name.clone(),
+                        local.type_.clone(),
+                        val.clone(),
+                        term.value
+                            .abstract_fvar(&local.id, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        false,
+                    );
+                    let abs_ty = term
+                        .type_
+                        .abstract_fvar(&local.id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?;
+                    if abs_ty.has_loose_bvar(0) {
+                        term.type_ = Expr::let_e(local.user_name, local.type_, val, abs_ty, false);
+                    }
+                } else {
+                    term.value = Expr::lam(
+                        local.user_name.clone(),
+                        local.type_.clone(),
+                        term.value
+                            .abstract_fvar(&local.id, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        local.binder_info,
+                    );
+                    term.type_ = Expr::forall_e(
+                        local.user_name,
+                        local.type_,
+                        term.type_
+                            .abstract_fvar(&local.id, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        local.binder_info,
+                    );
+                }
+            }
+            if term.value.has_fvar()
+                || term.type_.has_fvar()
+                || term.value.has_loose_bvars()
+                || term.type_.has_loose_bvars()
+            {
+                return Err(failure(SourceInferenceError::Scope));
+            }
+            let mut sources = sig_sources;
+            let mut proof_only_mvars = Vec::new();
+            for source in val_sources {
+                match &source {
+                    decision::LevelSource::Param(_) => {
+                        if !sources.contains(&source) {
+                            sources.push(source);
+                        }
+                    }
+                    decision::LevelSource::MVar(id) => {
+                        if !sources.contains(&source) {
+                            proof_only_mvars.push(id.clone());
+                        }
+                    }
+                }
+            }
+            let levels: Vec<_> = sources
+                .iter()
+                .enumerate()
+                .map(|(index, _)| Name::str(Name::anonymous(), format!("u_{}", index + 1)))
+                .collect();
+            let mut old_params = Vec::new();
+            let mut new_param_levels = Vec::new();
+            let mut uctx = crate::universe::UniverseStore::new();
+            for (source, level_name) in sources.iter().zip(levels.iter()) {
+                match source {
+                    decision::LevelSource::Param(name) => {
+                        old_params.push(name.clone());
+                        new_param_levels.push(Level::param(level_name.clone()));
+                    }
+                    decision::LevelSource::MVar(id) => {
+                        uctx.assign(id.clone(), Level::param(level_name.clone()));
+                    }
+                }
+            }
+            for id in proof_only_mvars {
+                uctx.assign(id, Level::zero());
+            }
+            if !old_params.is_empty() {
+                term.type_ =
+                    self.instantiate_params(&term.type_, &old_params, &new_param_levels)?;
+                term.value =
+                    self.instantiate_params(&term.value, &old_params, &new_param_levels)?;
+            }
+            if term.type_.has_level_mvar() {
+                term.type_ = uctx
+                    .instantiate_expr(&term.type_)
+                    .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+            }
+            if term.value.has_level_mvar() {
+                term.value = uctx
+                    .instantiate_expr(&term.value)
+                    .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+            }
+            let base = ConstantVal {
+                name: aux_name.clone(),
+                level_params: levels,
+                type_: term.type_,
+            };
+            full_decls.push(Declaration::Thm(TheoremVal {
+                base: base.clone(),
+                value: term.value,
+                all: vec![aux_name.clone()],
+            }));
+            public_interfaces.push((
+                aux_name.clone(),
+                Declaration::Axiom(AxiomVal {
+                    base,
+                    is_unsafe: false,
+                }),
+            ));
+            let call_levels = sources
+                .into_iter()
+                .map(|source| match source {
+                    decision::LevelSource::Param(name) => Level::param(name),
+                    decision::LevelSource::MVar(id) => Level::mvar(id),
+                })
+                .collect();
+            let value = arguments
+                .into_iter()
+                .fold(Expr::const_(aux_name, call_levels), Expr::app);
+            prepared.push(Typed {
+                value,
+                type_: call_type,
+            });
+        }
+        let nested_aux: Vec<_> = self.auxiliary_declarations[state.aux_start..].to_vec();
+        for decl in &nested_aux {
+            if let Some(name) = declaration_name(decl) {
+                self.auxiliary_visibility.private_only.insert(name.clone());
+            }
+        }
+        if let Some((mut raw_priv_env, _)) = self.private_decl_world.clone() {
+            for decl in nested_aux {
+                if declaration_name(&decl).is_some_and(|name| !raw_priv_env.contains(name)) {
+                    raw_priv_env = self.admit_auxiliary_into_env(&raw_priv_env, decl)?;
+                }
+            }
+            for full_decl in &full_decls {
+                raw_priv_env = self.admit_auxiliary_into_env(&raw_priv_env, full_decl.clone())?;
+            }
+            if let Some((stored_env, _)) = self.private_decl_world.as_mut() {
+                *stored_env = raw_priv_env;
+            }
+        } else {
+            let mut priv_checked_env = self.txn.env.clone();
+            for full_decl in &full_decls {
+                priv_checked_env =
+                    self.admit_auxiliary_into_env(&priv_checked_env, full_decl.clone())?;
+            }
+        }
+        self.txn.env = state.saved_env;
+        self.source_scope.instance_scopes = state.saved_instance_scopes;
+        self.source_scope.local_reducibility = state.saved_local_reducibility;
+        self.source_scope.computability = state.saved_computability;
+        self.native = state.saved_native;
+        self.private_auxiliary_declarations = false;
+        self.txn.lctx = state.saved_lctx;
+        self.clear_world_caches();
+        for (aux_name, interface) in public_interfaces {
+            let public_env = self.txn.env.clone();
+            self.txn.env = self.admit_auxiliary_into_env(&public_env, interface)?;
+            self.auxiliary_visibility.private_bridge.insert(aux_name);
+        }
+        self.auxiliary_declarations.extend(full_decls);
+        Ok(prepared)
     }
 
     /// Mirror Lean 4's `abstractNestedProofs` (`Lean/Meta/AbstractNestedProofs.lean`)

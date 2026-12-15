@@ -72,7 +72,13 @@ impl Engine<'_> {
                 let y_field = self.projection_constructor_field(a, *i, &y)?;
                 let equation = match (x_field, y_field) {
                     (Some(x), Some(y)) => (x, y, locals.clone()),
-                    _ => (x, y, locals.clone()),
+                    // When only one receiver reduced to a constructor (e.g.
+                    // `Fin.mk n.toNat _ : Fin (2^32)` vs `n.toBitVec.toFin : Fin (2^8)`),
+                    // preserve the reduced field against the surviving projection rather
+                    // than comparing receivers that may inhabit different parameter instances.
+                    (Some(x_val), None) => (x_val, Expr::proj(b.clone(), *j, y), locals.clone()),
+                    (None, Some(y_val)) => (Expr::proj(a.clone(), *i, x), y_val, locals.clone()),
+                    (None, None) => (x, y, locals.clone()),
                 };
                 self.meter.node()?;
                 pending.push_front(equation);

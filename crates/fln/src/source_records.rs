@@ -17,7 +17,7 @@ pub(crate) mod traces;
 pub use local_functions::SourceDeclarationAdmission;
 
 pub(crate) use elaboration::{
-    apply_admission_effects, apply_batch_effects, apply_execution_effects,
+    apply_admission_effects, apply_batch_effects, apply_execution_effects, record_equation_info,
     register_source_reducibility,
 };
 
@@ -850,6 +850,7 @@ impl Engine {
                             compiled_sunfold: instance.compiled_sunfold,
                             local_functions: instance.local_functions,
                             local_function_reducibilities: instance.local_function_reducibilities,
+                            local_function_equations: instance.local_function_equations,
                             irreducible: instance.irreducible,
                             noncomputable: instance.noncomputable,
                         },
@@ -978,6 +979,7 @@ impl Engine {
             private_implementation,
             &candidate.local_functions,
             &candidate.local_function_reducibilities,
+            &candidate.local_function_equations,
             options,
             limits,
         )? {
@@ -997,6 +999,7 @@ impl Engine {
                     false,
                     None,
                     false,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     options,
@@ -1205,6 +1208,7 @@ impl Engine {
         inferred_noncomputable: bool,
         local_functions: Vec<Declaration>,
         local_function_reducibilities: Vec<(Name, fln_elab::reducibility::Reducibility)>,
+        local_function_equations: Vec<fln_elab::source::equation_theorems::journal::Record>,
         options: &KVMap,
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
@@ -1217,6 +1221,7 @@ impl Engine {
             inferred_noncomputable,
             local_functions,
             local_function_reducibilities,
+            local_function_equations,
             options,
             limits,
             scope,
@@ -1234,6 +1239,7 @@ impl Engine {
         inferred_noncomputable: bool,
         local_functions: Vec<Declaration>,
         local_function_reducibilities: Vec<(Name, fln_elab::reducibility::Reducibility)>,
+        local_function_equations: Vec<fln_elab::source::equation_theorems::journal::Record>,
         options: &KVMap,
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
@@ -1710,6 +1716,7 @@ impl Engine {
                     batch,
                     &local_functions,
                     &local_function_reducibilities,
+                    &local_function_equations,
                     options,
                     limits,
                 )? {
@@ -1811,6 +1818,7 @@ impl Engine {
             elaborated.noncomputable,
             elaborated.local_functions,
             elaborated.local_function_reducibilities,
+            elaborated.local_function_equations,
             options,
             limits,
             scope,

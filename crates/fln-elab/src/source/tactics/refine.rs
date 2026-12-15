@@ -8,7 +8,7 @@ use super::*;
 
 #[derive(Clone, Default)]
 pub(in crate::source) struct RefinementFrame {
-    pub(super) holes: Vec<(Option<Name>, ProofGoal)>,
+    pub(in crate::source) holes: Vec<(Option<Name>, ProofGoal)>,
     /// `refine'`: a `_` is a new goal too, as the pin's `holesAsSyntheticOpaque` makes it
     /// (`withCollectingNewGoalsFrom` with `allowNaturalHoles`, vendored
     /// src/Lean/Elab/Tactic/ElabTerm.lean:140-180).
@@ -16,6 +16,8 @@ pub(in crate::source) struct RefinementFrame {
     /// The first fresh name this refinement's elaboration can take: a hole named from it on
     /// was made by the refinement (the pin's `mvarCounterSaved`).
     first_name: u64,
+    /// Postponed `by ...` tactics pushed during this refinement.
+    tactic_start: usize,
 }
 
 impl Context {
@@ -143,6 +145,10 @@ impl Context {
         self.flush(false)?;
         self.ensure_tactic_term_type(&term.type_, &goal.target)?;
         let frame = self.refinements.pop().expect("checked refinement depth");
+        if self.resume_postponed_tactics_from(frame.tactic_start, true)? {
+            self.resolve_instances_with_defaults()?;
+            self.flush(false)?;
+        }
         self.refuse_new_natural_holes(&term.value, frame.first_name)?;
         let count = frame
             .holes
@@ -155,7 +161,7 @@ impl Context {
         Ok(())
     }
 
-    pub(super) fn pop_refinement_frame(
+    pub(in crate::source) fn pop_refinement_frame(
         &mut self,
         depth: usize,
     ) -> Result<RefinementFrame, NatDefinitionElabError> {
@@ -169,6 +175,7 @@ impl Context {
         let depth = self.refinements.len();
         self.refinements.push(RefinementFrame {
             first_name: self.next,
+            tactic_start: self.postponed_tactics.len(),
             ..RefinementFrame::default()
         });
         depth
@@ -181,6 +188,7 @@ impl Context {
             holes: Vec::new(),
             placeholders: true,
             first_name: self.next,
+            tactic_start: self.postponed_tactics.len(),
         });
         depth
     }
@@ -281,7 +289,34 @@ impl Context {
             }
             goal
         } else {
-            let locals = self.txn.lctx.decls().to_vec();
+            let mut locals = Vec::new();
+            let mut goal_lctx = LocalContext::new();
+            for local in self.txn.lctx.decls().to_vec() {
+                self.tick()?;
+                if self.private_self_ids.contains(&local.id)
+                    && !type_
+                        .abstract_fvar(&local.id, 0)
+                        .is_ok_and(|expr| expr.has_loose_bvar(0))
+                {
+                    continue;
+                }
+                if let Some(value) = &local.value {
+                    goal_lctx.add_let(
+                        local.id.clone(),
+                        local.user_name.clone(),
+                        local.type_.clone(),
+                        value.clone(),
+                    );
+                } else {
+                    goal_lctx.add_param(
+                        local.id.clone(),
+                        local.user_name.clone(),
+                        local.type_.clone(),
+                        local.binder_info,
+                    );
+                }
+                locals.push(local);
+            }
             let mut closed_type = type_.clone();
             for local in locals.iter().rev() {
                 self.tick()?;
@@ -319,7 +354,7 @@ impl Context {
                 id,
                 no_implicit_lambda: self.implicit_lambda_blocked(&type_)?,
                 target: type_.clone(),
-                lctx: self.txn.lctx.clone(),
+                lctx: goal_lctx,
                 introduced: locals,
             };
             if let Some(name) = &name {
@@ -886,6 +921,10 @@ impl Context {
         self.resume_postponed_eliminators(false)?;
         self.flush(false)?;
         self.ensure_tactic_term_type(&term.type_, &goal.target)?;
+        if self.resume_postponed_tactics_from(frame.tactic_start, false)? {
+            self.resolve_instances_with_defaults()?;
+            self.flush(false)?;
+        }
         if !frame.placeholders {
             self.refuse_new_natural_holes(&term.value, frame.first_name)?;
         } else {

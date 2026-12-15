@@ -312,7 +312,7 @@ fn elaborate_record_in_world(
         2,
         "record declaration",
     )?;
-    let is_protected = scope::visibility::data_modifiers(&root[0])?;
+    let is_protected = scope::visibility::record_modifiers(&root[0])?;
     let scope = scope.for_declaration(syntax)?;
     let parts = expect_node(
         &root[1],

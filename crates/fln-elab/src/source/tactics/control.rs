@@ -5,12 +5,18 @@
 //! created by the mapped tactic. Deferred close actions retain dependent terms.
 use super::*;
 
+/// Matches `Lean.Meta.repeat'Core`'s default `maxIters := 100000`
+/// (vendored src/Lean/Meta/Tactic/Repeat.lean:27).
+const REPEAT_PRIME_MAX_ITERS: usize = 100_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Solve,
     Focus,
     All,
     Any,
+    RepeatPrime,
+    Repeat1Prime,
 }
 impl Mode {
     pub(super) fn keyword(self) -> &'static str {
@@ -19,7 +25,17 @@ impl Mode {
             Self::Focus => "focus",
             Self::All => "all_goals",
             Self::Any => "any_goals",
+            Self::RepeatPrime => "repeat'",
+            Self::Repeat1Prime => "repeat1'",
         }
+    }
+
+    fn is_attempt(self) -> bool {
+        matches!(self, Self::Any | Self::RepeatPrime | Self::Repeat1Prime)
+    }
+
+    fn is_repeat_prime(self) -> bool {
+        matches!(self, Self::RepeatPrime | Self::Repeat1Prime)
     }
 }
 /// The pin's `syntax (name := cdot) cdotTk tacticSeqIndentGt : tactic` (`Init/NotationExtra.lean`).
@@ -35,6 +51,10 @@ pub(super) fn mode(kind: &Name) -> Option<Mode> {
         Some(Mode::All)
     } else if kind == &parser_kind(&["Tactic", "anyGoals"]) {
         Some(Mode::Any)
+    } else if kind == &parser_kind(&["Tactic", "repeat'"]) {
+        Some(Mode::RepeatPrime)
+    } else if kind == &parser_kind(&["Tactic", "repeat1'"]) {
+        Some(Mode::Repeat1Prime)
     } else {
         None
     }
@@ -126,10 +146,12 @@ pub(super) struct Frame<'a> {
     // A case body runs once per selector. Select from the remaining original frontier
     // after the previous body finishes: it may have assigned another goal indirectly.
     cases: Option<std::collections::VecDeque<Case<'a>>>,
-    // `any_goals` checks each original goal in its own transactional attempt.
+    // `any_goals` / `repeat'` / `repeat1'` check each goal in its own transactional attempt.
     // A successful no-op counts; a failed run restores that goal and all its effects.
     attempt_pending: bool,
+    attempt_succeeded: bool,
     any_succeeded: bool,
+    remaining_iters: usize,
 }
 impl Context {
     /// The index in `goals` of the goal `case tag` would select among them (`findTag?`): the
@@ -576,8 +598,10 @@ impl Context {
             limit: None,
             retag: None,
             cases: None,
-            attempt_pending: mode == Mode::Any,
+            attempt_pending: mode.is_attempt(),
+            attempt_succeeded: false,
             any_succeeded: false,
+            remaining_iters: REPEAT_PRIME_MAX_ITERS - 1,
         };
         let index = proof.controls.len();
         proof.controls.push(frame);
@@ -613,10 +637,11 @@ impl Context {
         if !frame.attempt_pending {
             return Ok(None);
         }
-        if frame.mode != Mode::Any || proof.cursor != 0 {
+        if !frame.mode.is_attempt() || proof.cursor != 0 {
             return Err(error(TacticError::MalformedScript));
         }
         frame.attempt_pending = false;
+        frame.attempt_succeeded = false;
         proof.instructions.clear();
         Ok(Some(backtrack::Spec {
             mode: backtrack::Mode::AnyGoal,
@@ -631,10 +656,11 @@ impl Context {
         let Some(frame) = proof.controls.last_mut() else {
             return Err(error(TacticError::MalformedScript));
         };
-        if frame.mode != Mode::Any || frame.attempt_pending {
+        if !frame.mode.is_attempt() || frame.attempt_pending {
             return Err(error(TacticError::MalformedScript));
         }
         frame.any_succeeded = true;
+        frame.attempt_succeeded = true;
         Ok(())
     }
 
@@ -786,7 +812,9 @@ impl Context {
             retag: None,
             cases: None,
             attempt_pending: false,
+            attempt_succeeded: false,
             any_succeeded: false,
+            remaining_iters: 0,
         };
         let index = proof.controls.len();
         proof.controls.push(frame);
@@ -899,10 +927,17 @@ impl Context {
             }
             return Err(error(TacticError::UnsolvedGoals { count }));
         }
-        for work in pending.into_iter().rev() {
-            self.tick()?;
-            frame.deferred.push(work);
+        if frame.mode.is_repeat_prime() && frame.attempt_succeeded {
+            // `repeat'Core`: push newly produced subgoals (and any deferred close actions)
+            // back onto the DFS stack ahead of older siblings.
+            frame.waiting.extend(pending);
+        } else {
+            for work in pending.into_iter().rev() {
+                self.tick()?;
+                frame.deferred.push(work);
+            }
         }
+        frame.attempt_succeeded = false;
         if let Some(case) = frame.cases.as_mut().and_then(|cases| cases.pop_front()) {
             proof.work = std::mem::take(&mut frame.waiting);
             let goal = self.take_case_goal(proof, case.tag)?;
@@ -914,7 +949,10 @@ impl Context {
             proof.work.push(Work::Goal(goal));
             return self.prepare_case_goal(proof, case.names);
         }
-        if matches!(frame.mode, Mode::All | Mode::Any) {
+        if matches!(
+            frame.mode,
+            Mode::All | Mode::Any | Mode::RepeatPrime | Mode::Repeat1Prime
+        ) {
             loop {
                 self.tick()?;
                 match frame.waiting.last() {
@@ -936,12 +974,32 @@ impl Context {
                         if self.txn.mvars.is_assigned(&goal.id) {
                             continue;
                         }
+                        if frame.mode.is_repeat_prime() {
+                            if frame.remaining_iters == 0 {
+                                frame.deferred.push(Work::Goal(goal));
+                                while matches!(
+                                    frame.waiting.last(),
+                                    Some(Work::Goal(_) | Work::Close(..))
+                                ) {
+                                    self.tick()?;
+                                    let item = frame.waiting.pop().expect("last exists");
+                                    if !matches!(
+                                        &item,
+                                        Work::Goal(other) if self.txn.mvars.is_assigned(&other.id)
+                                    ) {
+                                        frame.deferred.push(item);
+                                    }
+                                }
+                                break;
+                            }
+                            frame.remaining_iters -= 1;
+                        }
                         if frame.retag.is_some() {
                             frame.retag = Some(self.goal_tags.get(&goal.id).cloned());
                         }
                         proof.instructions = frame.body.clone();
                         proof.cursor = 0;
-                        frame.attempt_pending = frame.mode == Mode::Any;
+                        frame.attempt_pending = frame.mode.is_attempt();
                         proof.controls.push(frame);
                         proof.work.push(Work::EndControl(index));
                         proof.work.push(Work::Goal(goal));
@@ -955,6 +1013,9 @@ impl Context {
         if frame.mode == Mode::Any && !frame.any_succeeded {
             return Err(error(TacticError::AnyGoalsFailed));
         }
+        if frame.mode == Mode::Repeat1Prime && !frame.any_succeeded {
+            return Err(error(TacticError::Repeat1PrimeFailed));
+        }
         proof.instructions = frame.instructions;
         proof.cursor = frame.cursor;
         proof.work = frame.waiting;
@@ -962,35 +1023,56 @@ impl Context {
         Ok(())
     }
 
-    /// Like mapping over an empty list, all_goals on no goals succeeds without
-    /// executing its body. The parser still validates every token of that body.
+    /// Like mapping over an empty list, `all_goals` and `repeat'` on no goals succeed
+    /// without executing their body (`any_goals` and `repeat1'` fail). The parser still
+    /// validates every token of that body.
     pub(super) fn skip_empty_goal_controls(
         &mut self,
         proof: &mut ProofState<'_>,
     ) -> Result<(), NatDefinitionElabError> {
         while let Some(Syntax::Node { kind, args, .. }) = proof.instructions.get(proof.cursor) {
             self.tick()?;
-            let conv = kind == &super::conv::conv_kind("allGoals")
-                || kind == &super::conv::conv_kind("anyGoals");
-            let any = mode(kind) == Some(Mode::Any) || kind == &super::conv::conv_kind("anyGoals");
-            if !matches!(mode(kind), Some(Mode::All | Mode::Any)) && !conv {
+            let conv_all = kind == &super::conv::conv_kind("allGoals");
+            let conv_any = kind == &super::conv::conv_kind("anyGoals");
+            let conv = conv_all || conv_any;
+            let control_mode = mode(kind);
+            if !matches!(
+                control_mode,
+                Some(Mode::All | Mode::Any | Mode::RepeatPrime | Mode::Repeat1Prime)
+            ) && !conv
+            {
                 break;
             }
             let [keyword, sequence] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));
             };
-            expect_atom(
-                keyword,
-                if any { "any_goals" } else { "all_goals" },
-                "goal-mapping keyword",
-            )?;
+            let expected_keyword = if conv_any {
+                "any_goals"
+            } else if conv_all {
+                "all_goals"
+            } else {
+                control_mode.expect("checked mode").keyword()
+            };
+            expect_atom(keyword, expected_keyword, "goal-mapping keyword")?;
+            match control_mode {
+                Some(Mode::RepeatPrime) => {
+                    self.require_declared_tactic(&["Lean", "Parser", "Tactic", "repeat'"])?;
+                }
+                Some(Mode::Repeat1Prime) => {
+                    self.require_declared_tactic(&["Lean", "Parser", "Tactic", "repeat1'"])?;
+                }
+                _ => {}
+            }
             if conv {
                 self.conv_instructions(sequence)?;
             } else {
                 self.proof_instructions(sequence)?;
             }
-            if any {
+            if conv_any || control_mode == Some(Mode::Any) {
                 return Err(error(TacticError::AnyGoalsFailed));
+            }
+            if control_mode == Some(Mode::Repeat1Prime) {
+                return Err(error(TacticError::Repeat1PrimeFailed));
             }
             proof.cursor += 1;
         }

@@ -258,7 +258,7 @@ impl Context {
         }
     }
 
-    fn close_indexed_empty_leaf(
+    pub(super) fn close_indexed_empty_leaf(
         &mut self,
         goal: ProofGoal,
         evidence: &[Typed],

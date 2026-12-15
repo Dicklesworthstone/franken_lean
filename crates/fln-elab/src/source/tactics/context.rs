@@ -194,7 +194,7 @@ impl Context {
         let expression = self.instantiate(&term.value)?;
         let domain = self.instantiate(&term.type_)?;
         let target = self.instantiate(&goal.target)?;
-        self.require_resolved(&[expression.clone(), domain.clone(), target.clone()])?;
+        self.require_resolved(&[expression.clone(), domain.clone()])?;
         let marker = FVarId(self.fresh_name()?);
         let eq_marker = equality
             .as_ref()

@@ -14,6 +14,15 @@ enum CongrArgStrategy<'a, 'b> {
 }
 
 impl Context {
+    fn decide_const_name(&self) -> Option<Name> {
+        let pinned = Name::from_components(["Decidable", "decide"]);
+        if self.txn.env.contains(&pinned) {
+            return Some(pinned);
+        }
+        let seed = Name::from_components(["decide"]);
+        self.txn.env.contains(&seed).then_some(seed)
+    }
+
     pub(in crate::source::tactics) fn has_any_congr_theorems(&self) -> bool {
         !self.source_scope.congr_theorems.is_empty()
             || self
@@ -21,6 +30,7 @@ impl Context {
                 .env
                 .extension(&crate::congr::journal_name())
                 .is_some_and(|ext| !ext.is_empty())
+            || self.decide_const_name().is_some()
     }
 
     pub(in crate::source::tactics) fn active_congr_theorems(
@@ -133,7 +143,8 @@ impl Context {
         strategy: &CongrArgStrategy<'_, '_>,
     ) -> Result<Option<(Typed, Expr)>, NatDefinitionElabError> {
         let entries = self.active_congr_theorems()?;
-        if entries.is_empty() {
+        let decide_name = self.decide_const_name();
+        if entries.is_empty() && decide_name.is_none() {
             return Ok(None);
         }
         let mut pending = vec![target];
@@ -164,6 +175,19 @@ impl Context {
                             }
                         }
                     }
+                    if let Some(decide_name) = &decide_name
+                        && name == decide_name
+                        && args.len() == 2
+                        && let Some(evidence) = self.try_decide_congr_at_node(
+                            decide_name,
+                            sub,
+                            args[0],
+                            args[1],
+                            strategy,
+                        )?
+                    {
+                        return Ok(Some((evidence, sub.clone())));
+                    }
                 }
             }
             for child in self.simp_visited_children(sub).into_iter().rev() {
@@ -171,6 +195,413 @@ impl Context {
             }
         }
         Ok(None)
+    }
+
+    /// Built-in subsingleton-instance congruence for `@decide p inst`
+    /// (mirroring `Lean/Meta/CongrTheorems.lean`'s `mkCongrSimpCore?` subsingleton
+    /// parameter handling): simplify `p` to `p'` with `h : p = p'`, synthesize
+    /// `inst' : Decidable p'`, and prove `@decide p inst = @decide p' inst'` using
+    /// only `Eq.rec`, `Eq.refl`, `Decidable.rec`, and `False.rec`.
+    fn try_decide_congr_at_node(
+        &mut self,
+        decide_name: &Name,
+        sub: &Expr,
+        prop_arg: &Expr,
+        inst_arg: &Expr,
+        strategy: &CongrArgStrategy<'_, '_>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        if prop_arg.has_expr_mvar()
+            || prop_arg.has_level_mvar()
+            || inst_arg.has_expr_mvar()
+            || inst_arg.has_level_mvar()
+        {
+            return Ok(None);
+        }
+        let decide_name = decide_name.clone();
+        let decidable_name = Name::from_components(["Decidable"]);
+        let false_true_cases = Name::from_components(["Decidable", "falseTrueCases"]);
+        let dec_rec_name = if self.txn.env.contains(&false_true_cases) {
+            false_true_cases
+        } else {
+            Name::from_components(["Decidable", "rec"])
+        };
+        let dec_is_false_name = Name::from_components(["Decidable", "isFalse"]);
+        let dec_is_true_name = Name::from_components(["Decidable", "isTrue"]);
+        let eq_name = Name::from_components(["Eq"]);
+        let eq_rec_name = Name::from_components(["Eq", "rec"]);
+        let eq_refl_name = Name::from_components(["Eq", "refl"]);
+        let false_name = Name::from_components(["False"]);
+        let false_rec_name = Name::from_components(["False", "rec"]);
+        let bool_name = Name::from_components(["Bool"]);
+        let not_name = Name::from_components(["Not"]);
+        for req in [
+            &decide_name,
+            &decidable_name,
+            &dec_rec_name,
+            &dec_is_false_name,
+            &dec_is_true_name,
+            &eq_name,
+            &eq_rec_name,
+            &eq_refl_name,
+            &false_name,
+            &false_rec_name,
+            &bool_name,
+            &not_name,
+        ] {
+            if !self.txn.env.contains(req) {
+                return Ok(None);
+            }
+        }
+        let mut trial = self.rewrite_trial();
+        let attempt = (|| -> Result<Option<Typed>, NatDefinitionElabError> {
+            let rewritten = match strategy {
+                CongrArgStrategy::Simp { rules, post_index } => {
+                    trial.simp_congr_arg_step(prop_arg, rules, *post_index)?
+                }
+                CongrArgStrategy::Direct {
+                    occurrence,
+                    eq_rule,
+                } => trial.simp_congr_direct_arg_step(prop_arg, occurrence, eq_rule)?,
+            };
+            let Some((prop_next, h_eq)) = rewritten else {
+                return Ok(None);
+            };
+            let prop_next = trial.instantiate(&prop_next)?;
+            let h_eq = trial.instantiate(&h_eq)?;
+            if prop_next.has_expr_mvar()
+                || prop_next.has_level_mvar()
+                || h_eq.has_expr_mvar()
+                || h_eq.has_level_mvar()
+            {
+                return Ok(None);
+            }
+            let dec_next = Expr::app(
+                Expr::const_(decidable_name.clone(), Vec::new()),
+                prop_next.clone(),
+            );
+            let inst_next_hole = trial.instance_hole(dec_next)?;
+            for step in [trial.resolve_instances(false), trial.flush(false)] {
+                if let Err(err) = step {
+                    if Self::rewrite_nonmatch(&err)
+                        || matches!(
+                            err,
+                            NatDefinitionElabError::Inference(
+                                SourceInferenceError::InstanceSynthesisRequired(_)
+                                    | SourceInferenceError::TypeMismatch { .. }
+                            )
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
+            }
+            let inst_next = trial.instantiate(&inst_next_hole)?;
+            if inst_next.has_expr_mvar() || inst_next.has_level_mvar() {
+                return Ok(None);
+            }
+            let new_sub = app(
+                Expr::const_(decide_name.clone(), Vec::new()),
+                [prop_next.clone(), inst_next.clone()],
+            );
+            if trial.rewrite_same(sub, &new_sub)? {
+                return Ok(None);
+            }
+            let prop_sort = Expr::sort(Level::zero());
+            let bool_ty = Expr::const_(bool_name.clone(), Vec::new());
+            let false_ty = Expr::const_(false_name.clone(), Vec::new());
+            let dec_p = Expr::app(
+                Expr::const_(decidable_name.clone(), Vec::new()),
+                prop_arg.clone(),
+            );
+            let not_p = Expr::app(Expr::const_(not_name.clone(), Vec::new()), prop_arg.clone());
+            let eq_bool = |a: Expr, b: Expr| {
+                app(
+                    Expr::const_(eq_name.clone(), vec![Level::one()]),
+                    [bool_ty.clone(), a, b],
+                )
+            };
+            let eq_dec = |a: Expr, b: Expr| {
+                app(
+                    Expr::const_(eq_name.clone(), vec![Level::one()]),
+                    [dec_p.clone(), a, b],
+                )
+            };
+            let decide_p = |i: Expr| {
+                app(
+                    Expr::const_(decide_name.clone(), Vec::new()),
+                    [prop_arg.clone(), i],
+                )
+            };
+            // Prove `∀ (ip : Decidable p), Eq.{1} (Decidable p) inst ip` via `Decidable.rec`.
+            let ip_id = FVarId(trial.fresh_name()?);
+            let ip_expr = Expr::fvar(ip_id.clone());
+            let outer_i = FVarId(trial.fresh_name()?);
+            let outer_motive = Expr::lam(
+                Name::from_components(["i"]),
+                dec_p.clone(),
+                eq_dec(inst_arg.clone(), Expr::fvar(outer_i.clone()))
+                    .abstract_fvar(&outer_i, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            // Case `ip = isFalse hnp`
+            let hnp_id = FVarId(trial.fresh_name()?);
+            let hnp_expr = Expr::fvar(hnp_id.clone());
+            let ip_f = app(
+                Expr::const_(dec_is_false_name.clone(), Vec::new()),
+                [prop_arg.clone(), hnp_expr.clone()],
+            );
+            let jf_id = FVarId(trial.fresh_name()?);
+            let inner_motive_f = Expr::lam(
+                Name::from_components(["j"]),
+                dec_p.clone(),
+                eq_dec(Expr::fvar(jf_id.clone()), ip_f.clone())
+                    .abstract_fvar(&jf_id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let hnp2_id = FVarId(trial.fresh_name()?);
+            let inst_f_refl = app(
+                Expr::const_(eq_refl_name.clone(), vec![Level::one()]),
+                [
+                    dec_p.clone(),
+                    app(
+                        Expr::const_(dec_is_false_name.clone(), Vec::new()),
+                        [prop_arg.clone(), Expr::fvar(hnp2_id.clone())],
+                    ),
+                ],
+            );
+            let case_ff = Expr::lam(
+                Name::from_components(["hnp2"]),
+                not_p.clone(),
+                inst_f_refl
+                    .abstract_fvar(&hnp2_id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let hp2_id = FVarId(trial.fresh_name()?);
+            let inst_t_expr = app(
+                Expr::const_(dec_is_true_name.clone(), Vec::new()),
+                [prop_arg.clone(), Expr::fvar(hp2_id.clone())],
+            );
+            let false_motive_tf = Expr::lam(
+                Name::anonymous(),
+                false_ty.clone(),
+                eq_dec(inst_t_expr, ip_f),
+                BinderInfo::Default,
+            );
+            let case_tf = Expr::lam(
+                Name::from_components(["hp2"]),
+                prop_arg.clone(),
+                app(
+                    Expr::const_(false_rec_name.clone(), vec![Level::zero()]),
+                    [
+                        false_motive_tf,
+                        Expr::app(hnp_expr, Expr::fvar(hp2_id.clone())),
+                    ],
+                )
+                .abstract_fvar(&hp2_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let case_ip_false = Expr::lam(
+                Name::from_components(["hnp"]),
+                not_p.clone(),
+                app(
+                    Expr::const_(dec_rec_name.clone(), vec![Level::zero()]),
+                    [
+                        prop_arg.clone(),
+                        inner_motive_f,
+                        case_ff,
+                        case_tf,
+                        inst_arg.clone(),
+                    ],
+                )
+                .abstract_fvar(&hnp_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            // Case `ip = isTrue hp`
+            let hp_id = FVarId(trial.fresh_name()?);
+            let hp_expr = Expr::fvar(hp_id.clone());
+            let ip_t = app(
+                Expr::const_(dec_is_true_name.clone(), Vec::new()),
+                [prop_arg.clone(), hp_expr.clone()],
+            );
+            let jt_id = FVarId(trial.fresh_name()?);
+            let inner_motive_t = Expr::lam(
+                Name::from_components(["j"]),
+                dec_p.clone(),
+                eq_dec(Expr::fvar(jt_id.clone()), ip_t.clone())
+                    .abstract_fvar(&jt_id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let hnp3_id = FVarId(trial.fresh_name()?);
+            let inst_f_expr = app(
+                Expr::const_(dec_is_false_name.clone(), Vec::new()),
+                [prop_arg.clone(), Expr::fvar(hnp3_id.clone())],
+            );
+            let false_motive_ft = Expr::lam(
+                Name::anonymous(),
+                false_ty,
+                eq_dec(inst_f_expr, ip_t),
+                BinderInfo::Default,
+            );
+            let case_ft = Expr::lam(
+                Name::from_components(["hnp3"]),
+                not_p,
+                app(
+                    Expr::const_(false_rec_name, vec![Level::zero()]),
+                    [
+                        false_motive_ft,
+                        Expr::app(Expr::fvar(hnp3_id.clone()), hp_expr),
+                    ],
+                )
+                .abstract_fvar(&hnp3_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let hp3_id = FVarId(trial.fresh_name()?);
+            let inst_t_refl = app(
+                Expr::const_(eq_refl_name.clone(), vec![Level::one()]),
+                [
+                    dec_p.clone(),
+                    app(
+                        Expr::const_(dec_is_true_name, Vec::new()),
+                        [prop_arg.clone(), Expr::fvar(hp3_id.clone())],
+                    ),
+                ],
+            );
+            let case_tt = Expr::lam(
+                Name::from_components(["hp3"]),
+                prop_arg.clone(),
+                inst_t_refl
+                    .abstract_fvar(&hp3_id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let case_ip_true = Expr::lam(
+                Name::from_components(["hp"]),
+                prop_arg.clone(),
+                app(
+                    Expr::const_(dec_rec_name.clone(), vec![Level::zero()]),
+                    [
+                        prop_arg.clone(),
+                        inner_motive_t,
+                        case_ft,
+                        case_tt,
+                        inst_arg.clone(),
+                    ],
+                )
+                .abstract_fvar(&hp_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let inst_eq_ip = app(
+                Expr::const_(dec_rec_name, vec![Level::zero()]),
+                [
+                    prop_arg.clone(),
+                    outer_motive,
+                    case_ip_false,
+                    case_ip_true,
+                    ip_expr.clone(),
+                ],
+            );
+            // Transport `@decide p inst = @decide p ip` along `inst_eq_ip`.
+            let j_id = FVarId(trial.fresh_name()?);
+            let eq_inst_j = eq_dec(inst_arg.clone(), Expr::fvar(j_id.clone()));
+            let inner_eq_motive = Expr::lam(
+                Name::from_components(["j"]),
+                dec_p.clone(),
+                Expr::lam(
+                    Name::anonymous(),
+                    eq_inst_j,
+                    eq_bool(sub.clone(), decide_p(Expr::fvar(j_id.clone()))),
+                    BinderInfo::Default,
+                )
+                .abstract_fvar(&j_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let refl_decide = app(
+                Expr::const_(eq_refl_name, vec![Level::one()]),
+                [bool_ty.clone(), sub.clone()],
+            );
+            let base_proof = Expr::lam(
+                Name::from_components(["ip"]),
+                dec_p.clone(),
+                app(
+                    Expr::const_(eq_rec_name.clone(), vec![Level::zero(), Level::one()]),
+                    [
+                        dec_p,
+                        inst_arg.clone(),
+                        inner_eq_motive,
+                        refl_decide,
+                        ip_expr,
+                        inst_eq_ip,
+                    ],
+                )
+                .abstract_fvar(&ip_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            // Transport across `h_eq : p = p'` to `@decide p inst = @decide p' inst'`.
+            let q_id = FVarId(trial.fresh_name()?);
+            let q_expr = Expr::fvar(q_id.clone());
+            let iq_id = FVarId(trial.fresh_name()?);
+            let eq_p_q = app(
+                Expr::const_(eq_name.clone(), vec![Level::one()]),
+                [prop_sort.clone(), prop_arg.clone(), q_expr.clone()],
+            );
+            let decide_q_iq = app(
+                Expr::const_(decide_name, Vec::new()),
+                [q_expr.clone(), Expr::fvar(iq_id.clone())],
+            );
+            let forall_iq = Expr::forall_e(
+                Name::from_components(["iq"]),
+                Expr::app(Expr::const_(decidable_name, Vec::new()), q_expr),
+                eq_bool(sub.clone(), decide_q_iq)
+                    .abstract_fvar(&iq_id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let outer_eq_motive = Expr::lam(
+                Name::from_components(["q"]),
+                prop_sort.clone(),
+                Expr::lam(Name::anonymous(), eq_p_q, forall_iq, BinderInfo::Default)
+                    .abstract_fvar(&q_id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let final_proof = app(
+                Expr::const_(eq_rec_name, vec![Level::zero(), Level::one()]),
+                [
+                    prop_sort,
+                    prop_arg.clone(),
+                    outer_eq_motive,
+                    base_proof,
+                    prop_next,
+                    h_eq,
+                    inst_next,
+                ],
+            );
+            Ok(Some(Typed {
+                value: final_proof,
+                type_: eq_bool(sub.clone(), new_sub),
+            }))
+        })();
+        self.charge_rewrite_trial(&trial);
+        match attempt? {
+            Some(evidence) => {
+                let spent = self.txn.budget.heartbeats_consumed;
+                *self = trial;
+                self.txn.budget.heartbeats_consumed = spent;
+                Ok(Some(evidence))
+            }
+            None => Ok(None),
+        }
     }
 
     fn try_congr_theorem_at_node(

@@ -5,6 +5,7 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedNamedSimpRule {
+    pub set: Name,
     pub rule: ImportedSimpRule,
     pub namespace: Option<Name>,
     pub post: bool,
@@ -36,8 +37,11 @@ pub fn import_rules(
             }
             _ => {}
         }
+        if !is_set(&imported.set) {
+            return Err(SimpSetError::Malformed);
+        }
         let row = LocalRegistration {
-            set: Name::from_components(["method_specs_simp"]),
+            set: imported.set.clone(),
             post: imported.post,
             origin_reverse: imported.origin_reverse,
             payload: imported.rule.payload(env)?.into(),

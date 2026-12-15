@@ -252,6 +252,8 @@ pub(super) struct MatchPatterns<'a> {
     pub(super) order: Vec<Name>,
     /// Written constructor order and field names, which recursor argument order loses.
     split_info: Option<KVMap>,
+    /// Whether the `Nat.succ` alternative came from a written offset pattern `p + k`.
+    pub(super) nat_offset_succ: bool,
 }
 pub(super) enum MatchStart<'a> {
     Conditional(Box<ConditionalBuild<'a>>),
@@ -265,6 +267,7 @@ struct Branch<'a> {
     body: BranchBody<'a>,
     minor: usize,
     minor_type: Expr,
+    nat_offset: bool,
 }
 struct DirectMatch<'a> {
     body: Option<BranchBody<'a>>,
@@ -1447,6 +1450,7 @@ impl Context {
             fallback,
             order,
             split_info,
+            nat_offset_succ,
         } = self.match_patterns(parts, name, &family.ctors, &family_type)?;
         let split_info = split_info.filter(|_| !recursive && rec.num_motives == 1);
         let fallback_position = order.len();
@@ -1498,6 +1502,7 @@ impl Context {
                 .get(&rule.ctor)
                 .copied()
                 .unwrap_or(fallback_position);
+            let nat_offset = nat_offset_succ && rule.ctor == Name::from_components(["Nat", "succ"]);
             branches.push((
                 position,
                 Branch {
@@ -1507,6 +1512,7 @@ impl Context {
                     body,
                     minor: minor_index,
                     minor_type: minor.type_,
+                    nat_offset,
                 },
             ));
         }
@@ -1735,6 +1741,7 @@ impl Context {
                 fallback: None,
                 order,
                 split_info: None,
+                nat_offset_succ: false,
             });
         }
         if let Some(nested) = parts.nested_anonymous {
@@ -1772,10 +1779,14 @@ impl Context {
                 fallback: None,
                 order: vec![only],
                 split_info: None,
+                nat_offset_succ: false,
             });
         }
         let mut fallback = None;
         let mut order = Vec::new();
+        let mut nat_offset_succ = false;
+        let offset_succ_head =
+            patterns::identifier(Name::from_components(["_root_", "Nat", "succ"]));
         for (index, syntax) in parts.alternatives.iter().enumerate() {
             self.tick()?;
             let alt = expect_node(
@@ -1795,6 +1806,12 @@ impl Context {
                 return Err(error(MatchError::InvalidPattern));
             };
             let (head, arguments, layouts) = if let Syntax::Node { kind, args, .. } = pattern
+                && kind == &parser_kind(&["Term", "flnOffsetSucc"])
+                && args.len() == 1
+            {
+                nat_offset_succ = true;
+                (&offset_succ_head, &args[..1], None)
+            } else if let Syntax::Node { kind, args, .. } = pattern
                 && kind == &parser_kind(&["Term", "matrixCtorPattern"])
             {
                 if !parts.generated {
@@ -2087,6 +2104,7 @@ impl Context {
             fallback,
             order,
             split_info,
+            nat_offset_succ,
         })
     }
 
@@ -2205,6 +2223,10 @@ impl Context {
                 state.major.type_.clone(),
                 state.major.value.clone(),
             );
+            if matches!(state.major.value.node(), ExprNode::FVar { .. }) {
+                self.matrix_aliases
+                    .insert(id.clone(), state.major.value.clone());
+            }
             let mut locals = vec![self.txn.lctx.find(&id).expect("whole-match binder").clone()];
             for (name, field) in &direct.fields {
                 self.tick()?;
@@ -2453,12 +2475,22 @@ impl Context {
         } else {
             Vec::new()
         };
+        let offset_ctor = if branch.nat_offset {
+            self.nat_add_one_expr(&constructor)
+        } else {
+            None
+        };
         if let Some(whole) = branch.whole {
             let id = FVarId(self.fresh_name()?);
             let type_ = self
                 .known_type(&constructor)?
                 .ok_or_else(|| error(MatchError::UnsupportedFamily))?;
-            self.txn.lctx.add_let(id.clone(), whole, type_, constructor);
+            self.txn.lctx.add_let(
+                id.clone(),
+                whole,
+                type_,
+                offset_ctor.clone().unwrap_or_else(|| constructor.clone()),
+            );
             locals.push(
                 self.txn
                     .lctx
@@ -2479,6 +2511,11 @@ impl Context {
             else {
                 return Err(error(MatchError::UnsupportedFamily));
             };
+            let binder_type = if let Some(ref offset_ctor) = offset_ctor {
+                self.replace_exact_expr(binder_type, &constructor, offset_ctor)?
+            } else {
+                binder_type.clone()
+            };
             let name = if locals
                 .iter()
                 .any(|binder| binder.user_name == local.user_name)
@@ -2490,7 +2527,7 @@ impl Context {
             let id = FVarId(self.fresh_name()?);
             self.txn
                 .lctx
-                .add_param(id.clone(), name, binder_type.clone(), *binder_info);
+                .add_param(id.clone(), name, binder_type, *binder_info);
             locals.push(
                 self.txn
                     .lctx
@@ -2507,8 +2544,11 @@ impl Context {
         // result type. Eagerly unfolding State/Reader here loses the monad
         // before nested do notation can select its dictionary. Ordinary source
         // conversion still unfolds safe definitions when checking the branch.
-        let expected =
+        let mut expected =
             self.whnf_with_transparency(&target, UnificationTransparency::Abbreviations, true)?;
+        if let Some(ref offset_ctor) = offset_ctor {
+            expected = self.replace_exact_expr(&expected, &constructor, offset_ctor)?;
+        }
         // Fresh generalized parameters shadow their old source names. Clear
         // the old locals only when no retained type or let value needs them;
         // otherwise a captured let would lose its actual free-variable scope.
@@ -2662,6 +2702,148 @@ impl Context {
             type_: binders.type_,
         });
         Ok(())
+    }
+
+    fn replace_exact_expr(
+        &mut self,
+        root: &Expr,
+        from: &Expr,
+        to: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut done: HashMap<usize, Expr> = HashMap::new();
+        let mut retained = Vec::new();
+        let mut work = vec![(root.clone(), false)];
+        while let Some((term, exit)) = work.pop() {
+            self.tick()?;
+            let key = term.allocation_identity();
+            if done.contains_key(&key) {
+                continue;
+            }
+            if &term == from {
+                done.insert(key, to.clone());
+                retained.push(term);
+                continue;
+            }
+            if !exit {
+                work.push((term.clone(), true));
+                match term.node() {
+                    ExprNode::App { f, a } => {
+                        work.push((a.clone(), false));
+                        work.push((f.clone(), false));
+                    }
+                    ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        work.push((body.clone(), false));
+                        work.push((binder_type.clone(), false));
+                    }
+                    ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        work.push((body.clone(), false));
+                        work.push((value.clone(), false));
+                        work.push((type_.clone(), false));
+                    }
+                    ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => {
+                        work.push((expr.clone(), false));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let child = |expr: &Expr| done[&expr.allocation_identity()].clone();
+            let rebuilt = match term.node() {
+                ExprNode::App { f, a } => {
+                    let nf = child(f);
+                    let na = child(a);
+                    if nf.allocation_identity() == f.allocation_identity()
+                        && na.allocation_identity() == a.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::app(nf, na)
+                    }
+                }
+                ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => {
+                    let nt = child(binder_type);
+                    let nb = child(body);
+                    if nt.allocation_identity() == binder_type.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::lam(binder_name.clone(), nt, nb, *binder_info)
+                    }
+                }
+                ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => {
+                    let nt = child(binder_type);
+                    let nb = child(body);
+                    if nt.allocation_identity() == binder_type.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::forall_e(binder_name.clone(), nt, nb, *binder_info)
+                    }
+                }
+                ExprNode::LetE {
+                    decl_name,
+                    type_,
+                    value,
+                    body,
+                    non_dep,
+                } => {
+                    let nt = child(type_);
+                    let nv = child(value);
+                    let nb = child(body);
+                    if nt.allocation_identity() == type_.allocation_identity()
+                        && nv.allocation_identity() == value.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::let_e(decl_name.clone(), nt, nv, nb, *non_dep)
+                    }
+                }
+                ExprNode::Proj {
+                    struct_name,
+                    idx,
+                    expr,
+                } => {
+                    let ne = child(expr);
+                    if ne.allocation_identity() == expr.allocation_identity() {
+                        term.clone()
+                    } else {
+                        Expr::proj(struct_name.clone(), *idx, ne)
+                    }
+                }
+                ExprNode::MData { data, expr } => {
+                    let ne = child(expr);
+                    if ne.allocation_identity() == expr.allocation_identity() {
+                        term.clone()
+                    } else {
+                        Expr::mdata(data.clone(), ne)
+                    }
+                }
+                _ => term.clone(),
+            };
+            done.insert(key, rebuilt);
+            retained.push(term);
+        }
+        Ok(done[&root.allocation_identity()].clone())
     }
 }
 

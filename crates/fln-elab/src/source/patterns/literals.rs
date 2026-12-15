@@ -767,20 +767,37 @@ impl Context {
     ) -> Result<Option<(Syntax, Matrix<'a>, Matrix<'a>)>, NatDefinitionElabError> {
         let mut selected = None;
         let mut constructors = matrix.recursive_root;
+        let mut has_bind = false;
+        let mut all_nat_zero = true;
         for row in &matrix.rows {
             self.tick()?;
             match &arena[row.patterns[0]] {
-                Pattern::Literal(_) => {
+                Pattern::Literal(literal) => {
                     selected.get_or_insert(row.patterns[0]);
+                    if !matches!(&literal.value, Value::Nat(n) if n.limbs_le().is_empty()) {
+                        all_nat_zero = false;
+                    }
                 }
-                Pattern::Constructor(_) => constructors = true,
-                Pattern::Bind(_) => {}
+                Pattern::Constructor(_) => {
+                    constructors = true;
+                    all_nat_zero = false;
+                }
+                Pattern::Bind(_) => {
+                    has_bind = true;
+                    all_nat_zero = false;
+                }
                 Pattern::Named { .. } | Pattern::Typed { .. } => return Err(invalid()),
             }
         }
         let Some(selected) = selected else {
             return Ok(None);
         };
+        // A column containing only `0` with no fallback (e.g. `eq_zero_of_add_eq_zero`)
+        // must split `Nat` as a constructor so the omitted `Nat.succ` branch exposes
+        // its constructor refinement (`n + succ m = 0`) to impossible-branch discharge.
+        if !has_bind && all_nat_zero {
+            constructors = true;
+        }
         let Pattern::Literal(literal) = &arena[selected] else {
             unreachable!()
         };
@@ -835,6 +852,7 @@ impl Context {
                     fields,
                     ellipsis: false,
                     record: false,
+                    offset: false,
                 }));
                 expanded.insert(pattern, index);
                 row.patterns[0] = index;

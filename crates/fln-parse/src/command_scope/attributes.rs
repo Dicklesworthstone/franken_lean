@@ -49,12 +49,16 @@ enum Shape {
 
 /// Attributes the census declares by `syntax … : attr` and this reader reads by hand, with the
 /// pin's trees: where the file has the declaration, these keep this reader's.
-const READ_BY_HAND: [&str; 12] = [
+const READ_BY_HAND: [&str; 16] = [
     "simp",
     "wf_preprocess",
     "method_specs_simp",
+    "bitvec_to_nat",
+    "bool_to_prop",
     "grind",
     "grind!",
+    "lia",
+    "lia!",
     "deprecated",
     "deprecated_arg",
     "coe",
@@ -341,18 +345,22 @@ impl AttributeReader<'_> {
         Ok(Some(grind_node("grindMod", vec![modifier])))
     }
 
-    /// `"grind" (grindMod)?` and its `grind!` variant.
-    fn grind(&mut self) -> Result<Shape, NatDefinitionParseError> {
-        let bang = self.word("grind")
+    /// `"grind" (grindMod)?`, `"lia" (grindMod)?`, and their `!` variants.
+    fn grind_like(
+        &mut self,
+        base: &'static str,
+        bang_text: &'static str,
+    ) -> Result<Shape, NatDefinitionParseError> {
+        let bang = self.word(base)
             && matches!(self.kind(self.at + 1), Some(TokenKind::Symbol(symbol)) if symbol == "!")
             && self.touching(self.at, self.at + 1);
         let (head, kind) = if bang {
             let first = self.take();
-            (Shape::Joined(first, self.take(), "grind!"), "grind!")
-        } else if self.word("grind!") {
-            (Shape::Atom(self.take(), "grind!"), "grind!")
+            (Shape::Joined(first, self.take(), bang_text), bang_text)
+        } else if self.word(bang_text) {
+            (Shape::Atom(self.take(), bang_text), bang_text)
         } else {
-            (self.atom("grind")?, "grind")
+            (self.atom(base)?, base)
         };
         let modifier = Shape::Null(self.grind_modifier()?.into_iter().collect());
         Ok(Shape::Node(
@@ -526,17 +534,22 @@ impl AttributeReader<'_> {
                 vec![head, name],
             ))
         };
-        if self.word("simp") {
-            return self.simp_like("simp");
-        }
-        if self.word("wf_preprocess") {
-            return self.simp_like("wf_preprocess");
-        }
-        if self.word("method_specs_simp") {
-            return self.simp_like("method_specs_simp");
+        for simp_set in [
+            "simp",
+            "wf_preprocess",
+            "method_specs_simp",
+            "bitvec_to_nat",
+            "bool_to_prop",
+        ] {
+            if self.word(simp_set) {
+                return self.simp_like(simp_set);
+            }
         }
         if self.word("grind") || self.word("grind!") {
-            return self.grind();
+            return self.grind_like("grind", "grind!");
+        }
+        if self.word("lia") || self.word("lia!") {
+            return self.grind_like("lia", "lia!");
         }
         if self.word("deprecated") {
             return self.deprecated();
@@ -948,7 +961,9 @@ pub(super) fn parse_grind(
     view: &SourceView,
     tokens: &[LexedToken],
 ) -> Result<Option<Syntax>, DefinitionParseError> {
-    if !has_attribute_head(view, tokens, |head| matches!(head, "grind" | "grind!")) {
+    if !has_attribute_head(view, tokens, |head| {
+        matches!(head, "grind" | "grind!" | "lia" | "lia!")
+    }) {
         return Ok(None);
     }
     let mut reader = AttributeReader {
@@ -1140,13 +1155,15 @@ pub fn parse(source: &[u8]) -> Result<Option<SimpAttribute>, DefinitionParseErro
     let set = match tokens.get(at).map(|t| &t.kind) {
         Some(TokenKind::Ident(name))
             if *name == Name::from_components(["simp"])
-                || *name == Name::from_components(["method_specs_simp"]) =>
+                || *name == Name::from_components(["method_specs_simp"])
+                || *name == Name::from_components(["bitvec_to_nat"])
+                || *name == Name::from_components(["bool_to_prop"]) =>
         {
             name.clone()
         }
         _ => return Err(bad(at)),
     };
-    let named = set == Name::from_components(["method_specs_simp"]);
+    let named = set != Name::from_components(["simp"]);
     if scoped && !named {
         return Err(bad(at));
     }

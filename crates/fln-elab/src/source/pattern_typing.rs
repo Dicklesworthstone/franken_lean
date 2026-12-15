@@ -1402,20 +1402,26 @@ impl Model<'_> {
         match self.def_eq(discr, index)? {
             Answer::Yes => Ok(Answer::Yes),
             Answer::No => Ok(Answer::No),
-            Answer::Unknown => {
-                if discr.has_expr_mvar()
-                    || index.has_expr_mvar()
-                    || has_model_fvar(discr)
-                    || has_model_fvar(index)
-                {
-                    return Ok(Answer::Unknown);
-                }
-                let mut trial = self.cx.clone();
-                let equal = trial.coercion_eq(discr, index);
-                self.cx.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-                Ok(if equal? { Answer::Yes } else { Answer::No })
-            }
+            Answer::Unknown => self.closed_source_def_eq(discr, index),
         }
+    }
+
+    fn closed_source_def_eq(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Answer, NatDefinitionElabError> {
+        if left.has_expr_mvar()
+            || right.has_expr_mvar()
+            || has_model_fvar(left)
+            || has_model_fvar(right)
+        {
+            return Ok(Answer::Unknown);
+        }
+        let mut trial = self.cx.clone();
+        let equal = trial.coercion_eq(left, right);
+        self.cx.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        Ok(if equal? { Answer::Yes } else { Answer::No })
     }
 
     fn compare(
@@ -1510,8 +1516,20 @@ impl Model<'_> {
                     Answer::Unknown
                 });
             }
-            (ExprNode::FVar { id }, _) => return Ok(self.rigid_against(id, &right)),
-            (_, ExprNode::FVar { id }) => return Ok(self.rigid_against(id, &left)),
+            (ExprNode::FVar { id }, _) => {
+                let answer = self.rigid_against(id, &right);
+                if answer != Answer::Unknown {
+                    return Ok(answer);
+                }
+                return self.closed_source_def_eq(&left, &right);
+            }
+            (_, ExprNode::FVar { id }) => {
+                let answer = self.rigid_against(id, &left);
+                if answer != Answer::Unknown {
+                    return Ok(answer);
+                }
+                return self.closed_source_def_eq(&left, &right);
+            }
             (
                 ExprNode::Lit {
                     literal: Literal::Str(_),
@@ -1751,6 +1769,19 @@ impl Model<'_> {
                 return Ok(Err(Stop::Unknown));
             };
             return Ok(Ok((Expr::lit(Literal::Nat(value)), expected)));
+        }
+        if let Syntax::Node { kind, args, .. } = syntax
+            && kind == &parser_kind(&["Term", "flnOffsetSucc"])
+            && let [inner] = args.as_slice()
+        {
+            return self.application(
+                (&Name::from_components(["Nat", "succ"]), false),
+                &[inner],
+                expected,
+                ensure,
+                variables,
+                depth,
+            );
         }
         let (head, arguments, explicit) = patterns::definitions::application_parts(syntax)?;
         let constructor = match head {
@@ -2649,11 +2680,15 @@ impl Model<'_> {
         if depth > DEPTH {
             return Ok(Path::Unknown);
         }
-        let (Some(left), Some(right)) = (self.shape(pattern)?, self.shape(expected)?) else {
+        let left = self.shape(pattern)?;
+        let right = self.shape(expected)?;
+        if matches!(left, Some(Shape::Var)) || matches!(right, Some(Shape::Var)) {
+            return Ok(Path::Found(Vec::new()));
+        }
+        let (Some(left), Some(right)) = (left, right) else {
             return Ok(Path::Unknown);
         };
         let (name, left_args, right_args) = match (left, right) {
-            (Shape::Var, _) | (_, Shape::Var) => return Ok(Path::Found(Vec::new())),
             (Shape::Constructor(left, left_args), Shape::Constructor(right, right_args))
                 if left == right
                     && left_args.len() == right_args.len()
@@ -2745,19 +2780,19 @@ impl Model<'_> {
         for (step, position) in path.iter().enumerate() {
             self.cx.tick()?;
             current = self.reduce_head_default(&current)?;
-            let args: Vec<Expr> = if step == 0 {
-                let (head, args) = spine(&current);
-                if !const_name(head).is_some_and(|name| self.inductive(name).is_some()) {
+            let (head, head_args) = spine(&current);
+            let args: Vec<Expr> =
+                if const_name(head).is_some_and(|name| self.inductive(name).is_some()) {
+                    head_args.into_iter().cloned().collect()
+                } else if step == 0 {
                     return Ok(Err(Stop::Unknown));
-                }
-                args.into_iter().cloned().collect()
-            } else {
-                match self.shape(&current)? {
-                    Some(Shape::Constructor(_, args)) => args,
-                    Some(Shape::Var | Shape::Atomic) => return Ok(Ok(None)),
-                    None => return Ok(Err(Stop::Unknown)),
-                }
-            };
+                } else {
+                    match self.shape(&current)? {
+                        Some(Shape::Constructor(_, args)) => args,
+                        Some(Shape::Var | Shape::Atomic) => return Ok(Ok(None)),
+                        None => return Ok(Err(Stop::Unknown)),
+                    }
+                };
             let Some(next) = args.get(*position) else {
                 return Ok(Ok(None));
             };

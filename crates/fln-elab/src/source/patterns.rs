@@ -32,6 +32,8 @@ struct Constructor<'a> {
     /// Written with a trailing `..`: `fields` is a prefix, the rest are `_`.
     ellipsis: bool,
     record: bool,
+    /// Lowered from a `Nat` offset pattern `p + k` (so branch substitution uses `p + 1`).
+    offset: bool,
 }
 enum Pattern<'a> {
     Bind(Option<Name>),
@@ -943,7 +945,15 @@ impl Context {
     ) -> Result<usize, NatDefinitionElabError> {
         enum Task<'a> {
             Visit(&'a Syntax),
-            Constructor(Head, Cow<'a, Syntax>, usize, Vec<Option<Name>>, bool, bool),
+            Constructor(
+                Head,
+                Cow<'a, Syntax>,
+                usize,
+                Vec<Option<Name>>,
+                bool,
+                bool,
+                bool,
+            ),
             Named(Name),
             Typed(&'a Syntax),
         }
@@ -962,7 +972,7 @@ impl Context {
                     values.push(arena.len());
                     arena.push(Pattern::Typed { type_, pattern });
                 }
-                Task::Constructor(head, syntax, start, labels, ellipsis, record) => {
+                Task::Constructor(head, syntax, start, labels, ellipsis, record, offset) => {
                     let fields = values.split_off(start);
                     values.push(arena.len());
                     arena.push(Pattern::Constructor(Constructor {
@@ -972,6 +982,7 @@ impl Context {
                         labels,
                         ellipsis,
                         record,
+                        offset,
                     }));
                 }
                 Task::Visit(syntax) => {
@@ -1006,6 +1017,7 @@ impl Context {
                                 .collect(),
                             record.ellipsis,
                             true,
+                            false,
                         ));
                         pending.extend(
                             record
@@ -1030,8 +1042,31 @@ impl Context {
                             vec![None; elements.len()],
                             false,
                             false,
+                            false,
                         ));
                         pending.extend(elements.into_iter().rev().map(Task::Visit));
+                        continue;
+                    }
+                    if let Syntax::Node { kind, args, .. } = syntax
+                        && kind == &parser_kind(&["Term", "flnOffsetSucc"])
+                        && let [inner] = args.as_slice()
+                    {
+                        let succ_name = Name::from_components(["Nat", "succ"]);
+                        pending.push(Task::Constructor(
+                            Head {
+                                relative: false,
+                                name: succ_name,
+                            },
+                            Cow::Owned(identifier(Name::from_components([
+                                "_root_", "Nat", "succ",
+                            ]))),
+                            values.len(),
+                            vec![None],
+                            false,
+                            false,
+                            true,
+                        ));
+                        pending.push(Task::Visit(inner));
                         continue;
                     }
                     let (head, arguments) = if let Syntax::Node { kind, args, .. } = syntax
@@ -1120,6 +1155,7 @@ impl Context {
                             values.len(),
                             labels,
                             ellipsis,
+                            false,
                             false,
                         ));
                         pending.extend(fields.into_iter().rev().map(Task::Visit));
@@ -1797,7 +1833,27 @@ impl Context {
                                 };
                             identifier(name)
                         };
-                        let pattern = if named {
+                        let all_offset = !named
+                            && exact == Some(1)
+                            && fields.len() == 1
+                            && matrix.rows.iter().any(|row| {
+                                matches!(&arena[row.patterns[0]], Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head])
+                            })
+                            && matrix.rows.iter().all(|row| match &arena[row.patterns[0]] {
+                                Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head] =>
+                                {
+                                    other.offset
+                                }
+                                _ => true,
+                            });
+                        let pattern = if all_offset {
+                            Syntax::node(
+                                parser_kind(&["Term", "flnOffsetSucc"]),
+                                vec![identifier(fields[0].clone())],
+                            )
+                        } else if named {
                             // Each row retains its argument layout. Only the ordinary typed
                             // matcher can resolve `.mk`, validate labels, and identify columns
                             // that select one field through different named/positional layouts.

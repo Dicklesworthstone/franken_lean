@@ -368,7 +368,7 @@ impl Engine<'_> {
 
     /// Whether `head` is the admitted Nat operation of this name and arity, at any
     /// transparency.
-    fn nat_operation_signature(
+    pub(super) fn nat_operation_signature(
         &mut self,
         head: &Expr,
         arity: usize,
