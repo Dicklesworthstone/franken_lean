@@ -17,10 +17,10 @@ pub struct SourceImport {
     pub all_at: Option<BytePos>,
 }
 
-/// Invalid combinations diagnosed by the pin's `Parser.parseHeader`, after the
-/// header grammar has recognized the directive.
+/// Fixed header errors after the grammar has recognized an import directive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleHeaderError {
+    MissingModuleName,
     PublicWithoutModule,
     MetaWithoutModule,
     AllWithoutModule,
@@ -30,6 +30,7 @@ pub enum ModuleHeaderError {
 impl std::fmt::Display for ModuleHeaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::MissingModuleName => "unexpected end of input; expected identifier",
             Self::PublicWithoutModule => "cannot use `public import` without `module`",
             Self::MetaWithoutModule => "cannot use `meta import` without `module`",
             Self::AllWithoutModule => "cannot use `import all` without `module`",
@@ -224,11 +225,21 @@ fn parse_header(source: &[u8]) -> Result<ParsedHeader, DefinitionParseError> {
         let name = match next.as_ref().map(|token| &token.kind) {
             Some(TokenKind::Ident(name)) => name.clone(),
             _ => {
+                // The header lexer returns None for both EOF and notation
+                // absent from its token table. Only EOF proves the name is
+                // missing, even after trailing comments or normalized CRLF.
+                let at = next.as_ref().map_or_else(
+                    || boundary(&view, &tokens, header_start),
+                    |token| token.extent.start(),
+                );
+                if at.0 == view.normalized().len_bytes() {
+                    return Err(NatDefinitionParseError::ModuleHeader {
+                        at: view.to_original(at),
+                        reason: ModuleHeaderError::MissingModuleName,
+                    });
+                }
                 return Err(NatDefinitionParseError::OutsideSeedGrammar {
-                    at: view.to_original(next.as_ref().map_or_else(
-                        || boundary(&view, &tokens, header_start),
-                        |token| token.extent.start(),
-                    )),
+                    at: view.to_original(at),
                     expected: NatDefinitionExpectation::ImportedModule,
                 });
             }
@@ -545,6 +556,38 @@ mod tests {
         let header = parse_source_header(b"import Real /- trailing -/").unwrap();
         assert_eq!(header.imports, [Name::from_components(["Real"])]);
         assert_eq!(header.body_start.0, b"import Real /- trailing -/".len());
+    }
+
+    #[test]
+    fn unfinished_imports_report_original_eof_only_after_trivia() {
+        for source in [
+            "import",
+            "import -- no name",
+            "import Init\nimport\n",
+            "module\npublic import",
+            "module\r\nmeta import all /- 😀 -/\r\n",
+        ] {
+            let error = NatDefinitionParseError::ModuleHeader {
+                at: BytePos(source.len()),
+                reason: ModuleHeaderError::MissingModuleName,
+            };
+            assert_eq!(parse_source_header(source.as_bytes()).unwrap_err(), error);
+            assert_eq!(
+                parse_source_header_syntax(source.as_bytes()).unwrap_err(),
+                error
+            );
+        }
+        assert!(matches!(
+            parse_source_header(b"import #x"),
+            Err(NatDefinitionParseError::OutsideSeedGrammar {
+                at: BytePos(7),
+                expected: NatDefinitionExpectation::ImportedModule,
+            })
+        ));
+        assert_eq!(
+            parse_source_header(b"import\nInit\n").unwrap().imports,
+            [Name::from_components(["Init"])]
+        );
     }
 
     #[test]

@@ -128,8 +128,8 @@ pub enum NatDefinitionParseError {
         at: BytePos,
         expected: NatDefinitionExpectation,
     },
-    /// A syntactically recognized header violates the pin's module/import
-    /// modifier rules. The position identifies the invalid modifier itself.
+    /// A recognized header violates a fixed module/import rule. The position
+    /// identifies the invalid modifier or the end of an unfinished import.
     ModuleHeader {
         at: BytePos,
         reason: command_scope::imports::ModuleHeaderError,
