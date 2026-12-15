@@ -377,6 +377,7 @@ fn elaborate_record_in_world(
     context.infer_level_params = true;
     // Auto-bound implicits become leading parameters, as at the pin (`@Box : {α : Sort u_1} → α →
     // Type` for `structure Box (x : α)`, 2026-10-11). A field's stay in that field's type (below).
+    context.begin_header_hygiene();
     let (autos, (mut parameters, explicit)) =
         context.with_auto_bound_implicits(&own, |context| {
             let parameters = context.bind_parameters(&signature[0])?;
@@ -385,6 +386,7 @@ fn elaborate_record_in_world(
                 .transpose()?;
             Ok((parameters, explicit))
         })?;
+    context.finish_header_hygiene(name, &mut parameters, false)?;
     let auto_count = autos.len();
     if auto_count > 0 {
         context.resolve_instances(true)?;

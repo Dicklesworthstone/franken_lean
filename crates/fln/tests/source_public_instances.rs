@@ -164,6 +164,81 @@ fn named_and_anonymous_parameterized_public_instances_export_reducible_dictionar
 /// `Evidence` is annotated `Type`: unannotated, a class whose only field is a proof is a `Prop`
 /// at the pin (`isPropCandidate`), and an instance of it a theorem (measured 2026-10-22).
 #[test]
+fn module_header_binders_keep_the_pinned_names_through_auto_bound_retries() {
+    use fln_core::expr::{Expr, ExprNode};
+    use fln_env::constants::ConstantInfo;
+
+    fn binder(mut term: &Expr, index: usize) -> &Name {
+        for i in 0..=index {
+            let (ExprNode::ForallE {
+                binder_name, body, ..
+            }
+            | ExprNode::Lam {
+                binder_name, body, ..
+            }) = term.node()
+            else {
+                panic!("expected binder {i} in {term:?}")
+            };
+            if i == index {
+                return binder_name;
+            }
+            term = body;
+        }
+        unreachable!()
+    }
+
+    // Read from BinderProbe.olean produced by v4.36.0 with public import
+    // Init.Prelude. In particular the last retry is triggered by a in the
+    // result, after the instance binder's domain has already succeeded.
+    let api = "module
+prelude
+public section
+class Provide (α : Sort u) (β : Sort v) where
+  provide : α → β
+class Link (α : Sort u) (_ : α) (β : Sort v) where
+  out : β
+instance [Provide α β] : Link α a β where
+  out := Provide.provide a
+instance backup [Provide α β] : Link α a β where
+  out := Provide.provide a
+instance named [p : Provide α β] : Link α a β where
+  out := p.provide a
+class Family (α : Sort u) (F : α → Sort v) where
+  get : (a : α) → F a
+instance fromFamily [Family α fun _ => β] : Provide α β where
+  provide a := @Family.get α (fun _ => β) _ a
+instance fromNamed [Family α fun x => β] : Provide α β where
+  provide a := @Family.get α (fun _ => β) _ a";
+    let main = "prelude\nimport BinderProbe\ndef read {α β : Type} [Provide α β] (a : α) : β := Link.out a";
+    for result in check_both(&[("Main", main), ("BinderProbe", api)]) {
+        let checked = result.unwrap().into_complete().unwrap();
+        let env = checked.checked.engine.environment();
+        assert!(env.contains(&n("read")));
+        let scoped = |stem: &str, hash, scope| {
+            let module = Name::num(n(&format!("{stem}._@.BinderProbe")), hash);
+            Name::num(module.append_core(&n("_hygCtx._hyg")), scope)
+        };
+        for decl in ["Link", "Link.mk", "Link.out"] {
+            let ty = &env.find(&n(decl)).unwrap().constant_val().type_;
+            assert_eq!(binder(ty, 1), &scoped("x", 4_128_988_366, 3), "{decl}");
+        }
+        for (decl, index, expected) in [
+            ("instLinkOfProvide", 3, scoped("inst", 1_175_142_838, 16)),
+            ("backup", 3, scoped("inst", 3_700_050_532, 16)),
+            ("named", 3, n("p")),
+            ("fromFamily", 2, scoped("inst", 3_439_848_140, 13)),
+            ("fromNamed", 2, scoped("inst", 626_026_183, 12)),
+        ] {
+            let Some(ConstantInfo::Defn(def)) = env.find(&n(decl)) else {
+                panic!("missing definition {decl}");
+            };
+            assert_eq!(binder(&def.base.type_, index), &expected, "{decl} type");
+            assert_eq!(binder(&def.value, index), &expected, "{decl} body");
+        }
+    }
+}
+
+#[test]
 fn public_instances_with_universes_and_proof_fields_are_data_instances() {
     let api = "module\nprelude\npublic class Carry.{u} (A : Type u) where\n  value : A\npublic class Evidence (P : Prop) : Type where\n  proof : P\npublic instance carry.{u} {A : Type u} (x : A) : Carry A := Carry.mk x\n@[expose] public instance evidence (P : Prop) (h : P) : Evidence P := Evidence.mk h";
     let main = "prelude\nimport Api\ndef fromCarry.{u} {A : Type u} (x : A) : A := (carry x).value\ndef fromEvidence (P : Prop) (h : P) : P := (evidence P h).proof";

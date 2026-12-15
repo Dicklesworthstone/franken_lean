@@ -87,6 +87,13 @@ impl LocalContext {
         self.data.positions.get(fvar).map(|&i| &self.data.decls[i])
     }
 
+    /// Finish naming a header local without changing its identity or older snapshots.
+    pub(crate) fn set_user_name(&mut self, fvar: &FVarId, name: Name) -> Option<()> {
+        let index = *self.data.positions.get(fvar)?;
+        Arc::make_mut(&mut self.data).decls[index].user_name = name;
+        Some(())
+    }
+
     pub fn find_by_user_name(&self, name: &Name) -> Option<&LocalDecl> {
         self.decls()
             .iter()

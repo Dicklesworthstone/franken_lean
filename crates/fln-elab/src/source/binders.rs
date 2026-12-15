@@ -303,6 +303,9 @@ impl Context {
         lambda: bool,
     ) -> Result<Telescope<'a>, NatDefinitionElabError> {
         let (syntax, explicit) = if lambda {
+            // expandMacroImpl? tries expandFun in its own scope, even
+            // when a simple lambda falls through to the term elaborator.
+            self.header_scope()?;
             self.lambda_syntax(syntax)?.ok_or_else(invalid)?
         } else {
             (syntax, false)
@@ -569,6 +572,20 @@ impl Context {
         state: &mut Telescope<'a>,
     ) -> Result<Option<&'a Syntax>, NatDefinitionElabError> {
         while state.cursor < state.binders.len() {
+            if let Some(header) = &mut self.header_hygiene {
+                // toBinderViews invents identifiers before elabFunBinderViews
+                // elaborates each domain. An omitted domain is a synthetic
+                // hole at the pin, even when we infer it directly from a Pi.
+                let group = &state.binders[state.cursor];
+                for name in &group.names {
+                    if name.is_anonymous() {
+                        header.fresh()?;
+                    }
+                    if group.annotation.is_none() {
+                        header.fresh()?;
+                    }
+                }
+            }
             if let Some(annotation) = state.binders[state.cursor].annotation {
                 return Ok(Some(annotation));
             }

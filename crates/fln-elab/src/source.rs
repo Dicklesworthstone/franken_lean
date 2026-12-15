@@ -36,6 +36,7 @@ pub mod equation_theorems;
 mod equations;
 pub mod evaluation;
 pub mod grind_patterns;
+mod header_hygiene;
 mod height;
 mod inductive;
 mod infer;
@@ -951,6 +952,7 @@ struct Context {
     txn: ElabTxn,
     kernel: Budget,
     next: u64,
+    header_hygiene: Option<Box<header_hygiene::HeaderHygiene>>,
     equations: Vec<SourceEquation>,
     stalled_flush: Option<StalledFlush>,
     instance_goals: Vec<MVarId>,
@@ -1274,6 +1276,7 @@ impl Context {
             txn,
             kernel,
             next: 0,
+            header_hygiene: None,
             equations: Vec::new(),
             stalled_flush: None,
             instance_goals: Vec::new(),
@@ -3887,6 +3890,11 @@ impl Context {
                             task
                         };
                         let expand_macro = matches!(&task, Task::Visit(..));
+                        // Visiting a term enters a fresh macro scope. Elaborating
+                        // its expanded form or an already resolved head does not.
+                        if expand_macro && let Some(header) = &mut self.header_hygiene {
+                            header.fresh()?;
+                        }
                         match task {
                             Task::EquationRhs => self.finish_equation_rhs()?,
                             Task::RestoreOptions(options) => self.txn.options = options,
@@ -8494,6 +8502,11 @@ impl Context {
                     expect_atom(&parts[0], "[", "instance binder opener")?;
                     expect_atom(&parts[3], "]", "instance binder closer")?;
                     let optional = expect_null_args(&parts[1], "optional instance name")?;
+                    let scope = if optional.is_empty() {
+                        self.header_scope()?
+                    } else {
+                        None
+                    };
                     let user_name = match optional {
                         [] => self.fresh_inaccessible(&Name::from_components(["inst"]))?,
                         [Syntax::Ident { val, .. }, colon] => {
@@ -8505,6 +8518,7 @@ impl Context {
                     let domain = self.type_term(&parts[2])?;
                     self.validate_instance_binder(&domain)?;
                     let id = FVarId(self.fresh_name()?);
+                    self.record_header_name(&id, "inst", scope);
                     self.txn.lctx.add_param(
                         id.clone(),
                         user_name.clone(),
@@ -8587,8 +8601,12 @@ impl Context {
                     }
                     _ => Err(failure(SourceInferenceError::ExpectedType)),
                 };
+                // Lean's toBinderViews expands the whole group of identifiers
+                // before elaborating even the first copy of its domain.
+                let mut scopes = self.header_hole_scopes(names)?;
                 for name in names {
                     let domain = domain_of(self)?;
+                    let mut scope = None;
                     let name = match name {
                         Syntax::Ident { val, .. } => val.clone(),
                         // `_` binds a name no source identifier spells, as an unnamed instance
@@ -8597,11 +8615,13 @@ impl Context {
                             if kind == &parser_kind(&["Term", "hole"])
                                 && matches!(args.as_slice(), [Syntax::Atom { val, .. }] if val == "_") =>
                         {
+                            scope = scopes.next();
                             self.fresh_name()?
                         }
                         _ => return Err(failure(SourceInferenceError::Scope)),
                     };
                     let id = FVarId(self.fresh_name()?);
+                    self.record_header_name(&id, "x", scope);
                     self.txn.lctx.add_param(id.clone(), name, domain, style);
                     parameters.push(self.txn.lctx.find(&id).expect("inserted parameter").clone());
                 }
@@ -9611,6 +9631,13 @@ impl Context {
                             }));
                         }
                         let spent = self.txn.budget.heartbeats_consumed;
+                        // The failed attempt's locals disappear, but Lean's
+                        // nextMacroScope, like spent heartbeats, survives.
+                        if let (Some(saved), Some(active)) =
+                            (&mut state.header_hygiene, &self.header_hygiene)
+                        {
+                            saved.next = active.next;
+                        }
                         *self = state;
                         self.txn.budget.heartbeats_consumed = spent;
                         self.tick()?;
@@ -10280,6 +10307,14 @@ fn definition_elaboration(
             own_names.extend(own_short_name(name));
         }
     }
+    if is_instance
+        && context
+            .partial
+            .as_ref()
+            .is_none_or(|state| state.group.is_none())
+    {
+        context.begin_header_hygiene();
+    }
     let (autos, (mut parameters, mut expected)) =
         context.with_auto_bound_implicits(&own_names, |context| {
             let parameters = context.bind_parameters(&signature[0])?;
@@ -10358,6 +10393,9 @@ fn definition_elaboration(
         owned_name = context.generated_instance_name(&parameters, expected)?;
         context.local_function_lifting.parent = Some(owned_name.clone());
         context.diagnostic_declaration = Some(owned_name.clone());
+    }
+    if is_instance {
+        context.finish_header_hygiene(&owned_name, &mut parameters, true)?;
     }
     if is_instance && let Some(target) = expected.as_mut() {
         // Mirror pinned `MutualDef.elabHeaders` (line 272-273): `cleanupOfNat` runs
