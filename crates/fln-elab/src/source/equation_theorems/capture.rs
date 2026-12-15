@@ -31,6 +31,15 @@ use fln_env::constants::{ConstantInfo, DefinitionVal};
 /// One elaborated alternative, over the opened parameters.
 use crate::source::matcher::Arm as Alternative;
 
+/// Per-written-discriminant metadata for an indexed inductive discriminant:
+/// its expected index expressions (from the discriminant's type) and the
+/// prepended discriminant column indices for any free parameter FVars embedded
+/// inside those index expressions.
+struct IndexedDiscrSpec {
+    expected_indices: Vec<Expr>,
+    prepended_cols: Vec<usize>,
+}
+
 /// A definition's recorded match, and the matcher built from it when the match is modelled.
 pub(in crate::source) struct Captured {
     pub record: Option<Record>,
@@ -328,7 +337,8 @@ impl Context {
         let written_positions = positions;
         let written_discr_count = written_positions.len();
         let mut prepended_indices: Vec<usize> = Vec::new();
-        let mut written_index_cols: Vec<Vec<usize>> = vec![Vec::new(); written_discr_count];
+        let mut written_index_specs: Vec<Option<IndexedDiscrSpec>> =
+            (0..written_discr_count).map(|_| None).collect();
         let mut positions = Vec::new();
         if all_param_discrs {
             // `Lean/Elab/Match.lean` (`generalize := true` default):
@@ -388,20 +398,22 @@ impl Context {
                     }
                     let mut idx_positions = Vec::with_capacity(indices.len());
                     for idx_expr in &indices {
-                        if let ExprNode::FVar { id } = idx_expr.node()
-                            && let Some(idx_pos) = parameters.iter().position(|p| p == id)
-                            && !written_positions.contains(&idx_pos)
-                            && !prepended_indices.contains(&idx_pos)
-                            && !idx_positions.contains(&idx_pos)
-                        {
-                            idx_positions.push(idx_pos);
-                        } else {
+                        if !self.collect_index_pattern_fvars(
+                            idx_expr,
+                            &parameters,
+                            &written_positions,
+                            &prepended_indices,
+                            &mut idx_positions,
+                        )? {
                             return Ok(None);
                         }
                     }
                     let start_col = prepended_indices.len();
                     prepended_indices.extend(idx_positions.iter().copied());
-                    written_index_cols[w_idx] = (start_col..prepended_indices.len()).collect();
+                    written_index_specs[w_idx] = Some(IndexedDiscrSpec {
+                        expected_indices: indices,
+                        prepended_cols: (start_col..prepended_indices.len()).collect(),
+                    });
                 }
                 for (j, &idx_pos) in prepended_indices.iter().enumerate() {
                     let Some(idx_local) = self.txn.lctx.find(&parameters[idx_pos]) else {
@@ -521,7 +533,7 @@ impl Context {
                 &parameters,
                 &site_discrs,
                 prepended_count,
-                &written_index_cols,
+                &written_index_specs,
                 patterns,
                 rhs,
                 &result,
@@ -665,7 +677,7 @@ impl Context {
         parameters: &[FVarId],
         discriminants: &[crate::source::matcher::Discriminant],
         prepended_count: usize,
-        written_index_cols: &[Vec<usize>],
+        written_index_specs: &[Option<IndexedDiscrSpec>],
         patterns: &[&Syntax],
         rhs: &Syntax,
         result: &Expr,
@@ -687,20 +699,24 @@ impl Context {
                     expected = replaced;
                 }
             }
-            let idx_cols = written_index_cols
-                .get(w_idx)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if idx_cols.is_empty() {
-                // Prepared patterns are the rows the matrix actually compiled.
-                // This context has no live provider; RHS replay is installed only
-                // after all pattern binders have been reconstructed.
-                let Some(pattern) = self.pattern(&mut builder, syntax, &expected, &wildcard())?
-                else {
-                    return Ok(None);
-                };
-                slots[column] = Some(pattern);
-            } else {
+            if let Some(spec) = written_index_specs.get(w_idx).and_then(Option::as_ref) {
+                let mut refined_indices = Vec::with_capacity(spec.expected_indices.len());
+                for idx_expr in &spec.expected_indices {
+                    let mut expr = idx_expr.clone();
+                    for (earlier, pattern) in slots.iter().enumerate() {
+                        if let Some(pattern) = pattern
+                            && let Some(position) = discriminants[earlier].parameter
+                        {
+                            let Some(replaced) =
+                                replace_fvar(&expr, &parameters[position], pattern)
+                            else {
+                                return Ok(None);
+                            };
+                            expr = replaced;
+                        }
+                    }
+                    refined_indices.push(expr);
+                }
                 let Some((pattern, idx_patterns)) = self.indexed_pattern(
                     &mut builder,
                     syntax,
@@ -708,17 +724,27 @@ impl Context {
                     &wildcard(),
                     parameters,
                     discriminants,
-                    idx_cols,
+                    &refined_indices,
+                    &spec.prepended_cols,
                 )?
                 else {
                     return Ok(None);
                 };
-                if idx_patterns.len() != idx_cols.len() {
+                if idx_patterns.len() != spec.prepended_cols.len() {
                     return Ok(None);
                 }
-                for (&idx_col, idx_pat) in idx_cols.iter().zip(idx_patterns) {
+                for (&idx_col, idx_pat) in spec.prepended_cols.iter().zip(idx_patterns) {
                     slots[idx_col] = Some(idx_pat);
                 }
+                slots[column] = Some(pattern);
+            } else {
+                // Prepared patterns are the rows the matrix actually compiled.
+                // This context has no live provider; RHS replay is installed only
+                // after all pattern binders have been reconstructed.
+                let Some(pattern) = self.pattern(&mut builder, syntax, &expected, &wildcard())?
+                else {
+                    return Ok(None);
+                };
                 slots[column] = Some(pattern);
             }
         }
@@ -1296,8 +1322,174 @@ impl Context {
         Ok(false)
     }
 
+    fn collect_index_pattern_fvars(
+        &mut self,
+        expr: &Expr,
+        parameters: &[FVarId],
+        written_positions: &[usize],
+        prepended_indices: &[usize],
+        out: &mut Vec<usize>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.tick()?;
+        if let ExprNode::FVar { id } = expr.node() {
+            if let Some(idx_pos) = parameters.iter().position(|p| p == id)
+                && !written_positions.contains(&idx_pos)
+                && !prepended_indices.contains(&idx_pos)
+                && !out.contains(&idx_pos)
+            {
+                out.push(idx_pos);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let ctor_app = match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, expr) {
+            Some(app) => app,
+            None => {
+                let reduced = self.whnf(expr)?;
+                if reduced == *expr {
+                    return Ok(false);
+                }
+                if matches!(reduced.node(), ExprNode::FVar { .. }) {
+                    return self.collect_index_pattern_fvars(
+                        &reduced,
+                        parameters,
+                        written_positions,
+                        prepended_indices,
+                        out,
+                    );
+                }
+                let Some(app) =
+                    crate::source::matcher::non_indexed_ctor_app(&self.txn.env, &reduced)
+                else {
+                    return Ok(false);
+                };
+                app
+            }
+        };
+        for param in &ctor_app.params {
+            if written_positions
+                .iter()
+                .chain(prepended_indices.iter())
+                .chain(out.iter())
+                .any(|&p| mentions(param, &parameters[p]))
+            {
+                return Ok(false);
+            }
+        }
+        for field in &ctor_app.fields {
+            if !self.collect_index_pattern_fvars(
+                field,
+                parameters,
+                written_positions,
+                prepended_indices,
+                out,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn unify_index_pattern_expr(
+        &mut self,
+        expected_idx: &Expr,
+        ctor_idx: &Expr,
+        param_to_slot: &[(FVarId, usize)],
+        out_slots: &mut [Option<Expr>],
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.tick()?;
+        if let ExprNode::FVar { id } = expected_idx.node()
+            && let Some(&(_, slot_idx)) = param_to_slot.iter().find(|(p, _)| p == id)
+        {
+            if out_slots[slot_idx].is_some() {
+                return Ok(false);
+            }
+            out_slots[slot_idx] = Some(ctor_idx.clone());
+            return Ok(true);
+        }
+        let exp_ctor =
+            match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, expected_idx) {
+                Some(app) => Some(app),
+                None => {
+                    let reduced = self.whnf(expected_idx)?;
+                    if reduced != *expected_idx {
+                        if let ExprNode::FVar { id } = reduced.node()
+                            && let Some(&(_, slot_idx)) =
+                                param_to_slot.iter().find(|(p, _)| p == id)
+                        {
+                            if out_slots[slot_idx].is_some() {
+                                return Ok(false);
+                            }
+                            out_slots[slot_idx] = Some(ctor_idx.clone());
+                            return Ok(true);
+                        }
+                        crate::source::matcher::non_indexed_ctor_app(&self.txn.env, &reduced)
+                    } else {
+                        None
+                    }
+                }
+            };
+        let ctor_app = match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, ctor_idx) {
+            Some(app) => Some(app),
+            None => {
+                let reduced = self.whnf(ctor_idx)?;
+                if reduced != *ctor_idx {
+                    crate::source::matcher::non_indexed_ctor_app(&self.txn.env, &reduced)
+                } else {
+                    None
+                }
+            }
+        };
+        if let (Some(c1), Some(c2)) = (exp_ctor, ctor_app) {
+            if c1.ctor.base.name != c2.ctor.base.name || c1.fields.len() != c2.fields.len() {
+                return Ok(false);
+            }
+            for (f1, f2) in c1.fields.iter().zip(&c2.fields) {
+                if !self.unify_index_pattern_expr(f1, f2, param_to_slot, out_slots)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(expected_idx == ctor_idx)
+    }
+
+    fn unify_indexed_ctor_indices(
+        &mut self,
+        expected_indices: &[Expr],
+        ctor_indices: &[Expr],
+        parameters: &[FVarId],
+        discriminants: &[crate::source::matcher::Discriminant],
+        idx_cols: &[usize],
+    ) -> Result<Option<Vec<Expr>>, NatDefinitionElabError> {
+        if expected_indices.len() != ctor_indices.len() {
+            return Ok(None);
+        }
+        let mut param_to_slot = Vec::with_capacity(idx_cols.len());
+        for (slot_idx, &idx_col) in idx_cols.iter().enumerate() {
+            let Some(pos) = discriminants[idx_col].parameter else {
+                return Ok(None);
+            };
+            param_to_slot.push((parameters[pos].clone(), slot_idx));
+        }
+        let mut out_slots: Vec<Option<Expr>> = vec![None; idx_cols.len()];
+        for (exp_i, ctor_i) in expected_indices.iter().zip(ctor_indices) {
+            if !self.unify_index_pattern_expr(exp_i, ctor_i, &param_to_slot, &mut out_slots)? {
+                return Ok(None);
+            }
+        }
+        let mut resolved = Vec::with_capacity(out_slots.len());
+        for slot in out_slots {
+            let Some(expr) = slot else {
+                return Ok(None);
+            };
+            resolved.push(expr);
+        }
+        Ok(Some(resolved))
+    }
+
     /// Elaborate a top-level pattern for an indexed inductive discriminant, returning
-    /// both the elaborated pattern and the constructor/wildcard index expressions.
+    /// both the elaborated pattern and the resolved prepended-index expressions.
     #[allow(clippy::too_many_arguments)]
     fn indexed_pattern(
         &mut self,
@@ -1307,6 +1499,7 @@ impl Context {
         name: &Name,
         parameters: &[FVarId],
         discriminants: &[crate::source::matcher::Discriminant],
+        expected_indices: &[Expr],
         idx_cols: &[usize],
     ) -> Result<Option<(Expr, Vec<Expr>)>, NatDefinitionElabError> {
         self.tick()?;
@@ -1333,6 +1526,7 @@ impl Context {
             pattern_name,
             parameters,
             discriminants,
+            expected_indices,
             idx_cols,
         )?
         else {
@@ -1353,6 +1547,7 @@ impl Context {
         name: &Name,
         parameters: &[FVarId],
         discriminants: &[crate::source::matcher::Discriminant],
+        expected_indices: &[Expr],
         idx_cols: &[usize],
     ) -> Result<Option<(Expr, Vec<Expr>)>, NatDefinitionElabError> {
         self.tick()?;
@@ -1362,7 +1557,22 @@ impl Context {
             Some((name.clone(), true))
         } else if let Syntax::Ident { val, .. } = syntax {
             if let Some(constructor) = self.indexed_pattern_constructor(val, expected)? {
-                return self.indexed_constructor_pattern(builder, &constructor, &[], expected);
+                let Some((value, ctor_indices)) =
+                    self.indexed_constructor_pattern(builder, &constructor, &[], expected)?
+                else {
+                    return Ok(None);
+                };
+                let Some(resolved) = self.unify_indexed_ctor_indices(
+                    expected_indices,
+                    &ctor_indices,
+                    parameters,
+                    discriminants,
+                    idx_cols,
+                )?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some((value, resolved)));
             }
             if self.is_non_variable_pattern_ident(syntax, val)? {
                 return Ok(None);
@@ -1431,13 +1641,43 @@ impl Context {
                 return Ok(None);
             };
             let arguments: Vec<&Syntax> = arguments.iter().collect();
-            return self.indexed_constructor_pattern(builder, &constructor, &arguments, expected);
+            let Some((value, ctor_indices)) =
+                self.indexed_constructor_pattern(builder, &constructor, &arguments, expected)?
+            else {
+                return Ok(None);
+            };
+            let Some(resolved) = self.unify_indexed_ctor_indices(
+                expected_indices,
+                &ctor_indices,
+                parameters,
+                discriminants,
+                idx_cols,
+            )?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some((value, resolved)));
         }
         if is_kind(syntax, &parser_kind(&["Term", "dotIdent"])) {
             let Some(constructor) = self.indexed_dotted_constructor(syntax, expected)? else {
                 return Ok(None);
             };
-            return self.indexed_constructor_pattern(builder, &constructor, &[], expected);
+            let Some((value, ctor_indices)) =
+                self.indexed_constructor_pattern(builder, &constructor, &[], expected)?
+            else {
+                return Ok(None);
+            };
+            let Some(resolved) = self.unify_indexed_ctor_indices(
+                expected_indices,
+                &ctor_indices,
+                parameters,
+                discriminants,
+                idx_cols,
+            )?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some((value, resolved)));
         }
         Ok(None)
     }

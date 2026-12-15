@@ -153,6 +153,127 @@ fn literal(expr: &Expr) -> Option<NatLit> {
     }
 }
 
+/// A `Nat` literal recognized strictly from a raw `Literal::Nat` or
+/// `@OfNat.ofNat Nat (Literal::Nat n) (instOfNatNat _)`.
+fn strict_nat_literal(expr: &Expr) -> Option<NatLit> {
+    let mut unwrapped = expr;
+    while let ExprNode::MData { expr: inner, .. } = unwrapped.node() {
+        unwrapped = inner;
+    }
+    if let ExprNode::Lit {
+        literal: Literal::Nat(value),
+    } = unwrapped.node()
+    {
+        return Some(value.clone());
+    }
+    let (head, args) = spine(unwrapped);
+    if let (
+        ExprNode::Const {
+            name: head_name, ..
+        },
+        [type_, value, inst],
+    ) = (head.node(), args.as_slice())
+        && *head_name == name("OfNat.ofNat")
+        && *type_ == nat_type()
+    {
+        let mut unwrapped_inst = inst;
+        while let ExprNode::MData { expr: inner, .. } = unwrapped_inst.node() {
+            unwrapped_inst = inner;
+        }
+        if let ExprNode::App { f: inst_head, a } = unwrapped_inst.node()
+            && matches!(
+                inst_head.node(),
+                ExprNode::Const { name: inst_name, .. } if *inst_name == name("instOfNatNat")
+            )
+            && literal(a).is_some()
+        {
+            return literal(value);
+        }
+    }
+    None
+}
+
+/// A constructor application of a non-indexed inductive type (including `Nat`
+/// numerals normalized to `Nat.zero` / `Nat.succ`).
+pub(in crate::source) struct NonIndexedCtorApp {
+    pub ctor: fln_env::constants::ConstructorVal,
+    pub inductive: fln_env::constants::InductiveVal,
+    pub levels: Vec<Level>,
+    pub params: Vec<Expr>,
+    pub fields: Vec<Expr>,
+}
+
+pub(in crate::source) fn non_indexed_ctor_app(
+    env: &Environment,
+    expr: &Expr,
+) -> Option<NonIndexedCtorApp> {
+    let mut unwrapped = expr;
+    while let ExprNode::MData { expr: inner, .. } = unwrapped.node() {
+        unwrapped = inner;
+    }
+    if let Some(number) = strict_nat_literal(unwrapped) {
+        let Some(ConstantInfo::Induct(inductive)) = env.find(&name("Nat")).cloned() else {
+            return None;
+        };
+        return match pred_nat_lit(&number) {
+            None => {
+                let Some(ConstantInfo::Ctor(ctor)) = env.find(&name("Nat.zero")).cloned() else {
+                    return None;
+                };
+                Some(NonIndexedCtorApp {
+                    ctor,
+                    inductive,
+                    levels: Vec::new(),
+                    params: Vec::new(),
+                    fields: Vec::new(),
+                })
+            }
+            Some(pred) => {
+                let Some(ConstantInfo::Ctor(ctor)) = env.find(&name("Nat.succ")).cloned() else {
+                    return None;
+                };
+                let pred_expr = decrement_nat_literal_expr(unwrapped, &pred);
+                Some(NonIndexedCtorApp {
+                    ctor,
+                    inductive,
+                    levels: Vec::new(),
+                    params: Vec::new(),
+                    fields: vec![pred_expr],
+                })
+            }
+        };
+    }
+    let (head, args) = spine(unwrapped);
+    let ExprNode::Const {
+        name: ctor_name,
+        levels,
+    } = head.node()
+    else {
+        return None;
+    };
+    let Some(ConstantInfo::Ctor(ctor)) = env.find(ctor_name).cloned() else {
+        return None;
+    };
+    let Some(ConstantInfo::Induct(inductive)) = env.find(&ctor.induct).cloned() else {
+        return None;
+    };
+    if inductive.num_indices != 0 {
+        return None;
+    }
+    let num_params = ctor.num_params as usize;
+    let num_fields = ctor.num_fields as usize;
+    if args.len() != num_params + num_fields {
+        return None;
+    }
+    Some(NonIndexedCtorApp {
+        ctor,
+        inductive,
+        levels: levels.clone(),
+        params: args[..num_params].to_vec(),
+        fields: args[num_params..].to_vec(),
+    })
+}
+
 /// Decrement a positive arbitrary-precision `NatLit` by 1, returning `None` for 0.
 fn pred_nat_lit(number: &NatLit) -> Option<NatLit> {
     let mut limbs = number.limbs_le().to_vec();
@@ -1439,6 +1560,29 @@ impl Context {
             return Ok(None);
         }
         let (params, index_args) = type_args.split_at(num_params);
+        let all_bare_fvar_indices = index_args.iter().all(|idx_arg| {
+            matches!(idx_arg.node(), ExprNode::FVar { id } if id != variable
+            && vars.iter().enumerate().any(|(c, v)| {
+                c != col && matches!(v.node(), ExprNode::FVar { id: v_id } if v_id == id)
+            }))
+        });
+        if num_indices > 0 && !all_bare_fvar_indices {
+            return self.compile_indexed_eq_constructors(
+                plan,
+                col,
+                variable,
+                &variable_type,
+                family,
+                family_levels,
+                &inductive,
+                params,
+                index_args,
+                vars,
+                rows,
+                goal,
+                depth,
+            );
+        }
         let mut index_ids: Vec<FVarId> = Vec::with_capacity(num_indices);
         let mut index_cols: Vec<usize> = Vec::with_capacity(num_indices);
         for idx_arg in index_args {
@@ -1706,6 +1850,1025 @@ impl Context {
         Ok(Some(application))
     }
 
+    /// Compile `I.casesOn` when at least one index argument of `variable : I params idx...`
+    /// is a constructor expression (e.g. `Vec A (Nat.succ n)`, `Choice true`), using
+    /// equality/HEq motive equations, constructor-discrimination refutation for impossible
+    /// branches, and `congrArg`/`Eq.ndrec_symm`/`eq_of_heq` transport for possible branches.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_indexed_eq_constructors(
+        &mut self,
+        plan: &Plan<'_>,
+        col: usize,
+        variable: &FVarId,
+        variable_type: &Expr,
+        family: &Name,
+        family_levels: &[Level],
+        inductive: &fln_env::constants::InductiveVal,
+        params: &[Expr],
+        index_args: &[Expr],
+        vars: Vec<Expr>,
+        rows: Vec<Row>,
+        goal: Expr,
+        depth: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        for required in [
+            "Eq",
+            "Eq.refl",
+            "Eq.ndrec",
+            "Eq.ndrec_symm",
+            "HEq",
+            "HEq.refl",
+            "eq_of_heq",
+            "congrArg",
+            "False",
+            "False.elim",
+            "True",
+            "True.intro",
+        ] {
+            if !self.txn.env.contains(&name(required)) {
+                return Ok(None);
+            }
+        }
+        let cases_on = Name::str(family.clone(), "casesOn");
+        let Some(ConstantInfo::Defn(cases)) = self.txn.env.find(&cases_on).cloned() else {
+            return Ok(None);
+        };
+        if !self.is_auxiliary_recursor(&cases_on)? {
+            return Ok(None);
+        }
+        let num_params = inductive.num_params as usize;
+        let num_indices = inductive.num_indices as usize;
+        // Collect linear FVar index parameters embedded inside `index_args`.
+        let mut index_param_ids: Vec<FVarId> = Vec::new();
+        let mut index_param_cols: Vec<usize> = Vec::new();
+        for idx_arg in index_args {
+            if !self.collect_index_expr_vars(
+                idx_arg,
+                col,
+                variable,
+                &vars,
+                &rows,
+                &mut index_param_ids,
+                &mut index_param_cols,
+            )? {
+                return Ok(None);
+            }
+        }
+        // Index parameters must be mutually non-dependent and precede `variable`.
+        let mut index_param_info: Vec<(FVarId, Expr, Level)> =
+            Vec::with_capacity(index_param_ids.len());
+        for id in &index_param_ids {
+            let Some(raw_ty) = self.txn.lctx.find(id).map(|d| d.type_.clone()) else {
+                return Ok(None);
+            };
+            let ty = self.instantiate(&raw_ty)?;
+            if index_param_ids.iter().any(|other| mentions(&ty, other)) || mentions(&ty, variable) {
+                return Ok(None);
+            }
+            let Some(u) = self.sort_level_of_type(&ty)? else {
+                return Ok(None);
+            };
+            index_param_info.push((id.clone(), ty, u));
+        }
+        // Extract non-dependent index binder types `T_0, ..., T_{k-1}` from `inductive.base.type_`.
+        let mut fam_ty = self.instantiate_params(
+            &inductive.base.type_,
+            &inductive.base.level_params,
+            family_levels,
+        )?;
+        for arg in params {
+            if !matches!(fam_ty.node(), ExprNode::ForallE { .. }) {
+                fam_ty = self.whnf(&fam_ty)?;
+            }
+            let ExprNode::ForallE { body, .. } = fam_ty.node() else {
+                return Ok(None);
+            };
+            fam_ty = self.substitute(body, arg)?;
+        }
+        let mut index_types: Vec<(Name, Expr, Level)> = Vec::with_capacity(num_indices);
+        for _ in 0..num_indices {
+            if !matches!(fam_ty.node(), ExprNode::ForallE { .. }) {
+                fam_ty = self.whnf(&fam_ty)?;
+            }
+            let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                ..
+            } = fam_ty.node()
+            else {
+                return Ok(None);
+            };
+            if binder_type.has_loose_bvars() {
+                return Ok(None);
+            }
+            let (b_name, b_ty, body) = (binder_name.clone(), binder_type.clone(), body.clone());
+            let Some(u) = self.sort_level_of_type(&b_ty)? else {
+                return Ok(None);
+            };
+            let dummy = FVarId(self.fresh_name()?);
+            fam_ty = self.substitute(&body, &Expr::fvar(dummy.clone()))?;
+            if mentions(&fam_ty, &dummy) {
+                // Dependent index telescope: outside this non-dependent Eq/HEq lane.
+                return Ok(None);
+            }
+            index_types.push((b_name, b_ty, u));
+        }
+        let Some(u_x) = self.sort_level_of_type(variable_type)? else {
+            return Ok(None);
+        };
+        let mut elim_targets = index_param_ids.clone();
+        elim_targets.push(variable.clone());
+        let Some((dep_decls, elim_level)) =
+            self.collect_dependent_locals_for(plan, &elim_targets)?
+        else {
+            return Ok(None);
+        };
+        let dep_ids: Vec<FVarId> = dep_decls.iter().map(|d| d.id.clone()).collect();
+        for target_id in &elim_targets {
+            let Some(raw_ty) = self.txn.lctx.find(target_id).map(|d| d.type_.clone()) else {
+                return Ok(None);
+            };
+            let ty = self.instantiate(&raw_ty)?;
+            if dep_ids.iter().any(|dep_id| mentions(&ty, dep_id)) {
+                return Ok(None);
+            }
+        }
+        let mut cases_levels = Vec::new();
+        if cases.base.level_params.len() == family_levels.len() + 1 {
+            cases_levels.push(elim_level.clone());
+        } else if cases.base.level_params.len() != family_levels.len()
+            || !matches!(elim_level.view(), LevelView::Zero)
+        {
+            return Ok(None);
+        }
+        cases_levels.extend(family_levels.iter().cloned());
+        let generalized_goal = self.close_over(&dep_ids, goal.clone(), Binder::Pi)?;
+
+        // Build `casesOn` motive:
+        // `fun (a_0 : T_0) ... (x_fresh : I params a_0 ...) => Eq idx_0 a_0 → ... → HEq x x_fresh → generalized_goal`.
+        let motive_checkpoint = self.txn.lctx.len();
+        let mut fresh_a_ids: Vec<FVarId> = Vec::with_capacity(num_indices);
+        for (b_name, b_ty, _) in &index_types {
+            let a_id = FVarId(self.fresh_name()?);
+            self.txn.lctx.add_param(
+                a_id.clone(),
+                b_name.clone(),
+                b_ty.clone(),
+                BinderInfo::Default,
+            );
+            fresh_a_ids.push(a_id);
+        }
+        let mut fresh_x_ty = Expr::const_(family.clone(), family_levels.to_vec());
+        for arg in params {
+            fresh_x_ty = Expr::app(fresh_x_ty, arg.clone());
+        }
+        for a_id in &fresh_a_ids {
+            fresh_x_ty = Expr::app(fresh_x_ty, Expr::fvar(a_id.clone()));
+        }
+        let fresh_x_id = FVarId(self.fresh_name()?);
+        self.txn.lctx.add_param(
+            fresh_x_id.clone(),
+            name("x"),
+            fresh_x_ty.clone(),
+            BinderInfo::Default,
+        );
+        let heq_x_fresh = app(
+            constant("HEq", vec![u_x.clone()]),
+            [
+                variable_type.clone(),
+                Expr::fvar(variable.clone()),
+                fresh_x_ty,
+                Expr::fvar(fresh_x_id.clone()),
+            ],
+        );
+        let mut cases_motive_body = Expr::forall_e(
+            Name::anonymous(),
+            heq_x_fresh,
+            generalized_goal.clone(),
+            BinderInfo::Default,
+        );
+        for ((idx_arg, (_, b_ty, u_j)), a_id) in
+            index_args.iter().zip(&index_types).zip(&fresh_a_ids).rev()
+        {
+            let eq_j = app(
+                constant("Eq", vec![u_j.clone()]),
+                [b_ty.clone(), idx_arg.clone(), Expr::fvar(a_id.clone())],
+            );
+            cases_motive_body = Expr::forall_e(
+                Name::anonymous(),
+                eq_j,
+                cases_motive_body,
+                BinderInfo::Default,
+            );
+        }
+        let mut motive_locals = fresh_a_ids;
+        motive_locals.push(fresh_x_id);
+        let cases_motive = self.close_over(&motive_locals, cases_motive_body, Binder::Lam)?;
+        self.txn.lctx.truncate(motive_checkpoint);
+
+        let mut application = Expr::const_(cases_on, cases_levels);
+        for arg in params {
+            application = Expr::app(application, arg.clone());
+        }
+        application = Expr::app(application, cases_motive);
+        for idx_arg in index_args {
+            application = Expr::app(application, idx_arg.clone());
+        }
+        application = Expr::app(application, Expr::fvar(variable.clone()));
+
+        let kept_cols: Vec<usize> = (0..vars.len())
+            .filter(|c| *c != col && !index_param_cols.contains(c))
+            .collect();
+        let transport_level = Level::imax(u_x.clone(), elim_level.clone())
+            .map_err(|_| failure(SourceInferenceError::Scope))?
+            .normalize();
+
+        for constructor_name in &inductive.ctors {
+            let Some(ConstantInfo::Ctor(constructor)) =
+                self.txn.env.find(constructor_name).cloned()
+            else {
+                return Ok(None);
+            };
+            let checkpoint = self.txn.lctx.len();
+            let mut type_ = self.instantiate_params(
+                &constructor.base.type_,
+                &constructor.base.level_params,
+                family_levels,
+            )?;
+            for arg in params {
+                let ExprNode::ForallE { body, .. } = type_.node() else {
+                    self.txn.lctx.truncate(checkpoint);
+                    return Ok(None);
+                };
+                type_ = self.substitute(body, arg)?;
+            }
+            let mut fields = Vec::new();
+            for _ in 0..constructor.num_fields {
+                let ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    ..
+                } = type_.node()
+                else {
+                    self.txn.lctx.truncate(checkpoint);
+                    return Ok(None);
+                };
+                let (binder_name, binder_type, body) =
+                    (binder_name.clone(), binder_type.clone(), body.clone());
+                let id = FVarId(self.fresh_name()?);
+                self.txn
+                    .lctx
+                    .add_param(id.clone(), binder_name, binder_type, BinderInfo::Default);
+                type_ = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                fields.push(id);
+            }
+            let ctor_result = self.whnf(&type_)?;
+            let (_, ctor_args) = spine(&ctor_result);
+            if ctor_args.len() != num_params + num_indices {
+                self.txn.lctx.truncate(checkpoint);
+                return Ok(None);
+            }
+            let ctor_indices: Vec<Expr> = ctor_args[num_params..].to_vec();
+            let mut ctor_val = Expr::const_(constructor_name.clone(), family_levels.to_vec());
+            for arg in params {
+                ctor_val = Expr::app(ctor_val, arg.clone());
+            }
+            for field in &fields {
+                ctor_val = Expr::app(ctor_val, Expr::fvar(field.clone()));
+            }
+            let mut eq_hyps: Vec<FVarId> = Vec::with_capacity(num_indices);
+            let mut initial_eqs = Vec::with_capacity(num_indices);
+            for (j, ((idx_arg, ctor_idx), (_, b_ty, u_j))) in index_args
+                .iter()
+                .zip(&ctor_indices)
+                .zip(&index_types)
+                .enumerate()
+            {
+                let h_id = FVarId(self.fresh_name()?);
+                let eq_ty = app(
+                    constant("Eq", vec![u_j.clone()]),
+                    [b_ty.clone(), idx_arg.clone(), ctor_idx.clone()],
+                );
+                self.txn.lctx.add_param(
+                    h_id.clone(),
+                    Name::from_components([format!("h_eq_{j}").as_str()]),
+                    eq_ty,
+                    BinderInfo::Default,
+                );
+                eq_hyps.push(h_id.clone());
+                initial_eqs.push((
+                    idx_arg.clone(),
+                    ctor_idx.clone(),
+                    b_ty.clone(),
+                    u_j.clone(),
+                    Expr::fvar(h_id),
+                ));
+            }
+            let h_heq_id = FVarId(self.fresh_name()?);
+            let heq_ty = app(
+                constant("HEq", vec![u_x.clone()]),
+                [
+                    variable_type.clone(),
+                    Expr::fvar(variable.clone()),
+                    ctor_result.clone(),
+                    ctor_val.clone(),
+                ],
+            );
+            self.txn
+                .lctx
+                .add_param(h_heq_id.clone(), name("h_heq"), heq_ty, BinderInfo::Default);
+
+            let solve_result = self.solve_index_equalities(&index_param_ids, initial_eqs);
+            let branch_term = match solve_result {
+                Ok(Some(IndexSolve::Impossible(proof_false))) => app(
+                    constant("False.elim", vec![elim_level.clone()]),
+                    [generalized_goal.clone(), proof_false],
+                ),
+                Ok(Some(IndexSolve::Solved(solved_map))) => {
+                    let mut ordered_solved: Vec<(FVarId, Expr, Expr, Level, Expr)> =
+                        Vec::with_capacity(index_param_info.len());
+                    for (p_id, p_ty, p_u) in &index_param_info {
+                        let Some((_, val, proof)) = solved_map.iter().find(|(id, _, _)| id == p_id)
+                        else {
+                            self.txn.lctx.truncate(checkpoint);
+                            return Ok(None);
+                        };
+                        ordered_solved.push((
+                            p_id.clone(),
+                            val.clone(),
+                            p_ty.clone(),
+                            p_u.clone(),
+                            proof.clone(),
+                        ));
+                    }
+                    let mut branch_subs: Vec<(FVarId, Expr)> =
+                        Vec::with_capacity(ordered_solved.len() + 1);
+                    for (p_id, p_val, _, _, _) in &ordered_solved {
+                        branch_subs.push((p_id.clone(), p_val.clone()));
+                    }
+                    branch_subs.push((variable.clone(), ctor_val.clone()));
+                    let fresh_deps =
+                        self.reintroduce_dependent_locals_multi(&dep_decls, &branch_subs)?;
+                    let mut selected = Vec::new();
+                    for row in &rows {
+                        let mut patterns = match &row.patterns[col] {
+                            Pattern::Constructor { name, fields } if name == constructor_name => {
+                                fields.clone()
+                            }
+                            Pattern::Constructor { .. } => continue,
+                            Pattern::Variable(_) => {
+                                vec![Pattern::Variable(None); constructor.num_fields as usize]
+                            }
+                            Pattern::Value { .. } | Pattern::Inaccessible(_) => {
+                                self.txn.lctx.truncate(checkpoint);
+                                return Ok(None);
+                            }
+                        };
+                        for &kept in &kept_cols {
+                            patterns.push(row.patterns[kept].clone());
+                        }
+                        let mut assigned = Vec::new();
+                        for (id, assignment) in &row.assigned {
+                            assigned.push((
+                                id.clone(),
+                                substitute_branch_expr_multi(
+                                    assignment,
+                                    &branch_subs,
+                                    &dep_decls,
+                                    &fresh_deps,
+                                )?,
+                            ));
+                        }
+                        if let Pattern::Variable(Some(id)) = &row.patterns[col]
+                            && !assigned.iter().any(|(existing, _)| existing == id)
+                        {
+                            assigned.push((id.clone(), ctor_val.clone()));
+                        }
+                        let arm = &plan.arms[row.arm];
+                        for (&idx_col, (_, p_val, _, _, _)) in
+                            index_param_cols.iter().zip(&ordered_solved)
+                        {
+                            match &row.patterns[idx_col] {
+                                Pattern::Inaccessible(expr) => {
+                                    if let ExprNode::FVar { id } = expr.node()
+                                        && arm.fields.iter().any(|field| field.id == *id)
+                                        && !assigned.iter().any(|(existing, _)| existing == id)
+                                    {
+                                        assigned.push((id.clone(), p_val.clone()));
+                                    }
+                                }
+                                Pattern::Variable(Some(id))
+                                    if !assigned.iter().any(|(existing, _)| existing == id) =>
+                                {
+                                    assigned.push((id.clone(), p_val.clone()));
+                                }
+                                _ => {}
+                            }
+                        }
+                        selected.push(Row {
+                            arm: row.arm,
+                            patterns,
+                            assigned,
+                        });
+                    }
+                    let mut next_vars: Vec<Expr> = fields.iter().cloned().map(Expr::fvar).collect();
+                    for &kept in &kept_cols {
+                        next_vars.push(substitute_branch_expr_multi(
+                            &vars[kept],
+                            &branch_subs,
+                            &dep_decls,
+                            &fresh_deps,
+                        )?);
+                    }
+                    let branch_goal =
+                        substitute_branch_expr_multi(&goal, &branch_subs, &dep_decls, &fresh_deps)?;
+                    let body =
+                        match self.compile_match(plan, next_vars, selected, branch_goal, depth) {
+                            Ok(Some(body)) => body,
+                            Ok(None) => {
+                                self.txn.lctx.truncate(checkpoint);
+                                return Ok(None);
+                            }
+                            Err(err) => {
+                                self.txn.lctx.truncate(checkpoint);
+                                return Err(err);
+                            }
+                        };
+                    let branch_fn = self.close_over(&fresh_deps, body, Binder::Lam)?;
+
+                    // Transport `branch_fn : generalized_goal[p := val, variable := ctor_val]`
+                    // back to `generalized_goal` via `eq_of_heq` + chained `Eq.ndrec_symm`.
+                    let mut goal_at_base = generalized_goal.clone();
+                    let mut xs_ty_base = variable_type.clone();
+                    for (p_id, p_val, _, _, _) in &ordered_solved {
+                        goal_at_base = replace(&goal_at_base, p_id, p_val)?;
+                        xs_ty_base = replace(&xs_ty_base, p_id, p_val)?;
+                    }
+                    let xs_b = FVarId(self.fresh_name()?);
+                    let h_heq_b = FVarId(self.fresh_name()?);
+                    let eq_x = app(
+                        constant("eq_of_heq", vec![u_x.clone()]),
+                        [
+                            ctor_result.clone(),
+                            Expr::fvar(xs_b.clone()),
+                            ctor_val.clone(),
+                            Expr::fvar(h_heq_b.clone()),
+                        ],
+                    );
+                    let xs_motive = Expr::lam(
+                        name("x"),
+                        ctor_result.clone(),
+                        goal_at_base
+                            .abstract_fvar(variable, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        BinderInfo::Default,
+                    );
+                    let base_body = app(
+                        constant("Eq.ndrec_symm", vec![elim_level.clone(), u_x.clone()]),
+                        [
+                            ctor_result.clone(),
+                            ctor_val.clone(),
+                            xs_motive,
+                            branch_fn,
+                            Expr::fvar(xs_b.clone()),
+                            eq_x,
+                        ],
+                    );
+                    if ordered_solved.is_empty() {
+                        let base_body = replace(&base_body, &xs_b, &Expr::fvar(variable.clone()))?;
+                        replace(&base_body, &h_heq_b, &Expr::fvar(h_heq_id.clone()))?
+                    } else {
+                        let base_heq_ty = app(
+                            constant("HEq", vec![u_x.clone()]),
+                            [
+                                xs_ty_base.clone(),
+                                Expr::fvar(xs_b.clone()),
+                                ctor_result.clone(),
+                                ctor_val.clone(),
+                            ],
+                        );
+                        let mut cur_term = Expr::lam(
+                            name("x"),
+                            xs_ty_base,
+                            Expr::lam(
+                                name("h"),
+                                base_heq_ty,
+                                base_body
+                                    .abstract_fvar(&h_heq_b, 0)
+                                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                                BinderInfo::Default,
+                            )
+                            .abstract_fvar(&xs_b, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                            BinderInfo::Default,
+                        );
+                        for i in (0..ordered_solved.len()).rev() {
+                            let (ref p_id, ref p_val, ref p_ty, ref p_u, ref h_p) =
+                                ordered_solved[i];
+                            let p_fresh = FVarId(self.fresh_name()?);
+                            let xs_m = FVarId(self.fresh_name()?);
+                            let mut xs_ty_i = variable_type.clone();
+                            let mut goal_i = generalized_goal.clone();
+                            for (prev_id, prev_val, _, _, _) in &ordered_solved[..i] {
+                                xs_ty_i = replace(&xs_ty_i, prev_id, prev_val)?;
+                                goal_i = replace(&goal_i, prev_id, prev_val)?;
+                            }
+                            xs_ty_i = replace(&xs_ty_i, p_id, &Expr::fvar(p_fresh.clone()))?;
+                            goal_i = replace(&goal_i, p_id, &Expr::fvar(p_fresh.clone()))?;
+                            goal_i = replace(&goal_i, variable, &Expr::fvar(xs_m.clone()))?;
+                            let heq_m = app(
+                                constant("HEq", vec![u_x.clone()]),
+                                [
+                                    xs_ty_i.clone(),
+                                    Expr::fvar(xs_m.clone()),
+                                    ctor_result.clone(),
+                                    ctor_val.clone(),
+                                ],
+                            );
+                            let inner_pi = Expr::forall_e(
+                                name("x"),
+                                xs_ty_i,
+                                Expr::forall_e(
+                                    Name::anonymous(),
+                                    heq_m,
+                                    goal_i,
+                                    BinderInfo::Default,
+                                )
+                                .abstract_fvar(&xs_m, 0)
+                                .map_err(|_| failure(SourceInferenceError::Scope))?,
+                                BinderInfo::Default,
+                            );
+                            let step_motive = Expr::lam(
+                                name("p"),
+                                p_ty.clone(),
+                                inner_pi
+                                    .abstract_fvar(&p_fresh, 0)
+                                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                                BinderInfo::Default,
+                            );
+                            cur_term = app(
+                                constant(
+                                    "Eq.ndrec_symm",
+                                    vec![transport_level.clone(), p_u.clone()],
+                                ),
+                                [
+                                    p_ty.clone(),
+                                    p_val.clone(),
+                                    step_motive,
+                                    cur_term,
+                                    Expr::fvar(p_id.clone()),
+                                    h_p.clone(),
+                                ],
+                            );
+                        }
+                        app(
+                            cur_term,
+                            [Expr::fvar(variable.clone()), Expr::fvar(h_heq_id.clone())],
+                        )
+                    }
+                }
+                Ok(None) => {
+                    self.txn.lctx.truncate(checkpoint);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.txn.lctx.truncate(checkpoint);
+                    return Err(err);
+                }
+            };
+
+            let mut minor_locals = fields;
+            minor_locals.extend(eq_hyps);
+            minor_locals.push(h_heq_id);
+            let minor = self.close_over(&minor_locals, branch_term, Binder::Lam)?;
+            self.txn.lctx.truncate(checkpoint);
+            application = Expr::app(application, minor);
+        }
+
+        for (idx_arg, (_, b_ty, u_j)) in index_args.iter().zip(&index_types) {
+            application = Expr::app(
+                application,
+                app(
+                    constant("Eq.refl", vec![u_j.clone()]),
+                    [b_ty.clone(), idx_arg.clone()],
+                ),
+            );
+        }
+        application = Expr::app(
+            application,
+            app(
+                constant("HEq.refl", vec![u_x]),
+                [variable_type.clone(), Expr::fvar(variable.clone())],
+            ),
+        );
+        for dep_id in &dep_ids {
+            application = Expr::app(application, Expr::fvar(dep_id.clone()));
+        }
+        Ok(Some(application))
+    }
+
+    fn sort_level_of_type(&mut self, ty: &Expr) -> Result<Option<Level>, NatDefinitionElabError> {
+        let Some(sort) = self.known_type(ty)? else {
+            return Ok(None);
+        };
+        let sort = self.whnf(&sort)?;
+        let ExprNode::Sort { level } = sort.node() else {
+            return Ok(None);
+        };
+        Ok(Some(self.instantiate_level(level)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_index_expr_vars(
+        &mut self,
+        expr: &Expr,
+        owner_col: usize,
+        variable: &FVarId,
+        vars: &[Expr],
+        rows: &[Row],
+        ids: &mut Vec<FVarId>,
+        cols: &mut Vec<usize>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.tick()?;
+        if let ExprNode::FVar { id } = expr.node() {
+            if id == variable || ids.contains(id) {
+                return Ok(false);
+            }
+            let Some(idx_col) = vars.iter().enumerate().position(|(c, v)| {
+                c != owner_col && matches!(v.node(), ExprNode::FVar { id: v_id } if v_id == id)
+            }) else {
+                return Ok(false);
+            };
+            if !rows.iter().all(|row| {
+                matches!(
+                    row.patterns[idx_col],
+                    Pattern::Inaccessible(_) | Pattern::Variable(_)
+                )
+            }) {
+                return Ok(false);
+            }
+            if self.txn.lctx.find(id).is_none() {
+                return Ok(false);
+            }
+            ids.push(id.clone());
+            cols.push(idx_col);
+            return Ok(true);
+        }
+        let ctor_app = match non_indexed_ctor_app(&self.txn.env, expr) {
+            Some(app) => app,
+            None => {
+                let reduced = self.whnf(expr)?;
+                if reduced == *expr {
+                    return Ok(false);
+                }
+                if let ExprNode::FVar { .. } = reduced.node() {
+                    return self.collect_index_expr_vars(
+                        &reduced, owner_col, variable, vars, rows, ids, cols,
+                    );
+                }
+                let Some(app) = non_indexed_ctor_app(&self.txn.env, &reduced) else {
+                    return Ok(false);
+                };
+                app
+            }
+        };
+        for param in &ctor_app.params {
+            if vars
+                .iter()
+                .any(|v| matches!(v.node(), ExprNode::FVar { id } if mentions(param, id)))
+            {
+                return Ok(false);
+            }
+        }
+        for field in &ctor_app.fields {
+            if !self.collect_index_expr_vars(field, owner_col, variable, vars, rows, ids, cols)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Solve structural equalities `lhs_j = rhs_j` between discriminant index patterns
+    /// and constructor index expressions, either refuting an impossible constructor clash
+    /// with a checked proof of `False` or returning checked `p = val` proofs for every
+    /// embedded index parameter `p`.
+    fn solve_index_equalities(
+        &mut self,
+        index_param_ids: &[FVarId],
+        initial: Vec<(Expr, Expr, Expr, Level, Expr)>,
+    ) -> Result<Option<IndexSolve>, NatDefinitionElabError> {
+        let mut queue: std::collections::VecDeque<(Expr, Expr, Expr, Level, Expr)> = initial.into();
+        let mut solved: Vec<(FVarId, Expr, Expr)> = Vec::new();
+        while let Some((lhs, rhs, ty, u_ty, proof)) = queue.pop_front() {
+            self.tick()?;
+            if let ExprNode::FVar { id } = lhs.node()
+                && index_param_ids.contains(id)
+            {
+                if solved.iter().any(|(existing, _, _)| existing == id) {
+                    return Ok(None);
+                }
+                solved.push((id.clone(), rhs, proof));
+                continue;
+            }
+            if lhs == rhs {
+                continue;
+            }
+            let c1 = match non_indexed_ctor_app(&self.txn.env, &lhs) {
+                Some(app) => app,
+                None => {
+                    let reduced = self.whnf(&lhs)?;
+                    let Some(app) = non_indexed_ctor_app(&self.txn.env, &reduced) else {
+                        return Ok(None);
+                    };
+                    app
+                }
+            };
+            let c2 = match non_indexed_ctor_app(&self.txn.env, &rhs) {
+                Some(app) => app,
+                None => {
+                    let reduced = self.whnf(&rhs)?;
+                    let Some(app) = non_indexed_ctor_app(&self.txn.env, &reduced) else {
+                        return Ok(None);
+                    };
+                    app
+                }
+            };
+            if c1.inductive.base.name != c2.inductive.base.name {
+                return Ok(None);
+            }
+            let j_cases_on = Name::str(c1.inductive.base.name.clone(), "casesOn");
+            let Some(ConstantInfo::Defn(j_cases)) = self.txn.env.find(&j_cases_on).cloned() else {
+                return Ok(None);
+            };
+            if !self.is_auxiliary_recursor(&j_cases_on)? {
+                return Ok(None);
+            }
+            if c1.ctor.base.name != c2.ctor.base.name {
+                // Impossible branch: discriminate `c1` (`True`) from all other constructors (`False`).
+                if j_cases.base.level_params.len() != c1.levels.len() + 1 {
+                    return Ok(None);
+                }
+                let one = Level::zero()
+                    .succ()
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                let mut cases_levels = vec![one];
+                cases_levels.extend(c1.levels.iter().cloned());
+                let z_id = FVarId(self.fresh_name()?);
+                let disc_cases_motive = Expr::lam(
+                    Name::anonymous(),
+                    ty.clone(),
+                    Expr::sort(Level::zero()),
+                    BinderInfo::Default,
+                );
+                let mut disc_app = Expr::const_(j_cases_on, cases_levels);
+                for arg in &c1.params {
+                    disc_app = Expr::app(disc_app, arg.clone());
+                }
+                disc_app = Expr::app(disc_app, disc_cases_motive);
+                disc_app = Expr::app(disc_app, Expr::fvar(z_id.clone()));
+                for ctor_name in &c1.inductive.ctors {
+                    let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(ctor_name).cloned()
+                    else {
+                        return Ok(None);
+                    };
+                    let body = if *ctor_name == c1.ctor.base.name {
+                        constant("True", Vec::new())
+                    } else {
+                        constant("False", Vec::new())
+                    };
+                    let Some(minor) =
+                        self.wrap_constant_ctor_minor(&ctor, &c1.levels, &c1.params, body)?
+                    else {
+                        return Ok(None);
+                    };
+                    disc_app = Expr::app(disc_app, minor);
+                }
+                let disc_motive = Expr::lam(
+                    name("z"),
+                    ty.clone(),
+                    disc_app
+                        .abstract_fvar(&z_id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    BinderInfo::Default,
+                );
+                let proof_false = app(
+                    constant("Eq.ndrec", vec![Level::zero(), u_ty]),
+                    [
+                        ty,
+                        lhs,
+                        disc_motive,
+                        constant("True.intro", Vec::new()),
+                        rhs,
+                        proof,
+                    ],
+                );
+                return Ok(Some(IndexSolve::Impossible(proof_false)));
+            }
+            // Same constructor: inject each non-dependent field with `congrArg` on `J.casesOn`.
+            let mut c1_ty = self.instantiate_params(
+                &c1.ctor.base.type_,
+                &c1.ctor.base.level_params,
+                &c1.levels,
+            )?;
+            for arg in &c1.params {
+                if !matches!(c1_ty.node(), ExprNode::ForallE { .. }) {
+                    c1_ty = self.whnf(&c1_ty)?;
+                }
+                let ExprNode::ForallE { body, .. } = c1_ty.node() else {
+                    return Ok(None);
+                };
+                c1_ty = self.substitute(body, arg)?;
+            }
+            let mut field_types: Vec<Expr> = Vec::with_capacity(c1.fields.len());
+            for lhs_f in &c1.fields {
+                if !matches!(c1_ty.node(), ExprNode::ForallE { .. }) {
+                    c1_ty = self.whnf(&c1_ty)?;
+                }
+                let ExprNode::ForallE {
+                    binder_type, body, ..
+                } = c1_ty.node()
+                else {
+                    return Ok(None);
+                };
+                if binder_type.has_loose_bvars() {
+                    return Ok(None);
+                }
+                field_types.push(binder_type.clone());
+                c1_ty = self.substitute(body, lhs_f)?;
+            }
+            for (f_idx, ((lhs_f, rhs_f), field_ty)) in c1
+                .fields
+                .iter()
+                .zip(&c2.fields)
+                .zip(&field_types)
+                .enumerate()
+            {
+                let Some(u_f) = self.sort_level_of_type(field_ty)? else {
+                    return Ok(None);
+                };
+                let mut cases_levels = Vec::new();
+                if j_cases.base.level_params.len() == c1.levels.len() + 1 {
+                    cases_levels.push(u_f.clone());
+                } else if j_cases.base.level_params.len() != c1.levels.len()
+                    || !matches!(u_f.view(), LevelView::Zero)
+                {
+                    return Ok(None);
+                }
+                cases_levels.extend(c1.levels.iter().cloned());
+                let z_id = FVarId(self.fresh_name()?);
+                let proj_motive = Expr::lam(
+                    Name::anonymous(),
+                    ty.clone(),
+                    field_ty.clone(),
+                    BinderInfo::Default,
+                );
+                let mut proj_app = Expr::const_(j_cases_on.clone(), cases_levels);
+                for arg in &c1.params {
+                    proj_app = Expr::app(proj_app, arg.clone());
+                }
+                proj_app = Expr::app(proj_app, proj_motive);
+                proj_app = Expr::app(proj_app, Expr::fvar(z_id.clone()));
+                for ctor_name in &c1.inductive.ctors {
+                    let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(ctor_name).cloned()
+                    else {
+                        return Ok(None);
+                    };
+                    let minor = if *ctor_name == c1.ctor.base.name {
+                        let Some(m) =
+                            self.wrap_proj_ctor_minor(&ctor, &c1.levels, &c1.params, f_idx)?
+                        else {
+                            return Ok(None);
+                        };
+                        m
+                    } else {
+                        let Some(m) = self.wrap_constant_ctor_minor(
+                            &ctor,
+                            &c1.levels,
+                            &c1.params,
+                            lhs_f.clone(),
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        m
+                    };
+                    proj_app = Expr::app(proj_app, minor);
+                }
+                let proj = Expr::lam(
+                    name("z"),
+                    ty.clone(),
+                    proj_app
+                        .abstract_fvar(&z_id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    BinderInfo::Default,
+                );
+                let h_f = app(
+                    constant("congrArg", vec![u_ty.clone(), u_f.clone()]),
+                    [
+                        ty.clone(),
+                        field_ty.clone(),
+                        lhs.clone(),
+                        rhs.clone(),
+                        proj,
+                        proof.clone(),
+                    ],
+                );
+                queue.push_back((lhs_f.clone(), rhs_f.clone(), field_ty.clone(), u_f, h_f));
+            }
+        }
+        Ok(Some(IndexSolve::Solved(solved)))
+    }
+
+    fn wrap_constant_ctor_minor(
+        &mut self,
+        ctor: &fln_env::constants::ConstructorVal,
+        levels: &[Level],
+        params: &[Expr],
+        body: Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let checkpoint = self.txn.lctx.len();
+        let mut type_ =
+            self.instantiate_params(&ctor.base.type_, &ctor.base.level_params, levels)?;
+        for arg in params {
+            let ExprNode::ForallE { body: next, .. } = type_.node() else {
+                self.txn.lctx.truncate(checkpoint);
+                return Ok(None);
+            };
+            type_ = self.substitute(next, arg)?;
+        }
+        let mut fields = Vec::with_capacity(ctor.num_fields as usize);
+        for _ in 0..ctor.num_fields {
+            let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body: next,
+                ..
+            } = type_.node()
+            else {
+                self.txn.lctx.truncate(checkpoint);
+                return Ok(None);
+            };
+            let (b_name, b_ty, next) = (binder_name.clone(), binder_type.clone(), next.clone());
+            let id = FVarId(self.fresh_name()?);
+            self.txn
+                .lctx
+                .add_param(id.clone(), b_name, b_ty, BinderInfo::Default);
+            type_ = self.substitute(&next, &Expr::fvar(id.clone()))?;
+            fields.push(id);
+        }
+        let minor = self.close_over(&fields, body, Binder::Lam)?;
+        self.txn.lctx.truncate(checkpoint);
+        Ok(Some(minor))
+    }
+
+    fn wrap_proj_ctor_minor(
+        &mut self,
+        ctor: &fln_env::constants::ConstructorVal,
+        levels: &[Level],
+        params: &[Expr],
+        selected_field: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let checkpoint = self.txn.lctx.len();
+        let mut type_ =
+            self.instantiate_params(&ctor.base.type_, &ctor.base.level_params, levels)?;
+        for arg in params {
+            let ExprNode::ForallE { body: next, .. } = type_.node() else {
+                self.txn.lctx.truncate(checkpoint);
+                return Ok(None);
+            };
+            type_ = self.substitute(next, arg)?;
+        }
+        let mut fields = Vec::with_capacity(ctor.num_fields as usize);
+        for _ in 0..ctor.num_fields {
+            let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body: next,
+                ..
+            } = type_.node()
+            else {
+                self.txn.lctx.truncate(checkpoint);
+                return Ok(None);
+            };
+            let (b_name, b_ty, next) = (binder_name.clone(), binder_type.clone(), next.clone());
+            let id = FVarId(self.fresh_name()?);
+            self.txn
+                .lctx
+                .add_param(id.clone(), b_name, b_ty, BinderInfo::Default);
+            type_ = self.substitute(&next, &Expr::fvar(id.clone()))?;
+            fields.push(id);
+        }
+        let Some(selected_id) = fields.get(selected_field).cloned() else {
+            self.txn.lctx.truncate(checkpoint);
+            return Ok(None);
+        };
+        let minor = self.close_over(&fields, Expr::fvar(selected_id), Binder::Lam)?;
+        self.txn.lctx.truncate(checkpoint);
+        Ok(Some(minor))
+    }
+
     /// `body` closed over `locals` (innermost last) with their own binder names and kinds.
     fn close_over(
         &mut self,
@@ -1795,6 +2958,11 @@ fn substitute_branch_expr(
         dep_decls,
         fresh_deps,
     )
+}
+
+enum IndexSolve {
+    Impossible(Expr),
+    Solved(Vec<(FVarId, Expr, Expr)>),
 }
 
 #[derive(Clone, Copy)]

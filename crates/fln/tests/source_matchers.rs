@@ -945,3 +945,139 @@ theorem taggedTrace_step {A : Type} {P : A → Type} (a : A) (v : P a) (tag : Bo
     }
     assert_eq!(base.logical_root(&KVMap::new()), root);
 }
+
+#[test]
+fn indexed_inductive_constructor_indices_and_impossible_branches_match_pin() {
+    let prelude_eq = check(
+        &with_unit(),
+        r#"
+def id.{u} {alpha : Sort u} (a : alpha) : alpha := a
+
+abbrev Eq.ndrec.{u1, u2} {alpha : Sort u2} {a : alpha} {motive : alpha -> Sort u1}
+    (m : motive a) {b : alpha} (h : a = b) : motive b :=
+  Eq.rec (motive := fun x _ => motive x) m h
+
+def Eq.ndrec_symm.{u1, u2} {alpha : Sort u2} {a : alpha} {motive : alpha -> Sort u1}
+    (m : motive a) {b : alpha} (h : b = a) : motive b :=
+  Eq.rec (motive := fun x _ => motive x -> motive b) (fun y => y) h m
+
+theorem congrArg.{u, v} {alpha : Sort u} {beta : Sort v} {a1 a2 : alpha}
+    (f : alpha -> beta) (h : a1 = a2) : f a1 = f a2 :=
+  Eq.rec (motive := fun x _ => f a1 = f x) rfl h
+"#,
+    );
+    let after = check(
+        &prelude_eq,
+        r#"
+inductive Vec (A : Type) : Nat -> Type where
+  | nil : Vec A 0
+  | cons (n : Nat) (head : A) (tail : Vec A n) : Vec A (Nat.succ n)
+
+def first {A : Type} (n : Nat) (xs : Vec A (Nat.succ n)) : A :=
+  match xs with
+  | .cons k x tail => x
+
+def rest {A : Type} (n : Nat) (xs : Vec A (Nat.succ n)) : Vec A n :=
+  match xs with
+  | .cons k x tail => tail
+
+inductive Flag : Type where
+  | yes
+  | no
+
+inductive Choice : Flag -> Type where
+  | yes (n : Nat) : Choice Flag.yes
+  | no (x : Nat) : Choice Flag.no
+
+def selected (x : Choice Flag.yes) : Nat :=
+  match x with
+  | .yes n => n
+
+inductive Grid (A : Type) : Nat -> Nat -> Type where
+  | empty : Grid A 0 0
+  | mk (n m : Nat) (v : A) : Grid A (Nat.succ n) (Nat.succ m)
+
+def gridVal {A : Type} (n m : Nat) (g : Grid A (Nat.succ n) (Nat.succ m)) : A :=
+  match g with
+  | .mk _ _ v => v
+
+theorem first_eq {A : Type} (n : Nat) (x : A) (tail : Vec A n) :
+    first n (Vec.cons n x tail) = x := first.eq_1 n x tail
+theorem rest_eq {A : Type} (n : Nat) (x : A) (tail : Vec A n) :
+    rest n (Vec.cons n x tail) = tail := rest.eq_1 n x tail
+theorem selected_eq (n : Nat) : selected (Choice.yes n) = n := selected.eq_1 n
+theorem gridVal_eq {A : Type} (n m : Nat) (v : A) :
+    gridVal n m (Grid.mk n m v) = v := gridVal.eq_1 n m v
+
+theorem pipeline_eval :
+    first 0 (rest 1 (rest 2 (Vec.cons 2 5 (Vec.cons 1 7 (Vec.cons 0 42 Vec.nil))))) = 42 := rfl
+theorem selected_eval : selected (Choice.yes 2) = 2 := rfl
+theorem gridVal_eval : gridVal 0 0 (Grid.mk 0 0 99) = 99 := rfl
+"#,
+    );
+    let env = after.environment();
+
+    // `first.match_1` prepends `n` (`num_params = 1`, `num_discrs = 2`, 1 alt with 3 fields),
+    // and `rest` shares `first.match_1` without declaring `rest.match_1` (matching Lean v4.36.0).
+    let first_row = fln_elab::source::matcher::journal::find(env, &name("first.match_1"))
+        .unwrap()
+        .expect("first.match_1 must be declared for Vec A (Nat.succ n)");
+    assert_eq!(
+        (
+            first_row.num_params,
+            first_row.num_discrs,
+            first_row.alt_fields
+        ),
+        (1, 2, vec![3])
+    );
+    assert!(
+        env.find(&name("rest.match_1")).is_none(),
+        "rest must share first.match_1"
+    );
+    let Some(ConstantInfo::Defn(rest_def)) = env.find(&name("rest")) else {
+        panic!("rest missing");
+    };
+    assert!(mentions(&rest_def.value, &name("first.match_1")));
+
+    // `selected.match_1` has ground constructor index `Flag.yes` (`num_params = 0`, `num_discrs = 1`).
+    let selected_row = fln_elab::source::matcher::journal::find(env, &name("selected.match_1"))
+        .unwrap()
+        .expect("selected.match_1 must be declared for Choice Flag.yes");
+    assert_eq!(
+        (
+            selected_row.num_params,
+            selected_row.num_discrs,
+            selected_row.alt_fields
+        ),
+        (0, 1, vec![1])
+    );
+
+    // `gridVal.match_1` handles 2 simultaneous constructor indices (`Nat.succ n`, `Nat.succ m`).
+    let grid_row = fln_elab::source::matcher::journal::find(env, &name("gridVal.match_1"))
+        .unwrap()
+        .expect("gridVal.match_1 must be declared for Grid A (Nat.succ n) (Nat.succ m)");
+    assert_eq!(
+        (
+            grid_row.num_params,
+            grid_row.num_discrs,
+            grid_row.alt_fields
+        ),
+        (1, 3, vec![3])
+    );
+
+    // Negative controls: false statements must fail cleanly and leave logical_root unchanged.
+    let root = after.logical_root(&KVMap::new());
+    for bad in [
+        "theorem bad_first : first 0 (Vec.cons 0 42 Vec.nil) = 7 := rfl",
+        "theorem bad_selected : selected (Choice.yes 2) = 3 := rfl",
+        "theorem bad_grid : gridVal 0 0 (Grid.mk 0 0 99) = 1 := rfl",
+    ] {
+        assert!(
+            after
+                .check_source_files(&[bad.as_bytes()], &KVMap::new(), limits())
+                .is_err(),
+            "false theorem must fail: {bad}"
+        );
+    }
+    assert_eq!(after.logical_root(&KVMap::new()), root);
+}
