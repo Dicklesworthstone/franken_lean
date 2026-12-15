@@ -25,6 +25,19 @@ fn metadata_error(error: ComputedFieldError) -> IngressError {
 }
 
 impl Preparation<'_> {
+    /// A public projection can be unfolded into a downstream caller without
+    /// ever receiving a standalone code entry. Check its runtime slots using
+    /// the same normalization, erasure and provenance as an ordinary entry.
+    pub(crate) fn projection_uses_computed_carrier(
+        &mut self,
+        ty: &Expr,
+    ) -> Result<(bool, usize), IngressError> {
+        let before = self.visited;
+        let runtime_type = self.normalize_type(ty)?;
+        let family = self.track_source_abi_computed_fields(&runtime_type)?;
+        Ok((family.is_some(), self.visited - before))
+    }
+
     /// Source signatures retain every runtime slot, even when its value is
     /// unused or only passed through a callback. Discover claimed computed
     /// carriers in that interface before expression preparation can erase

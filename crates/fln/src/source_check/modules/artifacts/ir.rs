@@ -786,6 +786,69 @@ impl SourceModuleArtifact {
             )),
         })?;
         charge_metadata(work)?;
+        // Projections are unfolded, so the ordinary executable-entry check
+        // below never sees their signatures. Check the exported fields before
+        // auxiliary scheduling can mask an unsupported inherited cache layout.
+        let environment = input.engine.environment();
+        if !input.public.metadata.projections.is_empty()
+            && environment
+                .extension(&fln_elab::computed_fields::journal_name())
+                .is_some()
+        {
+            // The public header identifies the slot. Only the checked runtime
+            // overlay contains the imported family's implementation witnesses.
+            let (runtime, work, bytes) = input
+                .engine
+                .runtime_environment_with_usage(ingress)
+                .map_err(|error| SourceModuleIrError::Compile {
+                    module: input.name.clone(),
+                    declaration: input.name.clone(),
+                    error: Box::new(DefinitionCompileError::Engine(
+                        crate::EngineExecutionError::Ingress(error),
+                    )),
+                })?;
+            charge_metadata(work)?;
+            ingress.max_nodes = ingress.max_nodes.saturating_sub(work);
+            ingress.max_literal_bytes = ingress.max_literal_bytes.saturating_sub(bytes);
+            let mut preparation = crate::runtime::Preparation::new(&runtime.environment, ingress)
+                .with_kernel_budget(limits.execution.kernel)
+                .with_executable_opaques(&runtime.executable_opaques)
+                .with_runtime_initializers(&runtime.runtime_initializers);
+            for projection in &input.public.metadata.projections {
+                charge_metadata(1)?;
+                let name = &projection.declaration;
+                if !structure_helpers.contains(name)
+                    || externs.get(name).is_some()
+                    || replacements.get(name).is_some()
+                    || noncomputable.contains(name)
+                {
+                    continue;
+                }
+                let field = environment
+                    .find(name)
+                    .ok_or_else(|| refuse(name, "missing checked structure projection"))?;
+                let failure = |error| SourceModuleIrError::Compile {
+                    module: input.name.clone(),
+                    declaration: name.clone(),
+                    error: Box::new(error),
+                };
+                let (cached, work) = preparation
+                    .projection_uses_computed_carrier(&field.constant_val().type_)
+                    .map_err(|error| {
+                        failure(DefinitionCompileError::Engine(
+                            crate::EngineExecutionError::Ingress(error),
+                        ))
+                    })?;
+                charge_metadata(work)?;
+                if cached {
+                    return Err(failure(DefinitionCompileError::Ir(
+                        CompileError::Unsupported {
+                            what: "source export carrier",
+                        },
+                    )));
+                }
+            }
+        }
         // The pin promotes local implementation signatures even for a private
         // owner. This is compiler visibility only; ArtifactData encodes these
         // names as extra constants without adding logical declarations.

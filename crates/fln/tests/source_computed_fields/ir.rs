@@ -326,6 +326,38 @@ unsafe def main : IO Unit := do
 }
 
 #[test]
+fn unfolded_public_fields_check_their_own_cached_carriers_before_use() {
+    with_fixture(|fixture| {
+        let source =
+            format!("module\nprelude\npublic import Init.Prelude\npublic section\n{SINGLE}");
+        let provider = build(&fixture.imported, "CacheProvider", &source);
+        let imported = fresh(fixture, &provider.artifacts[0]);
+        let root = imported.engine.logical_root(&KVMap::new());
+        // Neither module calls a projection. Both have a normal first field.
+        // Only one exposes a cached object through the second field.
+        let record = |ty: &str| {
+            format!(
+                "module\nprelude\npublic import CacheProvider\n\
+                 public structure PairOfFields where\n  count : Nat\n  payload : {ty}\n"
+            )
+        };
+        let mut cached = build(&imported, "CachedFields", &record("Cache"));
+        assert_compile_boundary(
+            &mut cached.artifacts[0],
+            "PairOfFields.payload",
+            "source export carrier",
+        );
+        let mut ordinary = build(&imported, "OrdinaryFields", &record("Nat"));
+        ordinary.artifacts[0]
+            .compile_ir(SourceModuleIrLimits::new(limits()))
+            .expect("the import alone cannot disqualify an ordinary record")
+            .into_complete()
+            .unwrap();
+        assert_eq!(imported.engine.logical_root(&KVMap::new()), root);
+    });
+}
+
+#[test]
 fn inherited_cache_carriers_still_refuse_ir_atomically() {
     with_fixture(|fixture| {
         // Unlike the recursive Cache._impl, this physical family fits the
