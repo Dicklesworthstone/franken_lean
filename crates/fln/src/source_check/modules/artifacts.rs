@@ -1139,6 +1139,55 @@ impl ArtifactData {
                 scope: entry.namespace,
             });
         }
+        let congrs = |env: &Environment, meter: &mut Meter| {
+            if let Some(journal) = env.extension(&fln_elab::congr::journal_name()) {
+                for entry in journal.entries() {
+                    meter.work(1)?;
+                    meter.bytes(entry.payload.len())?;
+                }
+            }
+            fln_elab::congr::read(env).map_err(|error| match error {
+                fln_elab::congr::CongrRegistryError::Limit => SourceModuleCheckError::Limit {
+                    resource: "native congruence registrations",
+                    limit: fln_elab::congr::MAX_ROWS,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::congr::journal_name(),
+                    reason: "invalid congruence journal",
+                },
+            })
+        };
+        let inherited = congrs(base, meter)?;
+        let current = congrs(checked, meter)?;
+        if !current.starts_with(&inherited) {
+            return Err(SourceModuleCheckError::Extension {
+                module: name.clone(),
+                extension: fln_elab::congr::journal_name(),
+                reason: "congruence registrations do not extend the checked predecessor journal",
+            });
+        }
+        for stored in current.into_iter().skip(inherited.len()) {
+            meter.work(1)?;
+            if !checked.contains(&stored.entry.theorem)
+                || !checked.contains(&stored.entry.target_fn)
+            {
+                return Err(SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::congr::journal_name(),
+                    reason: "a congruence registration names a hidden declaration",
+                });
+            }
+            metadata
+                .congrs
+                .push(fln_olean::source_extensions::CongrEntry {
+                    theorem_name: stored.entry.theorem,
+                    fun_name: stored.entry.target_fn,
+                    hypotheses_pos: stored.entry.hypotheses_pos,
+                    priority: stored.entry.priority,
+                    scope: stored.namespace,
+                });
+        }
         let custom_eliminators = |env: &Environment, meter: &mut Meter| {
             use fln_elab::custom_eliminators::{self, CustomEliminatorError};
             if let Some(journal) = env.extension(&custom_eliminators::journal_name()) {
@@ -2227,6 +2276,15 @@ pub fn extract_native_module_attributes(
     {
         for entry in current.into_iter().skip(inherited.len()) {
             tag(entry.lemma.declaration, "ext".to_owned());
+        }
+    }
+
+    if let (Ok(inherited), Ok(current)) =
+        (fln_elab::congr::read(base), fln_elab::congr::read(checked))
+        && current.starts_with(&inherited)
+    {
+        for stored in current.into_iter().skip(inherited.len()) {
+            tag(stored.entry.theorem, "congr".to_owned());
         }
     }
 

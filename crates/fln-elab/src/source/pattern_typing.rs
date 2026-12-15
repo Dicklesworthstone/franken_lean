@@ -1905,19 +1905,22 @@ impl Model<'_> {
                     return Ok(Err(Stop::Unknown));
                 }
                 if !propagated {
-                    propagated = true;
-                    // `propagateExpectedType`, before the first explicit argument unless it is a
-                    // hole: only when the result depends on no remaining argument.
+                    // `propagateExpectedType`, before the first non-hole explicit argument:
+                    // only when the result depends on no remaining argument. Do not mark
+                    // `propagated` when skipping a leading hole (`⟨_, ⟨rfl, hn⟩⟩`), so the
+                    // next non-hole argument still propagates the expected family/predicate.
                     let hole = syntax.is_none_or(|syntax| {
                         matches!(syntax.kind(), Some(kind)
                         if kind == &parser_kind(&["Term", "hole"])
                             || kind == &parser_kind(&["Term", "syntheticHole"]))
                     });
-                    if !hole
-                        && let Some(result) = result_type(&type_)
-                        && self.def_eq(&result, expected)? == Answer::Unknown
-                    {
-                        return Ok(Err(Stop::Unknown));
+                    if !hole {
+                        propagated = true;
+                        if let Some(result) = result_type(&type_)
+                            && self.def_eq(&result, expected)? == Answer::Unknown
+                        {
+                            return Ok(Err(Stop::Unknown));
+                        }
                     }
                 }
                 if let Some(syntax) = syntax {

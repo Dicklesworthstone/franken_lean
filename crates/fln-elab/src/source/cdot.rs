@@ -57,6 +57,14 @@ pub(super) fn is_cdot(syntax: &Syntax) -> bool {
     syntax.kind() == Some(&parser_kind(&["Term", "cdot"]))
 }
 
+/// Whether `name` was synthesized by [`Context::expand_cdot_node`] (numeric
+/// context `0` with at least one macro scope; no source identifier can spell it).
+pub(super) fn is_generated_cdot_binder(name: &Name) -> bool {
+    fln_syntax::hygiene::extract_macro_scopes(name).is_ok_and(|view| {
+        !view.scopes.is_empty() && view.context == Name::num(Name::anonymous(), 0)
+    })
+}
+
 fn matches_hygiene(syntax: &Syntax, hygiene: &Name) -> Result<bool, NatDefinitionElabError> {
     if !is_cdot(syntax) {
         return Ok(false);

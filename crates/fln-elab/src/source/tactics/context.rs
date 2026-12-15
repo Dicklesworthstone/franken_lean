@@ -725,6 +725,11 @@ impl Context {
         let internal = Name::from_components(["_fln_source"]);
         let mut renamed = std::collections::HashMap::new();
         let mut later = HashSet::new();
+        let lctx_ids: HashSet<FVarId> = goal.lctx.decls().iter().map(|d| d.id.clone()).collect();
+        let mut regular_candidates = HashSet::new();
+        let mut anchored: std::collections::HashMap<FVarId, Vec<FVarId>> =
+            std::collections::HashMap::new();
+        let mut unanchored = Vec::new();
         for local in goal.lctx.decls().iter().rev() {
             self.tick()?;
             // The pin skips implementation details. Here those are the hidden recursion
@@ -741,14 +746,38 @@ impl Context {
                 || local.user_name.has_macro_scopes()
                 || local.user_name.parent() == internal;
             if inaccessible || later.contains(&local.user_name) {
-                if let Some(Some(name)) = pending.pop() {
-                    renamed.insert(local.id.clone(), name);
-                }
-                if pending.is_empty() {
-                    break;
+                if let Some(anchor) = self.reverted_match_discriminants.get(&local.id) {
+                    if lctx_ids.contains(anchor) {
+                        anchored
+                            .entry(anchor.clone())
+                            .or_default()
+                            .push(local.id.clone());
+                    } else {
+                        unanchored.push(local.id.clone());
+                    }
+                } else {
+                    regular_candidates.insert(local.id.clone());
                 }
             }
             later.insert(local.user_name.clone());
+        }
+        let mut ordered_candidates = Vec::new();
+        for local in goal.lctx.decls().iter().rev() {
+            if regular_candidates.contains(&local.id) {
+                ordered_candidates.push(local.id.clone());
+            }
+            if let Some(before_anchor) = anchored.remove(&local.id) {
+                ordered_candidates.extend(before_anchor);
+            }
+        }
+        ordered_candidates.extend(unanchored);
+        for id in ordered_candidates {
+            if let Some(Some(name)) = pending.pop() {
+                renamed.insert(id, name);
+            }
+            if pending.is_empty() {
+                break;
+            }
         }
         if !pending.is_empty() {
             return Err(error(TacticError::RenameTooManyNames));
@@ -761,6 +790,7 @@ impl Context {
                 updated.user_name = name.clone();
                 // A trace shows the new name, not the hygienic one it replaced.
                 self.trace_local_names.remove(&local.id);
+                self.reverted_match_discriminants.remove(&local.id);
             }
             eliminate::add_local(&mut context, &updated);
         }

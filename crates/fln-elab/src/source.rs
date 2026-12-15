@@ -120,6 +120,9 @@ pub struct InstanceSynthesisFailure {
     pub locals: crate::lctx::LocalContext,
     pub offset: Option<BytePos>,
     pub numeral: Option<(fln_core::expr::NatLit, Expr)>,
+    /// Only the final `Meta.synthInstance` call in `#synth` uses an unnamed
+    /// error. Synthetic goals created while elaborating its argument do not.
+    pub explicit_synth: bool,
     pub lean_message: Option<String>,
     recovery_goal: Option<MVarId>,
 }
@@ -294,6 +297,7 @@ pub enum SourceInferenceError {
     InstanceRegistry(crate::instances::InstanceRegistryError),
     Symm(crate::symm::SymmRegistryError),
     Ext(crate::ext::ExtRegistryError),
+    Congr(crate::congr::CongrRegistryError),
     CustomEliminator(crate::custom_eliminators::CustomEliminatorError),
     GrindPattern(crate::grind_patterns::GrindPatternError),
     Option(scope::options::OptionRefusal),
@@ -677,6 +681,7 @@ impl std::fmt::Display for SourceInferenceError {
             Self::InstanceRegistry(error) => write!(f, "{error}"),
             Self::Symm(error) => write!(f, "{error}"),
             Self::Ext(error) => write!(f, "{error}"),
+            Self::Congr(error) => write!(f, "{error}"),
             Self::CustomEliminator(error) => write!(f, "{error}"),
             Self::GrindPattern(error) => write!(f, "{error}"),
             Self::SimpSet(error) => write!(f, "{error}"),
@@ -862,6 +867,20 @@ struct PostponedBinderType {
     problem: NatDefinitionElabError,
 }
 
+/// A `by ...` tactic block postponed while elaborating `simpa using ...`
+/// (`Lean/Elab/Tactic/Simpa.lean:97`, `mayPostpone := true`), resumed in
+/// `finish_simpa_completion` once the evidence has been simplified and
+/// matched against the simplified goal.
+#[derive(Clone)]
+struct PostponedTactic {
+    id: MVarId,
+    target: Expr,
+    lctx: LocalContext,
+    options: KVMap,
+    syntax: Syntax,
+    tactic_macro_terms: usize,
+}
+
 #[derive(Clone)]
 struct Context {
     inspection: Option<inspect::Probe>,
@@ -892,6 +911,12 @@ struct Context {
     // Elimination fields no alternative named: the pin's inaccessible `n✝`, which
     // `rename_i`/`next`/`case` may name. Other anonymous locals are this engine's own.
     unnamed_fields: std::collections::HashSet<FVarId>,
+    // Synthetic `let x := ctor fields` locals created by source `match` branches to keep
+    // the original discriminant visible; if a later tactic elimination reverts one past
+    // its newly-introduced fields/IHs, `reverted_match_discriminants` anchors it back
+    // before the elimination's first field for `rename_i` ordering parity with the pin.
+    match_reintroduced_discriminants: std::collections::HashSet<FVarId>,
+    reverted_match_discriminants: std::collections::HashMap<FVarId, FVarId>,
     // Public proof declarations fix their signatures in the exported world
     // before their bodies may see private imports. Both environments remain
     // untrusted elaborator inputs; complete bodies require ordinary admission.
@@ -1118,10 +1143,17 @@ struct Context {
     postponed_coercions: Vec<coercions::PostponedCoercion>,
     // `h ▸ e` substitutions whose expected type still held metavariables.
     postponed_substs: Vec<subst::PostponedSubst>,
+    // `by ...` tactic blocks postponed during `simpa using ...` elaboration.
+    postponed_tactics: Vec<PostponedTactic>,
+    postpone_simpa_tactics: usize,
+    postpone_simpa_lctx_len: Option<usize>,
     // Declaration binder types awaiting a later constraint on an auto-bound
     // head's type (e.g. `(x : m (Except ε α)) : ... ExceptT ε m α`).
     postponed_binder_types: Vec<PostponedBinderType>,
     in_auto_bound_header: bool,
+    auto_bound_own_names: Vec<Name>,
+    header_deferred_error: Option<NatDefinitionElabError>,
+    header_deferred_holes: Vec<MVarId>,
     allow_binder_postpone: bool,
     binder_suspension: Option<MVarId>,
     // Set only after an unnamed WF conditional retained evidence while source
@@ -1249,6 +1281,8 @@ impl Context {
             trace_local_function_replay: false,
             declared_binder_names: std::collections::HashMap::new(),
             unnamed_fields: std::collections::HashSet::new(),
+            match_reintroduced_discriminants: std::collections::HashSet::new(),
+            reverted_match_discriminants: std::collections::HashMap::new(),
             private_proof_body: None,
             private_decl_world: None,
             auto_bound_private_names: None,
@@ -1339,8 +1373,14 @@ impl Context {
             postponed_fields: Vec::new(),
             postponed_coercions: Vec::new(),
             postponed_substs: Vec::new(),
+            postponed_tactics: Vec::new(),
+            postpone_simpa_tactics: 0,
+            postpone_simpa_lctx_len: None,
             postponed_binder_types: Vec::new(),
             in_auto_bound_header: false,
+            auto_bound_own_names: Vec::new(),
+            header_deferred_error: None,
+            header_deferred_holes: Vec::new(),
             allow_binder_postpone: false,
             binder_suspension: None,
             deferred_conditional_forms: false,
@@ -1978,14 +2018,23 @@ impl Context {
                         .auto_bound_name_is_private(&missing)?
                         .then_some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule);
                     let offset = self.syntax_original_offset(syntax);
-                    Err(failure(match (offset, note) {
-                        (None, None) => SourceInferenceError::UnknownConstant(missing),
+                    let err = failure(match (offset, note) {
+                        (None, None) => SourceInferenceError::UnknownConstant(missing.clone()),
                         (offset, note) => SourceInferenceError::UnknownConstantAt {
-                            name: missing,
+                            name: missing.clone(),
                             offset,
                             note,
                         },
-                    }))
+                    });
+                    if self.in_auto_bound_header
+                        && self.can_defer_dotted_auto_implicit(name, &missing)?
+                    {
+                        if self.header_deferred_error.is_none() {
+                            self.header_deferred_error = Some(err);
+                        }
+                        return self.header_deferred_placeholder(expected);
+                    }
+                    Err(err)
                 }
                 Err(error) => Err(self.with_syntax_offset(error, syntax)),
             };
@@ -3579,7 +3628,14 @@ impl Context {
             ProofAdvanced(tactics::ProofState<'a>, Box<tactics::ProofAction<'a>>),
             AuxiliaryProof(tactics::ProofState<'a>, tactics::ProofGoal),
             ChangeTarget(tactics::ProofState<'a>, tactics::ProofGoal),
-            SimpaTerm(tactics::ProofState<'a>, tactics::ProofGoal, &'a [Syntax]),
+            SimpaTerm(
+                tactics::ProofState<'a>,
+                tactics::ProofGoal,
+                &'a [Syntax],
+                usize,
+                Option<usize>,
+                usize,
+            ),
             ProofEliminate(
                 tactics::ProofState<'a>,
                 tactics::ProofGoal,
@@ -3967,6 +4023,7 @@ impl Context {
                                 if let Some(hole) = &checkpoint.hole {
                                     let value = values.pop().expect("resumed argument visit");
                                     self.constrain_type(&value.type_, &checkpoint.expected)?;
+                                    self.flush(false)?;
                                     let ExprNode::MVar { id } = hole.node() else {
                                         return Err(failure(SourceInferenceError::Scope));
                                     };
@@ -4923,6 +4980,43 @@ impl Context {
                                     if kind == &parser_kind(&["Term", "byTactic"])
                                         || kind == &parser_kind(&["Term", "byTactic'"])
                                     {
+                                        if self.postpone_simpa_tactics > 0
+                                            && self.postpone_simpa_lctx_len
+                                                == Some(self.txn.lctx.len())
+                                            && let Some(target) = expected.as_ref()
+                                        {
+                                            // Mirror Lean 4's `elabTerm stx none (mayPostpone := true)`
+                                            // in `Simpa.lean:97`: defer nested `by ...` tactics as
+                                            // `SyntheticOpaque` holes so `simpa` simplifies the
+                                            // evidence and matches it against the goal before
+                                            // running synthetic tactic proofs (e.g. `Option.get_ite`).
+                                            let target = self.instantiate(target)?;
+                                            let name = self.fresh_name()?;
+                                            let id = MVarId(name.clone());
+                                            self.txn.mvars.declare(
+                                                id.clone(),
+                                                name,
+                                                target.clone(),
+                                                self.txn.lctx.clone(),
+                                                MetavarKind::SyntheticOpaque,
+                                                0,
+                                                None,
+                                            );
+                                            let hole = Expr::mvar(id.clone());
+                                            self.postponed_tactics.push(PostponedTactic {
+                                                id,
+                                                target: target.clone(),
+                                                lctx: self.txn.lctx.clone(),
+                                                options: self.txn.options.clone(),
+                                                syntax: syntax.clone(),
+                                                tactic_macro_terms: self.tactic_macro_terms,
+                                            });
+                                            values.push(Typed {
+                                                value: hole,
+                                                type_: target,
+                                            });
+                                            continue;
+                                        }
                                         let expected_is_prop =
                                             if let Some(expected) = expected.as_ref() {
                                                 let inst = self.instantiate(expected)?;
@@ -5494,6 +5588,11 @@ impl Context {
                             }
                             Task::Projection(field, at, arguments, expected, explicit, finish) => {
                                 let receiver = values.pop().expect("receiver precedes projection");
+                                if self.is_header_deferred_placeholder(&receiver.value) {
+                                    values
+                                        .push(self.header_deferred_placeholder(expected.as_ref())?);
+                                    continue;
+                                }
                                 let from_ident = matches!(
                                     at,
                                     Syntax::Ident { val, .. } if !val.parent().is_anonymous()
@@ -5971,7 +6070,19 @@ impl Context {
                                     } else {
                                         None
                                     };
-                                    tasks.push(Task::SimpaTerm(proof, goal, args));
+                                    let saved_postpone = self.postpone_simpa_tactics;
+                                    let saved_postpone_lctx = self.postpone_simpa_lctx_len;
+                                    let tactic_start = self.postponed_tactics.len();
+                                    self.postpone_simpa_tactics += 1;
+                                    self.postpone_simpa_lctx_len = Some(goal.lctx.len());
+                                    tasks.push(Task::SimpaTerm(
+                                        proof,
+                                        goal,
+                                        args,
+                                        saved_postpone,
+                                        saved_postpone_lctx,
+                                        tactic_start,
+                                    ));
                                     tasks.push(Task::Visit(using, expected, true));
                                 }
                                 tactics::ProofAction::Eliminate {
@@ -6246,7 +6357,16 @@ impl Context {
                                 self.finish_auxiliary_proof(goal, term)?;
                                 tasks.push(Task::Proof(proof));
                             }
-                            Task::SimpaTerm(mut proof, goal, args) => {
+                            Task::SimpaTerm(
+                                mut proof,
+                                goal,
+                                args,
+                                saved_postpone,
+                                saved_postpone_lctx,
+                                tactic_start,
+                            ) => {
+                                self.postpone_simpa_tactics = saved_postpone;
+                                self.postpone_simpa_lctx_len = saved_postpone_lctx;
                                 let term = values.pop().expect("simpa evidence visit");
                                 if let Some(blocker) = self.postponed_field_blocker_in(&[
                                     &term.value,
@@ -6259,7 +6379,13 @@ impl Context {
                                         count: 1,
                                     }));
                                 }
-                                self.simpa_proof_term(&mut proof, goal, args, Some(term))?;
+                                self.simpa_proof_term(
+                                    &mut proof,
+                                    goal,
+                                    args,
+                                    Some(term),
+                                    tactic_start,
+                                )?;
                                 tasks.push(Task::Proof(proof));
                             }
                             Task::ProofEliminate(mut proof, goal, args, induction, equation) => {
@@ -6293,13 +6419,17 @@ impl Context {
                                 let annotation =
                                     values.pop().expect("local proof annotation visit");
                                 self.sort_level(&annotation)?;
+                                self.resolve_instances(false)?;
+                                self.resume_postponed_eliminators(false)?;
+                                self.flush(false)?;
+                                let annotation_value = self.instantiate(&annotation.value)?;
                                 tasks.push(Task::ProofBindingValue(
                                     proof,
                                     goal,
                                     binding,
-                                    Some(annotation.value.clone()),
+                                    Some(annotation_value.clone()),
                                 ));
-                                tasks.push(Task::Visit(value, Some(annotation.value), true));
+                                tasks.push(Task::Visit(value, Some(annotation_value), true));
                             }
                             Task::ProofBindingValue(mut proof, goal, binding, annotation) => {
                                 let mut value = values.pop().expect("local proof value visit");
@@ -6557,6 +6687,11 @@ impl Context {
                             Task::Function(arguments, expected, explicit) => {
                                 let function =
                                     values.pop().expect("function task follows its visit");
+                                if self.is_header_deferred_placeholder(&function.value) {
+                                    values
+                                        .push(self.header_deferred_placeholder(expected.as_ref())?);
+                                    continue;
+                                }
                                 if let Some(info) =
                                     self.eliminator_info(&function, arguments, explicit)?
                                 {
@@ -9497,6 +9632,62 @@ impl Context {
         }
     }
 
+    fn resume_postponed_tactics_from(
+        &mut self,
+        start: usize,
+        force: bool,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if start >= self.postponed_tactics.len() {
+            return Ok(false);
+        }
+        let pending = self.postponed_tactics.split_off(start);
+        let mut waiting = Vec::new();
+        let mut progressed = false;
+        for record in pending {
+            self.tick()?;
+            let target = self.instantiate(&record.target)?;
+            if !force && target.has_expr_mvar() {
+                waiting.push(record);
+                continue;
+            }
+            let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
+            let saved_options = std::mem::replace(&mut self.txn.options, record.options);
+            let saved_macro_terms =
+                std::mem::replace(&mut self.tactic_macro_terms, record.tactic_macro_terms);
+            let saved_postpone = std::mem::replace(&mut self.postpone_simpa_tactics, 0);
+            let saved_postpone_lctx = self.postpone_simpa_lctx_len.take();
+            let result = (|| {
+                let term = self.term(&record.syntax, Some(target))?;
+                self.resolve_instances(false)?;
+                self.flush(false)?;
+                let value = self.instantiate(&term.value)?;
+                self.txn
+                    .assign_mvar(
+                        record.id,
+                        value,
+                        AssignmentJustification::Tactic {
+                            tactic_name: Name::from_components(["native_source_proof"]),
+                        },
+                    )
+                    .map_err(|error| {
+                        failure(SourceInferenceError::Unification(Box::new(
+                            UnificationError::Metavariable(error),
+                        )))
+                    })?;
+                Ok(())
+            })();
+            self.txn.lctx = saved_lctx;
+            self.txn.options = saved_options;
+            self.tactic_macro_terms = saved_macro_terms;
+            self.postpone_simpa_tactics = saved_postpone;
+            self.postpone_simpa_lctx_len = saved_postpone_lctx;
+            result?;
+            progressed = true;
+        }
+        self.postponed_tactics.extend(waiting);
+        Ok(progressed)
+    }
+
     fn resume_postponed_binder_types(&mut self) -> Result<(), NatDefinitionElabError> {
         while !self.postponed_binder_types.is_empty() {
             self.tick()?;
@@ -9567,6 +9758,52 @@ impl Context {
         Ok(())
     }
 
+    fn can_defer_dotted_auto_implicit(
+        &mut self,
+        raw_name: &Name,
+        missing: &Name,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if scope::is_root_qualified(raw_name)
+            || raw_name.has_macro_scopes()
+            || missing.has_macro_scopes()
+            || missing.parent().is_anonymous()
+        {
+            return Ok(false);
+        }
+        let mut root = missing.clone();
+        while !root.parent().is_anonymous() {
+            self.tick()?;
+            root = root.parent().clone();
+        }
+        Ok(auto_bound_name(&root, &self.txn.options)
+            && !self.auto_bound_own_names.contains(&root)
+            && self.txn.lctx.find_by_user_name(&root).is_none()
+            && !self.auto_bound_name_is_private(&root)?)
+    }
+
+    fn header_deferred_placeholder(
+        &mut self,
+        expected: Option<&Expr>,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        let type_ = match expected {
+            Some(ty) => ty.clone(),
+            None => {
+                let sort = self.type_expected()?;
+                self.hole(sort)?
+            }
+        };
+        let value = self.hole(type_.clone())?;
+        if let ExprNode::MVar { id } = value.node() {
+            self.header_deferred_holes.push(id.clone());
+        }
+        Ok(Typed { value, type_ })
+    }
+
+    fn is_header_deferred_placeholder(&self, expr: &Expr) -> bool {
+        self.in_auto_bound_header
+            && matches!(expr.node(), ExprNode::MVar { id } if self.header_deferred_holes.contains(id))
+    }
+
     /// The pin's `withAutoBoundImplicit` (Lean/Elab/Term/TermElabM.lean:1932-1955) around a header's
     /// binders and type: an unknown name `auto_bound_name` admits, other than `own_names`, restores
     /// the state from before the attempt, becomes an implicit local of a fresh type, and `elaborate`
@@ -9579,13 +9816,21 @@ impl Context {
         mut elaborate: impl FnMut(&mut Self) -> Result<T, NatDefinitionElabError>,
     ) -> Result<(Vec<LocalDecl>, T), NatDefinitionElabError> {
         let saved_in_header = self.in_auto_bound_header;
+        let saved_own_names = std::mem::replace(&mut self.auto_bound_own_names, own_names.to_vec());
+        let saved_deferred_error = self.header_deferred_error.take();
+        let saved_deferred_holes = std::mem::take(&mut self.header_deferred_holes);
         let saved_postponed = std::mem::take(&mut self.postponed_binder_types);
         self.in_auto_bound_header = true;
         let result = (|| {
             let mut state = self.clone();
             let mut autos: Vec<LocalDecl> = Vec::new();
             loop {
+                self.header_deferred_error = None;
+                self.header_deferred_holes.clear();
                 let attempt = elaborate(self).and_then(|value| {
+                    if let Some(deferred) = self.header_deferred_error.take() {
+                        return Err(deferred);
+                    }
                     if !self.postponed_binder_types.is_empty() {
                         self.resume_postponed_binder_types()?;
                     }
@@ -9611,6 +9856,9 @@ impl Context {
                             || is_private
                             || !auto_bound_name(&found, &self.txn.options)
                         {
+                            if let Some(deferred) = self.header_deferred_error.take() {
+                                return Err(deferred);
+                            }
                             let note = if is_private {
                                 Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
                             } else if own_names.contains(&found)
@@ -9650,11 +9898,20 @@ impl Context {
                         autos.push(self.txn.lctx.find(&id).expect("auto-bound local").clone());
                         state = self.clone();
                     }
-                    other => return other.map(|value| (autos, value)),
+                    Err(other) => {
+                        if let Some(deferred) = self.header_deferred_error.take() {
+                            return Err(deferred);
+                        }
+                        return Err(other);
+                    }
+                    Ok(value) => return Ok((autos, value)),
                 }
             }
         })();
         self.in_auto_bound_header = saved_in_header;
+        self.auto_bound_own_names = saved_own_names;
+        self.header_deferred_error = saved_deferred_error;
+        self.header_deferred_holes = saved_deferred_holes;
         self.postponed_binder_types = saved_postponed;
         result
     }
@@ -11280,7 +11537,15 @@ fn query_elaboration(
         context.resolve_instances(true)?;
         let class = context.instantiate(&class.value)?;
         let hole = context.instance_hole(class.clone())?;
-        context.resolve_instances(true)?;
+        if let Err(mut error) = context.resolve_instances(true) {
+            if let NatDefinitionElabError::Inference(
+                SourceInferenceError::InstanceSynthesisRequired(Some(failure)),
+            ) = &mut error
+            {
+                failure.explicit_synth = true;
+            }
+            return Err(error);
+        }
         context.complete_local_functions()?;
         let mut term = context.finish(Typed {
             value: hole,

@@ -139,6 +139,7 @@ impl Context {
         // (`runTermElab`, vendored `Lean/Elab/Tactic/ElabTerm.lean:29-60`), which applies default
         // instances, before the term's type meets the goal.
         self.resolve_instances_with_defaults()?;
+        self.resume_postponed_eliminators(false)?;
         self.flush(false)?;
         self.ensure_tactic_term_type(&term.type_, &goal.target)?;
         let frame = self.refinements.pop().expect("checked refinement depth");
@@ -882,6 +883,7 @@ impl Context {
         self.txn.lctx = goal.lctx.clone();
         // Default instances apply here too (`finish_exact_refinement`).
         self.resolve_instances_with_defaults()?;
+        self.resume_postponed_eliminators(false)?;
         self.flush(false)?;
         self.ensure_tactic_term_type(&term.type_, &goal.target)?;
         if !frame.placeholders {

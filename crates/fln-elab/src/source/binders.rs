@@ -821,8 +821,38 @@ impl Context {
                 state.locals[index].type_ = domain;
             }
         }
+        // In Lean 4, a bare identifier or field projection used as a lambda body
+        // without an expected type (e.g. `fun _ => none` in `guard_false`) still
+        // enters `elabAppArgs` and consumes its leading implicit/instance arguments.
+        if state.lambda && state.expected.is_none() {
+            let mut body_syntax = state.body;
+            while let Some(inner) = parenthesized_inner(body_syntax)? {
+                self.tick()?;
+                body_syntax = inner;
+            }
+            let bare_application = matches!(body_syntax, Syntax::Ident { .. })
+                || body_syntax.kind() == Some(&parser_kind(&["Term", "explicitUniv"]))
+                || body_syntax.kind() == Some(&parser_kind(&["Term", "dotIdent"]))
+                || body_syntax.kind() == Some(&parser_kind(&["Term", "proj"]));
+            if bare_application {
+                body = self.insert_implicits(body, ImplicitInsertion::ApplicationEnd)?;
+            }
+        }
         body.value = self.instantiate(&body.value)?;
         body.type_ = self.instantiate(&body.type_)?;
+        // Flush pending equations and ready instances while the binder locals
+        // are still in scope so already-determined metavariables inside the
+        // body (e.g. `?m`, `?β` in `fun x => x.bindM f`) are solved directly
+        // instead of being hoisted by `capture_bound_metavars` into higher-order
+        // metavariables applied to the binder.
+        if !self.equations.is_empty() && (body.value.has_expr_mvar() || body.type_.has_expr_mvar())
+        {
+            self.flush(false)?;
+            self.resolve_instances(false)?;
+            self.flush(false)?;
+            body.value = self.instantiate(&body.value)?;
+            body.type_ = self.instantiate(&body.type_)?;
+        }
         self.capture_bound_metavars(&state.locals, &state.saved, &mut body)?;
         if self.capture_bound_coercions(&state.locals, &state.saved, &body)? {
             body.value = self.instantiate(&body.value)?;

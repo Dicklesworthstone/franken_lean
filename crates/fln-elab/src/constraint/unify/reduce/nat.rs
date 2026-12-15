@@ -908,6 +908,83 @@ impl Engine<'_> {
         ))))
     }
 
+    /// O(1) syntactic guard for [`Self::class_offset_equation`]: returns `false`
+    /// unless `expr` (after stripping `MData`, anonymous identity lets, and
+    /// following assigned `MVar` heads) can possibly match `class_offset` or
+    /// `class_nat_value`. Avoids full `instantiate` + `scan` walks on non-Nat
+    /// terms (`Exists`, `And`, `Eq`, `Lam`, `ForallE`, `Option`, etc.).
+    fn may_be_class_offset_or_nat(&mut self, expr: &Expr) -> Result<bool, UnificationError> {
+        let mut cursor = expr.clone();
+        let mut arity = 0usize;
+        loop {
+            self.meter.tick()?;
+            match cursor.node() {
+                ExprNode::MData { expr: inner, .. } => cursor = inner.clone(),
+                ExprNode::LetE {
+                    decl_name,
+                    value,
+                    body,
+                    ..
+                } if arity == 0
+                    && decl_name.is_anonymous()
+                    && matches!(body.node(), ExprNode::BVar { idx: 0 }) =>
+                {
+                    cursor = value.clone();
+                }
+                ExprNode::App { f, .. } => {
+                    arity += 1;
+                    cursor = f.clone();
+                }
+                ExprNode::MVar { id } => {
+                    if let Some(value) = self.work.mvars.get_assigned_expr(id) {
+                        cursor = value.clone();
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                ExprNode::Lit {
+                    literal: Literal::Nat(_),
+                } => return Ok(arity == 0),
+                ExprNode::Const { name, .. } => {
+                    let is = |path: &[&str]| name == &Name::from_components(path.iter().copied());
+                    let matched = match arity {
+                        0 => is(&["Nat", "zero"]),
+                        1 => is(&["Nat", "succ"]),
+                        2 => {
+                            is(&["Nat", "add"])
+                                || is(&["Nat", "sub"])
+                                || is(&["Nat", "mul"])
+                                || is(&["Nat", "div"])
+                                || is(&["Nat", "mod"])
+                                || is(&["Nat", "pow"])
+                        }
+                        3 => is(&["OfNat", "ofNat"]),
+                        4 => {
+                            is(&["Add", "add"])
+                                || is(&["Sub", "sub"])
+                                || is(&["Mul", "mul"])
+                                || is(&["Div", "div"])
+                                || is(&["Mod", "mod"])
+                                || is(&["NatPow", "pow"])
+                        }
+                        5 => is(&["Pow", "pow"]),
+                        6 => {
+                            is(&["HAdd", "hAdd"])
+                                || is(&["HSub", "hSub"])
+                                || is(&["HMul", "hMul"])
+                                || is(&["HDiv", "hDiv"])
+                                || is(&["HMod", "hMod"])
+                                || is(&["HPow", "hPow"])
+                        }
+                        _ => false,
+                    };
+                    return Ok(matched);
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
     /// The pin's `isDefEqOffset` (vendored Lean/Meta/Offset.lean:116-161), on the sides
     /// as they stand: an offset `s + k` (`isOffset?`) or a literal (`evalNat`) on either
     /// side cancels against the other side's, and two literals are compared. Offset
@@ -919,6 +996,9 @@ impl Engine<'_> {
         right: &Expr,
         locals: &LocalContext,
     ) -> Result<ClassOffset, UnificationError> {
+        if !self.may_be_class_offset_or_nat(left)? || !self.may_be_class_offset_or_nat(right)? {
+            return Ok(ClassOffset::Undecided);
+        }
         if !self.has_nat_literals()? {
             return Ok(ClassOffset::Undecided);
         }

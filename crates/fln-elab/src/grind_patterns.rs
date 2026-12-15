@@ -202,8 +202,6 @@ pub(crate) fn supported_head(name: &Name) -> bool {
         "HMul.hMul",
         "HDiv.hDiv",
         "HMod.hMod",
-        "LT.lt",
-        "LE.le",
         "[grind_dontcare]",
         "Lean.Grind.offset",
         "Lean.Grind.genPattern",
@@ -332,7 +330,7 @@ fn validate_with(
         ));
     }
     if let Some(capture) = &row.captured {
-        captured::validate_with(env, row, capture, remaining)?;
+        captured::validate_with(env, row, capture, remaining, false)?;
         captured::compatible(&row.patterns, &capture.patterns, remaining)?;
     }
     Ok(())
@@ -359,7 +357,7 @@ pub(crate) fn validate_capture(
         return Err(Error::Malformed);
     }
     let mut remaining = MAX_STEPS;
-    captured::validate_with(env, row, capture, &mut remaining)
+    captured::validate_with(env, row, capture, &mut remaining, true)
 }
 
 /// Append completely compiled rows as one transaction. Neither a failed

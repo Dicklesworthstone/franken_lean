@@ -13,6 +13,7 @@ mod tests;
 pub struct Request<'a> {
     declaration: &'a Syntax,
     patterns: Vec<&'a Syntax>,
+    constraints: Vec<&'a Syntax>,
 }
 
 pub fn registry_error(error: GrindPatternError) -> NatDefinitionElabError {
@@ -77,8 +78,24 @@ pub fn command(syntax: &Syntax) -> Result<Request<'_>, NatDefinitionElabError> {
     if !matches!(arrow, Syntax::Atom { val, .. } if val == "=>" || val == "⇒") {
         return Err(unsupported("a malformed pattern arrow"));
     }
-    if !expect_null_args(constraints, "grind pattern constraints")?.is_empty() {
-        return Err(unsupported("where constraints"));
+    let mut where_constraints = Vec::new();
+    match expect_null_args(constraints, "grind pattern constraints")? {
+        [] => {}
+        [block] => {
+            let parts = expect_node(
+                block,
+                &parser_kind(&["Command", "grindPatternCnstrs"]),
+                2,
+                "grind_pattern where constraints",
+            )?;
+            expect_atom(&parts[0], "where", "grind_pattern where keyword")?;
+            let items = expect_null_args(&parts[1], "grind_pattern constraint list")?;
+            if items.is_empty() || items.len() > registry::MAX_PATTERNS {
+                return Err(unsupported("malformed where constraints"));
+            }
+            where_constraints.extend(items.iter());
+        }
+        _ => return Err(unsupported("malformed where constraints")),
     }
     let parts = expect_null_args(patterns, "grind multipattern")?;
     if parts.is_empty() || parts.len() % 2 == 0 {
@@ -98,6 +115,7 @@ pub fn command(syntax: &Syntax) -> Result<Request<'_>, NatDefinitionElabError> {
     Ok(Request {
         declaration,
         patterns,
+        constraints: where_constraints,
     })
 }
 
@@ -111,7 +129,37 @@ fn proposition(context: &mut Context, expression: &Expr) -> Result<bool, NatDefi
 
 /// Compile without changing the supplied environment or lexical scope. All
 /// terms are checked before normalization can erase an ill-typed subexpression.
+/// Returns `Ok(None)` when a valid `grind_pattern` carries `where` constraints
+/// (all patterns, coverage, and constraints are validated against the theorem's
+/// telescope, while constrained rows stay out of the unconstrained native journal).
+pub fn compile_command(
+    env: &Environment,
+    scope: &SourceScope,
+    kernel: Budget,
+    request: &Request<'_>,
+) -> Result<Option<GrindPattern>, NatDefinitionElabError> {
+    let row = compile_inner(env, scope, kernel, request)?;
+    if request.constraints.is_empty() {
+        Ok(Some(row))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Compile an unconstrained `grind_pattern` command into a native row.
 pub fn compile(
+    env: &Environment,
+    scope: &SourceScope,
+    kernel: Budget,
+    request: &Request<'_>,
+) -> Result<GrindPattern, NatDefinitionElabError> {
+    if !request.constraints.is_empty() {
+        return Err(unsupported("where constraints"));
+    }
+    compile_inner(env, scope, kernel, request)
+}
+
+fn compile_inner(
     env: &Environment,
     scope: &SourceScope,
     kernel: Budget,
@@ -197,7 +245,13 @@ pub fn compile(
         locals.push(id);
         cursor = opened;
     }
-    if matches!(context.whnf(&cursor)?.node(), ExprNode::ForallE { .. }) {
+    let is_not_conclusion = matches!(
+        cursor.node(),
+        ExprNode::App { f, .. }
+            if matches!(f.node(), ExprNode::Const { name, levels }
+                if *name == Name::from_components(["Not"]) && levels.is_empty())
+    );
+    if !is_not_conclusion && matches!(context.whnf(&cursor)?.node(), ExprNode::ForallE { .. }) {
         return Err(unsupported("a telescope exposed by a result-type alias"));
     }
     let num_params =
@@ -236,6 +290,9 @@ pub fn compile(
     }
     let (captured, found) = context.capture_grind_patterns(&patterns)?;
     context.check_grind_coverage(&locals, data_params, &found)?;
+    if !request.constraints.is_empty() {
+        validate_grind_constraints(&mut context, &locals, &request.constraints)?;
+    }
     let row = GrindPattern {
         declaration,
         num_params,
@@ -245,6 +302,194 @@ pub fn compile(
     };
     registry::validate(env, &row).map_err(registry_error)?;
     Ok(row)
+}
+
+fn syntax_has_sorry_or_tactic(syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+    let mut stack = vec![syntax];
+    let mut steps = 0usize;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps > 100_000 {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        match node {
+            Syntax::Atom { val, .. } if val == "sorry" || val == "admit" => return Ok(true),
+            Syntax::Node { kind, args, .. } => {
+                if *kind == parser_kind(&["Term", "byTactic"]) {
+                    return Ok(true);
+                }
+                stack.extend(args);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn validate_nat_literal(syntax: &Syntax) -> Result<(), NatDefinitionElabError> {
+    let [Syntax::Atom { val, .. }] = expect_node(
+        syntax,
+        &Name::from_components(["num"]),
+        1,
+        "grind constraint numeral",
+    )?
+    else {
+        return Err(registry_error(GrindPatternError::Invalid(
+            "invalid constraint numeral",
+        )));
+    };
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(registry_error(GrindPatternError::Invalid(
+            "invalid constraint numeral",
+        )));
+    }
+    Ok(())
+}
+
+/// Replace earlier theorem telescope FVars in `expr` with fresh metavariables
+/// so `elabCnstrRHS` (`Lean/Elab/Tactic/Grind/Main.lean:41-60`) accepts
+/// polymorphic terms like `f =/= some` where `f : α → Option β`.
+fn generalize_telescope_fvars(
+    context: &mut Context,
+    locals: &[FVarId],
+    expr: &Expr,
+) -> Result<Expr, NatDefinitionElabError> {
+    let mut current = expr.clone();
+    let mut replacements: Vec<(FVarId, Expr)> = Vec::new();
+    for id in locals {
+        context.tick()?;
+        let Some(decl) = context.txn.lctx.find(id).cloned() else {
+            continue;
+        };
+        let mut decl_type = decl.type_;
+        for (prev_id, prev_hole) in &replacements {
+            decl_type = decl_type
+                .abstract_fvar(prev_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?
+                .subst_loose(0, std::slice::from_ref(prev_hole))
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+        }
+        let hole = context.hole(decl_type)?;
+        replacements.push((id.clone(), hole));
+    }
+    for (id, hole) in &replacements {
+        context.tick()?;
+        current = current
+            .abstract_fvar(id, 0)
+            .map_err(|_| failure(SourceInferenceError::Scope))?
+            .subst_loose(0, std::slice::from_ref(hole))
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+    }
+    Ok(current)
+}
+
+/// Validate `grind_pattern ... where` constraints against the theorem's opened
+/// telescope (`Lean/Elab/Tactic/Grind/Main.lean:31-121`).
+fn validate_grind_constraints(
+    context: &mut Context,
+    locals: &[FVarId],
+    constraints: &[&Syntax],
+) -> Result<(), NatDefinitionElabError> {
+    let cnstr_kind = |name: &str| parser_kind(&["Command", "GrindCnstr", name]);
+    let find_lhs = |ctx: &Context, lhs: &Syntax| -> Result<Expr, NatDefinitionElabError> {
+        let Syntax::Ident { val, .. } = lhs else {
+            return Err(registry_error(GrindPatternError::Invalid(
+                "invalid constraint, expected local variable identifier",
+            )));
+        };
+        for id in locals {
+            if let Some(decl) = ctx.txn.lctx.find(id)
+                && decl.user_name == *val
+            {
+                return Ok(decl.type_.clone());
+            }
+        }
+        Err(registry_error(GrindPatternError::Invalid(
+            "invalid constraint, identifier is not a local variable of the theorem",
+        )))
+    };
+
+    for cnstr in constraints {
+        context.tick()?;
+        let Syntax::Node { kind, args, .. } = cnstr else {
+            return Err(registry_error(GrindPatternError::Invalid(
+                "unexpected constraint",
+            )));
+        };
+        if *kind == cnstr_kind("notDefEq") || *kind == cnstr_kind("defEq") {
+            let [lhs, _, rhs, _] = args.as_slice() else {
+                return Err(registry_error(GrindPatternError::Invalid(
+                    "malformed defEq constraint",
+                )));
+            };
+            let local_type = find_lhs(context, lhs)?;
+            if syntax_has_sorry_or_tactic(rhs)? {
+                return Err(registry_error(GrindPatternError::Invalid(
+                    "invalid constraint, rhs contains a synthetic `sorry`",
+                )));
+            }
+            let mut trial = context.clone();
+            let hint = generalize_telescope_fvars(&mut trial, locals, &local_type)?;
+            let hinted = (|| {
+                let term = trial.term(rhs, Some(hint))?;
+                trial.resolve_instances(false)?;
+                trial.flush(false)?;
+                Ok::<_, NatDefinitionElabError>(term)
+            })();
+            if hinted.is_err() {
+                let mut fallback = context.clone();
+                let _ = fallback.term(rhs, None)?;
+                fallback.resolve_instances(false)?;
+                fallback.flush(false)?;
+            }
+        } else if *kind == cnstr_kind("genLt") || *kind == cnstr_kind("maxInsts") {
+            let [_, _, num, _] = args.as_slice() else {
+                return Err(registry_error(GrindPatternError::Invalid(
+                    "malformed numeric constraint",
+                )));
+            };
+            validate_nat_literal(num)?;
+        } else if *kind == cnstr_kind("sizeLt") || *kind == cnstr_kind("depthLt") {
+            let [_, lhs, _, num, _] = args.as_slice() else {
+                return Err(registry_error(GrindPatternError::Invalid(
+                    "malformed size/depth constraint",
+                )));
+            };
+            let _ = find_lhs(context, lhs)?;
+            validate_nat_literal(num)?;
+        } else if *kind == cnstr_kind("isValue")
+            || *kind == cnstr_kind("isStrictValue")
+            || *kind == cnstr_kind("notValue")
+            || *kind == cnstr_kind("notStrictValue")
+            || *kind == cnstr_kind("isGround")
+        {
+            let [_, lhs, _] = args.as_slice() else {
+                return Err(registry_error(GrindPatternError::Invalid(
+                    "malformed variable constraint",
+                )));
+            };
+            let _ = find_lhs(context, lhs)?;
+        } else if *kind == cnstr_kind("check") || *kind == cnstr_kind("guard") {
+            let [_, term_stx, _] = args.as_slice() else {
+                return Err(registry_error(GrindPatternError::Invalid(
+                    "malformed proposition constraint",
+                )));
+            };
+            if syntax_has_sorry_or_tactic(term_stx)? {
+                return Err(registry_error(GrindPatternError::Invalid(
+                    "invalid proposition, it contains a synthetic `sorry`",
+                )));
+            }
+            let mut trial = context.clone();
+            let term = trial.term(term_stx, Some(Expr::sort(Level::zero())))?;
+            let _ = trial.finish(term)?;
+        } else {
+            return Err(registry_error(GrindPatternError::Invalid(
+                "unexpected constraint",
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn eta_reduce_grind_pattern(expr: &Expr) -> Option<Expr> {
@@ -530,11 +775,10 @@ impl Context {
         let out_parameter = matches!(domain_head.node(), ExprNode::Const { name, .. }
             if *name == Name::from_components(["outParam"])
                 || *name == Name::from_components(["semiOutParam"]));
-        if type_former || class || *binder_info == BinderInfo::InstImplicit || out_parameter {
-            return Err(unsupported(
-                "a compound support argument requiring wildcard preprocessing",
-            ));
-        }
+        // Compound type, instance, and out-parameter support arguments are erased
+        // to `[grind_dontcare]` by `capture_grind_pattern` before coverage checks,
+        // matching Lean 4's `NormalizePattern.goArg` (`EMatchTheorem.lean:642-672`).
+        let _ = (type_former, class, binder_info, out_parameter);
         Ok(())
     }
 

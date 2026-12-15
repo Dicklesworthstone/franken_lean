@@ -196,6 +196,15 @@ fn reject_unsupported_mutual_attributes(
                 feature: "grind registration on a member of a mutual declaration",
             });
         }
+        if !fln_elab::source::scope::congr::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "congr registration on a member of a mutual declaration",
+            });
+        }
         if !fln_elab::source::scope::eliminators::registrations(member)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?
@@ -619,6 +628,7 @@ impl Engine {
                                 local_ext: Vec::new(),
                                 local_custom_eliminators: Vec::new(),
                                 local_named_simp: Vec::new(),
+                                congr_theorems: Vec::new(),
                             })
                         }
                         Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
@@ -1266,6 +1276,9 @@ impl Engine {
         let grind = fln_elab::source::scope::grind::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
+        let congr = fln_elab::source::scope::congr::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
         let eliminators = fln_elab::source::scope::eliminators::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -1560,6 +1573,107 @@ impl Engine {
                     };
                     batch.engine.environment = environment;
                     batch.result_logical_root = batch.engine.logical_root(options);
+                }
+                if !congr.is_empty() {
+                    let [admitted] = batch.admissions.as_slice() else {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "congr metadata requires one checked declaration",
+                        });
+                    };
+                    let name = declared_name(&admitted.declaration).ok_or(
+                        EngineExecutionError::UnexpectedPublication {
+                            detail: "congr metadata requires one checked constant",
+                        },
+                    )?;
+                    let mut env_changed = false;
+                    for request in &congr {
+                        match elaboration_outcome(fln_elab::source::scope::congr::validate(
+                            batch.engine.environment(),
+                            &grind_scope,
+                            name,
+                            request.priority,
+                            limits.kernel,
+                        ))? {
+                            Outcome::Complete(entry) => match request.kind {
+                                fln_elab::source::scope::congr::Kind::Local => {
+                                    batch.congr_theorems.push((request.kind, entry));
+                                }
+                                fln_elab::source::scope::congr::Kind::Global => {
+                                    let stored = fln_elab::congr::StoredCongrEntry {
+                                        entry,
+                                        namespace: None,
+                                    };
+                                    batch.engine.environment =
+                                        fln_elab::congr::register(&batch.engine.environment, stored)
+                                            .map_err(|error| {
+                                                let elab = if error
+                                                    == fln_elab::congr::CongrRegistryError::Limit
+                                                {
+                                                    fln_elab::NatDefinitionElabError::Inference(
+                                                        fln_elab::source::SourceInferenceError::ResourceLimit,
+                                                    )
+                                                } else {
+                                                    fln_elab::NatDefinitionElabError::Inference(
+                                                        fln_elab::source::SourceInferenceError::Congr(
+                                                            error,
+                                                        ),
+                                                    )
+                                                };
+                                                EngineExecutionError::Frontend(
+                                                    DefinitionFrontendError::Elaborate(elab),
+                                                )
+                                            })?;
+                                    env_changed = true;
+                                }
+                                fln_elab::source::scope::congr::Kind::Scoped => {
+                                    let scoped_namespace = name.parent();
+                                    if scoped_namespace.is_anonymous() {
+                                        return Err(EngineExecutionError::Frontend(
+                                            DefinitionFrontendError::Elaborate(
+                                                fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                                                    expected: "scoped congr inside a namespace",
+                                                },
+                                            ),
+                                        ));
+                                    }
+                                    let stored = fln_elab::congr::StoredCongrEntry {
+                                        entry,
+                                        namespace: Some(scoped_namespace),
+                                    };
+                                    batch.engine.environment =
+                                        fln_elab::congr::register(&batch.engine.environment, stored)
+                                            .map_err(|error| {
+                                                let elab = if error
+                                                    == fln_elab::congr::CongrRegistryError::Limit
+                                                {
+                                                    fln_elab::NatDefinitionElabError::Inference(
+                                                        fln_elab::source::SourceInferenceError::ResourceLimit,
+                                                    )
+                                                } else {
+                                                    fln_elab::NatDefinitionElabError::Inference(
+                                                        fln_elab::source::SourceInferenceError::Congr(
+                                                            error,
+                                                        ),
+                                                    )
+                                                };
+                                                EngineExecutionError::Frontend(
+                                                    DefinitionFrontendError::Elaborate(elab),
+                                                )
+                                            })?;
+                                    env_changed = true;
+                                }
+                            },
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    }
+                    if env_changed {
+                        batch.result_logical_root = batch.engine.logical_root(options);
+                    }
                 }
                 if !eliminators.is_empty() {
                     let [admitted] = batch.admissions.as_slice() else {
@@ -1917,6 +2031,15 @@ impl Engine {
                     feature: "grind registration on a partial declaration",
                 });
             }
+            if !fln_elab::source::scope::congr::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "congr registration on a partial declaration",
+                });
+            }
             if !fln_elab::source::scope::eliminators::registrations(parsed.syntax())
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
@@ -1999,6 +2122,10 @@ impl Engine {
                     .map_err(EngineExecutionError::Frontend)?
                     .contains(&fln_elab::source::scope::symm::Kind::Local)
                 || !fln_elab::source::scope::ext::registrations(parsed.syntax())
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)?
+                    .is_empty()
+                || !fln_elab::source::scope::congr::registrations(parsed.syntax())
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
                     .is_empty()
@@ -2148,6 +2275,7 @@ impl Engine {
                 local_ext: Vec::new(),
                 local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
+                congr_theorems: Vec::new(),
             },
             (&request.handlers, &request.targets),
             names,

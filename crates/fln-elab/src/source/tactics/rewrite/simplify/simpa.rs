@@ -3,21 +3,63 @@
 use super::*;
 
 impl Context {
+    /// Mirror `Lean/Elab/Tactic/Simpa.lean:74-88`: select rules and simplify the
+    /// goal target before elaborating any `using` evidence. Returns `None` if
+    /// `simp` already closed the goal outright; otherwise returns the (possibly
+    /// simplified) goal to be closed by the `using` evidence.
+    pub(in crate::source) fn simpa_simplify_goal(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        args: &[Syntax],
+    ) -> Result<Option<ProofGoal>, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
+        let (rules, config) = self.simp_selection(args)?;
+        self.with_simp_config(config, |ctx| {
+            let start = proof.work.len();
+            match ctx.simplify_goal_with_rules(proof, goal.clone(), &rules, 0, None) {
+                Ok(()) => {}
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                    TacticError::SimplificationNoProgress,
+                ))) => return Ok(Some(goal)),
+                Err(other) => return Err(other),
+            }
+            for index in start..proof.work.len() {
+                ctx.tick()?;
+                if let Work::Goal(child) = &proof.work[index]
+                    && !ctx.txn.mvars.is_assigned(&child.id)
+                {
+                    let Work::Goal(next_goal) = proof.work.remove(index) else {
+                        unreachable!();
+                    };
+                    return Ok(Some(next_goal));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     pub(in crate::source) fn simpa_proof_term(
         &mut self,
         proof: &mut ProofState<'_>,
         goal: ProofGoal,
         args: &[Syntax],
         using: Option<Typed>,
+        tactic_start: usize,
     ) -> Result<(), NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
+        let use_reducible = !matches!(
+            args,
+            [_, _, _, Syntax::Node { kind, .. }]
+                if kind == &parser_kind(&["Tactic", "simpaUsingBangArgsRest"])
+        );
         // Freeze selection before adding private evidence, so `[*]` cannot
         // acquire a synthetic assumption or use it as its own rewrite rule.
         // `failIfUnchanged` changes nothing here: simp's no-progress refusal below is already
         // `simpa`'s fallback to an assumption, as the pin's `simpa` makes no progress silently.
         let (rules, config) = self.simp_selection(args)?;
         self.with_simp_config(config, |ctx| {
-            ctx.simpa_with_rules(proof, goal, &rules, using)
+            ctx.simpa_with_rules(proof, goal, &rules, using, use_reducible, tactic_start)
         })
     }
 
@@ -27,9 +69,11 @@ impl Context {
         goal: ProofGoal,
         rules: &[SimpRule<'_>],
         using: Option<Typed>,
+        use_reducible: bool,
+        tactic_start: usize,
     ) -> Result<(), NatDefinitionElabError> {
         if let Some(term) = using {
-            return self.simpa_candidate(proof, goal, rules, term);
+            return self.simpa_candidate(proof, goal, rules, term, use_reducible, tactic_start);
         }
         // The pin's bare `simpa` simplifies the GOAL and then closes with a
         // plain `assumption` against the UNSIMPLIFIED hypotheses — measured at
@@ -108,6 +152,8 @@ impl Context {
         mut goal: ProofGoal,
         rules: &[SimpRule<'_>],
         term: Typed,
+        use_reducible: bool,
+        tactic_start: usize,
     ) -> Result<(), NatDefinitionElabError> {
         self.resolve_instances(false)?;
         self.flush(false)?;
@@ -140,6 +186,8 @@ impl Context {
         self.txn.lctx = goal.lctx.clone();
         self.add_proof_local(&mut goal, name.clone(), term, true, None)?;
         goal.no_implicit_lambda = true;
+        let post_index = self.build_post_rule_index(rules)?;
+        let permute = self.simp_rules_permute(rules)?;
         let mut history = Vec::new();
         let mut steps = 0;
         loop {
@@ -158,19 +206,14 @@ impl Context {
                 }
             }
             let index = self.simp_target_index(&target)?;
-            history.push(target);
-            let mut changed = false;
-            for rule in rules {
-                if !self.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite) {
-                    continue;
-                }
-                self.tick()?;
-                let original = self.rewrite_trial();
-                let Some(((replacement, _), _)) = self.simp_hypothesis_step(&local, rule, rules)?
-                else {
-                    self.restore_simp_trial(original);
-                    continue;
-                };
+            history.push(target.clone());
+            let pre_index = self.simp_visited_target_index(&target)?;
+            if self.simp_pre_may_apply(&target, rules, &post_index, pre_index.as_ref())?
+                && let Some((_, (replacement, _))) =
+                    self.simp_pre_rewrite(rules, &target, |this, rule| {
+                        this.simp_hypothesis_step(&local, rule, rules)
+                    })?
+            {
                 if steps >= MAX_SIMPLIFICATION_STEPS {
                     return Err(failure(SourceInferenceError::ResourceLimit));
                 }
@@ -179,8 +222,157 @@ impl Context {
                 proof.work.push(Work::Close(parent, value));
                 goal = next;
                 steps += 1;
-                changed = true;
-                break;
+                continue;
+            }
+            if let Some(normalized) = self.simp_normalize(&target)? {
+                if steps >= MAX_SIMPLIFICATION_STEPS {
+                    return Err(failure(SourceInferenceError::ResourceLimit));
+                }
+                let replacement = Typed {
+                    value: Expr::fvar(local.id.clone()),
+                    type_: normalized,
+                };
+                let (next, parent, value) =
+                    self.replace_rewritten_hypothesis(goal, &local, replacement, false)?;
+                proof.work.push(Work::Close(parent, value));
+                goal = next;
+                steps += 1;
+                continue;
+            }
+            let mut changed = false;
+            let mut fallback_full =
+                post_index.has_auto_unfold || target.has_expr_mvar() || target.has_level_mvar();
+            if !fallback_full {
+                let original = self.rewrite_trial();
+                match self.simp_post_node_first_expr(&target, rules, rules, &post_index, permute)? {
+                    NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                        match self.rewrite_hypothesis_value(
+                            &local,
+                            evidence,
+                            &occurrence,
+                            reverse,
+                            false,
+                        ) {
+                            Ok(replacement) => {
+                                if steps >= MAX_SIMPLIFICATION_STEPS {
+                                    return Err(failure(SourceInferenceError::ResourceLimit));
+                                }
+                                let (next, parent, value) = self.replace_rewritten_hypothesis(
+                                    goal,
+                                    &local,
+                                    replacement,
+                                    false,
+                                )?;
+                                proof.work.push(Work::Close(parent, value));
+                                goal = next;
+                                steps += 1;
+                                changed = true;
+                            }
+                            Err(NatDefinitionElabError::Inference(
+                                SourceInferenceError::Tactic(TacticError::RewriteNoMatch),
+                            )) => self.restore_simp_trial(original),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    NodeFirstExpr::NoClosedMatch => {
+                        self.restore_simp_trial(original);
+                        if index.as_ref().is_none_or(|idx| idx.has_binder) {
+                            let before_binder = self.rewrite_trial();
+                            match self.simp_post_node_first_binder(
+                                &target,
+                                rules,
+                                rules,
+                                &post_index,
+                                permute,
+                            )? {
+                                NodeFirstExpr::Matched(evidence, occurrence, reverse) => match self
+                                    .rewrite_hypothesis_value(
+                                        &local,
+                                        evidence,
+                                        &occurrence,
+                                        reverse,
+                                        false,
+                                    ) {
+                                    Ok(replacement) => {
+                                        if steps >= MAX_SIMPLIFICATION_STEPS {
+                                            return Err(failure(
+                                                SourceInferenceError::ResourceLimit,
+                                            ));
+                                        }
+                                        let (next, parent, value) = self
+                                            .replace_rewritten_hypothesis(
+                                                goal,
+                                                &local,
+                                                replacement,
+                                                false,
+                                            )?;
+                                        proof.work.push(Work::Close(parent, value));
+                                        goal = next;
+                                        steps += 1;
+                                        changed = true;
+                                    }
+                                    Err(NatDefinitionElabError::Inference(
+                                        SourceInferenceError::Tactic(TacticError::RewriteNoMatch),
+                                    )) => self.restore_simp_trial(before_binder),
+                                    Err(error) => return Err(error),
+                                },
+                                NodeFirstExpr::NoClosedMatch => {
+                                    self.restore_simp_trial(before_binder);
+                                }
+                                NodeFirstExpr::FallbackFull => {
+                                    self.restore_simp_trial(before_binder);
+                                    fallback_full = true;
+                                }
+                            }
+                        }
+                    }
+                    NodeFirstExpr::FallbackFull => {
+                        self.restore_simp_trial(original);
+                        fallback_full = true;
+                    }
+                }
+            }
+            if !changed {
+                let extra_indices: Vec<usize> = if fallback_full {
+                    (0..rules.len()).collect()
+                } else {
+                    let mut extra = Vec::new();
+                    extra.extend_from_slice(&post_index.unfold_rules);
+                    extra.extend_from_slice(&post_index.procedure_rules);
+                    if post_index.has_decide {
+                        for (idx, rule) in rules.iter().enumerate() {
+                            if matches!(rule, SimpRule::Decide) {
+                                extra.push(idx);
+                            }
+                        }
+                    }
+                    extra.sort_unstable();
+                    extra
+                };
+                for rule_idx in extra_indices {
+                    let rule = &rules[rule_idx];
+                    if !self.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite) {
+                        continue;
+                    }
+                    self.tick()?;
+                    let original = self.rewrite_trial();
+                    let Some(((replacement, _), _)) =
+                        self.simp_hypothesis_step(&local, rule, rules)?
+                    else {
+                        self.restore_simp_trial(original);
+                        continue;
+                    };
+                    if steps >= MAX_SIMPLIFICATION_STEPS {
+                        return Err(failure(SourceInferenceError::ResourceLimit));
+                    }
+                    let (next, parent, value) =
+                        self.replace_rewritten_hypothesis(goal, &local, replacement, false)?;
+                    proof.work.push(Work::Close(parent, value));
+                    goal = next;
+                    steps += 1;
+                    changed = true;
+                    break;
+                }
             }
             if !changed {
                 let completion = SimpaCompletion {
@@ -190,8 +382,14 @@ impl Context {
                     },
                     holes: evidence_holes,
                     prior_holes,
+                    use_reducible,
+                    tactic_start,
                 };
-                return self.simplify_goal_with_rules(proof, goal, rules, steps, Some(&completion));
+                // The goal was already simplified by `simpa_simplify_goal` before
+                // elaborating `using` (`Lean/Elab/Tactic/Simpa.lean:82-127`, where
+                // the second `simpGoal` sets `simplifyTarget := false`), so match
+                // the simplified `using` evidence directly against `goal`.
+                return self.finish_simpa_completion(goal, &completion);
             }
         }
     }

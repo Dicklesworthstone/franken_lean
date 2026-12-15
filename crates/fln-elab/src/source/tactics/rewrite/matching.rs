@@ -60,7 +60,10 @@ impl Context {
     /// Compile an equivalence to an ordinary equality proof. This is not a
     /// host-side conversion of propositions: the explicit propext application
     /// and the original rule must survive into the checked transport term.
-    fn equivalence_rewrite_rule(&mut self, rule: Typed) -> Result<Typed, NatDefinitionElabError> {
+    pub(super) fn equivalence_rewrite_rule(
+        &mut self,
+        rule: Typed,
+    ) -> Result<Typed, NatDefinitionElabError> {
         self.tick()?;
         let ExprNode::App { f, a: right } = rule.type_.node() else {
             return Ok(rule);
@@ -388,6 +391,7 @@ impl Context {
     /// semantic state. Every trial begins at the already charged parent budget.
     pub(in crate::source::tactics) fn charge_rewrite_trial(&mut self, trial: &Self) {
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        self.txn.adopt_checked_locals(&trial.txn);
     }
 
     pub(super) fn rewrite_nonmatch(error: &NatDefinitionElabError) -> bool {
@@ -544,6 +548,7 @@ impl Context {
         &mut self,
         holes: &[MVarId],
         selected_rules: &[SimpRule<'_>],
+        post_index: Option<&super::simplify::PostRuleIndex>,
     ) -> Result<bool, NatDefinitionElabError> {
         loop {
             let before = self.txn.mvars.assignments().len();
@@ -593,7 +598,7 @@ impl Context {
                 if !matches!(universe.node(), ExprNode::Sort { level } if level.is_always_zero()) {
                     continue;
                 }
-                let value = self.simp_discharge_premise(id, &target, selected_rules)?;
+                let value = self.simp_discharge_premise(id, &target, selected_rules, post_index)?;
                 if let Some(value) = value {
                     self.txn
                         .assign_mvar(
@@ -751,6 +756,7 @@ impl Context {
             selected_rules,
             Occurrences::Every,
             occs,
+            None,
         )
     }
 
@@ -892,6 +898,7 @@ impl Context {
                         Occurrences::Pre(None)
                     },
                     &RewriteOccs::All,
+                    None,
                 )?;
                 self.charge_rewrite_trial(&trial);
                 if let Some(matched) = found {
@@ -935,6 +942,7 @@ impl Context {
                 Occurrences::Pre(node_key)
             },
             &RewriteOccs::All,
+            None,
         )
     }
 
@@ -1013,6 +1021,7 @@ impl Context {
                     &[],
                     Occurrences::RootDeferred,
                     &RewriteOccs::All,
+                    None,
                 )? {
                     *self = trial;
                     return Ok(Some(matched));
@@ -1029,6 +1038,55 @@ impl Context {
             &[],
             Occurrences::RootDeferred,
             &RewriteOccs::All,
+            None,
+        )
+    }
+
+    /// Match a post-order simp rule at `node`'s root only, discharging its
+    /// premises against `selected_rules` and checking no-change / level scope
+    /// identically to `instantiate_simp_rule`, without re-traversing `node`'s
+    /// children. Used by the node-first post-order dispatch in `simplify.rs`.
+    pub(super) fn instantiate_simp_rule_at_node(
+        &mut self,
+        rule: Typed,
+        node: &Expr,
+        reverse: bool,
+        selected_rules: &[SimpRule<'_>],
+        post_index: Option<&super::simplify::PostRuleIndex>,
+    ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
+        if let Some(conjuncts) = self.split_simp_conjunction(&rule)? {
+            for conjunct in conjuncts {
+                self.tick()?;
+                let mut trial = self.rewrite_trial();
+                let found = trial.instantiate_rewrite_rule_with_scope(
+                    conjunct,
+                    node,
+                    reverse,
+                    true,
+                    selected_rules,
+                    Occurrences::Root,
+                    &RewriteOccs::All,
+                    post_index,
+                )?;
+                self.charge_rewrite_trial(&trial);
+                if let Some(matched) = found {
+                    let spent = self.txn.budget.heartbeats_consumed;
+                    *self = trial;
+                    self.txn.budget.heartbeats_consumed = spent;
+                    return Ok(Some(matched));
+                }
+            }
+            return Ok(None);
+        }
+        self.instantiate_rewrite_rule_with_scope(
+            rule,
+            node,
+            reverse,
+            true,
+            selected_rules,
+            Occurrences::Root,
+            &RewriteOccs::All,
+            post_index,
         )
     }
 
@@ -1051,6 +1109,7 @@ impl Context {
                 Occurrences::PreRoot
             },
             &RewriteOccs::All,
+            None,
         )
     }
 
@@ -1064,6 +1123,7 @@ impl Context {
         selected_rules: &[SimpRule<'_>],
         occurrences: Occurrences<'_>,
         occs: &RewriteOccs,
+        post_index: Option<&super::simplify::PostRuleIndex>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         let global_index = inside_out && self.simp_uses_global_index(&rule.value)?;
         let root_only = matches!(
@@ -1524,7 +1584,7 @@ impl Context {
                 }
                 if inside_out
                     && !deferred
-                    && !trial.discharge_rewrite_premises(&holes, selected_rules)?
+                    && !trial.discharge_rewrite_premises(&holes, selected_rules, post_index)?
                 {
                     return Ok(None);
                 }

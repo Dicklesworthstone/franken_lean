@@ -19,6 +19,11 @@ pub(super) struct PreparedTarget {
     /// Erased outputs use placeholders; known prerequisite outputs remain.
     /// Bare unknown semi-outputs are alpha-canonicalized. Never a checker input.
     pub key: Expr,
+    /// Caller expression metavariables occurring inside constructor-headed input
+    /// arguments (e.g. `Option ?α` in `ForM m (Option ?α) α`). Treated read-only
+    /// during candidate matching (`withNewMCtxDepth`), then unified by `outParam`
+    /// reconciliation once a parametric instance succeeds.
+    pub input_mvars: Vec<MVarId>,
 }
 
 impl Context {
@@ -222,6 +227,7 @@ impl Context {
         let mut prepared = Expr::const_(name.clone(), levels);
         let mut key = Expr::const_(name.clone(), key_levels);
         let mut semi_holes = Vec::new();
+        let mut input_mvars = Vec::new();
         for (argument, mode) in arguments.into_iter().rev().zip(modes) {
             self.tick()?;
             telescope = self.instance_type(&telescope)?;
@@ -244,10 +250,30 @@ impl Context {
             let selected = match mode {
                 // An unknown input blocks the goal. A universe hole does not: the pin searches
                 // under `withNewMCtxDepth (allowLevelAssignments := true)`, so `Inhabited PUnit.{?u}`
-                // is answered by `instInhabitedPUnit.{?u}`.
+                // is answered by `instInhabitedPUnit.{?u}`. A constructor/constant-headed input
+                // carrying inner expression holes (`ForM m (Option ?α) α`, `Membership ?β (Option ?α)`)
+                // may also match a parametric instance while treating those caller holes as read-only.
                 ParameterMode::Input => {
                     if argument.has_expr_mvar() {
-                        return Ok(None);
+                        let mut head = &argument;
+                        loop {
+                            self.tick()?;
+                            match head.node() {
+                                ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } => {
+                                    head = f;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !matches!(
+                            head.node(),
+                            ExprNode::Const { .. }
+                                | ExprNode::Sort { .. }
+                                | ExprNode::ForallE { .. }
+                        ) {
+                            return Ok(None);
+                        }
+                        input_mvars.extend(self.txn.mvars.collect_mvars(&argument));
                     }
                     argument.clone()
                 }
@@ -303,6 +329,7 @@ impl Context {
             target: prepared,
             expected: target.clone(),
             key,
+            input_mvars,
         }))
     }
 }

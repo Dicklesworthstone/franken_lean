@@ -74,7 +74,12 @@ impl Context {
             }
             return Ok(match syntax {
                 Syntax::Ident { val, .. } => self.txn.lctx.find_by_user_name(val).is_some(),
-                Syntax::Node { kind, .. } => kind == &parser_kind(&["Term", "typeAscription"]),
+                Syntax::Node { kind, .. } => {
+                    kind == &parser_kind(&["Term", "typeAscription"])
+                        || kind == &parser_kind(&["Term", "app"])
+                        || kind == &parser_kind(&["Term", "proj"])
+                        || kind == &parser_kind(&["Term", "explicit"])
+                }
                 _ => false,
             });
         }
@@ -87,8 +92,15 @@ impl Context {
         equality: &Equality,
         proof: &Expr,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
-        let operand = self.term(syntax, None)?;
-        self.flush(false)?;
+        let operand = match (|| {
+            let term = self.term(syntax, None)?;
+            self.flush(false)?;
+            Ok(term)
+        })() {
+            Ok(term) => term,
+            Err(error) if is_subst_non_recoverable(&error) => return Err(error),
+            Err(_) => return Ok(None),
+        };
         let operand = Typed {
             value: self.instantiate(&operand.value)?,
             type_: self.instantiate(&operand.type_)?,

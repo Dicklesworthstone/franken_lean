@@ -69,6 +69,7 @@ impl Engine {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            congr_theorems: Vec::new(),
         };
         let mut equations = Vec::new();
         let mut pattern_equations = false;
@@ -524,6 +525,7 @@ impl Engine {
                 batch.engine = checked.engine;
                 batch.admissions.extend(checked.admissions);
                 batch.local_named_simp.extend(checked.local_named_simp);
+                batch.congr_theorems.extend(checked.congr_theorems);
             }
         }
         batch.result_logical_root = batch.engine.logical_root(options);

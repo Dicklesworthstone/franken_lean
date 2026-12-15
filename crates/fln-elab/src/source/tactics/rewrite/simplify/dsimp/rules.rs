@@ -56,9 +56,9 @@ impl Context {
                 let head = if let SimpRule::Global(entry) = rule {
                     let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
                     let needs_head = match self.txn.env.find(name) {
-                        Some(ConstantInfo::Thm(_) | ConstantInfo::Axiom(_)) => {
-                            set.tagged.contains(name)
-                        }
+                        Some(
+                            ConstantInfo::Thm(_) | ConstantInfo::Axiom(_) | ConstantInfo::Ctor(_),
+                        ) => set.tagged.contains(name),
                         _ => !self.simp_rule_may_unfold(rule),
                     };
                     if needs_head {
@@ -119,7 +119,7 @@ impl Context {
                 let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
                 if matches!(
                     self.txn.env.find(name),
-                    Some(ConstantInfo::Thm(_) | ConstantInfo::Axiom(_))
+                    Some(ConstantInfo::Thm(_) | ConstantInfo::Axiom(_) | ConstantInfo::Ctor(_))
                 ) {
                     if set.tagged.contains(name) {
                         let head = global_heads.get_mut(rule_idx).and_then(Option::take);
@@ -336,7 +336,7 @@ impl Context {
             && let Some(idx) = index.as_ref()
         {
             let mut candidates = Vec::new();
-            for head in idx.applications.keys() {
+            for head in idx.head_keys() {
                 if let Some(bucket) = set.rewrites_by_head.get(head) {
                     candidates.extend_from_slice(bucket);
                 }

@@ -1471,6 +1471,7 @@ impl Context {
                         post: true,
                         global: None,
                         occs: RewriteOccs::All,
+                        preelaborated: None,
                     }),
                     origin: Used::Stx(label.clone()),
                     trace_origin: crate::source::trace::SimpTraceOrigin::Local {
@@ -1523,6 +1524,7 @@ impl Context {
                             post: true,
                             global: Some(name.clone()),
                             occs: RewriteOccs::All,
+                            preelaborated: None,
                         }),
                         origin: Used::Decl {
                             name: name.clone(),
@@ -1553,6 +1555,7 @@ impl Context {
                             post: true,
                             global: Some(name.clone()),
                             occs: RewriteOccs::All,
+                            preelaborated: None,
                         }),
                         origin: Used::Decl {
                             name: name.clone(),
@@ -1583,6 +1586,7 @@ impl Context {
                             post: true,
                             global: Some(name.clone()),
                             occs: RewriteOccs::All,
+                            preelaborated: None,
                         }),
                         origin: Used::Decl {
                             name: name.clone(),
@@ -1613,6 +1617,7 @@ impl Context {
                             post: true,
                             global: Some(name.clone()),
                             occs: RewriteOccs::All,
+                            preelaborated: None,
                         }),
                         origin: Used::Decl {
                             name: name.clone(),
@@ -2458,7 +2463,9 @@ impl Context {
                     )))
                 })?;
                 Some(SimpTargetIndex {
-                    applications: HashMap::new(),
+                    closed_applications: HashMap::new(),
+                    binder_applications: HashMap::new(),
+                    has_binder: false,
                     all_consts: None,
                     environment: simp_key_environment(&self.txn.env),
                     table,

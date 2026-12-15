@@ -796,6 +796,16 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Retain a global/scoped `simp` congruence row after the importer has validated
+    /// its theorem and target function in the recording module's checked import closure.
+    pub fn register_congr(
+        mut self,
+        entry: crate::congr::StoredCongrEntry,
+    ) -> Result<Self, crate::congr::CongrRegistryError> {
+        self.env = crate::congr::register(&self.env, entry)?;
+        Ok(self)
+    }
+
     /// Retain a global/scoped custom `cases`/`induction` eliminator row after the
     /// importer has validated its declaration and target types in the recording
     /// module's checked import closure.

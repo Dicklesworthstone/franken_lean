@@ -346,6 +346,31 @@ impl ElabTxn {
         }
     }
 
+    /// Retain a strictly longer K1-validated prefix of `self.lctx` from a
+    /// speculative rewrite trial sharing the same environment snapshot.
+    pub(crate) fn adopt_checked_locals(&mut self, other: &Self) {
+        let Some(candidate) = &other.checked_locals else {
+            return;
+        };
+        if !candidate.matches_env(&self.env) || candidate.allow_unsafe() != self.allow_unsafe {
+            return;
+        }
+        let candidate_prefix = candidate.matching_prefix_len(&self.lctx);
+        if candidate_prefix == 0 {
+            return;
+        }
+        let current_prefix = self
+            .checked_locals
+            .as_ref()
+            .filter(|current| {
+                current.matches_env(&self.env) && current.allow_unsafe() == self.allow_unsafe
+            })
+            .map_or(0, |current| current.matching_prefix_len(&self.lctx));
+        if candidate_prefix > current_prefix {
+            self.checked_locals = Some(std::sync::Arc::clone(candidate));
+        }
+    }
+
     /// Postpone an obligation using its current term/context dependencies.
     pub fn postpone(&mut self, kind: ConstraintKind, depth: u32) -> ConstraintId {
         self.constraints

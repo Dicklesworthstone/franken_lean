@@ -146,6 +146,7 @@ fn simpa_composes_with_true_false_and_keeps_supplied_proofs_out_of_the_simp_set(
         r#"
       theorem trueGoal : True := by simpa only []
       theorem trueUsing (P : Prop) (p : P) : True := by simpa only [p] using p
+      theorem trueUsingAny (P : Prop) (p : P) : True := by simpa only [] using p
       theorem viaWildcard (P : Prop) (p : P) : P := by simpa only [*] using p
       def typeTransport (F : Prop -> Type) (P : Prop) (p : P) (value : F True) : F P := by
         simpa only [p] using value
@@ -156,7 +157,7 @@ fn simpa_composes_with_true_false_and_keeps_supplied_proofs_out_of_the_simp_set(
     // The generated private evidence local is not itself a simp hypothesis.
     refuse(
         &base,
-        "theorem notARewrite (P : Prop) (p : P) : True := by simpa only [] using p",
+        "theorem notARewrite (P : Prop) (p : P) : P = True := by simpa only [] using p",
     );
     refuse(
         &base,
@@ -214,6 +215,43 @@ fn simpa_using_instantiates_implicit_binders_and_resolves_deferred_evidence_mvar
         first
         | simpa only [] using unusedImplicit (α := Nat) P h
         | exact h
+    "#,
+    );
+}
+
+#[test]
+fn simpa_using_bang_unfolds_semireducible_and_executes_postponed_tactics() {
+    let base = engine();
+    check(
+        &base,
+        r#"
+      def wrapProp (P : Prop) : Prop := P
+      theorem usingBangUnfoldsSemireducible (P : Prop) (h : wrapProp P) : P := by
+        simpa only [] using! h
+      theorem usingBangPostponesNestedPropTactic (P Q : Prop) (f : P → Q) (hp : P) : wrapProp Q := by
+        simpa only [] using! f (by exact hp)
+      theorem usingPostponesNestedDataTactic (n : Nat) : n = n := by
+        simpa only [] using (Eq.refl (by exact n : Nat))
+    "#,
+    );
+    // Without `!`, `simpa using` compares at reducible transparency and must not
+    // unfold semireducible definitions (`Lean/Elab/Tactic/Simpa.lean:121`).
+    refuse(
+        &base,
+        r#"
+      def wrapProp (P : Prop) : Prop := P
+      theorem usingWithoutBangRejectsSemireducible (P : Prop) (h : wrapProp P) : P := by
+        simpa only [] using h
+    "#,
+    );
+    // A broken nested `by ...` tactic inside `simpa using!` must always be executed
+    // and rejected, never bypassed by proof irrelevance.
+    refuse(
+        &base,
+        r#"
+      def wrapProp (P : Prop) : Prop := P
+      theorem usingBangRejectsBrokenNestedTactic (P Q : Prop) (f : P → Q) : wrapProp Q := by
+        simpa only [] using! f (by exact Nat.zero)
     "#,
     );
 }

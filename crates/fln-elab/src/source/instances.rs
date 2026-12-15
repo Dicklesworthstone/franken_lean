@@ -177,6 +177,7 @@ struct Frame {
     target: Expr,
     expected: Expr,
     key: Expr,
+    input_mvars: Vec<MVarId>,
     binders: Vec<LocalDecl>,
     base: Context,
     candidates: Vec<Candidate>,
@@ -853,6 +854,7 @@ impl Context {
                 locals,
                 offset,
                 numeral,
+                explicit_synth: false,
                 lean_message: None,
                 recovery_goal: None,
             })),
@@ -1348,6 +1350,7 @@ impl Context {
                 target: target.clone(),
                 expected: target.clone(),
                 key: target,
+                input_mvars: Vec::new(),
             }
         } else {
             let Some(prepared) =
@@ -1417,6 +1420,7 @@ impl Context {
             target: prepared.target,
             expected: prepared.expected,
             key: prepared.key,
+            input_mvars: prepared.input_mvars,
             binders,
             base: self.clone(),
             candidates,
@@ -1744,6 +1748,8 @@ impl Context {
         let Some(first) = self.instance_frame(root, registry, &ambient, default, true)? else {
             return Ok(SearchResult::Stuck);
         };
+        let caller_input_mvars: std::collections::HashSet<MVarId> =
+            first.input_mvars.iter().cloned().collect();
         let mut frames = vec![first];
         let mut history = Vec::new();
         let mut attempts = 0usize;
@@ -1854,8 +1860,17 @@ impl Context {
                     return Ok(SearchResult::Solved);
                 }
                 if value.has_expr_mvar() || actual.has_expr_mvar() {
-                    self.retry_instance_choice(&mut frames, &mut history)?;
-                    continue;
+                    let mut residual = self.txn.mvars.collect_mvars(&value);
+                    residual.extend(self.txn.mvars.collect_mvars(&actual));
+                    let allowed = if caller_input_mvars.is_empty() {
+                        None
+                    } else {
+                        self.caller_inputs_preserved(&caller_input_mvars)
+                    };
+                    if allowed.is_none_or(|allowed| !residual.is_subset(&allowed)) {
+                        self.retry_instance_choice(&mut frames, &mut history)?;
+                        continue;
+                    }
                 }
                 // Before reconciling erased outParam outputs with `expected`,
                 // allow universe holes that appear in `actual` (at the root) or
@@ -1949,7 +1964,11 @@ impl Context {
                 table.exhausted(self, &failed, &frames)?;
                 self.discard_instance_choices(failed, &mut history)?;
                 if frames.is_empty() {
-                    return Ok(SearchResult::Failed);
+                    return Ok(if caller_input_mvars.is_empty() {
+                        SearchResult::Failed
+                    } else {
+                        SearchResult::Stuck
+                    });
                 }
                 self.retry_instance_choice(&mut frames, &mut history)?;
                 continue;
@@ -1968,11 +1987,43 @@ impl Context {
                 frame.default_application,
                 registry,
             ) {
+                Ok(Some(_expansion))
+                    if !frame.default_application
+                        && !caller_input_mvars.is_empty()
+                        && self.caller_inputs_preserved(&caller_input_mvars).is_none() =>
+                {
+                    let spent = self.txn.budget.heartbeats_consumed;
+                    *self = frame.base.clone();
+                    self.txn.budget.heartbeats_consumed = spent;
+                }
                 Ok(expansion) => frame.chosen = expansion,
                 Err(error) if nonmatch(&error) => {}
                 Err(error) => return Err(error),
             }
         }
         Ok(SearchResult::Solved)
+    }
+
+    /// Check that every caller expression metavariable from a constructor-headed
+    /// input argument (e.g. `?α` in `ForM m (Option ?α) α`) stayed unconstrained:
+    /// each must still instantiate to a bare, distinct unassigned metavariable
+    /// (allowing harmless aliasing to a fresh candidate/output hole, while
+    /// rejecting concrete specialization like `?α := Nat` or identifying two
+    /// distinct caller inputs). Returns the live alias set when preserved.
+    fn caller_inputs_preserved(
+        &self,
+        caller_input_mvars: &std::collections::HashSet<MVarId>,
+    ) -> Option<std::collections::HashSet<MVarId>> {
+        let mut aliases = std::collections::HashSet::with_capacity(caller_input_mvars.len());
+        for id in caller_input_mvars {
+            let current = self.txn.mvars.instantiate(&Expr::mvar(id.clone()));
+            let ExprNode::MVar { id: alias } = current.node() else {
+                return None;
+            };
+            if !aliases.insert(alias.clone()) {
+                return None;
+            }
+        }
+        Some(aliases)
     }
 }

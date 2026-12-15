@@ -1187,6 +1187,7 @@ impl Context {
             e: Expr,
             rhs: Expr,
         }
+        let congr_entries = self.active_congr_theorems()?;
         let mut visited = HashSet::new();
         let mut pending = vec![root.clone()];
         let mut candidates: Vec<DecidedCastCandidate> = Vec::new();
@@ -1260,13 +1261,49 @@ impl Context {
                 }
                 ExprNode::App { .. } => {
                     let (head, args) = spine(&expr);
-                    let arg_refs: Vec<&Expr> = args.iter().collect();
-                    let visit = self
-                        .simp_application_argument_kinds(&head, &arg_refs)
-                        .unwrap_or_else(|| vec![true; args.len()]);
-                    for (arg, vis) in args.into_iter().zip(visit) {
-                        if vis {
-                            pending.push(arg);
+                    let congr_covered = matches!(
+                        head.node(),
+                        ExprNode::Const { name, .. }
+                            if congr_entries
+                                .iter()
+                                .any(|entry| entry.target_fn == *name && entry.arity == args.len())
+                    );
+                    if congr_covered {
+                        let binder_infos: Vec<Option<BinderInfo>> =
+                            if let ExprNode::Const { name, .. } = head.node()
+                                && let Some(info) = self.txn.env.find(name)
+                            {
+                                let mut cursor = info.constant_val().type_.clone();
+                                let mut infos = Vec::with_capacity(args.len());
+                                for _ in 0..args.len() {
+                                    if let ExprNode::ForallE {
+                                        binder_info, body, ..
+                                    } = cursor.node()
+                                    {
+                                        infos.push(Some(*binder_info));
+                                        cursor = body.clone();
+                                    } else {
+                                        infos.push(None);
+                                    }
+                                }
+                                infos
+                            } else {
+                                vec![None; args.len()]
+                            };
+                        for (arg, info) in args.into_iter().zip(binder_infos) {
+                            if info != Some(BinderInfo::InstImplicit) {
+                                pending.push(arg);
+                            }
+                        }
+                    } else {
+                        let arg_refs: Vec<&Expr> = args.iter().collect();
+                        let visit = self
+                            .simp_application_argument_kinds(&head, &arg_refs)
+                            .unwrap_or_else(|| vec![true; args.len()]);
+                        for (arg, vis) in args.into_iter().zip(visit) {
+                            if vis {
+                                pending.push(arg);
+                            }
                         }
                     }
                     if !matches!(
@@ -1303,12 +1340,13 @@ impl Context {
             let mut trial = self.rewrite_trial();
             let attempt = (|| {
                 let (_, temp_goal) = trial.proof_goal(root.clone())?;
+                let eq_rule = Typed {
+                    value: rule_value,
+                    type_: rule_type,
+                };
                 let (next_goal, value) = match trial.rewrite_transport(
                     &temp_goal,
-                    Typed {
-                        value: rule_value,
-                        type_: rule_type,
-                    },
+                    eq_rule.clone(),
                     &cond_expr,
                     false,
                     false,
@@ -1316,7 +1354,15 @@ impl Context {
                     Ok(step) => step,
                     Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
                         TacticError::RewriteNoMatch,
-                    ))) => return Ok(None),
+                    ))) => {
+                        if let Some(step) = trial
+                            .simp_congr_theorem_with_eq_rule(&temp_goal, &cond_expr, &eq_rule)?
+                        {
+                            step
+                        } else {
+                            return Ok(None);
+                        }
+                    }
                     Err(err) => return Err(err),
                 };
                 let next_target = trial.instantiate(&next_goal.target)?;

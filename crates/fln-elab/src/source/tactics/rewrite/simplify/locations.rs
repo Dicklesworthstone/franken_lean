@@ -26,7 +26,7 @@ impl Context {
             ))),
             UnfoldResult::NotDefinition => {
                 let Some((term, occurrence, reverse, place)) =
-                    self.simp_rule_evidence(&target, rule, rules)?
+                    self.simp_rule_evidence(&target, rule, rules, None, false)?
                 else {
                     return Ok(None);
                 };

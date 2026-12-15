@@ -462,10 +462,73 @@ fn check_coverage(
     binder_infos: &[BinderInfo],
     binder_types: &[Expr],
     patterns: &[Expr],
-) -> Result<(), NatDefinitionElabError> {
+    generalize: bool,
+) -> Result<bool, NatDefinitionElabError> {
     let mut known = vec![false; locals.len()];
     for pattern in patterns {
         collect_fvars(pattern, locals, &mut known);
+    }
+    let mut used_gen = false;
+    if generalize {
+        // Mirror `detectGeneralizedPatterns?` (`Lean/Meta/Tactic/Grind/EMatchTheorem.lean:229-260`):
+        // for hypotheses `h : x = rhs` (or `HEq x rhs`) where `x` is a theorem parameter
+        // not occurring in `rhs`, matching `x` in a pattern generalizes `x` to `genPattern h x rhs`,
+        // covering `h` and every parameter occurring in `rhs` (e.g. `Option.pbind_some'`).
+        let mut gen_edges: Vec<(usize, usize, Expr)> = Vec::new();
+        let mut mapped_lhs = vec![false; locals.len()];
+        for (h_idx, ty) in binder_types.iter().enumerate() {
+            let (head, args) = app_spine(ty);
+            let ExprNode::Const { name, .. } = head.node() else {
+                continue;
+            };
+            let eq_sides = if *name == Name::from_components(["Eq"]) && args.len() == 3 {
+                Some((args[1], args[2]))
+            } else if *name == Name::from_components(["HEq"]) && args.len() == 4 {
+                Some((args[1], args[3]))
+            } else {
+                None
+            };
+            let Some((lhs, rhs)) = eq_sides else {
+                continue;
+            };
+            let ExprNode::FVar { id: lhs_id } = lhs.node() else {
+                continue;
+            };
+            let Some(lhs_idx) = locals.iter().position(|local| local == lhs_id) else {
+                continue;
+            };
+            if mapped_lhs[lhs_idx] {
+                continue;
+            }
+            let mut rhs_fvars = vec![false; locals.len()];
+            collect_fvars(rhs, locals, &mut rhs_fvars);
+            if rhs_fvars[lhs_idx] {
+                continue;
+            }
+            mapped_lhs[lhs_idx] = true;
+            gen_edges.push((lhs_idx, h_idx, rhs.clone()));
+        }
+        loop {
+            let mut progress = false;
+            for (lhs_idx, h_idx, rhs) in &gen_edges {
+                if known[*lhs_idx] {
+                    if !known[*h_idx] {
+                        known[*h_idx] = true;
+                        used_gen = true;
+                        progress = true;
+                    }
+                    let before = known.clone();
+                    collect_fvars(rhs, locals, &mut known);
+                    if known != before {
+                        used_gen = true;
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
     }
     for index in (0..locals.len()).rev() {
         ctx.tick()?;
@@ -482,7 +545,7 @@ fn check_coverage(
         }
         collect_fvars(&binder_types[index], locals, &mut known);
     }
-    Ok(())
+    Ok(used_gen)
 }
 
 fn capture_simple_expr(
@@ -817,6 +880,16 @@ pub fn apply_with_kind_env(
 
         let conclusion = cursor;
         let mut pattern_groups: Vec<Vec<Expr>> = Vec::new();
+        let mut used_gen = false;
+        let generalize = matches!(
+            request.modifier,
+            Modifier::Eq { generalize: true }
+                | Modifier::EqRhs { generalize: true }
+                | Modifier::EqBoth { generalize: true }
+                | Modifier::Bwd { generalize: true }
+                | Modifier::Def { generalize: true }
+                | Modifier::Gen
+        );
         match request.modifier {
             Modifier::Eq { .. }
             | Modifier::EqRhs { .. }
@@ -840,7 +913,14 @@ pub fn apply_with_kind_env(
                             "invalid `[grind =]` theorem, failed to extract pattern from left-hand side",
                         ));
                     }
-                    check_coverage(&mut ctx, &locals, &binder_infos, &binder_types, &pats)?;
+                    used_gen |= check_coverage(
+                        &mut ctx,
+                        &locals,
+                        &binder_infos,
+                        &binder_types,
+                        &pats,
+                        generalize,
+                    )?;
                     if !pats.is_empty() {
                         pattern_groups.push(pats);
                     }
@@ -853,7 +933,14 @@ pub fn apply_with_kind_env(
                             "invalid `[grind =_]` theorem, failed to extract pattern from right-hand side",
                         ));
                     }
-                    check_coverage(&mut ctx, &locals, &binder_infos, &binder_types, &pats)?;
+                    used_gen |= check_coverage(
+                        &mut ctx,
+                        &locals,
+                        &binder_infos,
+                        &binder_types,
+                        &pats,
+                        generalize,
+                    )?;
                     if !pats.is_empty() {
                         pattern_groups.push(pats);
                     }
@@ -869,7 +956,14 @@ pub fn apply_with_kind_env(
                 for premise in &premises {
                     collect_place_patterns(&mut ctx, premise, &mut pats)?;
                 }
-                check_coverage(&mut ctx, &locals, &binder_infos, &binder_types, &pats)?;
+                used_gen |= check_coverage(
+                    &mut ctx,
+                    &locals,
+                    &binder_infos,
+                    &binder_types,
+                    &pats,
+                    false,
+                )?;
                 if !pats.is_empty() {
                     pattern_groups.push(pats);
                 }
@@ -877,7 +971,14 @@ pub fn apply_with_kind_env(
             Modifier::Bwd { .. } => {
                 let mut pats = Vec::new();
                 collect_place_patterns(&mut ctx, &conclusion, &mut pats)?;
-                check_coverage(&mut ctx, &locals, &binder_infos, &binder_types, &pats)?;
+                used_gen |= check_coverage(
+                    &mut ctx,
+                    &locals,
+                    &binder_infos,
+                    &binder_types,
+                    &pats,
+                    generalize,
+                )?;
                 if !pats.is_empty() {
                     pattern_groups.push(pats);
                 }
@@ -898,7 +999,14 @@ pub fn apply_with_kind_env(
                 for place in &places {
                     collect_place_patterns(&mut ctx, place, &mut pats)?;
                 }
-                check_coverage(&mut ctx, &locals, &binder_infos, &binder_types, &pats)?;
+                used_gen |= check_coverage(
+                    &mut ctx,
+                    &locals,
+                    &binder_infos,
+                    &binder_types,
+                    &pats,
+                    generalize,
+                )?;
                 if !pats.is_empty() {
                     pattern_groups.push(pats);
                 }
@@ -906,7 +1014,7 @@ pub fn apply_with_kind_env(
             _ => unreachable!("handled above"),
         }
 
-        if request.kind == Kind::Global && contiguous_data_prefix {
+        if request.kind == Kind::Global && contiguous_data_prefix && !used_gen {
             for group in &pattern_groups {
                 if let Some(row) =
                     try_build_native_row(&next, declaration, &locals, data_params, group)?

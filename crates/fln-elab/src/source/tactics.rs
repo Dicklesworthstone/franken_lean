@@ -951,6 +951,9 @@ pub(super) struct RewriteRule<'a> {
     pub(super) global: Option<Name>,
     /// Occurrence selector from `rw (occs := ...)`; simp rules always use `All`.
     pub(super) occs: RewriteOccs,
+    /// Pre-elaborated closed term and discrimination keys for compound explicit
+    /// `simp` term rules (such as `filter_some_neg h`), matching `elabSimpArgs`.
+    pub(super) preelaborated: Option<std::sync::Arc<rewrite::PreelaboratedSimpRule>>,
 }
 
 pub(super) enum ProofAction<'a> {
@@ -2572,6 +2575,7 @@ impl Context {
         {
             self.simp_trace_proof_goal(proof, goal, kind, args)?;
         } else if kind == &parser_kind(&["Tactic", "simpa"])
+            || kind == &parser_kind(&["Tactic", "simpaUsingBang"])
             || kind == &parser_kind(&["Tactic", "tacticSimpa!_"])
         {
             if self.simp_trace_enabled() {
@@ -2580,6 +2584,7 @@ impl Context {
                 )));
             }
             let bang = kind == &parser_kind(&["Tactic", "tacticSimpa!_"]);
+            let using_bang = kind == &parser_kind(&["Tactic", "simpaUsingBang"]);
             let (keyword, rest) = match (bang, args.as_slice()) {
                 (false, [keyword, _, _, rest]) => (keyword, rest),
                 (true, [keyword, rest]) => {
@@ -2593,20 +2598,41 @@ impl Context {
                 if bang { "simpa!" } else { "simpa" },
                 "simplifying completion",
             )?;
-            let rest = expect_node(
-                rest,
-                &parser_kind(&["Tactic", "simpaArgsRest"]),
-                5,
-                "simpa arguments",
-            )?;
-            let using = &rest[4];
-            match expect_null_args(using, "optional simpa evidence")? {
-                [] => self.simpa_proof_term(proof, goal, args, None)?,
-                [keyword, using] => {
-                    expect_atom(keyword, "using", "simpa evidence keyword")?;
+            if using_bang {
+                let rest = expect_node(
+                    rest,
+                    &parser_kind(&["Tactic", "simpaUsingBangArgsRest"]),
+                    6,
+                    "simpa arguments",
+                )?;
+                expect_atom(&rest[4], "using!", "simpa evidence keyword")?;
+                let using = &rest[5];
+                if let Some(goal) = self.simpa_simplify_goal(proof, goal, args)? {
                     return Ok(Some(ProofAction::Simpa { goal, args, using }));
                 }
-                _ => return Err(error(TacticError::MalformedScript)),
+            } else {
+                let rest = expect_node(
+                    rest,
+                    &parser_kind(&["Tactic", "simpaArgsRest"]),
+                    5,
+                    "simpa arguments",
+                )?;
+                let using = &rest[4];
+                match expect_null_args(using, "optional simpa evidence")? {
+                    [] => {
+                        let tactic_start = self.postponed_tactics.len();
+                        self.simpa_proof_term(proof, goal, args, None, tactic_start)?
+                    }
+                    [keyword, using] => {
+                        expect_atom(keyword, "using", "simpa evidence keyword")?;
+                        // Mirror `Lean/Elab/Tactic/Simpa.lean:82-97`: simplify the goal FIRST;
+                        // if `simp` already closes it, finish without elaborating `using`.
+                        if let Some(goal) = self.simpa_simplify_goal(proof, goal, args)? {
+                            return Ok(Some(ProofAction::Simpa { goal, args, using }));
+                        }
+                    }
+                    _ => return Err(error(TacticError::MalformedScript)),
+                }
             }
         } else if kind == &parser_kind(&["Tactic", "unfold"]) {
             self.unfold_proof_goal(proof, goal, args)?;
@@ -3122,6 +3148,7 @@ impl Context {
     /// fails there, so `first`/`repeat` move on instead of binding it).
     fn completed_local_value(&mut self, value: Typed) -> Result<Typed, NatDefinitionElabError> {
         self.resolve_instances_with_defaults()?;
+        self.resume_postponed_eliminators(false)?;
         self.flush(false)?;
         let value = Typed {
             value: self.instantiate(&value.value)?,

@@ -27,6 +27,7 @@ impl SourceDeclarationAdmission {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            congr_theorems: Vec::new(),
         }
     }
 }
@@ -202,6 +203,7 @@ impl Engine {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            congr_theorems: Vec::new(),
         };
         Ok(self
             .finish_local_function_batch(batch, helpers, helper_reducibilities, options, limits)?

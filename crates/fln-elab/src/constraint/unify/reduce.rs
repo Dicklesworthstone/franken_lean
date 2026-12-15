@@ -124,6 +124,59 @@ impl Engine<'_> {
         lazy_outer_delta: bool,
         lazy_projection_delta: bool,
     ) -> Result<Expr, UnificationError> {
+        // Fast zero-allocation exit for terms already in WHNF: preserves exact
+        // `allocation_identity()` and avoids allocating spines/memos or
+        // rebuilding identical `Expr::app` chains.
+        {
+            let mut cur = expr;
+            let mut arity = 0usize;
+            while let ExprNode::App { f, .. } = cur.node() {
+                self.meter.tick()?;
+                arity += 1;
+                cur = f;
+            }
+            let already_whnf = match cur.node() {
+                ExprNode::Sort { .. }
+                | ExprNode::Lit { .. }
+                | ExprNode::ForallE { .. }
+                | ExprNode::BVar { .. } => true,
+                ExprNode::Lam { .. } => arity == 0 || !self.budget.beta,
+                ExprNode::MVar { id } => !self.work.mvars.is_assigned(id),
+                ExprNode::FVar { id } => {
+                    !self.budget.zeta_delta
+                        || locals.find(id).is_none_or(|local| local.value.is_none())
+                }
+                ExprNode::Const { name, .. } => {
+                    // Never bypass `nat_operation` (`Nat.succ`, `Nat.add`, `Nat.sub`, ...),
+                    // which reduces even when a `Nat.*` primitive is declared as an axiom.
+                    let maybe_nat_op = arity > 0
+                        && matches!(
+                            name.parent().leaf_view(),
+                            fln_core::name::LeafView::Str("Nat")
+                        )
+                        && name.parent().parent().is_anonymous();
+                    if maybe_nat_op {
+                        false
+                    } else {
+                        matches!(
+                            self.work.env.find(name),
+                            Some(
+                                ConstantInfo::Induct(_)
+                                    | ConstantInfo::Axiom(_)
+                                    | ConstantInfo::Opaque(_)
+                                    | ConstantInfo::Thm(_)
+                                    | ConstantInfo::Ctor(_),
+                            ) | None
+                        )
+                    }
+                }
+                _ => false,
+            };
+            if already_whnf {
+                self.meter.tick()?;
+                return Ok(expr.clone());
+            }
+        }
         let mut head = expr.clone();
         let mut args = Vec::new();
         let mut continuations = Vec::new();
@@ -775,6 +828,39 @@ impl Engine<'_> {
             hints: definition.hints,
             reducible: status == crate::reducibility::Reducibility::Reducible,
         }))
+    }
+
+    /// Whether [`Self::unfold_definition_step`] would unfold `expr`'s head at
+    /// this batch's transparency, without cloning its argument spine.
+    pub(super) fn can_unfold_definition_step(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<bool, UnificationError> {
+        let mut head = expr;
+        while let ExprNode::App { f, .. } = head.node() {
+            head = f;
+        }
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(false);
+        };
+        let Some(ConstantInfo::Defn(definition)) = self.work.env.find(name) else {
+            return Ok(false);
+        };
+        if definition.safety != DefinitionSafety::Safe
+            || definition.base.level_params.len() != levels.len()
+        {
+            return Ok(false);
+        }
+        let status = crate::reducibility::table(&self.work.env)
+            .map_err(UnificationError::Reducibility)?
+            .status(name);
+        if status == crate::reducibility::Reducibility::Irreducible {
+            return Ok(false);
+        }
+        self.budget
+            .transparency
+            .can_unfold(&self.work.env, name, definition.hints)
+            .map_err(UnificationError::Reducibility)
     }
 
     /// The pin's `unfoldDefinition?` (vendored `Lean/Meta/WHNF.lean`) at this batch's

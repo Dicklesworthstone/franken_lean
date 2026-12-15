@@ -22,6 +22,7 @@ pub(in crate::source) struct Argument<'a> {
     pub syntax: &'a Syntax,
     pub expected: Expr,
     waiting: Expr,
+    waiting_blocker: Expr,
     blocker: Blocker,
     lctx: LocalContext,
     options: KVMap,
@@ -57,7 +58,9 @@ impl<'a> Queue<'a> {
             context.tick()?;
             let argument = &self.arguments[index];
             if argument.lctx == context.txn.lctx
-                && context.instantiate(&argument.expected)? != argument.waiting
+                && (context.instantiate(&argument.expected)? != argument.waiting
+                    || context.instantiate(&Expr::mvar(argument.blocker.id.clone()))?
+                        != argument.waiting_blocker)
             {
                 return Ok(Some(self.arguments.remove(index)));
             }
@@ -277,13 +280,18 @@ impl<'a> Checkpoint<'a> {
             .txn
             .instantiate_expr(&self.expected)
             .map_err(|error| failure(SourceInferenceError::Universe(error)))?;
-        let mut owners: Vec<_> = self
-            .context
-            .txn
-            .mvars
-            .collect_mvars(&expected)
-            .into_iter()
-            .collect();
+        let mut owner_set = self.context.txn.mvars.collect_mvars(&expected);
+        for decl in saved.decls() {
+            if decl.type_.has_expr_mvar() {
+                let ty = self
+                    .context
+                    .txn
+                    .instantiate_expr(&decl.type_)
+                    .map_err(|error| failure(SourceInferenceError::Universe(error)))?;
+                owner_set.extend(self.context.txn.mvars.collect_mvars(&ty));
+            }
+        }
+        let mut owners: Vec<_> = owner_set.into_iter().collect();
         owners.sort_by(|left, right| left.0.cmp(&right.0));
         for owner in owners {
             let current = context.instantiate(&Expr::mvar(owner.clone()))?;
@@ -310,9 +318,28 @@ impl<'a> Checkpoint<'a> {
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         let expected = context.instantiate(&self.expected)?;
         // An unrelated inner argument's result hole cannot unblock this
-        // callee. Continue unwinding to the argument whose expected type
+        // callee. Continue unwinding to the argument whose expected type or
+        // ambient local context (e.g. an auto-bound implicit `f : ?Tf`)
         // actually owns the unavailable carrier.
-        if !context.txn.mvars.collect_mvars(&expected).contains(blocker) {
+        let mut owned = context.txn.mvars.collect_mvars(&expected).contains(blocker);
+        if !owned {
+            let local_types: Vec<Expr> = context
+                .txn
+                .lctx
+                .decls()
+                .iter()
+                .filter(|decl| decl.type_.has_expr_mvar())
+                .map(|decl| decl.type_.clone())
+                .collect();
+            for ty in local_types {
+                let ty = context.instantiate(&ty)?;
+                if context.txn.mvars.collect_mvars(&ty).contains(blocker) {
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        if !owned {
             return Ok(None);
         }
         let hole = match &self.hole {
@@ -337,10 +364,12 @@ impl<'a> Checkpoint<'a> {
                 Expr::mvar(id)
             }
         };
+        let waiting_blocker = context.instantiate(&Expr::mvar(blocker.clone()))?;
         queue.arguments.push(Argument {
             syntax: self.syntax,
             expected: expected.clone(),
             waiting: expected.clone(),
+            waiting_blocker,
             blocker: Blocker {
                 id: blocker.clone(),
                 problem: problem.clone(),

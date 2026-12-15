@@ -80,6 +80,7 @@ impl Engine {
                 local_ext: Vec::new(),
                 local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
+                congr_theorems: Vec::new(),
             }));
         }
         match self.admit_source_auxiliaries(declarations, options, limits)? {
@@ -296,6 +297,7 @@ impl Engine {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            congr_theorems: Vec::new(),
         };
         Ok(Outcome::Complete(PublicAuxiliaries { public, private }))
     }

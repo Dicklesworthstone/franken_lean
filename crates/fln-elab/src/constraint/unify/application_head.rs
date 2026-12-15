@@ -91,6 +91,11 @@ impl Engine<'_> {
                 let last_inst = self.instantiate(last)?;
                 let outer = std::mem::replace(&mut self.first_order_trial, true);
                 let defer_levels = self.budget.max_assignments > 0;
+                // When nested inside an enclosing trial and `value`'s head cannot
+                // unfold on refusal, there is no subsequent loop iteration to fall
+                // back to; defer K1 assignment checks to the enclosing trial.
+                let defer_if_nested =
+                    self.defer_congruence_checks && !self.can_unfold_definition_step(&value)?;
                 let mut deferred_levels = Vec::new();
                 // Mirror Lean 4's `processAssignmentFOApprox` (`Lean/Meta/ExprDefEq.lean:1192-1208`):
                 // when the matched argument pair carries no expression metavariables,
@@ -115,6 +120,7 @@ impl Engine<'_> {
                         false,
                         true,
                         defer_levels.then_some(&mut deferred_levels),
+                        defer_if_nested,
                     )
                 } else {
                     let equations = [
@@ -127,6 +133,7 @@ impl Engine<'_> {
                         false,
                         true,
                         defer_levels.then_some(&mut deferred_levels),
+                        defer_if_nested,
                     )
                 };
                 self.first_order_trial = outer;

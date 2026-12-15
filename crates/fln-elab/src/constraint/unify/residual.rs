@@ -13,7 +13,7 @@ pub(super) mod closure;
 use super::{
     Engine, Equation, UnificationDeferred, UnificationError, ValidationTarget, same_terms,
 };
-use crate::lctx::LocalContext;
+use crate::lctx::{LocalContext, LocalDecl};
 use crate::mvar::{AssignmentJustification, MetavarDecl, MetavarKind, MetavarStore};
 use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId, MVarId};
 use fln_core::name::Name;
@@ -80,6 +80,7 @@ struct PlannedRestriction {
     old_id: MVarId,
     declaration: MetavarDecl,
     restricted_lctx: LocalContext,
+    lifted: Vec<LocalDecl>,
     new_depth: u32,
 }
 
@@ -192,6 +193,7 @@ impl Engine<'_> {
         let pattern_binders: HashSet<FVarId> = candidate.binders.into_iter().collect();
         let mut visiting = HashSet::new();
         let mut effective_scopes = HashMap::new();
+        let mut effective_lifted = HashMap::new();
         let mut plan = Vec::new();
         if !self.collect_residual_restrictions(
             &candidate.value,
@@ -199,8 +201,10 @@ impl Engine<'_> {
             &candidate.declaration.lctx,
             candidate.declaration.depth,
             &pattern_binders,
+            &pattern_binders,
             &mut visiting,
             &mut effective_scopes,
+            &mut effective_lifted,
             &mut plan,
         )? || plan.is_empty()
         {
@@ -228,7 +232,30 @@ impl Engine<'_> {
                     break candidate_id;
                 }
             };
-            let restricted_type = self.instantiate(&step.declaration.type_)?;
+            let mut restricted_type = self.instantiate(&step.declaration.type_)?;
+            for local in step.lifted.iter().rev() {
+                let domain = self.instantiate(&local.type_)?;
+                restricted_type = restricted_type
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| UnificationError::ExpressionScope)?;
+                restricted_type = Expr::forall_e(
+                    local.user_name.clone(),
+                    domain,
+                    restricted_type,
+                    local.binder_info,
+                );
+            }
+            let new_scope_args = if step.lifted.is_empty() {
+                step.declaration.scope_args
+            } else {
+                Some(
+                    step.declaration
+                        .scope_args
+                        .unwrap_or(0)
+                        .checked_add(step.lifted.len())
+                        .ok_or(UnificationError::ExpressionScope)?,
+                )
+            };
             self.work.mvars.declare_with_scope_args(
                 new_id.clone(),
                 step.declaration.user_name,
@@ -237,13 +264,17 @@ impl Engine<'_> {
                 MetavarKind::Natural,
                 step.new_depth,
                 step.declaration.origin,
-                step.declaration.scope_args,
+                new_scope_args,
             );
+            let mut replacement = Expr::mvar(new_id);
+            for local in &step.lifted {
+                replacement = Expr::app(replacement, Expr::fvar(local.id.clone()));
+            }
             let awakened = self
                 .work
                 .assign_mvar(
                     step.old_id.clone(),
-                    Expr::mvar(new_id),
+                    replacement,
                     AssignmentJustification::DirectDefEq,
                 )
                 .map_err(UnificationError::Metavariable)?;
@@ -261,8 +292,10 @@ impl Engine<'_> {
         scope_limit: &LocalContext,
         depth_limit: u32,
         pattern_binders: &HashSet<FVarId>,
+        available_lifted: &HashSet<FVarId>,
         visiting: &mut HashSet<MVarId>,
         effective_scopes: &mut HashMap<MVarId, LocalContext>,
+        effective_lifted: &mut HashMap<MVarId, Vec<FVarId>>,
         plan: &mut Vec<PlannedRestriction>,
     ) -> Result<bool, UnificationError> {
         let expanded = self.instantiate(expr)?;
@@ -285,6 +318,13 @@ impl Engine<'_> {
                 if !lctx_is_subprefix(&existing_scope, scope_limit, &mut self.meter)? {
                     return Ok(false);
                 }
+                if let Some(lifted_ids) = effective_lifted.get(&residual)
+                    && lifted_ids
+                        .iter()
+                        .any(|fv| !scope_limit.contains(fv) && !available_lifted.contains(fv))
+                {
+                    return Ok(false);
+                }
                 continue;
             }
             let Some(declaration) = self.work.mvars.get_decl(&residual).cloned() else {
@@ -296,6 +336,7 @@ impl Engine<'_> {
             }
             if lctx_is_subprefix(&declaration.lctx, scope_limit, &mut self.meter)? {
                 let next_depth = declaration.depth.min(depth_limit);
+                let empty_lifted = HashSet::new();
                 visiting.insert(residual.clone());
                 let ok = self.collect_residual_restrictions(
                     &declaration.type_,
@@ -303,15 +344,18 @@ impl Engine<'_> {
                     &declaration.lctx,
                     next_depth,
                     pattern_binders,
+                    &empty_lifted,
                     visiting,
                     effective_scopes,
+                    effective_lifted,
                     plan,
                 )?;
                 visiting.remove(&residual);
                 if !ok {
                     return Ok(false);
                 }
-                effective_scopes.insert(residual, declaration.lctx);
+                effective_scopes.insert(residual.clone(), declaration.lctx);
+                effective_lifted.insert(residual, Vec::new());
                 continue;
             }
             if declaration.kind != MetavarKind::Natural
@@ -325,21 +369,99 @@ impl Engine<'_> {
             if restricted_lctx.len() >= declaration.lctx.len() {
                 return Ok(false);
             }
-            if declaration.lctx.decls()[restricted_lctx.len()..]
-                .iter()
-                .any(|dropped| pattern_binders.contains(&dropped.id))
-            {
-                return Ok(false);
-            }
             let decl_type = self.instantiate(&declaration.type_)?;
             if decl_type.has_loose_bvars() {
                 return Ok(false);
             }
+            let ends_in_sort = |mut expr: &Expr| {
+                loop {
+                    match expr.node() {
+                        ExprNode::MData { expr: inner, .. } => expr = inner,
+                        ExprNode::ForallE { body, .. } => expr = body,
+                        ExprNode::Sort { .. } => return true,
+                        _ => return false,
+                    }
+                }
+            };
+            let sort_is_never_zero = |mut expr: &Expr| {
+                loop {
+                    match expr.node() {
+                        ExprNode::MData { expr: inner, .. } => expr = inner,
+                        ExprNode::ForallE { body, .. } => expr = body,
+                        ExprNode::Sort { level } => return level.is_never_zero(),
+                        _ => return false,
+                    }
+                }
+            };
+            let decl_ends_in_sort = ends_in_sort(&decl_type);
+            let decl_is_strict_type = decl_ends_in_sort && sort_is_never_zero(&decl_type);
+            // Mirror Lean 4's `CheckAssignment.checkMVar` + `elimMVarDeps`
+            // (`Lean/Meta/ExprDefEq.lean:1085-1103`): for value pattern binders
+            // whose lifted target may inhabit `Prop` / `Sort ?u` or a term type
+            // (e.g. `o = some a` in nested dependent `funext`), lambda-lift the
+            // binder as an explicit Pi parameter (`?m := ?m_lifted a₁ ... aₖ`).
+            // For strictly non-`Prop` `Type u` holes (`Sort (Succ _)`) over a
+            // non-`Sort` value binder (e.g. auto-bound `o : Option (Option ?α)`),
+            // drop the binder rather than lifting to avoid introducing circular
+            // self-dependencies into `o`/`f`'s own types.
+            let new_depth = declaration.depth.min(depth_limit);
+            let mut lifted: Vec<LocalDecl> = Vec::new();
+            let mut lifted_set: HashSet<FVarId> = HashSet::new();
+            for dropped in &declaration.lctx.decls()[restricted_lctx.len()..] {
+                self.meter.node()?;
+                if pattern_binders.contains(&dropped.id) {
+                    let dropped_ty = self.instantiate(&dropped.type_)?;
+                    if dropped_ty.has_loose_bvars() || ends_in_sort(&dropped_ty) {
+                        return Ok(false);
+                    }
+                    if decl_is_strict_type {
+                        continue;
+                    }
+                    if !available_lifted.contains(&dropped.id)
+                        || dropped.value.is_some()
+                        || declaration.instance_typed
+                    {
+                        return Ok(false);
+                    }
+                    let dropped_free = self.scan(&dropped_ty)?.fvars;
+                    if dropped_free
+                        .iter()
+                        .any(|fv| !restricted_lctx.contains(fv) && !lifted_set.contains(fv))
+                    {
+                        return Ok(false);
+                    }
+                    visiting.insert(residual.clone());
+                    let ok = self.collect_residual_restrictions(
+                        &dropped_ty,
+                        target,
+                        &restricted_lctx,
+                        new_depth,
+                        pattern_binders,
+                        &lifted_set,
+                        visiting,
+                        effective_scopes,
+                        effective_lifted,
+                        plan,
+                    )?;
+                    visiting.remove(&residual);
+                    if !ok {
+                        return Ok(false);
+                    }
+                    lifted_set.insert(dropped.id.clone());
+                    lifted.push(LocalDecl {
+                        type_: dropped_ty,
+                        value: None,
+                        ..dropped.clone()
+                    });
+                }
+            }
             let free = self.scan(&decl_type)?.fvars;
-            if free.iter().any(|local| !restricted_lctx.contains(local)) {
+            if free
+                .iter()
+                .any(|local| !restricted_lctx.contains(local) && !lifted_set.contains(local))
+            {
                 return Ok(false);
             }
-            let new_depth = declaration.depth.min(depth_limit);
             visiting.insert(residual.clone());
             let ok = self.collect_residual_restrictions(
                 &decl_type,
@@ -347,19 +469,24 @@ impl Engine<'_> {
                 &restricted_lctx,
                 new_depth,
                 pattern_binders,
+                &lifted_set,
                 visiting,
                 effective_scopes,
+                effective_lifted,
                 plan,
             )?;
             visiting.remove(&residual);
             if !ok {
                 return Ok(false);
             }
+            let lifted_ids: Vec<FVarId> = lifted.iter().map(|d| d.id.clone()).collect();
             effective_scopes.insert(residual.clone(), restricted_lctx.clone());
+            effective_lifted.insert(residual.clone(), lifted_ids);
             plan.push(PlannedRestriction {
                 old_id: residual,
                 declaration,
                 restricted_lctx,
+                lifted,
                 new_depth,
             });
         }
@@ -581,7 +708,7 @@ impl Engine<'_> {
         raw_type: &Expr,
         locals: &LocalContext,
         depth: u32,
-    ) -> Result<(PreparedValue, usize), UnificationError> {
+    ) -> Result<(PreparedValue, usize, HashSet<usize>), UnificationError> {
         let mut roots = self.binding_reads(raw_value)?;
         roots.extend(self.binding_reads(raw_type)?);
         let local_positions = self.index_local_context(locals)?;
@@ -589,11 +716,12 @@ impl Engine<'_> {
         // Validate even unused fields. Referenced locals always enter via the
         // dependency walk, regardless of how their type was formed.
         let checked = self.checked_prefix(locals)?;
+        let mut arrow_formed_locals = HashSet::new();
         if checked < locals.len() {
             let mut formed = HashSet::new();
             for local in &locals.decls()[checked..] {
-                if local.is_let()
-                    || !self.formed_by_arrows(
+                if !local.is_let()
+                    && self.formed_by_arrows(
                         &local.type_,
                         local.index,
                         locals,
@@ -601,6 +729,8 @@ impl Engine<'_> {
                         &mut formed,
                     )?
                 {
+                    arrow_formed_locals.insert(local.index);
+                } else {
                     roots.push(Binding::Local(local.id.clone()));
                 }
             }
@@ -691,7 +821,7 @@ impl Engine<'_> {
         let value = self.validation_instantiate(raw_value, &validation_store)?;
         let type_ = self.validation_instantiate(raw_type, &validation_store)?;
         let (value, type_) = closure::close(value, type_, &telescope, &mut self.meter)?;
-        Ok(((value, type_, residuals), checked))
+        Ok(((value, type_, residuals), checked, arrow_formed_locals))
     }
 }
 

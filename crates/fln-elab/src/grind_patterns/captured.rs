@@ -82,6 +82,7 @@ pub(super) fn validate_with(
     row: &GrindPattern,
     capture: &CapturedPatterns,
     remaining: &mut usize,
+    require_direct_coverage: bool,
 ) -> Result<(), Error> {
     if capture.patterns.len() > MAX_PATTERNS || capture.symbols.len() > MAX_SYMBOLS {
         return Err(Error::Limit);
@@ -173,7 +174,7 @@ pub(super) fn validate_with(
             pending.push((argument, true));
         }
     }
-    if !covered.iter().all(|found| *found) {
+    if require_direct_coverage && !covered.iter().all(|found| *found) {
         return Err(Error::Unsupported(
             "a data parameter not determined by captured patterns",
         ));

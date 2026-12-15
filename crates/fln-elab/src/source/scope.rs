@@ -2,6 +2,7 @@
 //! authority and never installs aliases or unchecked constants in the environment.
 use super::*;
 pub mod computability;
+pub mod congr;
 pub mod constructor_elims;
 pub mod eliminators;
 pub mod executable;
@@ -114,6 +115,8 @@ pub struct SourceScope {
     /// `attribute [local simp] x`'s rules, in order: `simp`'s default set until this scope ends.
     /// They are never registered, as the pin keeps local attributes out of the `.olean`.
     pub local_simp: Vec<simp::SimpEntry>,
+    /// Validated `@[congr]` theorems active in this scope for `simp` congruence.
+    pub congr_theorems: Vec<congr::CongrEntry>,
     /// Named-set registration, namespace activation and erasure are lexical.
     pub named_simp: simp::named::ActiveScopes,
     /// Local reducibility attributes affect elaboration until this scope ends.
@@ -171,6 +174,7 @@ impl PartialEq for SourceScope {
             ext_scopes,
             custom_eliminator_scopes,
             local_simp,
+            congr_theorems,
             named_simp,
             local_reducibility,
             frontier_recursors,
@@ -200,6 +204,7 @@ impl PartialEq for SourceScope {
             && ext_scopes == &other.ext_scopes
             && custom_eliminator_scopes == &other.custom_eliminator_scopes
             && local_simp == &other.local_simp
+            && congr_theorems == &other.congr_theorems
             && named_simp == &other.named_simp
             && local_reducibility == &other.local_reducibility
             && frontier_recursors == &other.frontier_recursors
@@ -1567,6 +1572,7 @@ mod tests {
             ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
+            congr_theorems: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
@@ -1774,6 +1780,7 @@ mod tests {
             ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
+            congr_theorems: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
@@ -1863,6 +1870,7 @@ mod tests {
             ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
+            congr_theorems: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,

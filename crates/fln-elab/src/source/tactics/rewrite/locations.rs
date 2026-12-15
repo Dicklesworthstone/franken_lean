@@ -271,7 +271,7 @@ impl Context {
         };
         let original = self.instantiate(&local.type_)?;
         let occurrence = self.instantiate(occurrence)?;
-        if occurrence.has_expr_mvar()
+        if !self.rewrite_mvars_known(&occurrence, &original)?
             || occurrence.has_loose_bvars()
             || !self.rewrite_levels_known(&occurrence, &original)?
         {

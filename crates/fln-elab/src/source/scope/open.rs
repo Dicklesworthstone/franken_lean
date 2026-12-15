@@ -86,6 +86,11 @@ fn collect_namespaces(
             insert_ancestors(ns);
         }
     }
+    for entry in crate::congr::read(env).map_err(|e| failure(SourceInferenceError::Congr(e)))? {
+        if let Some(ns) = entry.namespace {
+            insert_ancestors(ns);
+        }
+    }
     for entry in crate::custom_eliminators::read(env)
         .map_err(|e| failure(SourceInferenceError::CustomEliminator(e)))?
     {

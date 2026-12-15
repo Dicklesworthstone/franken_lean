@@ -356,9 +356,11 @@ impl Context {
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
         if in_support {
-            return Err(unsupported(
-                "a compound support argument requiring wildcard preprocessing",
-            ));
+            // Mirror Lean 4's `NormalizePattern.goArg`
+            // (`Lean/Meta/Tactic/Grind/EMatchTheorem.lean:642-672`): compound
+            // supporting arguments (type formers, class instances, out-params)
+            // are erased to `[grind_dontcare]` before coverage checking.
+            return Ok(registry::wildcard());
         }
         let mut head = expression;
         let mut arguments = Vec::new();

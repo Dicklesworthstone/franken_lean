@@ -14,6 +14,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[path = "imported/computed_fields.rs"]
 mod computed_fields;
+#[path = "imported/congr.rs"]
+mod congr;
 #[path = "imported/custom_eliminators.rs"]
 mod custom_eliminators;
 #[path = "imported/ext.rs"]
@@ -197,6 +199,8 @@ pub struct SourceMetadataReport {
     pub symms: usize,
     /// Ordered extensionality registrations, including dormant scoped rows.
     pub exts: usize,
+    /// Ordered `simp` congruence registrations, including dormant scoped rows.
+    pub congrs: usize,
     /// Ordered custom `cases`/`induction` eliminator registrations, including dormant scoped rows.
     pub custom_eliminators: usize,
     /// Physical rows in the pin's grind extension, in module journal order.
@@ -606,6 +610,11 @@ pub enum SourceOleanImportError {
         module: Name,
         error: fln_elab::ext::ExtRegistryError,
     },
+    /// Preserve congruence registration validation errors separately from admission.
+    Congr {
+        module: Name,
+        error: fln_elab::congr::CongrRegistryError,
+    },
     /// Preserve custom-eliminator validation failures separately from declaration admission.
     CustomEliminator {
         module: Name,
@@ -680,6 +689,11 @@ impl std::fmt::Display for SourceOleanImportError {
                 "module {} extensionality metadata: {error}",
                 module.to_display_string(),
             ),
+            Self::Congr { module, error } => write!(
+                f,
+                "module {} congruence metadata: {error}",
+                module.to_display_string(),
+            ),
             Self::CustomEliminator { module, error } => write!(
                 f,
                 "module {} custom-eliminator metadata: {error}",
@@ -721,6 +735,10 @@ impl SourceOleanImportError {
             }
             | Self::Ext {
                 error: fln_elab::ext::ExtRegistryError::Limit,
+                ..
+            }
+            | Self::Congr {
+                error: fln_elab::congr::CongrRegistryError::Limit,
                 ..
             }
             | Self::CustomEliminator {
@@ -1288,6 +1306,7 @@ fn prepare_source_metadata_view<'artifact>(
             Name::from_components(metadata::CUSTOM_ELIMINATOR_EXTENSION.split('.')),
             Name::from_components(metadata::EXT_EXTENSION.split('.')),
             metadata::original_const_kind_extension_name(),
+            Name::from_components(metadata::CONGR_EXTENSION.split('.')),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1370,6 +1389,7 @@ fn prepare_source_metadata_view<'artifact>(
             match_patterns: 0,
             symms: 0,
             exts: 0,
+            congrs: 0,
             custom_eliminators: 0,
             grind_entries: 0,
             grind_patterns: 0,
@@ -1509,6 +1529,7 @@ fn prepare_source_metadata_view<'artifact>(
                     37 => report.matcher_infos = entries.len(),
                     38 => report.custom_eliminators = entries.len(),
                     39 => report.exts = entries.len(),
+                    41 => report.congrs = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1734,6 +1755,9 @@ impl Engine {
         let mut ext_scopes =
             ext::Scopes::new(&checked, &decoded.exts, limits.metadata.max_objects)?;
         let mut exts = decoded.exts.into_iter();
+        let mut congr_scopes =
+            congr::Scopes::new(&checked, &decoded.congrs, limits.metadata.max_objects)?;
+        let mut congrs = decoded.congrs.into_iter();
         let mut custom_eliminator_scopes = custom_eliminators::Scopes::new(
             &checked,
             &decoded.custom_eliminators,
@@ -2592,6 +2616,49 @@ impl Engine {
                     })
                     .map_err(|error| ext::error(&report.module, error))?;
             }
+            for _ in 0..report.congrs {
+                cancelled!("source-olean/congr");
+                let row = congrs.next().ok_or(SourceOleanImportError::Internal(
+                    "congruence count changed during decode",
+                ))?;
+                congr_scopes.validate_row(
+                    &checked,
+                    &self.environment,
+                    activation.environment(),
+                    index,
+                    &row,
+                )?;
+                let entry = fln_elab::source::scope::congr::infer_imported_entry(
+                    activation.environment(),
+                    &row.theorem_name,
+                    &row.fun_name,
+                    &row.hypotheses_pos,
+                    row.priority,
+                    limits.check.admission.kernel,
+                )
+                .map_err(|err| {
+                    if matches!(
+                        err,
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::ResourceLimit
+                        )
+                    ) {
+                        SourceOleanImportError::Limit("congruence metadata validation")
+                    } else {
+                        SourceOleanImportError::Metadata {
+                            module: report.module.clone(),
+                            declaration: row.theorem_name.clone(),
+                            reason: "congruence metadata does not match checked theorem type",
+                        }
+                    }
+                })?;
+                activation = activation
+                    .register_congr(fln_elab::congr::StoredCongrEntry {
+                        entry,
+                        namespace: row.scope,
+                    })
+                    .map_err(|error| congr::error(&report.module, error))?;
+            }
             for _ in 0..report.custom_eliminators {
                 cancelled!("source-olean/custom-eliminator");
                 let row = custom_eliminators
@@ -2931,6 +2998,8 @@ impl Engine {
             .map_err(|error| symm::error(&roots.first().cloned().unwrap_or_default(), error))?;
         fln_elab::ext::read(&engine.environment)
             .map_err(|error| ext::error(&roots.first().cloned().unwrap_or_default(), error))?;
+        fln_elab::congr::read(&engine.environment)
+            .map_err(|error| congr::error(&roots.first().cloned().unwrap_or_default(), error))?;
         for kind in [
             fln_elab::eliminator_tags::TagKind::ElabAsElim,
             fln_elab::eliminator_tags::TagKind::SparseCasesOn,
@@ -3422,6 +3491,10 @@ trait Registrar: Sized {
         self,
         entry: fln_elab::ext::ExtEntry,
     ) -> std::result::Result<Self, fln_elab::ext::ExtRegistryError>;
+    fn register_congr(
+        self,
+        entry: fln_elab::congr::StoredCongrEntry,
+    ) -> std::result::Result<Self, fln_elab::congr::CongrRegistryError>;
     fn register_custom_eliminator(
         self,
         entry: fln_elab::custom_eliminators::CustomEliminatorEntry,
@@ -3625,6 +3698,12 @@ impl Registrar for instances::imported::ImportActivation {
         entry: fln_elab::ext::ExtEntry,
     ) -> std::result::Result<Self, fln_elab::ext::ExtRegistryError> {
         self.register_ext(entry)
+    }
+    fn register_congr(
+        self,
+        entry: fln_elab::congr::StoredCongrEntry,
+    ) -> std::result::Result<Self, fln_elab::congr::CongrRegistryError> {
+        self.register_congr(entry)
     }
     fn register_custom_eliminator(
         self,
@@ -5935,6 +6014,12 @@ pub(super) mod tests {
             entry: fln_elab::ext::ExtEntry,
         ) -> std::result::Result<Self, fln_elab::ext::ExtRegistryError> {
             fln_elab::ext::register(&self.0, entry).map(Sequential)
+        }
+        fn register_congr(
+            self,
+            entry: fln_elab::congr::StoredCongrEntry,
+        ) -> std::result::Result<Self, fln_elab::congr::CongrRegistryError> {
+            fln_elab::congr::register(&self.0, entry).map(Sequential)
         }
         fn register_custom_eliminator(
             self,

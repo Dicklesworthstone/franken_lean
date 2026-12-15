@@ -422,6 +422,7 @@ fn binder_body_rewrite_keeps_admitted_rule_pattern_intact_under_selected_unfolds
         post: true,
         global: Some(def_name),
         occs: RewriteOccs::All,
+        preelaborated: None,
     })];
     let evidence = ctx
         .simp_binder_rule(

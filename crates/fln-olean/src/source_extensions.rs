@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 
 pub use format::{
     ALIAS_EXTENSION, APP_UNEXPANDER_EXTENSION, AUX_RECURSOR_EXTENSION, BACKWARD_DEFEQ_EXTENSION,
-    CLASS_EXTENSION, COE_DECL_EXTENSION, COE_EXTENSION, COMPUTED_FIELD_EXTENSION,
+    CLASS_EXTENSION, COE_DECL_EXTENSION, COE_EXTENSION, COMPUTED_FIELD_EXTENSION, CONGR_EXTENSION,
     DEFAULT_EXTENSION, DEFEQ_EXTENSION, DEPRECATED_EXTENSION, ELAB_AS_ELIM_EXTENSION,
     EXT_EXTENSION, EXTERN_EXTENSION, GRIND_DONT_CARE, GRIND_EXTENSION,
     GRIND_GROUND_PATTERN_ANNOTATION, IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION,
@@ -198,6 +198,19 @@ pub struct ExtEntry {
     pub scope: Option<Name>,
 }
 
+/// A chronological `congrExtension` registration (`Lean.Meta.SimpCongrTheorem`).
+/// Selection metadata only, never proof authority; consumers must verify the
+/// theorem and target function against the checked environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CongrEntry {
+    pub theorem_name: Name,
+    pub fun_name: Name,
+    pub hypotheses_pos: Vec<u32>,
+    pub priority: u32,
+    /// Scoped registrations remain dormant until their namespace is activated.
+    pub scope: Option<Name>,
+}
+
 /// An `export` alias: `alias` names `declaration`. The pin's `export A (x)` in
 /// namespace `B` records `B.x ~> A.x` as `addAlias env a e`, the pair `(a, e)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +353,8 @@ pub struct SourceExtensions {
     pub symms: Vec<SymmEntry>,
     /// Global/scoped extensionality registrations, including repeated rows, in source order.
     pub exts: Vec<ExtEntry>,
+    /// Global/scoped `simp` congruence registrations, including repeated rows, in source order.
+    pub congrs: Vec<CongrEntry>,
     /// Global/scoped custom `cases`/`induction` eliminator registrations, in source order.
     pub custom_eliminators: Vec<CustomEliminatorEntry>,
     /// One slot per physical grind journal row, in module order. Unsupported
@@ -738,6 +753,30 @@ impl Reader {
             scope,
         })
     }
+    fn congr(&mut self, obj: &Obj) -> Result<CongrEntry, DecodeError> {
+        if obj.is_scalar() {
+            return Err(shape("congruence entry lacks its scope wrapper"));
+        }
+        let (scope, entry) = match obj.obj_tag() as u8 {
+            format::SCOPE_GLOBAL => {
+                constructor(obj, format::SCOPE_GLOBAL, 1)?;
+                (None, field(obj, 0)?)
+            }
+            format::SCOPE_SCOPED => {
+                constructor(obj, format::SCOPE_SCOPED, 2)?;
+                (Some(self.name(&field(obj, 0)?)?), field(obj, 1)?)
+            }
+            _ => return Err(shape("unknown congruence scope tag")),
+        };
+        constructor(&entry, 0, format::CONGR_POINTERS)?;
+        Ok(CongrEntry {
+            theorem_name: self.name(&field(&entry, format::CONGR_THEOREM_NAME)?)?,
+            fun_name: self.name(&field(&entry, format::CONGR_FUN_NAME)?)?,
+            hypotheses_pos: self.indices(&field(&entry, format::CONGR_HYPOTHESES_POS)?)?,
+            priority: natural(&field(&entry, format::CONGR_PRIORITY)?)?,
+            scope,
+        })
+    }
     /// `Name × InlineAttributeKind`, the same Prod as a reducibility entry.
     fn inline(&mut self, obj: &Obj) -> Result<InlineEntry, DecodeError> {
         constructor(obj, 0, format::PROD_POINTERS)?;
@@ -992,6 +1031,7 @@ fn decode_batch(
         name(CUSTOM_ELIMINATOR_EXTENSION),
         name(NO_CONFUSION_EXTENSION),
         name(format::EXT_EXTENSION),
+        name(format::CONGR_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -1297,6 +1337,7 @@ fn decode_batch(
                     out.no_confusion.push(row);
                 }
                 43 => out.exts.push(reader.ext(&obj)?),
+                44 => out.congrs.push(reader.congr(&obj)?),
                 _ => unreachable!("unknown selected extension family"),
             }
         }

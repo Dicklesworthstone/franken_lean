@@ -11,7 +11,7 @@ use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAGIC: &[u8] = b"FLNRPAR\x01";
 const MAX_ROWS: usize = 16_384;
@@ -171,6 +171,8 @@ impl RecordParents {
         let mut pending = vec![(record.clone(), Vec::new(), Vec::<Name>::new())];
         let mut output = Vec::new();
         let mut labels = HashSet::new();
+        let mut subobject_labels = HashMap::<Name, Name>::new();
+        let mut visited_parents = HashSet::<Name>::new();
         while let Some((name, path, mut ancestors)) = pending.pop() {
             tick(&mut remaining)?;
             if ancestors.contains(&name) {
@@ -181,13 +183,27 @@ impl RecordParents {
             }
             ancestors.push(name.clone());
             let fields = direct_fields(env, &name, &mut remaining)?;
+            let name_parents = self.parents(&name);
             for (index, (label, _)) in fields.into_iter().enumerate() {
                 tick(&mut remaining)?;
                 if output.len() >= budget.max_binders {
                     return Err(RecordError::ResourceLimit);
                 }
+                let parent_target = name_parents
+                    .iter()
+                    .find(|p| p.field as usize == index)
+                    .map(|p| &p.parent);
                 if !labels.insert(label.clone()) {
+                    // Diamond-shared parent subobjects (e.g., `Std.LawfulIdentity` reaching
+                    // `Std.LeftIdentity` via both `toIdentity` and `toLawfulLeftIdentity`)
+                    // repeat the same subobject label targeting the exact same parent structure.
+                    if parent_target.is_some() && subobject_labels.get(&label) == parent_target {
+                        continue;
+                    }
                     return Err(RecordError::DuplicateField);
+                }
+                if let Some(target) = parent_target {
+                    subobject_labels.insert(label.clone(), target.clone());
                 }
                 let mut field_path = path.clone();
                 field_path.push((name.clone(), index as u32));
@@ -196,8 +212,11 @@ impl RecordParents {
                     path: field_path,
                 });
             }
-            for parent in self.parents(&name).iter().rev() {
+            for parent in name_parents.iter().rev() {
                 tick(&mut remaining)?;
+                if !visited_parents.insert(parent.parent.clone()) {
+                    continue;
+                }
                 let mut parent_path = path.clone();
                 parent_path.push((name.clone(), parent.field));
                 pending.push((parent.parent.clone(), parent_path, ancestors.clone()));

@@ -231,10 +231,19 @@ pub(super) fn is_field_notation(syntax: &Syntax) -> bool {
     let Some(Syntax::Node { args: payload, .. }) = args.get(1) else {
         return false;
     };
-    payload
+    if payload
         .iter()
         .take(2)
         .any(|syntax| matches!(syntax, Syntax::Node { args, .. } if !args.is_empty()))
+    {
+        return true;
+    }
+    matches!(
+        payload.get(2),
+        Some(Syntax::Node { kind, args, .. })
+            if kind == &parser_kind(&["Term", "structInstFieldDef"])
+                && matches!(args.get(1), Some(Syntax::Node { args, .. }) if !args.is_empty())
+    )
 }
 
 fn owned_args(mut syntax: Syntax) -> Result<Vec<Syntax>, NatDefinitionElabError> {
@@ -958,7 +967,18 @@ impl Context {
             "field assignment",
         )?;
         expect_atom(&definition[0], ":=", "field assignment token")?;
-        expect_empty_null(&definition[1], "unsupported private field value")?;
+        let is_private = match expect_null_args(&definition[1], "private field modifier")? {
+            [] => false,
+            [token] => {
+                expect_atom(token, "private", "private field modifier")?;
+                true
+            }
+            _ => {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "optional private modifier on field value",
+                });
+            }
+        };
 
         let Syntax::Node { args: field, .. } = &mut syntax else {
             return Err(failure(SourceInferenceError::Scope));
@@ -978,6 +998,7 @@ impl Context {
         else {
             return Err(failure(SourceInferenceError::Scope));
         };
+        definition_args[1] = null(Vec::new());
         let mut value = std::mem::replace(&mut definition_args[2], null(Vec::new()));
         if let Some(annotation) = annotation {
             let [colon, type_]: [Syntax; 2] = owned_args(annotation)?
@@ -986,6 +1007,12 @@ impl Context {
             value = Syntax::node(
                 parser_kind(&["Term", "typeAscription"]),
                 vec![atom("("), value, colon, null(vec![type_]), atom(")")],
+            );
+        }
+        if is_private {
+            value = Syntax::node(
+                parser_kind(&["Term", "privateDecl"]),
+                vec![atom("private_decl%"), value],
             );
         }
         if !binders.is_empty() {
@@ -2266,9 +2293,15 @@ impl Context {
         let inherited = RecordParents::read(&self.txn.env)
             .map_err(|e| failure(SourceInferenceError::Record(e)))?;
         let mut parents = HashMap::new();
+        let mut known_subobjects = HashMap::<Name, Name>::new();
         let mut remaining = RecordBudget::default().max_nodes;
         let physical = direct_fields(&self.txn.env, name, &mut remaining)
             .map_err(|e| failure(SourceInferenceError::Record(e)))?;
+        for parent in inherited.parents(name) {
+            if let Some((label, _)) = physical.get(parent.field as usize) {
+                known_subobjects.insert(label.clone(), parent.parent.clone());
+            }
+        }
         for parent in inherited.parents(name) {
             self.tick()?;
             let (label, _) = physical
@@ -2277,14 +2310,30 @@ impl Context {
             let fields = inherited
                 .fields(&self.txn.env, &parent.parent, RecordBudget::default())
                 .map_err(|e| failure(SourceInferenceError::Record(e)))?;
-            let labels: Vec<_> = fields.into_iter().map(|field| field.name).collect();
-            for inherited_label in &labels {
+            let mut labels = Vec::with_capacity(fields.len());
+            for field in fields {
                 self.tick()?;
-                if !known.insert(inherited_label.clone()) {
-                    return Err(error(RecordTermError::DuplicateField(
-                        inherited_label.clone(),
-                    )));
+                let subobject_target = field.path.last().and_then(|(owner, idx)| {
+                    inherited
+                        .parents(owner)
+                        .iter()
+                        .find(|p| p.field == *idx)
+                        .map(|p| p.parent.clone())
+                });
+                if !known.insert(field.name.clone()) {
+                    // Allow diamond-shared subobject labels pointing to the same parent
+                    // structure (e.g., `Std.LawfulIdentity`'s `toLeftIdentity` reachable via
+                    // both `toIdentity` and `toLawfulLeftIdentity`), while rejecting colliding
+                    // leaf fields or subobjects targeting distinct structures.
+                    if subobject_target.is_none()
+                        || known_subobjects.get(&field.name) != subobject_target.as_ref()
+                    {
+                        return Err(error(RecordTermError::DuplicateField(field.name)));
+                    }
+                } else if let Some(target) = subobject_target {
+                    known_subobjects.insert(field.name.clone(), target);
                 }
+                labels.push(field.name);
             }
             parents.insert(label.clone(), labels);
         }

@@ -493,6 +493,7 @@ impl SourceModuleRecord {
             fln_elab::match_pattern::journal_name(),
             fln_elab::symm::journal_name(),
             fln_elab::ext::journal_name(),
+            fln_elab::congr::journal_name(),
             fln_elab::custom_eliminators::journal_name(),
             fln_elab::grind_patterns::journal_name(),
             fln_elab::eliminator_tags::journal_name(fln_elab::eliminator_tags::TagKind::ElabAsElim),

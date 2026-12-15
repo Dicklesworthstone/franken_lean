@@ -332,18 +332,24 @@ impl Context {
                     };
                     local.type_.clone()
                 }
-                SimpRule::Explicit(_) => {
-                    self.tick()?;
-                    let mut trial = self.rewrite_trial();
-                    let statement = (|| {
-                        let term = trial.selected_simp_term(rule)?;
-                        trial.instantiate(&term.type_)
-                    })();
-                    self.charge_rewrite_trial(&trial);
-                    match statement {
-                        Ok(statement) => statement,
-                        // The rule's own use reports the refusal.
-                        Err(_) => continue,
+                SimpRule::Explicit(explicit) => {
+                    if let Some(pre) = &explicit.preelaborated
+                        && self.preelaborated_simp_rule_valid(pre)
+                    {
+                        pre.term.type_.clone()
+                    } else {
+                        self.tick()?;
+                        let mut trial = self.rewrite_trial();
+                        let statement = (|| {
+                            let term = trial.selected_simp_term(rule)?;
+                            trial.instantiate(&term.type_)
+                        })();
+                        self.charge_rewrite_trial(&trial);
+                        match statement {
+                            Ok(statement) => statement,
+                            // The rule's own use reports the refusal.
+                            Err(_) => continue,
+                        }
                     }
                 }
             };

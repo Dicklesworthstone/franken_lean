@@ -47,6 +47,7 @@ pub(crate) enum TransitionError {
     Registry(fln_elab::instances::InstanceRegistryError),
     Symm(fln_elab::symm::SymmRegistryError),
     Ext(fln_elab::ext::ExtRegistryError),
+    Congr(fln_elab::congr::CongrRegistryError),
     CustomEliminator(fln_elab::custom_eliminators::CustomEliminatorError),
     NamedSimp(fln_elab::source::scope::simp::SimpSetError),
     Macro(MacroRegistrationError),
@@ -61,6 +62,7 @@ impl TransitionError {
             Self::Registry(error) => format!("{error:?}"),
             Self::Symm(error) => error.to_string(),
             Self::Ext(error) => error.to_string(),
+            Self::Congr(error) => error.to_string(),
             Self::CustomEliminator(error) => error.to_string(),
             Self::NamedSimp(error) => error.to_string(),
             Self::Macro(error) => error.to_string(),
@@ -129,6 +131,22 @@ impl TransitionError {
                     DefinitionFrontendError::Elaborate(
                         fln_elab::NatDefinitionElabError::Inference(
                             fln_elab::source::SourceInferenceError::Ext(error),
+                        ),
+                    ),
+                )),
+            },
+            Self::Congr(fln_elab::congr::CongrRegistryError::Limit) => SourceCheckError::Limit {
+                resource: "congruence scope entries",
+                limit: fln_elab::congr::MAX_ROWS,
+            },
+            Self::Congr(error) => SourceCheckError::Command {
+                file,
+                command,
+                offset,
+                error: Box::new(EngineExecutionError::Frontend(
+                    DefinitionFrontendError::Elaborate(
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::Congr(error),
                         ),
                     ),
                 )),
@@ -393,6 +411,11 @@ impl Scopes {
         }
         for entry in fln_elab::ext::read(env).map_err(TransitionError::Ext)? {
             if let Some(namespace) = entry.namespace {
+                self.observe_namespace(&namespace);
+            }
+        }
+        for stored in fln_elab::congr::read(env).map_err(TransitionError::Congr)? {
+            if let Some(namespace) = stored.namespace {
                 self.observe_namespace(&namespace);
             }
         }
@@ -874,7 +897,9 @@ impl Scopes {
             instances
                 .register_local(env, name, *priority)
                 .map_err(TransitionError::Registry)?;
-            if let Some(public_env) = public_env {
+            if let Some(public_env) = public_env
+                && public_env.contains(name)
+            {
                 public_instances
                     .register_local(public_env, name, *priority)
                     .map_err(TransitionError::Registry)?;
@@ -934,6 +959,18 @@ impl Scopes {
         self.set_ext_scopes(ext, public_ext);
         self.set_custom_eliminator_scopes(custom_eliminators, public_custom_eliminators);
         self.set_named_simp_scopes(named_simp, public_named_simp);
+        for (kind, entry) in &batch.congr_theorems {
+            if !self.current.congr_theorems.contains(entry) {
+                self.current.congr_theorems.push(entry.clone());
+            }
+            if *kind == fln_elab::source::scope::congr::Kind::Global {
+                for frame in &mut self.stack {
+                    if !frame.saved.congr_theorems.contains(entry) {
+                        frame.saved.congr_theorems.push(entry.clone());
+                    }
+                }
+            }
+        }
         for row in &batch.admissions {
             self.admitted(&row.declaration);
         }
@@ -962,7 +999,9 @@ impl Scopes {
             instances
                 .register_local(env, &name, priority)
                 .map_err(|error| format!("{error:?}"))?;
-            if let Some(public_env) = public_env {
+            if let Some(public_env) = public_env
+                && public_env.contains(&name)
+            {
                 public_instances
                     .register_local(public_env, &name, priority)
                     .map_err(|error| format!("{error:?}"))?;

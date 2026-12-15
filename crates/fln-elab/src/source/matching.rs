@@ -926,11 +926,14 @@ impl Context {
         parts: &MatchParts<'_>,
         type_: &Expr,
     ) -> Result<Option<MVarId>, NatDefinitionElabError> {
-        if parts.motive.is_some()
-            || parts.is_conditional()
-            || self.application_type_unavailable(type_)?.is_none()
-        {
+        if parts.motive.is_some() || self.application_type_unavailable(type_)?.is_none() {
             return Ok(None);
+        }
+        // Mirror `wait_if_type_mvar%` in Lean's `if` macro (`Init/Notation.lean:477,492`):
+        // postpone conditionals whose condition type is still an unassigned metavariable
+        // owned by an enclosing argument (e.g. `(fun b => if b then ...) <$> p a`).
+        if parts.is_conditional() {
+            return self.application_type_unavailable(type_);
         }
         self.infer_match_family(parts, type_)?;
         self.application_type_unavailable(type_)

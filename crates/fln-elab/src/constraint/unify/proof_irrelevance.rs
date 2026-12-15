@@ -8,6 +8,7 @@
 //! stay open; later assignments can make a postponed equation checkable.
 use super::*;
 use fln_core::expr::BinderInfo;
+use fln_core::options::KVMap;
 
 pub(super) enum ProofIrrelevance {
     Solved,
@@ -89,6 +90,7 @@ impl Engine<'_> {
             }
         }
         let mut closed_type_equation = None;
+        let mut level_only_type_equation = None;
         if let (Some(left_type), Some(right_type)) = (&left_type, &right_type) {
             let left_type = self.instantiate(left_type)?;
             let right_type = self.instantiate(right_type)?;
@@ -99,11 +101,7 @@ impl Engine<'_> {
                 ) {
                     return Ok(ProofIrrelevance::Unresolved);
                 }
-                if left_type.has_expr_mvar()
-                    || left_type.has_level_mvar()
-                    || right_type.has_expr_mvar()
-                    || right_type.has_level_mvar()
-                {
+                if left_type.has_expr_mvar() || right_type.has_expr_mvar() {
                     // The original proof pair must return through the guard
                     // after assignments advance; no unresolved proof disappears.
                     pending.push_front((left_type, right_type, locals.clone()));
@@ -111,21 +109,80 @@ impl Engine<'_> {
                         UnificationDeferred::UnsupportedEquation,
                     ));
                 }
-                closed_type_equation = Some((left_type, right_type, locals.clone()));
+                if left_type.has_level_mvar() || right_type.has_level_mvar() {
+                    level_only_type_equation = Some((left_type, right_type, locals.clone()));
+                } else {
+                    closed_type_equation = Some((left_type, right_type, locals.clone()));
+                }
             }
         }
         let proposition = self.instantiate(proposition)?;
         let left = self.instantiate(left)?;
         let right = self.instantiate(right)?;
-        if [&proposition, &left, &right]
-            .iter()
-            .any(|term| term.has_expr_mvar() || term.has_level_mvar() || term.has_loose_bvars())
+        if proposition.has_expr_mvar()
+            || proposition.has_loose_bvars()
+            || left.has_loose_bvars()
+            || right.has_loose_bvars()
         {
             // Type inference cannot erase a residual proof obligation.
             return Ok(ProofIrrelevance::Unresolved);
         }
-        let checked = self.check_typed_pair(proposition, Level::zero(), left, right, locals)?;
-        if checked && let Some(equation) = closed_type_equation {
+        let checked = if left.has_expr_mvar() || right.has_expr_mvar() {
+            // Never bypass an assignable metavariable-headed equation (bare `?m =?= v`
+            // or applied `?f a₁ ... aₖ =?= v`): Lean 4's `isDefEqQuick`
+            // (`Lean/Meta/ExprDefEq.lean:2066-2074`) routes assignable mvar heads to
+            // `processAssignment'` and only falls back to `isDefEqProofIrrel` when
+            // neither head is assignable (e.g. postponed `SyntheticOpaque` `by simp`
+            // tactic holes in `Option.get_pbind` / `Option.get_ite`, or non-mvar-headed
+            // compound proof terms carrying unassigned proof metavariables). Abstracting
+            // each mvar with a closed declared type into a hypothetical `FVar` strictly
+            // for the K1 check then proves both terms inhabit `proposition : Prop` for
+            // every future assignment while leaving the mvars unassigned for their
+            // owning tactics / declaration checking to discharge.
+            let has_assignable_mvar_head = |mut expr: &Expr| -> bool {
+                loop {
+                    match expr.node() {
+                        ExprNode::App { f, .. } => expr = f,
+                        ExprNode::MData { expr: inner, .. } => expr = inner,
+                        ExprNode::MVar { id } => {
+                            return self.work.mvars.get_decl(id).is_some_and(|decl| {
+                                decl.kind != MetavarKind::SyntheticOpaque
+                                    && self.work.mvars.assignment_permitted(id)
+                                    && decl.depth <= self.budget.max_metavar_depth
+                            });
+                        }
+                        _ => return false,
+                    }
+                }
+            };
+            if has_assignable_mvar_head(&left) || has_assignable_mvar_head(&right) {
+                return Ok(ProofIrrelevance::Unresolved);
+            }
+            let Some((check_left, check_right, check_locals)) =
+                self.abstract_proof_mvars(&left, &right, locals)?
+            else {
+                return Ok(ProofIrrelevance::Unresolved);
+            };
+            self.check_typed_pair(
+                proposition,
+                Level::zero(),
+                check_left,
+                check_right,
+                &check_locals,
+            )?
+        } else {
+            self.check_typed_pair(proposition, Level::zero(), left, right, locals)?
+        };
+        if !checked && let Some(equation) = level_only_type_equation {
+            // Distinct universe metavariables across `left_type` and
+            // `right_type` could not be validated with independent generalized
+            // universes; defer so the unifier equates those universe holes.
+            pending.push_front(equation);
+            return Err(UnificationError::Deferred(
+                UnificationDeferred::UnsupportedEquation,
+            ));
+        }
+        if checked && let Some(equation) = closed_type_equation.or(level_only_type_equation) {
             // K1 validates both original proofs but has broader delta rules.
             // Publication also requires their types to compare at the caller's
             // transparency, except that under `.reducible` / `.instances` /
@@ -182,6 +239,34 @@ impl Engine<'_> {
                 _ => break,
             }
         }
+        // By CIC's Pi-formation `imax` law, `(fun x => body) : ∀ x, T` inhabits
+        // `Prop` iff `T : Prop` (i.e., `body` is a proof). Peeling unapplied
+        // lambdas to their body rejects predicates (`fun x => Exists ...`,
+        // `fun x => And ...`, `fun x => Eq ...`) in O(1) without calling
+        // `assignment_value_type`.
+        let mut peeled_lam = false;
+        if arity == 0 && matches!(head.node(), ExprNode::Lam { .. }) {
+            peeled_lam = true;
+            loop {
+                self.meter.tick()?;
+                match head.node() {
+                    ExprNode::Lam { body, .. } => head = body,
+                    ExprNode::MData { expr, .. } => head = expr,
+                    _ => break,
+                }
+            }
+            loop {
+                self.meter.tick()?;
+                match head.node() {
+                    ExprNode::App { f, .. } => {
+                        arity += 1;
+                        head = f;
+                    }
+                    ExprNode::MData { expr, .. } => head = expr,
+                    _ => break,
+                }
+            }
+        }
         let mut binder_types: Vec<&Expr> = Vec::new();
         let head_type: &Expr = match head.node() {
             ExprNode::Sort { .. } | ExprNode::ForallE { .. } | ExprNode::Lit { .. } => {
@@ -193,7 +278,7 @@ impl Engine<'_> {
                 };
                 &local.type_
             }
-            ExprNode::MVar { id } => {
+            ExprNode::MVar { id } if !peeled_lam => {
                 let Some(decl) = self.work.mvars.get_decl(id) else {
                     return Ok(false);
                 };
@@ -419,17 +504,63 @@ impl Engine<'_> {
         let value = Expr::app(Expr::app(Expr::app(guard, type_.clone()), left), right);
         if [&type_, &value]
             .iter()
-            .any(|term| term.has_expr_mvar() || term.has_level_mvar() || term.has_loose_bvars())
+            .any(|term| term.has_expr_mvar() || term.has_loose_bvars())
         {
             return Ok(false);
         }
-        // Close the exact context, retaining lets as lets. Replacing a local's
-        // declared type by the type of that type would change the judgment.
-        // Build the instantiated telescope once and close in linear time via
-        // `residual::closure::close` rather than rescanning and re-abstracting
-        // every inner binding per local.
+        // Close only the transitive closure of locals referenced by `type_`,
+        // `left`, and `right`, retaining lets as lets. An unrelated hypothesis
+        // whose type still holds an unassigned metavariable (such as `simpa`'s
+        // synthetic `using` local carrying a postponed `by ...` tactic hole)
+        // must not block a closed K1 proof-irrelevance check.
         let mut seen = HashSet::new();
+        for local in locals.decls() {
+            self.meter.node()?;
+            if !seen.insert(local.id.clone()) {
+                return Ok(false);
+            }
+        }
+        let mut needed: HashSet<FVarId> = HashSet::new();
+        needed.extend(self.scan(&type_)?.fvars);
+        needed.extend(self.scan(&value)?.fvars);
+        let mut selected: Vec<(FVarId, Name, BinderInfo, Expr, Option<Expr>)> = Vec::new();
+        for local in locals.decls().iter().rev() {
+            self.meter.node()?;
+            if !needed.contains(&local.id) {
+                continue;
+            }
+            let domain = self.instantiate(&local.type_)?;
+            if domain.has_expr_mvar() || domain.has_loose_bvars() {
+                return Ok(false);
+            }
+            needed.extend(self.scan(&domain)?.fvars);
+            let local_value = if let Some(raw_val) = &local.value {
+                let instantiated = self.instantiate(raw_val)?;
+                if instantiated.has_expr_mvar() || instantiated.has_loose_bvars() {
+                    return Ok(false);
+                }
+                needed.extend(self.scan(&instantiated)?.fvars);
+                Some(instantiated)
+            } else {
+                None
+            };
+            selected.push((
+                local.id.clone(),
+                local.user_name.clone(),
+                local.binder_info,
+                domain,
+                local_value,
+            ));
+        }
         let mut telescope = LocalContext::new();
+        for (id, user_name, binder_info, domain, local_value) in selected.into_iter().rev() {
+            self.meter.node()?;
+            if let Some(local_value) = local_value {
+                telescope.add_let(id, user_name, domain, local_value);
+            } else {
+                telescope.add_param(id, user_name, domain, binder_info);
+            }
+        }
         let mut parameters = Vec::new();
         let mut seen_params = HashSet::new();
         let mut record_params =
@@ -442,50 +573,21 @@ impl Engine<'_> {
                 }
                 Ok(())
             };
-        for local in locals.decls() {
-            self.meter.node()?;
-            if !seen.insert(local.id.clone()) {
-                return Ok(false);
-            }
-            let domain = self.instantiate(&local.type_)?;
-            if domain.has_expr_mvar() || domain.has_level_mvar() || domain.has_loose_bvars() {
-                return Ok(false);
-            }
-            let domain_facts = self.scan(&domain)?;
-            record_params(domain_facts.params, &mut self.meter)?;
-            if let Some(local_value) = &local.value {
-                let local_value = self.instantiate(local_value)?;
-                if local_value.has_expr_mvar()
-                    || local_value.has_level_mvar()
-                    || local_value.has_loose_bvars()
-                {
-                    return Ok(false);
-                }
-                let value_facts = self.scan(&local_value)?;
-                record_params(value_facts.params, &mut self.meter)?;
-                telescope.add_let(
-                    local.id.clone(),
-                    local.user_name.clone(),
-                    domain,
-                    local_value,
-                );
-            } else {
-                telescope.add_param(
-                    local.id.clone(),
-                    local.user_name.clone(),
-                    domain,
-                    local.binder_info,
-                );
-            }
+        let (value, type_) = residual::closure::close(value, type_, &telescope, &mut self.meter)?;
+        let (value, type_, _) = self.generalize_assignment_universes(value, type_)?;
+        if type_.has_fvar()
+            || value.has_fvar()
+            || type_.has_expr_mvar()
+            || value.has_expr_mvar()
+            || type_.has_level_mvar()
+            || value.has_level_mvar()
+        {
+            return Ok(false);
         }
         let type_facts = self.scan(&type_)?;
         record_params(type_facts.params, &mut self.meter)?;
         let value_facts = self.scan(&value)?;
         record_params(value_facts.params, &mut self.meter)?;
-        let (value, type_) = residual::closure::close(value, type_, &telescope, &mut self.meter)?;
-        if type_.has_fvar() || value.has_fvar() {
-            return Ok(false);
-        }
         let mut ordinal = 0_u64;
         let name = loop {
             self.meter.tick()?;
@@ -520,5 +622,168 @@ impl Engine<'_> {
                 outcome: Box::new(outcome),
             }),
         }
+    }
+
+    /// Replace every unassigned expression metavariable occurring in `left` or
+    /// `right` with a fresh hypothetical `FVar` of its closed declared type in
+    /// `check_locals` strictly for K1 proof-irrelevance validation. Returns
+    /// `Ok(None)` if any metavariable lacks a closed type in `locals`.
+    fn abstract_proof_mvars(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<(Expr, Expr, LocalContext)>, UnificationError> {
+        let mut mvars = self.work.mvars.collect_mvars(left);
+        mvars.extend(self.work.mvars.collect_mvars(right));
+        if mvars.is_empty() {
+            return Ok(None);
+        }
+        let mut sorted: Vec<MVarId> = mvars.into_iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut check_locals = locals.clone();
+        let mut replacements: HashMap<MVarId, Expr> = HashMap::with_capacity(sorted.len());
+        for id in sorted {
+            self.meter.node()?;
+            let Some(decl) = self.work.mvars.get_decl(&id).cloned() else {
+                return Ok(None);
+            };
+            let mvar_ty = self.instantiate(&decl.type_)?;
+            if mvar_ty.has_expr_mvar() || mvar_ty.has_loose_bvars() {
+                return Ok(None);
+            }
+            if !self
+                .scan(&mvar_ty)?
+                .fvars
+                .iter()
+                .all(|fvar| locals.contains(fvar))
+            {
+                return Ok(None);
+            }
+            let fvar = self.fresh()?;
+            check_locals.add_param(fvar.clone(), decl.user_name, mvar_ty, BinderInfo::Default);
+            replacements.insert(id, Expr::fvar(fvar));
+        }
+        let check_left = self.replace_proof_mvars(left, &replacements)?;
+        let check_right = self.replace_proof_mvars(right, &replacements)?;
+        Ok(Some((check_left, check_right, check_locals)))
+    }
+
+    fn replace_proof_mvars(
+        &mut self,
+        root: &Expr,
+        replacements: &HashMap<MVarId, Expr>,
+    ) -> Result<Expr, UnificationError> {
+        enum Task {
+            Visit(Expr),
+            BuildApp,
+            BuildLam(Name, BinderInfo),
+            BuildForall(Name, BinderInfo),
+            BuildLet(Name, bool),
+            BuildProj(Name, u64),
+            BuildMData(KVMap),
+        }
+        let mut tasks = vec![Task::Visit(root.clone())];
+        let mut built: Vec<Expr> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            self.meter.node()?;
+            match task {
+                Task::Visit(expr) => {
+                    if !expr.has_expr_mvar() {
+                        built.push(expr);
+                        continue;
+                    }
+                    match expr.node() {
+                        ExprNode::MVar { id } => {
+                            let replacement = replacements
+                                .get(id)
+                                .cloned()
+                                .ok_or(UnificationError::ExpressionScope)?;
+                            built.push(replacement);
+                        }
+                        ExprNode::App { f, a } => {
+                            tasks.push(Task::BuildApp);
+                            tasks.push(Task::Visit(a.clone()));
+                            tasks.push(Task::Visit(f.clone()));
+                        }
+                        ExprNode::Lam {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => {
+                            tasks.push(Task::BuildLam(binder_name.clone(), *binder_info));
+                            tasks.push(Task::Visit(body.clone()));
+                            tasks.push(Task::Visit(binder_type.clone()));
+                        }
+                        ExprNode::ForallE {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => {
+                            tasks.push(Task::BuildForall(binder_name.clone(), *binder_info));
+                            tasks.push(Task::Visit(body.clone()));
+                            tasks.push(Task::Visit(binder_type.clone()));
+                        }
+                        ExprNode::LetE {
+                            decl_name,
+                            type_,
+                            value,
+                            body,
+                            non_dep,
+                        } => {
+                            tasks.push(Task::BuildLet(decl_name.clone(), *non_dep));
+                            tasks.push(Task::Visit(body.clone()));
+                            tasks.push(Task::Visit(value.clone()));
+                            tasks.push(Task::Visit(type_.clone()));
+                        }
+                        ExprNode::Proj {
+                            struct_name,
+                            idx,
+                            expr,
+                        } => {
+                            tasks.push(Task::BuildProj(struct_name.clone(), *idx));
+                            tasks.push(Task::Visit(expr.clone()));
+                        }
+                        ExprNode::MData { data, expr } => {
+                            tasks.push(Task::BuildMData(data.clone()));
+                            tasks.push(Task::Visit(expr.clone()));
+                        }
+                        _ => built.push(expr),
+                    }
+                }
+                Task::BuildApp => {
+                    let a = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    let f = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    built.push(Expr::app(f, a));
+                }
+                Task::BuildLam(name, info) => {
+                    let body = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    let ty = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    built.push(Expr::lam(name, ty, body, info));
+                }
+                Task::BuildForall(name, info) => {
+                    let body = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    let ty = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    built.push(Expr::forall_e(name, ty, body, info));
+                }
+                Task::BuildLet(name, non_dep) => {
+                    let body = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    let val = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    let ty = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    built.push(Expr::let_e(name, ty, val, body, non_dep));
+                }
+                Task::BuildProj(struct_name, idx) => {
+                    let inner = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    built.push(Expr::proj(struct_name, idx, inner));
+                }
+                Task::BuildMData(data) => {
+                    let inner = built.pop().ok_or(UnificationError::ExpressionScope)?;
+                    built.push(Expr::mdata(data, inner));
+                }
+            }
+        }
+        built.pop().ok_or(UnificationError::ExpressionScope)
     }
 }

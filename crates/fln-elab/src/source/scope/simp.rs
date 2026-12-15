@@ -599,6 +599,7 @@ pub fn registration(
             || super::symm::attribute(attribute)?.is_some()
             || super::ext::attribute(attribute)?.is_some()
             || super::grind::attribute(attribute)?.is_some()
+            || super::congr::attribute(attribute)?.is_some()
             || super::eliminators::attribute(attribute)?.is_some()
             || instance_command::default_attribute(attribute)?.is_some()
             || instance_command::attribute_priority(attribute)?.is_some()
@@ -962,8 +963,16 @@ fn validate(env: &Environment, name: &Name, reverse: bool) -> Result<(), SimpSet
                 Err(SimpSetError::UnsupportedDeclaration(name.clone()))
             };
         }
+        ConstantInfo::Ctor(c) if !c.is_unsafe && !reverse => {
+            return if is_proposition(env, &c.base.type_)? {
+                Ok(())
+            } else {
+                Err(SimpSetError::UnsupportedDeclaration(name.clone()))
+            };
+        }
         ConstantInfo::Thm(t) => &t.base.type_,
         ConstantInfo::Axiom(a) if !a.is_unsafe => &a.base.type_,
+        ConstantInfo::Ctor(c) if !c.is_unsafe => &c.base.type_,
         _ => return Err(SimpSetError::UnsupportedDeclaration(name.clone())),
     };
     // Reversed rules retain the bounded equality/Iff classifier.

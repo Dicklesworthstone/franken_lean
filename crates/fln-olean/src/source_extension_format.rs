@@ -103,6 +103,13 @@ pub const EXT_KEYS: usize = 2;
 pub const EXT_POINTERS: usize = 3;
 pub const EXT_SCALAR_BYTES: usize = 0;
 
+pub const CONGR_THEOREM_NAME: usize = 0;
+pub const CONGR_FUN_NAME: usize = 1;
+pub const CONGR_HYPOTHESES_POS: usize = 2;
+pub const CONGR_PRIORITY: usize = 3;
+pub const CONGR_POINTERS: usize = 4;
+pub const CONGR_SCALAR_BYTES: usize = 0;
+
 pub const STRUCTURE_FIELD_FIELD_NAME: usize = 0;
 pub const STRUCTURE_FIELD_PROJ_FN: usize = 1;
 pub const STRUCTURE_FIELD_SUBOBJECT_OPTION: usize = 2;
@@ -194,6 +201,7 @@ pub const COMPUTED_FIELD_EXTENSION: &str = "Lean.Elab.ComputedFields.computedFie
 pub const MATCH_PATTERN_EXTENSION: &str = "Lean.matchPatternAttr";
 pub const SYMM_EXTENSION: &str = "Lean.Meta.Symm.symmExt";
 pub const EXT_EXTENSION: &str = "Lean.Meta.Ext.extExtension";
+pub const CONGR_EXTENSION: &str = "Lean.Meta.congrExtension";
 pub const COE_FN_COE: u8 = 0;
 pub const COE_FN_COE_FUN: u8 = 1;
 pub const COE_FN_COE_SORT: u8 = 2;

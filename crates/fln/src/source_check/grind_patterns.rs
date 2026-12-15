@@ -27,9 +27,9 @@ fn compile(
     scope: &SourceScope,
     syntax: &Syntax,
     limits: EngineAdmissionLimits,
-) -> Result<registry::GrindPattern, fln_elab::NatDefinitionElabError> {
+) -> Result<Option<registry::GrindPattern>, fln_elab::NatDefinitionElabError> {
     let request = source_patterns::command(syntax)?;
-    source_patterns::compile(env, scope, limits.kernel, &request)
+    source_patterns::compile_command(env, scope, limits.kernel, &request)
 }
 
 pub(super) fn apply_private(
@@ -39,13 +39,15 @@ pub(super) fn apply_private(
     limits: EngineAdmissionLimits,
     position: (usize, usize, usize),
 ) -> Result<Outcome<Vec<DeclarationAdmission>>, SourceCheckError> {
-    let row = match elaborate(
+    let Some(row) = (match elaborate(
         compile(engine.environment(), scope, syntax, limits),
         position,
     )? {
         Outcome::Complete(row) => row,
         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+    }) else {
+        return Ok(Outcome::Complete(Vec::new()));
     };
     let next = match elaborate(
         registry::register(engine.environment(), &[row]).map_err(source_patterns::registry_error),
@@ -70,13 +72,15 @@ pub(super) fn apply_module(
     let Some(public) = public else {
         return apply_private(engine, &scopes.current, syntax, limits, position);
     };
-    let row = match elaborate(
+    let Some(row) = (match elaborate(
         compile(engine.environment(), &scopes.current, syntax, limits),
         position,
     )? {
         Outcome::Complete(row) => row,
         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+    }) else {
+        return Ok(Outcome::Complete(Vec::new()));
     };
     let private_env = match elaborate(
         registry::register(engine.environment(), std::slice::from_ref(&row))

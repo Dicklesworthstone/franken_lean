@@ -2491,6 +2491,7 @@ impl Engine {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            congr_theorems: Vec::new(),
         }))
     }
 
@@ -2573,6 +2574,9 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let grind = fln_elab::source::scope::grind::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let congr = fln_elab::source::scope::congr::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let eliminators = fln_elab::source::scope::eliminators::registrations(syntax)
@@ -2793,6 +2797,38 @@ impl Engine {
                     };
                     admitted.engine.environment = environment;
                     admitted.result_logical_root = admitted.engine.logical_root(options);
+                }
+                if !congr.is_empty() {
+                    let name = match &admitted.declaration {
+                        Declaration::Thm(v) => &v.base.name,
+                        Declaration::Defn(v) => &v.base.name,
+                        Declaration::Opaque(v) => &v.base.name,
+                        Declaration::Axiom(v) => &v.base.name,
+                        _ => {
+                            return Err(EngineExecutionError::UnexpectedPublication {
+                                detail: "congr metadata requires one checked constant",
+                            });
+                        }
+                    };
+                    for request in &congr {
+                        match source_records::elaboration_outcome(
+                            fln_elab::source::scope::congr::validate(
+                                admitted.engine.environment(),
+                                &grind_scope,
+                                name,
+                                request.priority,
+                                limits.kernel,
+                            ),
+                        )? {
+                            Outcome::Complete(_) => {}
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    }
                 }
                 if !eliminators.is_empty() {
                     let (environment, _) = match source_records::tag_eliminators(
@@ -4224,6 +4260,7 @@ impl Engine {
                                                         local_ext: Vec::new(),
                                                         local_custom_eliminators: Vec::new(),
                                                         local_named_simp: Vec::new(),
+                                                        congr_theorems: Vec::new(),
                                                     },
                                                 },
                                             );
@@ -5044,6 +5081,19 @@ impl Engine {
                                 at: Some(original_offset),
                             })?
                             .is_empty();
+                    let has_inline_congr =
+                        matches!(
+                            parsed.kind(),
+                            SourceCommandKind::Definition | SourceCommandKind::Example
+                        ) && !fln_elab::source::scope::congr::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty();
                     let has_deriving = parsed.kind() == SourceCommandKind::Definition
                         && fln_elab::source::deriving::prepare(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
@@ -5066,7 +5116,8 @@ impl Engine {
                             || has_inline_default
                             || has_inline_symm
                             || has_inline_ext
-                            || has_inline_grind)
+                            || has_inline_grind
+                            || has_inline_congr)
                         && let Err(error) = grammar.enter(|| {
                             fln_elab::elaborate_definition_in_scope_with_budget(
                                 parsed.syntax(),
@@ -5119,7 +5170,8 @@ impl Engine {
                             || has_inline_default
                             || has_inline_symm
                             || has_inline_ext
-                            || has_inline_grind))
+                            || has_inline_grind
+                            || has_inline_congr))
                     {
                         return Err(EngineExecutionError::BatchCommand {
                             index: command_index,
@@ -5217,7 +5269,8 @@ impl Engine {
                         || has_inline_default
                         || has_inline_symm
                         || has_inline_ext
-                        || has_inline_grind)
+                        || has_inline_grind
+                        || has_inline_congr)
                     {
                         let is_example = parsed.kind() == SourceCommandKind::Example;
                         if !allow_checks && !is_example {
@@ -5419,10 +5472,14 @@ impl Engine {
                         || fln_elab::source::partial::is_partial(parsed.syntax())
                         || is_instance
                         || has_inline_simp
+                        // Only scoped admission records the explicit defeq tag
+                        // while the distinction between rfl and (rfl) survives.
+                        || fln_elab::source::scope::simp::defeq::direct_rfl(parsed.syntax())
                         || has_inline_default
                         || has_inline_symm
                         || has_inline_ext
                         || has_inline_grind
+                        || has_inline_congr
                         || has_deriving
                         || has_inlining
                         || has_executable
@@ -7105,16 +7162,20 @@ impl Engine {
                         .imported_environment()
                         .is_none_or(|imported| !imported.contains(name))
                 };
+                let match_patterns = fln_elab::match_pattern::read(environment).unwrap_or_default();
+                let is_pattern_const = |name: &Name, info: &ConstantInfo| {
+                    matches!(info, ConstantInfo::Ctor(_)) || match_patterns.contains(name)
+                };
                 let spellings: std::collections::HashSet<String> = environment
                     .constants()
-                    .filter(|(_, info)| matches!(info, ConstantInfo::Ctor(_)))
+                    .filter(|(name, info)| is_pattern_const(name, info))
                     .filter_map(|(name, _)| spelling(name))
                     .collect();
                 let mut constructors = unused_variables::Constructors {
                     names: std::collections::HashSet::new(),
                     local: environment
                         .constants()
-                        .filter(|(name, info)| matches!(info, ConstantInfo::Ctor(_)) && local(name))
+                        .filter(|(name, info)| is_pattern_const(name, info) && local(name))
                         .filter_map(|(name, _)| spelling(name))
                         .collect(),
                     indexed: environment
@@ -7147,14 +7208,18 @@ impl Engine {
                         })
                         .collect(),
                 };
-                // Which of a command's atomic identifiers name a constructor where it is, by the pin's
-                // `resolveGlobalName`. Without the alias or protected tables every constructor
-                // spelling is kept, which only withholds warnings.
+                // Which of a command's atomic identifiers name a constructor or `@[match_pattern]`
+                // definition where it is, by the pin's `resolveGlobalName`. Without the alias or
+                // protected tables every pattern constant spelling is kept, which only withholds
+                // warnings.
                 let resolution = fln_elab::aliases::AliasTable::read(environment)
                     .ok()
                     .zip(fln_elab::protected_names::ProtectedNames::read(environment).ok());
-                let is_constructor =
-                    |name: &Name| matches!(environment.find(name), Some(ConstantInfo::Ctor(_)));
+                let is_constructor = |name: &Name| {
+                    environment
+                        .find(name)
+                        .is_some_and(|info| is_pattern_const(name, info))
+                };
                 for (&(command, _), (offset, syntax, options, _, scope)) in &lint_sites {
                     constructors.names = match &resolution {
                         Some((aliases, protected)) => unused_variables::atomic_spellings(syntax)
@@ -10091,6 +10156,11 @@ pub struct DeclarationBatchAdmission {
     pub local_custom_eliminators: Vec<fln_elab::custom_eliminators::CustomEliminator>,
     /// Checked named simp entries selected only until the enclosing scope ends.
     pub local_named_simp: Vec<fln_elab::source::scope::simp::named::LocalRegistration>,
+    /// Validated `@[congr]` theorems declared by this batch.
+    pub congr_theorems: Vec<(
+        fln_elab::source::scope::congr::Kind,
+        fln_elab::source::scope::congr::CongrEntry,
+    )>,
 }
 
 /// The authoritative outputs of one completed bounded engine run.
@@ -10589,8 +10659,9 @@ fn decision_false_message(
     ))
 }
 
-/// The pin's `lean.synthInstanceFailed` message body (vendored
-/// `Lean/Elab/Term/TermElabM.lean:1248-1261` and `Lean/Elab/BuiltinTerm.lean:229-248`).
+/// The pin's `throwFailedToSynthesize` for a direct query (vendored
+/// `Lean/Meta/SynthInstance.lean:1361`) and `lean.synthInstanceFailed` for
+/// synthetic goals (`Lean/Elab/Term/TermElabM.lean:1248-1261`).
 fn instance_synthesis_message(
     env: &Environment,
     scope: &fln_elab::source::scope::SourceScope,
@@ -10604,10 +10675,21 @@ fn instance_synthesis_message(
     let goal =
         pretty::goals::term_in_locals_with_notations(env, scope, locals, &failure.goal, notations)
             .ok()?;
-    let mut message = format!(
-        "failed to synthesize instance of type class\n  {}",
-        goal.replace('\n', "\n  ")
-    );
+    let goal = goal.replace('\n', "\n  ");
+    if failure.explicit_synth {
+        let mut message = format!("failed to synthesize\n  {goal}");
+        if !scope
+            .options
+            .get_bool(&Name::from_components(["diagnostics"]), false)
+        {
+            message.push_str(
+                "\n\nHint: Additional diagnostic information may be available using the \
+                 `set_option diagnostics true` command.",
+            );
+        }
+        return Some(message);
+    }
+    let mut message = format!("failed to synthesize instance of type class\n  {goal}");
     if let Some((numeral, expected)) = &failure.numeral {
         let expected =
             pretty::goals::term_in_locals_with_notations(env, scope, locals, expected, notations)
@@ -12140,10 +12222,14 @@ impl EngineExecutionError {
                         failure,
                     )),
                 ),
-            )) => failure
-                .lean_message
-                .as_deref()
-                .map(|msg| ("error(lean.synthInstanceFailed)", msg)),
+            )) => {
+                let tag = if failure.explicit_synth {
+                    "error"
+                } else {
+                    "error(lean.synthInstanceFailed)"
+                };
+                failure.lean_message.as_deref().map(|msg| (tag, msg))
+            }
             Self::Frontend(NatDefinitionFrontendError::Elaborate(
                 fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::InvalidFieldType(refusal),

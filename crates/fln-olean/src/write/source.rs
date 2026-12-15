@@ -8,17 +8,18 @@ use crate::source_extension_format as layout;
 use crate::source_extensions::macros::MacroEntry;
 use crate::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, ParserEntryKind};
 use crate::source_extensions::{
-    AliasEntry, ClassEntry, CoeEntry, CustomEliminatorEntry, DefaultEntry, DeprecationEntry,
-    DiscrTreeKey, ExtEntry, ExternAttribute, ExternEntry, GrindPatternEntry, ImplementedByEntry,
-    InlineEntry, InstanceEntry, OriginalConstKindEntry, ParserAttributeEntry, ProjectionEntry,
-    ReducibilityEntry, ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem, StructureEntry,
-    StructureField, StructureParent, SymmEntry,
+    AliasEntry, ClassEntry, CoeEntry, CongrEntry, CustomEliminatorEntry, DefaultEntry,
+    DeprecationEntry, DiscrTreeKey, ExtEntry, ExternAttribute, ExternEntry, GrindPatternEntry,
+    ImplementedByEntry, InlineEntry, InstanceEntry, OriginalConstKindEntry, ParserAttributeEntry,
+    ProjectionEntry, ReducibilityEntry, ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem,
+    StructureEntry, StructureField, StructureParent, SymmEntry,
 };
 use std::collections::HashSet;
 
 mod aliases;
 mod coercions;
 mod compiler;
+mod congr;
 mod custom_eliminators;
 mod defaults;
 mod deprecations;
@@ -111,6 +112,9 @@ pub struct SourceMetadata {
     /// Chronological global/scoped extensionality registrations with their priorities and paths.
     /// Targets may be dependency declarations and repeated entries remain ordered.
     pub exts: Vec<ExtEntry>,
+    /// Chronological global/scoped `simp` congruence registrations with their target functions,
+    /// hypothesis positions, and priorities.
+    pub congrs: Vec<CongrEntry>,
     /// Chronological global/scoped custom `cases`/`induction` eliminator registrations.
     pub custom_eliminators: Vec<CustomEliminatorEntry>,
     /// Chronological global user patterns in the pin's normalized wire form.
@@ -290,6 +294,9 @@ impl Encoder {
         }
         if !metadata.exts.is_empty() {
             blocks.push(self.ext_block(&metadata.exts)?);
+        }
+        if !metadata.congrs.is_empty() {
+            blocks.push(self.congr_block(&metadata.congrs)?);
         }
         if !metadata.custom_eliminators.is_empty() {
             blocks.push(self.custom_eliminators_block(&metadata.custom_eliminators)?);

@@ -371,6 +371,9 @@ impl Context {
         let Some(first) = self.instance_frame(root, registry, &ambient, None, true)? else {
             return Ok(Some(SearchResult::Stuck));
         };
+        if !first.input_mvars.is_empty() {
+            return Ok(None);
+        }
         let Some(key) = table::shared_key(self, &first, true)? else {
             return Ok(None);
         };

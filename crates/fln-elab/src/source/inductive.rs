@@ -927,6 +927,7 @@ fn elaborate_inductive_core(
         }
         for index in &mut ctor.result_indices {
             *index = context.instantiate(index)?;
+            context.require_resolved(std::slice::from_ref(index))?;
         }
     }
     for parameter in &mut parameters {
@@ -1278,7 +1279,7 @@ fn bodies(
         }
         for index in &mut result_indices {
             *index = context.instantiate(index)?;
-            context.require_resolved(std::slice::from_ref(index))?;
+            context.require_resolved_terms(std::slice::from_ref(index))?;
         }
         field_universes.push(universes);
         constructors.push(ConstructorSpec {

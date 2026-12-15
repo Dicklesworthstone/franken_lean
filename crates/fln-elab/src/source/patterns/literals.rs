@@ -143,7 +143,7 @@ impl Context {
         mut expected: Expr,
         safety: DefinitionSafety,
     ) -> Result<(), NatDefinitionElabError> {
-        self.require_resolved(&[value.clone(), expected.clone()])?;
+        self.require_resolved_terms(&[value.clone(), expected.clone()])?;
         let mut needed = self.elimination_reads(&value)?;
         needed.extend(self.elimination_reads(&expected)?);
         for local in self.txn.lctx.decls().to_vec().into_iter().rev() {
@@ -157,10 +157,10 @@ impl Context {
                 .as_ref()
                 .map(|v| self.instantiate(v))
                 .transpose()?;
-            self.require_resolved(std::slice::from_ref(&domain))?;
+            self.require_resolved_terms(std::slice::from_ref(&domain))?;
             needed.extend(self.elimination_reads(&domain)?);
             if let Some(definition) = &definition {
-                self.require_resolved(std::slice::from_ref(definition))?;
+                self.require_resolved_terms(std::slice::from_ref(definition))?;
                 needed.extend(self.elimination_reads(definition)?);
             }
             let close = |term: &Expr| {
@@ -195,6 +195,28 @@ impl Context {
         if !needed.is_empty() || value.has_fvar() || expected.has_fvar() {
             return Err(invalid());
         }
+        // Non-Prop declarations defer header level generalization until after body
+        // elaboration (`levelMVarToParamHeaders`). Quantify any still-open level
+        // metavariables universally in a throwaway probe before kernel-checking this
+        // erased pattern witness; unresolved expression holes were already rejected.
+        let level_params = if value.has_level_mvar() || expected.has_level_mvar() {
+            let mut probe = self.clone();
+            let result = (|| {
+                probe.generalize_declaration_universes(&[value.clone(), expected.clone()])?;
+                let v = probe.instantiate(&value)?;
+                let t = probe.instantiate(&expected)?;
+                probe.require_resolved(&[v.clone(), t.clone()])?;
+                let params = probe.declaration_levels(&[v.clone(), t.clone()])?;
+                Ok((v, t, params))
+            })();
+            self.txn.budget.heartbeats_consumed = probe.txn.budget.heartbeats_consumed;
+            let (v, t, params) = result?;
+            value = v;
+            expected = t;
+            params
+        } else {
+            self.level_params.clone()
+        };
         let name = loop {
             let name = self.fresh_name()?;
             if !self.txn.env.contains(&name) {
@@ -207,7 +229,7 @@ impl Context {
         let declaration = Declaration::Defn(fln_env::constants::DefinitionVal {
             base: ConstantVal {
                 name: name.clone(),
-                level_params: self.level_params.clone(),
+                level_params,
                 type_: expected,
             },
             value,

@@ -263,6 +263,8 @@ fn artifact_export_reimports_ordered_groups_without_mutating_the_source_base() {
 
 #[test]
 fn support_arguments_cannot_supply_the_only_coverage_for_a_theorem_parameter() {
+    use fln::{DefinitionFrontendError, EngineExecutionError, SourceCheckError};
+
     let base = Engine::builder().build_empty();
     let before = base.logical_root(&KVMap::new());
     for (label, declarations, pattern) in [
@@ -291,7 +293,22 @@ fn support_arguments_cannot_supply_the_only_coverage_for_a_theorem_parameter() {
             "{label}: {error:?}"
         );
         assert!(
-            format!("{error:?}").contains("support argument"),
+            matches!(
+                &error,
+                SourceModuleCheckError::Source {
+                    error: SourceCheckError::Command { error, .. },
+                    ..
+                } if matches!(
+                    error.as_ref(),
+                    EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::GrindPattern(
+                                fln_elab::grind_patterns::GrindPatternError::Invalid(message)
+                            )
+                        )
+                    )) if message.contains("cannot be instantiated")
+                )
+            ),
             "{label}: {error:?}"
         );
         assert_eq!(base.logical_root(&KVMap::new()), before, "{label}");

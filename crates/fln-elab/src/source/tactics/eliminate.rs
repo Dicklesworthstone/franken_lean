@@ -499,6 +499,7 @@ impl Context {
             .map(|(local, value)| (local.id.clone(), value))
             .collect();
         replacements.push((major.id.clone(), ctor.clone()));
+        let first_introduced_field = branch.introduced.first().map(|local| local.id.clone());
         let mut trace_inputs = HashSet::new();
         let mut trace_reintroduced = Vec::new();
         for old in reverted {
@@ -533,6 +534,18 @@ impl Context {
             }
             if self.excluded_local_instances.contains(&old.id) {
                 self.excluded_local_instances.insert(id.clone());
+            }
+            if self.match_reintroduced_discriminants.contains(&old.id) {
+                self.match_reintroduced_discriminants.insert(id.clone());
+                if let Some(existing) = self.reverted_match_discriminants.get(&old.id).cloned()
+                    && self.txn.lctx.find(&existing).is_some()
+                {
+                    self.reverted_match_discriminants
+                        .insert(id.clone(), existing);
+                } else if !source_match && let Some(anchor) = &first_introduced_field {
+                    self.reverted_match_discriminants
+                        .insert(id.clone(), anchor.clone());
+                }
             }
             if self.matrix_aliases.contains_key(&old.id)
                 && let Some(alias) = &value
@@ -588,6 +601,8 @@ impl Context {
             if self.matrix_column_owner_of(&major.user_name).is_some() {
                 self.excluded_local_instances.insert(local.id.clone());
             }
+            self.match_reintroduced_discriminants
+                .insert(local.id.clone());
             add_local(&mut self.txn.lctx, &local);
             branch.introduced.push(local);
         }
@@ -1707,7 +1722,12 @@ impl Context {
                     2,
                     "alternative constructor",
                 )?;
-                expect_empty_null(&constructor[0], "constructor without `@`")?;
+                let has_explicit_at =
+                    match expect_null_args(&constructor[0], "constructor `@` modifier")? {
+                        [] => false,
+                        [Syntax::Atom { val, .. }] if val == "@" => true,
+                        _ => return Err(error(TacticError::MalformedScript)),
+                    };
                 let Syntax::Ident { val, .. } = &constructor[1] else {
                     return Err(error(TacticError::MalformedScript));
                 };
@@ -1742,7 +1762,7 @@ impl Context {
                         Alternative {
                             names,
                             body: AlternativeBody::Script(body),
-                            explicit_fields: false,
+                            explicit_fields: !has_explicit_at,
                             exact_fields: false,
                             whole: None,
                         },

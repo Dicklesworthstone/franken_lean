@@ -4,6 +4,7 @@ mod locations;
 mod matching;
 mod offset;
 mod simplify;
+pub(in crate::source) use simplify::PreelaboratedSimpRule;
 pub(in crate::source) use simplify::SimpKeyCache;
 use simplify::SimpRule;
 pub(super) use simplify::ac_expr_lt;
@@ -178,6 +179,7 @@ impl Context {
                 post: true,
                 global: None,
                 occs: occs.clone(),
+                preelaborated: None,
             });
         }
         Ok(rules)
@@ -196,11 +198,16 @@ impl Context {
         &mut self,
         goal: &ProofGoal,
     ) -> Result<bool, NatDefinitionElabError> {
-        let mut value = self.rewrite_reflexivity_candidate(goal)?;
-        if value.is_none()
-            && !self.txn.quasi_pattern_approx
-            && self.instantiate(&goal.target)?.has_expr_mvar()
-        {
+        let target = self.instantiate(&goal.target)?;
+        let mut value = if self.holds_synthetic_opaque([&target])? {
+            self.assigning_synthetic_opaque(|trial| trial.rewrite_reflexivity_candidate(goal))?
+        } else {
+            None
+        };
+        if value.is_none() {
+            value = self.rewrite_reflexivity_candidate(goal)?;
+        }
+        if value.is_none() && !self.txn.quasi_pattern_approx && target.has_expr_mvar() {
             self.txn.quasi_pattern_approx = true;
             let approximate = self.rewrite_reflexivity_candidate(goal);
             self.txn.quasi_pattern_approx = false;
@@ -741,7 +748,7 @@ impl Context {
         let rule_value = self.instantiate(&rule.value)?;
         let pattern = occurrence;
         let replacement = if reverse { &from } else { &to };
-        if pattern.has_expr_mvar()
+        if !self.rewrite_mvars_known(pattern, &target)?
             || pattern.has_loose_bvars()
             || !self.rewrite_levels_known(pattern, &target)?
         {
@@ -968,6 +975,23 @@ impl Context {
         budget.offset_constraints = true;
         budget.max_assignments = 0;
         self.proof_types_match_with_budget(term, occurrence, budget)
+    }
+
+    /// Whether every expression metavariable of `expr` is one `target` already has.
+    /// Mirrors [`Self::rewrite_levels_known`]: a rewrite rule may not leave fresh
+    /// unresolved holes of its own, but may preserve outer holes already in `target`
+    /// (such as `{_ : Decidable p}` in `get_dite (p := p) ... (by simpa using h)`).
+    pub(super) fn rewrite_mvars_known(
+        &mut self,
+        expr: &Expr,
+        target: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !expr.has_expr_mvar() {
+            return Ok(true);
+        }
+        let target = self.instantiate(target)?;
+        let known = self.txn.mvars.collect_mvars(&target);
+        Ok(self.txn.mvars.collect_mvars(expr).is_subset(&known))
     }
 
     /// Whether every universe metavariable of `pattern` is one `target` already has. A

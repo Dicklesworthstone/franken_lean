@@ -16,6 +16,8 @@ const MAX_MATCH_DEPTH: usize = 128;
 // internalized by the ground engine; instances become terms in the next round.
 const MAX_ROUNDS: usize = 5;
 
+type PartialInstantiation = (Typed, Vec<Expr>, Vec<Level>);
+
 /// The places the pin permits a selected theorem to use as triggers. A
 /// direction selects patterns; it never reverses or otherwise changes the
 /// theorem's proof.
@@ -910,7 +912,7 @@ impl Theorem {
                 }
                 group.push(pattern);
             }
-            if !covered.iter().all(|covered| *covered) {
+            if !covered.iter().all(|covered| *covered) && capture.is_none() {
                 return Err(unsupported());
             }
             Ok(Self {
@@ -958,6 +960,151 @@ impl Theorem {
             value,
             type_: normalize(context, &type_)?,
         }))
+    }
+
+    /// Instantiate a captured pattern whose compound support arguments were
+    /// wildcarded (`[grind_dontcare]`): infer missing type/level parameters by
+    /// unifying matched argument types and synthesize missing class instances
+    /// inside a rolled-back trial so zero trial metavariables leak.
+    fn instantiate_partial(
+        &self,
+        context: &mut Context,
+        terms: &[Option<Expr>],
+        levels: &[Option<Level>],
+    ) -> Result<Option<PartialInstantiation>, Error> {
+        context.flush(false)?;
+        let saved = context.txn.clone();
+        let result = (|| -> Result<Option<PartialInstantiation>, Error> {
+            let mut inst_levels = Vec::with_capacity(levels.len());
+            for maybe_level in levels {
+                context.tick()?;
+                match maybe_level {
+                    Some(level) => inst_levels.push(level.clone()),
+                    None => inst_levels.push(context.level()?),
+                }
+            }
+            let mut type_ = context.instantiate_params(
+                &self.evidence.type_,
+                &self.level_params,
+                &inst_levels,
+            )?;
+            let mut value = context.instantiate_params(
+                &self.evidence.value,
+                &self.level_params,
+                &inst_levels,
+            )?;
+            let mut chosen = Vec::with_capacity(terms.len());
+            for maybe_arg in terms {
+                context.tick()?;
+                type_ = normalize(context, &type_)?;
+                let ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } = type_.node()
+                else {
+                    return Ok(None);
+                };
+                let binder_type = binder_type.clone();
+                let body = body.clone();
+                let binder_info = *binder_info;
+                let arg = match maybe_arg {
+                    Some(argument) => {
+                        let Some(actual) = context.known_type(argument)? else {
+                            return Ok(None);
+                        };
+                        let budget = UnificationBudget::new(context.kernel);
+                        match context.txn.unify(&actual, &binder_type, budget) {
+                            Ok(_) => argument.clone(),
+                            Err(
+                                UnificationError::HeartbeatLimit
+                                | UnificationError::StepLimit { .. }
+                                | UnificationError::NodeLimit { .. }
+                                | UnificationError::AssignmentLimit { .. }
+                                | UnificationError::Cancelled,
+                            ) => return Err(resource()),
+                            Err(_) => return Ok(None),
+                        }
+                    }
+                    None => {
+                        let mut head_ty = context.whnf(&binder_type)?;
+                        while let ExprNode::App { f, .. } = head_ty.node() {
+                            context.tick()?;
+                            head_ty = f.clone();
+                        }
+                        let is_class = matches!(
+                            head_ty.node(),
+                            ExprNode::Const { name, .. }
+                                if context.instance_registry()?.is_class(name)
+                        );
+                        if binder_info == BinderInfo::InstImplicit || is_class {
+                            context.instance_hole(binder_type)?
+                        } else {
+                            context.hole(binder_type)?
+                        }
+                    }
+                };
+                type_ = context.substitute(&body, &arg)?;
+                value = Expr::app(value, arg.clone());
+                chosen.push(arg);
+            }
+            match context.resolve_instances(false) {
+                Ok(()) => {}
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::ResourceLimit)) => {
+                    return Err(resource());
+                }
+                Err(_) => return Ok(None),
+            }
+            match context.flush(false) {
+                Ok(()) => {}
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::ResourceLimit)) => {
+                    return Err(resource());
+                }
+                Err(_) => return Ok(None),
+            }
+            let mut resolved_args = Vec::with_capacity(chosen.len());
+            for arg in &chosen {
+                let arg = context.instantiate(arg)?;
+                if arg.has_expr_mvar() || arg.has_level_mvar() {
+                    return Ok(None);
+                }
+                resolved_args.push(arg);
+            }
+            let mut resolved_levels = Vec::with_capacity(inst_levels.len());
+            for level in &inst_levels {
+                let level = context
+                    .txn
+                    .universes
+                    .instantiate(level)
+                    .map_err(|error| failure(SourceInferenceError::Universe(error)))?;
+                if level.has_mvar() {
+                    return Ok(None);
+                }
+                resolved_levels.push(level);
+            }
+            let value = context.instantiate(&value)?;
+            let type_ = context.instantiate(&type_)?;
+            if value.has_expr_mvar()
+                || value.has_level_mvar()
+                || type_.has_expr_mvar()
+                || type_.has_level_mvar()
+            {
+                return Ok(None);
+            }
+            Ok(Some((
+                Typed {
+                    value,
+                    type_: normalize(context, &type_)?,
+                },
+                resolved_args,
+                resolved_levels,
+            )))
+        })();
+        let spent = context.txn.budget.clone();
+        context.txn = saved;
+        context.txn.budget = spent;
+        result
     }
 }
 
@@ -1499,20 +1646,42 @@ impl Quantifiers {
                 }
                 for substitution in substitutions {
                     self.tick(context)?;
-                    let Some(arguments) =
-                        substitution.terms.into_iter().collect::<Option<Vec<_>>>()
-                    else {
-                        continue;
-                    };
-                    let Some(levels) = substitution.levels.into_iter().collect::<Option<Vec<_>>>()
-                    else {
-                        continue;
-                    };
-                    let key = (index, arguments.clone(), levels.clone());
-                    if self.instances.contains(&key) {
-                        continue;
-                    }
-                    let Some(instance) = theorem.instantiate(context, &arguments, &levels)? else {
+                    let (key, instance) = if let (Some(arguments), Some(levels)) = (
+                        substitution
+                            .terms
+                            .iter()
+                            .cloned()
+                            .collect::<Option<Vec<_>>>(),
+                        substitution
+                            .levels
+                            .iter()
+                            .cloned()
+                            .collect::<Option<Vec<_>>>(),
+                    ) {
+                        let key = (index, arguments.clone(), levels.clone());
+                        if self.instances.contains(&key) {
+                            continue;
+                        }
+                        let Some(instance) = theorem.instantiate(context, &arguments, &levels)?
+                        else {
+                            continue;
+                        };
+                        (key, instance)
+                    } else if theorem.captured {
+                        let Some((instance, arguments, levels)) = theorem.instantiate_partial(
+                            context,
+                            &substitution.terms,
+                            &substitution.levels,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let key = (index, arguments, levels);
+                        if self.instances.contains(&key) {
+                            continue;
+                        }
+                        (key, instance)
+                    } else {
                         continue;
                     };
                     if self.rounds >= MAX_ROUNDS || self.instances.len() >= MAX_INSTANCES {

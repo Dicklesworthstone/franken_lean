@@ -163,6 +163,7 @@ impl Engine {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            congr_theorems: Vec::new(),
         })))
     }
 }
@@ -183,6 +184,7 @@ pub(crate) fn push_command_admission(
             last.admission.local_ext = row.admission.local_ext;
             last.admission.local_custom_eliminators = row.admission.local_custom_eliminators;
             last.admission.local_named_simp = row.admission.local_named_simp;
+            last.admission.congr_theorems = row.admission.congr_theorems;
         }
         _ => rows.push(row),
     }

@@ -832,6 +832,11 @@ impl<'a> PublicWorld<'a> {
         checked.local_ext = staged.public.local_ext;
         checked.local_custom_eliminators = staged.public.local_custom_eliminators;
         checked.local_named_simp = staged.public.local_named_simp;
+        for item in staged.public.congr_theorems {
+            if !checked.congr_theorems.contains(&item) {
+                checked.congr_theorems.push(item);
+            }
+        }
         if !equations.admissions.is_empty() {
             equations.admissions.append(&mut checked.admissions);
             checked.admissions = equations.admissions;

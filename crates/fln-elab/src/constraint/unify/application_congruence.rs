@@ -15,6 +15,14 @@ pub(super) enum CongruenceResult {
     Refused { made_assignments: bool },
 }
 
+#[derive(PartialEq, Eq)]
+enum RigidSortHead {
+    Sort,
+    Forall,
+    Induct(Name),
+    FVar(FVarId),
+}
+
 /// Preserve binder order within each pass. Adjacent equations at one
 /// transparency share a worklist, so they can unblock each other.
 pub(super) struct ArgumentGroup {
@@ -197,7 +205,7 @@ impl Engine<'_> {
         };
         // Even an abbreviation can have an implicit dictionary argument.
         // Delta would discard the binder and compare it at the outer mode.
-        if !try_regular && binders.iter().all(|info| *info == BinderInfo::Default) {
+        if !try_regular && binders.iter().all(|(info, _)| *info == BinderInfo::Default) {
             return Ok(false);
         }
         let mut first = Vec::new();
@@ -205,7 +213,7 @@ impl Engine<'_> {
         for (i, (left, right)) in left_arguments.into_iter().zip(right_arguments).enumerate() {
             self.meter.node()?;
             self.queue_argument(
-                binders.get(i),
+                binders.get(i).map(|(info, _)| info),
                 (left, right, locals.clone()),
                 &mut first,
                 &mut implicit,
@@ -234,6 +242,7 @@ impl Engine<'_> {
                 fail_fast,
                 true,
                 defer_levels.then_some(&mut deferred_levels),
+                false,
             )?,
             CongruenceResult::Solved
         );
@@ -249,7 +258,7 @@ impl Engine<'_> {
         &mut self,
         name: &Name,
         arity: usize,
-    ) -> Result<Vec<BinderInfo>, UnificationError> {
+    ) -> Result<Vec<(BinderInfo, bool)>, UnificationError> {
         let Some(constant) = self.work.env.find(name) else {
             return Ok(Vec::new());
         };
@@ -260,15 +269,72 @@ impl Engine<'_> {
             match cursor.node() {
                 ExprNode::MData { expr, .. } => cursor = expr,
                 ExprNode::ForallE {
-                    binder_info, body, ..
+                    binder_type,
+                    binder_info,
+                    body,
+                    ..
                 } => {
-                    binders.push(*binder_info);
+                    let mut dom = binder_type;
+                    while let ExprNode::MData { expr, .. } = dom.node() {
+                        dom = expr;
+                    }
+                    let is_sort = matches!(dom.node(), ExprNode::Sort { .. });
+                    binders.push((*binder_info, is_sort));
                     cursor = body;
                 }
                 _ => break,
             }
         }
         Ok(binders)
+    }
+
+    /// Rigid head of a `Sort`-typed argument (e.g. `{α : Sort u}` on `Exists`/`Eq`).
+    /// Two distinct rigid type heads (`Sort`, `Forall`, saturated `Induct`, or
+    /// non-let `FVar`) are never definitionally equal at any transparency, since
+    /// `Sort`-typed terms are neither proofs nor unit-like values.
+    fn rigid_sort_arg_head(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<RigidSortHead>, UnificationError> {
+        let mut head = expr;
+        let mut arity = 0usize;
+        loop {
+            self.meter.tick()?;
+            match head.node() {
+                ExprNode::App { f, .. } => {
+                    arity += 1;
+                    head = f;
+                }
+                ExprNode::MData { expr, .. } => head = expr,
+                _ => break,
+            }
+        }
+        match head.node() {
+            ExprNode::Sort { .. } if arity == 0 => Ok(Some(RigidSortHead::Sort)),
+            ExprNode::ForallE { .. } if arity == 0 => Ok(Some(RigidSortHead::Forall)),
+            ExprNode::FVar { id } if arity == 0 => {
+                if locals.find(id).is_some_and(|local| local.value.is_none()) {
+                    Ok(Some(RigidSortHead::FVar(id.clone())))
+                } else {
+                    Ok(None)
+                }
+            }
+            ExprNode::Const { name, levels } => {
+                let Some(ConstantInfo::Induct(family)) = self.work.env.find(name) else {
+                    return Ok(None);
+                };
+                if !family.is_unsafe
+                    && levels.len() == family.base.level_params.len()
+                    && arity == (family.num_params as usize) + (family.num_indices as usize)
+                {
+                    Ok(Some(RigidSortHead::Induct(name.clone())))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     fn queue_argument(
@@ -342,7 +408,10 @@ impl Engine<'_> {
             return Ok(None);
         }
         let binder_infos = self.congruence_binders(name, left_arguments.len())?;
-        if binder_infos.iter().all(|info| *info == BinderInfo::Default) {
+        if binder_infos
+            .iter()
+            .all(|(info, _)| *info == BinderInfo::Default)
+        {
             return Ok(None);
         }
 
@@ -353,8 +422,29 @@ impl Engine<'_> {
             if self.same_up_to_assignment(&lhs, &rhs)? {
                 continue;
             }
+            if binder_infos.get(index).is_some_and(|(_, is_sort)| *is_sort) {
+                let lhs_inst = if lhs.has_expr_mvar() {
+                    self.instantiate(&lhs)?
+                } else {
+                    lhs.clone()
+                };
+                let rhs_inst = if rhs.has_expr_mvar() {
+                    self.instantiate(&rhs)?
+                } else {
+                    rhs.clone()
+                };
+                if let (Some(left_rigid), Some(right_rigid)) = (
+                    self.rigid_sort_arg_head(&lhs_inst, locals)?,
+                    self.rigid_sort_arg_head(&rhs_inst, locals)?,
+                ) && left_rigid != right_rigid
+                {
+                    return Ok(Some(CongruenceResult::Refused {
+                        made_assignments: false,
+                    }));
+                }
+            }
             self.queue_argument(
-                binder_infos.get(index),
+                binder_infos.get(index).map(|(info, _)| info),
                 (lhs, rhs, locals.clone()),
                 &mut first_pass,
                 &mut implicit_pass,
@@ -383,6 +473,7 @@ impl Engine<'_> {
                 self.fail_fast,
                 true,
                 defer_levels.then_some(&mut deferred_levels),
+                false,
             )? {
                 CongruenceResult::Solved => {}
                 refused @ CongruenceResult::Refused { .. } => return Ok(Some(refused)),
@@ -403,6 +494,7 @@ impl Engine<'_> {
             self.fail_fast,
             true,
             defer_levels.then_some(&mut deferred_levels),
+            false,
         );
         let outcome = match implicit_result? {
             CongruenceResult::Solved => {
@@ -436,7 +528,7 @@ impl Engine<'_> {
         fail_fast: bool,
         allow_pending: bool,
     ) -> Result<CongruenceResult, UnificationError> {
-        self.try_congruence_equations_inner(equations, &[], fail_fast, allow_pending, None)
+        self.try_congruence_equations_inner(equations, &[], fail_fast, allow_pending, None, false)
     }
 
     pub(super) fn try_congruence_equations_inner(
@@ -446,6 +538,7 @@ impl Engine<'_> {
         fail_fast: bool,
         allow_pending: bool,
         deferred_levels_out: Option<&mut Vec<Equation>>,
+        defer_checks_if_nested: bool,
     ) -> Result<CongruenceResult, UnificationError> {
         // In-place speculative trial with O(delta) undo trails: only mutations
         // actually performed inside this trial are rolled back and metered,
@@ -518,7 +611,13 @@ impl Engine<'_> {
             .postponed_levels
             .as_ref()
             .is_some_and(|levels| !levels.is_empty());
-        if result.is_ok() && !has_deferred_levels {
+        // When nested inside an enclosing trial (`saved_defer_checks`) and the
+        // caller has no alternative unfolding branch to take on K1 rejection
+        // (`defer_checks_if_nested`), leave newly added assignments unmarked so
+        // the enclosing trial K1-validates them once if the whole trial succeeds,
+        // avoiding redundant K1 checks inside trials that subsequently fail.
+        let defer_to_enclosing = defer_checks_if_nested && saved_defer_checks;
+        if result.is_ok() && !has_deferred_levels && !defer_to_enclosing {
             let to_check: Vec<MVarId> = self.assigned[saved_assigned..].to_vec();
             for id in to_check {
                 if self.checked_assignments.contains(&id) {
@@ -774,6 +873,7 @@ impl Engine<'_> {
             self.fail_fast,
             true,
             defer_levels.then_some(&mut deferred_levels),
+            true,
         );
         self.budget = saved_budget;
         let solved = matches!(result?, CongruenceResult::Solved);

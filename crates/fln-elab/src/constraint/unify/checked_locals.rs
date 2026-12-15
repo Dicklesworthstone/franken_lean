@@ -16,6 +16,39 @@ pub(crate) struct CheckedLocals {
     unrestricted: bool,
 }
 
+impl CheckedLocals {
+    pub(crate) fn matches_env(&self, env: &Environment) -> bool {
+        self.env.has_same_snapshot(env)
+    }
+
+    pub(crate) fn allow_unsafe(&self) -> bool {
+        self.allow_unsafe
+    }
+
+    pub(crate) fn matching_prefix_len(&self, lctx: &LocalContext) -> usize {
+        self.locals
+            .iter()
+            .zip(lctx.decls())
+            .take_while(|(old, current)| {
+                old.id == current.id
+                    && old.is_let() == current.is_let()
+                    && !current.type_.has_expr_mvar()
+                    && !current.type_.has_level_mvar()
+                    && old.type_.allocation_identity() == current.type_.allocation_identity()
+                    && match (&old.value, &current.value) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            !b.has_expr_mvar()
+                                && !b.has_level_mvar()
+                                && a.allocation_identity() == b.allocation_identity()
+                        }
+                        _ => false,
+                    }
+            })
+            .count()
+    }
+}
+
 impl std::fmt::Debug for CheckedLocals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CheckedLocals")
@@ -39,7 +72,7 @@ impl Engine<'_> {
             .get_assigned_expr(id)
             .cloned()
             .expect("reported assignment");
-        let (prepared, reused) =
+        let (prepared, reused, arrow_formed_locals) =
             self.prepare_value_check(&target, &value, &decl.type_, &decl.lctx, decl.depth)?;
         self.check_prepared_value(&target, prepared)?;
         // K1 checks the whole term, including conversions inside its arguments.
@@ -59,7 +92,7 @@ impl Engine<'_> {
                 super::UnificationDeferred::UnsupportedEquation,
             ));
         }
-        self.remember_checked_locals(id, reused)
+        self.remember_checked_locals(id, reused, &arrow_formed_locals)
     }
 
     /// Retain only a closed prefix of a K1-checked context. An unresolved
@@ -69,6 +102,7 @@ impl Engine<'_> {
         &mut self,
         id: &MVarId,
         reused: usize,
+        arrow_formed_locals: &std::collections::HashSet<usize>,
     ) -> Result<(), UnificationError> {
         let locals = self
             .work
@@ -90,7 +124,10 @@ impl Engine<'_> {
         }
         'next: for local in &locals.decls()[reused..] {
             let mut item = local.clone();
-            for field in std::iter::once(&mut item.type_).chain(&mut item.value) {
+            let is_let = item.is_let();
+            for (is_value, field) in std::iter::once((false, &mut item.type_))
+                .chain(item.value.as_mut().map(|value| (true, value)))
+            {
                 *field = self.instantiate(field)?;
                 if field.has_expr_mvar() {
                     break 'next;
@@ -98,17 +135,22 @@ impl Engine<'_> {
                 if field.has_fvar() {
                     // Caching must not trigger a second traversal of a type
                     // whose formation was already discharged on the shared DAG.
-                    let Some((_, facts)) = self.fact_cache.get(&field.allocation_identity()) else {
-                        break 'next;
-                    };
-                    // Pay for every lookup even on an open prefix. The
-                    // iteration order of this set must not affect fuel.
-                    let mut closed = true;
-                    for id in &facts.fvars {
-                        self.meter.node()?;
-                        closed &= positions.get(id).is_some_and(|&i| i < item.index);
-                    }
-                    if !closed {
+                    if let Some((_, facts)) = self.fact_cache.get(&field.allocation_identity()) {
+                        // Pay for every lookup even on an open prefix. The
+                        // iteration order of this set must not affect fuel.
+                        let mut closed = true;
+                        for id in &facts.fvars {
+                            self.meter.node()?;
+                            closed &= positions.get(id).is_some_and(|&i| i < item.index);
+                        }
+                        if !closed {
+                            break 'next;
+                        }
+                    } else if !is_value && !is_let && arrow_formed_locals.contains(&item.index) {
+                        // `prepare_value_check` already verified via `formed_by_arrows`
+                        // that this arrow-formed parameter depends only on earlier
+                        // sort-typed locals (and omitted it from `roots`).
+                    } else {
                         break 'next;
                     }
                 }

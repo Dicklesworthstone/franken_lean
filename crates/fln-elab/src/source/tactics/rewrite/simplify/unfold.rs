@@ -120,20 +120,25 @@ impl Context {
         reverse: bool,
     ) -> Result<Option<Selection>, NatDefinitionElabError> {
         self.tick()?;
-        let Syntax::Ident { val: name, .. } = syntax else {
-            return Ok(None);
-        };
-        // The public IH remains a conditional parameter via a checked alias.
-        // It was never an unfolding request. Avoid reconstructing its entire
-        // dependent type just to rediscover that fact at every simp occurrence.
-        if self.specialized_induction_rule(syntax)?.is_some() {
-            return Ok(None);
-        }
-        let resolved = if self.txn.lctx.find_by_user_name(name).is_some() {
-            name.clone()
-        } else {
-            self.resolve_source_name(name)?
-                .unwrap_or_else(|| name.clone())
+        let resolved = match syntax {
+            Syntax::Ident { val: name, .. } => {
+                // The public IH remains a conditional parameter via a checked alias.
+                // It was never an unfolding request. Avoid reconstructing its entire
+                // dependent type just to rediscover that fact at every simp occurrence.
+                if self.specialized_induction_rule(syntax)?.is_some() {
+                    return Ok(None);
+                }
+                if self.txn.lctx.find_by_user_name(name).is_some() {
+                    name.clone()
+                } else {
+                    self.resolve_source_name(name)?
+                        .unwrap_or_else(|| name.clone())
+                }
+            }
+            _ => match self.simp_cdot_function_alias(syntax)? {
+                Some(name) => name,
+                None => return Ok(None),
+            },
         };
         let name = &resolved;
         let selection = if let Some(local) = self

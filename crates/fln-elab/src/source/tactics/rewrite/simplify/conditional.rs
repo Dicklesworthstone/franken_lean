@@ -461,6 +461,83 @@ impl Context {
             .collect();
         let (condition, proof) = self.simp_expression_with_rules(&nested, &found.condition)?;
         let Some(yes) = truth(&condition) else {
+            if !found.dependent
+                && let Some(condition_proof) = proof
+                && !self.rewrite_same(&found.condition, &condition)?
+            {
+                let lemma_name = Name::from_components(["ite_cond_congr"]);
+                if self.txn.env.contains(&lemma_name) {
+                    let dec_type = app(
+                        Expr::const_(Name::from_components(["Decidable"]), Vec::new()),
+                        [condition.clone()],
+                    );
+                    let before = self.rewrite_trial();
+                    let before_eqs = self.equations.len();
+                    let synthesized = (|| {
+                        let dec = self.instance_hole(dec_type)?;
+                        self.resolve_instances(false)?;
+                        self.flush(false)?;
+                        if self.equations.len() != before_eqs {
+                            return Ok(None);
+                        }
+                        let dec = self.instantiate(&dec)?;
+                        if dec.has_expr_mvar() || dec.has_level_mvar() {
+                            return Ok(None);
+                        }
+                        Ok(Some(dec))
+                    })();
+                    match synthesized {
+                        Ok(Some(dec_c)) => {
+                            let result = app(
+                                Expr::const_(
+                                    Name::from_components(["ite"]),
+                                    vec![found.level.clone()],
+                                ),
+                                [
+                                    found.type_.clone(),
+                                    condition.clone(),
+                                    dec_c.clone(),
+                                    found.yes.clone(),
+                                    found.no.clone(),
+                                ],
+                            );
+                            let value = app(
+                                Expr::const_(lemma_name, vec![found.level.clone()]),
+                                [
+                                    found.type_.clone(),
+                                    found.condition,
+                                    condition,
+                                    found.dictionary,
+                                    dec_c,
+                                    found.yes,
+                                    found.no,
+                                    condition_proof,
+                                ],
+                            );
+                            return Ok(Some(Typed {
+                                value,
+                                type_: equality::equation(
+                                    found.level,
+                                    found.type_,
+                                    original.clone(),
+                                    result,
+                                ),
+                            }));
+                        }
+                        Ok(None) => {
+                            let spent = self.txn.budget.heartbeats_consumed;
+                            *self = before;
+                            self.txn.budget.heartbeats_consumed = spent;
+                        }
+                        Err(problem) if backtrack::recoverable(&problem) => {
+                            let spent = self.txn.budget.heartbeats_consumed;
+                            *self = before;
+                            self.txn.budget.heartbeats_consumed = spent;
+                        }
+                        Err(problem) => return Err(problem),
+                    }
+                }
+            }
             return Ok(None);
         };
         let condition_proof = proof.unwrap_or_else(|| {

@@ -2,7 +2,7 @@
 //! The traversal and its closing continuations live on the heap. No raw bound
 //! variable is ever assigned to a rewrite metavariable from an outer context.
 use super::*;
-mod quantifiers;
+pub(super) mod quantifiers;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +34,8 @@ impl Context {
         target: &Expr,
         rule: &SimpRule<'_>,
         premises: &[SimpRule<'_>],
+        target_index: Option<&SimpTargetIndex>,
+        binder_only: bool,
     ) -> Result<Option<(Typed, Expr, bool, SimpPlace)>, NatDefinitionElabError> {
         if matches!(rule, SimpRule::Discharger(_)) {
             return Ok(None);
@@ -127,31 +129,46 @@ impl Context {
         // target (for example, a generated equation for a matched definition).
         // Only instantiated premises go through simp_premise_target; the pin's
         // tryTheoremCore likewise matches the original lhs before discharge.
-        let term = self.selected_simp_term(rule)?;
         let key = self.simp_rule_node_key(rule)?;
-        if let Some(found) = self.instantiate_simp_rule(
-            term,
-            target,
-            rule.reverse(),
-            rule.post(),
-            premises,
-            key.as_ref(),
-        )? {
-            assert!(
-                found.premises.is_empty(),
-                "simp discharges its own premises"
-            );
-            let place = SimpPlace {
-                reach: if rule.post() {
-                    SimpReach::Node(found.position)
-                } else {
-                    SimpReach::PreNode(found.position)
-                },
-                pattern: found.pattern,
+        let try_closed = !binder_only
+            && match (target_index, key.as_ref()) {
+                (Some(index), Some(key)) => index.admits_closed(key),
+                _ => true,
             };
-            return Ok(Some((found.rule, found.occurrence, rule.reverse(), place)));
+        if try_closed {
+            let term = self.selected_simp_term(rule)?;
+            if let Some(found) = self.instantiate_simp_rule(
+                term,
+                target,
+                rule.reverse(),
+                rule.post(),
+                premises,
+                key.as_ref(),
+            )? {
+                assert!(
+                    found.premises.is_empty(),
+                    "simp discharges its own premises"
+                );
+                let place = SimpPlace {
+                    reach: if rule.post() {
+                        SimpReach::Node(found.position)
+                    } else {
+                        SimpReach::PreNode(found.position)
+                    },
+                    pattern: found.pattern,
+                };
+                return Ok(Some((found.rule, found.occurrence, rule.reverse(), place)));
+            }
         }
         if limited {
+            return Ok(None);
+        }
+        let try_binder = match target_index {
+            Some(index) if !index.has_binder => false,
+            Some(index) => key.as_ref().is_none_or(|key| index.admits_in_binder(key)),
+            None => true,
+        };
+        if !try_binder {
             return Ok(None);
         }
         Ok(self
@@ -172,7 +189,7 @@ impl Context {
 
     /// Lift equality of an occurrence through a constant-result context. A
     /// dependent context is not silently coerced into homogeneous congruence.
-    fn simp_occurrence_equality(
+    pub(super) fn simp_occurrence_equality(
         &mut self,
         root: &Expr,
         occurrence: &Expr,
@@ -539,6 +556,9 @@ impl Context {
             ExprNode::ForallE { .. } if frame.local.is_none() => {
                 self.simp_close_forall_domain(frame, body, evidence)
             }
+            _ if frame.local.is_none() && quantifiers::exists_prop_app(&frame.binder).is_some() => {
+                self.simp_close_exists_domain(frame, body, evidence)
+            }
             ExprNode::ForallE { .. } => self.simp_close_forall(frame, body, evidence),
             ExprNode::LetE { non_dep: true, .. } => self.simp_close_have(frame, body, evidence),
             _ => unreachable!("only opened binders have frames"),
@@ -639,18 +659,28 @@ impl Context {
                 // Generated names cannot capture a selected source lemma.
                 let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
                 eliminate::add_local(&mut self.txn.lctx, &local);
-                // `simp_target_index(&opened)` indexes every subterm of `opened`,
-                // including nested binders. If `key` is absent from `opened`,
-                // neither `opened` nor any binder inside it can match `rule`,
-                // avoiding cloning a `rewrite_trial` and re-opening `rule`'s
-                // telescope inside unrelated lambdas (e.g. matcher alternatives).
-                let body_admits = match key {
-                    Some(key) => self
-                        .simp_target_index(&opened)?
-                        .is_none_or(|index| index.admits(key)),
-                    None => true,
+                // `simp_visited_target_index(&opened)` partitions closed subterms
+                // of `opened` from subterms strictly beneath nested binders in one
+                // pass, skipping both `simp_open_body_rule` (when `key` only lives
+                // inside nested binders) and deeper binder walks (when `opened` has
+                // no further binders admitting `key`).
+                let opened_index = match key {
+                    Some(_) => self.simp_visited_target_index(&opened)?,
+                    None => None,
+                };
+                let body_admits = match (key, opened_index.as_ref()) {
+                    (Some(key), Some(index)) => index.admits(key),
+                    _ => true,
                 };
                 if body_admits {
+                    let top_admits = match (key, opened_index.as_ref()) {
+                        (Some(key), Some(index)) => index.admits_closed(key),
+                        _ => true,
+                    };
+                    let nested_admits = match (key, opened_index.as_ref()) {
+                        (Some(key), Some(index)) => index.admits_in_binder(key),
+                        _ => true,
+                    };
                     let frame = BinderFrame {
                         parent: scan.parent,
                         root: scan.root.clone(),
@@ -661,7 +691,9 @@ impl Context {
                     };
                     let index = frames.len();
                     frames.push(frame);
-                    if !self.simp_open_body_cannot_match(&opened, is_forall, rule, key)? {
+                    if top_admits
+                        && !self.simp_open_body_cannot_match(&opened, is_forall, rule, key)?
+                    {
                         let before = self.rewrite_trial();
                         match self.simp_open_body_rule(&opened, rule, premises, key) {
                             Ok(Some((mut next, mut evidence))) => {
@@ -685,27 +717,48 @@ impl Context {
                             Err(problem) => return Err(problem),
                         }
                     }
-                    pending.push(Scan {
-                        root: opened.clone(),
-                        term: opened,
-                        parent: Some(index),
-                        // `∀ x, B` inhabits `Prop` iff `B` inhabits `Prop`.
-                        known_prop: is_forall,
-                    });
+                    if nested_admits {
+                        pending.push(Scan {
+                            root: opened.clone(),
+                            term: opened,
+                            parent: Some(index),
+                            // `∀ x, B` inhabits `Prop` iff `B` inhabits `Prop`.
+                            known_prop: is_forall,
+                        });
+                    }
                 }
-                // A non-dependent propositional arrow `P → Q` also simplifies
-                // binders inside `P` (`simpArrow` at the pin), lifting `P = P'`
-                // via `congrArg (fun X => X → Q)` without disturbing `Q`.
-                if is_forall && !body.has_loose_bvars() {
-                    let domain_admits = match key {
-                        Some(key) => {
+                // A propositional arrow `P → Q` simplifies binders inside `P` (`simpArrow` at
+                // the pin), lifting `P = P'` via `congrArg (fun X => X → Q)` when non-dependent,
+                // or via `forall_prop_congr_dom` (`Lean/Meta/Tactic/Simp/Main.lean:372-402`) when
+                // `Q` depends on the proof `h : P` and `P : Prop`.
+                let simplify_domain = is_forall
+                    && (!body.has_loose_bvars()
+                        || ({
                             self.txn.lctx = enclosing.clone();
-                            self.simp_target_index(binder_type)?
-                                .is_none_or(|index| index.admits(key))
+                            self.simp_known_proposition(binder_type)?
+                                && self.has_canonical_forall_prop_congr_dom()
+                        }));
+                if simplify_domain {
+                    let domain_index = match key {
+                        Some(_) => {
+                            self.txn.lctx = enclosing.clone();
+                            self.simp_visited_target_index(binder_type)?
                         }
-                        None => true,
+                        None => None,
+                    };
+                    let domain_admits = match (key, domain_index.as_ref()) {
+                        (Some(key), Some(index)) => index.admits(key),
+                        _ => true,
                     };
                     if domain_admits {
+                        let domain_top_admits = match (key, domain_index.as_ref()) {
+                            (Some(key), Some(index)) => index.admits_closed(key),
+                            _ => true,
+                        };
+                        let domain_nested_admits = match (key, domain_index.as_ref()) {
+                            (Some(key), Some(index)) => index.admits_in_binder(key),
+                            _ => true,
+                        };
                         let domain_index = frames.len();
                         frames.push(BinderFrame {
                             parent: scan.parent,
@@ -715,12 +768,46 @@ impl Context {
                             outer: enclosing.clone(),
                             inner: enclosing,
                         });
-                        pending.push(Scan {
-                            root: binder_type.clone(),
-                            term: binder_type.clone(),
-                            parent: Some(domain_index),
-                            known_prop: false,
-                        });
+                        // Direct top-level occurrence matching skips dependent `ForallE` domains
+                        // because rewriting them requires `forall_prop_congr_dom` (`Eq.substr`
+                        // transport of the bound proof in the body). Try the rule on `binder_type`
+                        // here before descending into any nested binders inside `binder_type`.
+                        if body.has_loose_bvars() && domain_top_admits {
+                            self.txn.lctx = frames[domain_index].outer.clone();
+                            if !self.simp_open_body_cannot_match(binder_type, true, rule, key)? {
+                                let before = self.rewrite_trial();
+                                match self.simp_open_body_rule(binder_type, rule, premises, key) {
+                                    Ok(Some((mut next, mut evidence))) => {
+                                        let mut current = Some(domain_index);
+                                        while let Some(at) = current {
+                                            self.tick()?;
+                                            let frame = &frames[at];
+                                            let lifted = self.simp_close_binder_equality(
+                                                frame, next, evidence,
+                                            )?;
+                                            (next, evidence) = self.simp_occurrence_equality(
+                                                &frame.root,
+                                                &frame.binder,
+                                                lifted,
+                                                false,
+                                            )?;
+                                            current = frame.parent;
+                                        }
+                                        return Ok(Some(evidence));
+                                    }
+                                    Ok(None) => self.restore_simp_trial(before),
+                                    Err(problem) => return Err(problem),
+                                }
+                            }
+                        }
+                        if domain_nested_admits {
+                            pending.push(Scan {
+                                root: binder_type.clone(),
+                                term: binder_type.clone(),
+                                parent: Some(domain_index),
+                                known_prop: false,
+                            });
+                        }
                     }
                 }
                 continue;
@@ -729,6 +816,85 @@ impl Context {
             // Domains and arbitrary type-level Pi congruence are not rewrite targets.
             if matches!(scan.term.node(), ExprNode::LetE { .. }) {
                 continue;
+            }
+            // Propositional existentials `∃ h : p, q h` simplify their Prop domain `p`
+            // via `exists_prop_congr_dom` (`Init/SimpLemmas.lean:126-128`), mirroring
+            // dependent `ForallE` domain simplification above.
+            if let Some((exists_domain, _)) = quantifiers::exists_prop_app(&scan.term)
+                && self.has_canonical_exists_prop_congr_dom()
+            {
+                let exists_domain = exists_domain.clone();
+                self.txn.lctx = match scan.parent {
+                    Some(index) => frames[index].inner.clone(),
+                    None => outer.clone(),
+                };
+                if self.simp_known_proposition(&exists_domain)? {
+                    let enclosing = self.txn.lctx.clone();
+                    let domain_index_map = match key {
+                        Some(_) => self.simp_visited_target_index(&exists_domain)?,
+                        None => None,
+                    };
+                    let domain_admits = match (key, domain_index_map.as_ref()) {
+                        (Some(key), Some(index)) => index.admits(key),
+                        _ => true,
+                    };
+                    if domain_admits {
+                        let domain_top_admits = match (key, domain_index_map.as_ref()) {
+                            (Some(key), Some(index)) => index.admits_closed(key),
+                            _ => true,
+                        };
+                        let domain_nested_admits = match (key, domain_index_map.as_ref()) {
+                            (Some(key), Some(index)) => index.admits_in_binder(key),
+                            _ => true,
+                        };
+                        let domain_index = frames.len();
+                        frames.push(BinderFrame {
+                            parent: scan.parent,
+                            root: scan.root.clone(),
+                            binder: scan.term.clone(),
+                            local: None,
+                            outer: enclosing.clone(),
+                            inner: enclosing,
+                        });
+                        if domain_top_admits {
+                            self.txn.lctx = frames[domain_index].outer.clone();
+                            if !self.simp_open_body_cannot_match(&exists_domain, true, rule, key)? {
+                                let before = self.rewrite_trial();
+                                match self.simp_open_body_rule(&exists_domain, rule, premises, key)
+                                {
+                                    Ok(Some((mut next, mut evidence))) => {
+                                        let mut current = Some(domain_index);
+                                        while let Some(at) = current {
+                                            self.tick()?;
+                                            let frame = &frames[at];
+                                            let lifted = self.simp_close_binder_equality(
+                                                frame, next, evidence,
+                                            )?;
+                                            (next, evidence) = self.simp_occurrence_equality(
+                                                &frame.root,
+                                                &frame.binder,
+                                                lifted,
+                                                false,
+                                            )?;
+                                            current = frame.parent;
+                                        }
+                                        return Ok(Some(evidence));
+                                    }
+                                    Ok(None) => self.restore_simp_trial(before),
+                                    Err(problem) => return Err(problem),
+                                }
+                            }
+                        }
+                        if domain_nested_admits {
+                            pending.push(Scan {
+                                root: exists_domain.clone(),
+                                term: exists_domain,
+                                parent: Some(domain_index),
+                                known_prop: false,
+                            });
+                        }
+                    }
+                }
             }
             // This search only discovers binders. Known constant/local heads
             // have none; computed heads are included by the fallback. Retain
@@ -942,6 +1108,281 @@ impl Context {
             self.restore_simp_trial(before);
         }
         result
+    }
+
+    /// Node-first post-order dispatch beneath binders: opens each visited
+    /// binder (`Lam`, `ForallE`, non-dep `LetE`) at most once and runs
+    /// `simp_post_node_first_expr` on the opened body (and dependent Prop
+    /// `ForallE` domain), lifting the first rewrite back to `target`.
+    pub(super) fn simp_post_node_first_binder(
+        &mut self,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        premise_rules: &[SimpRule<'_>],
+        post_index: &PostRuleIndex,
+        permute: bool,
+    ) -> Result<NodeFirstExpr, NatDefinitionElabError> {
+        let mut frames = Vec::<BinderFrame>::new();
+        let outer = self.txn.lctx.clone();
+        let mut pending = vec![Scan {
+            root: target.clone(),
+            term: target.clone(),
+            parent: None,
+            known_prop: false,
+        }];
+        let mut visited = HashSet::new();
+        let mut retained = Vec::new();
+        while let Some(scan) = pending.pop() {
+            self.tick()?;
+            if !visited.insert((scan.parent, scan.term.allocation_identity())) {
+                continue;
+            }
+            retained.push(scan.term.clone());
+            if scan.term.has_loose_bvars() {
+                continue;
+            }
+            let binding = match scan.term.node() {
+                ExprNode::Lam {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                }
+                | ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } => Some((binder_type, body, *binder_info, None)),
+                ExprNode::LetE {
+                    type_,
+                    value,
+                    body,
+                    non_dep: true,
+                    ..
+                } => Some((type_, body, BinderInfo::Default, Some(value))),
+                _ => None,
+            };
+            if let Some((binder_type, body, binder_info, value)) = binding {
+                self.txn.lctx = match scan.parent {
+                    Some(index) => frames[index].inner.clone(),
+                    None => outer.clone(),
+                };
+                let is_forall = matches!(scan.term.node(), ExprNode::ForallE { .. });
+                if is_forall && !scan.known_prop && !self.simp_known_proposition(&scan.term)? {
+                    continue;
+                }
+                let enclosing = self.txn.lctx.clone();
+                let mut local = self.equality_local(binder_type.clone())?;
+                local.binder_info = binder_info;
+                local.value = value.cloned();
+                let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
+                eliminate::add_local(&mut self.txn.lctx, &local);
+                let frame_index = frames.len();
+                frames.push(BinderFrame {
+                    parent: scan.parent,
+                    root: scan.root.clone(),
+                    binder: scan.term.clone(),
+                    local: Some(local),
+                    outer: enclosing.clone(),
+                    inner: self.txn.lctx.clone(),
+                });
+                let before = self.rewrite_trial();
+                match self.simp_post_node_first_expr(
+                    &opened,
+                    rules,
+                    premise_rules,
+                    post_index,
+                    permute,
+                )? {
+                    NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                        let (mut next, mut evidence) =
+                            self.simp_occurrence_equality(&opened, &occurrence, evidence, reverse)?;
+                        let mut current = Some(frame_index);
+                        while let Some(at) = current {
+                            self.tick()?;
+                            let frame = &frames[at];
+                            let lifted = self.simp_close_binder_equality(frame, next, evidence)?;
+                            (next, evidence) = self.simp_occurrence_equality(
+                                &frame.root,
+                                &frame.binder,
+                                lifted,
+                                false,
+                            )?;
+                            current = frame.parent;
+                        }
+                        self.txn.lctx = outer;
+                        return Ok(NodeFirstExpr::Matched(evidence, target.clone(), false));
+                    }
+                    NodeFirstExpr::NoClosedMatch => {
+                        self.restore_simp_trial(before);
+                        pending.push(Scan {
+                            root: opened.clone(),
+                            term: opened,
+                            parent: Some(frame_index),
+                            known_prop: is_forall,
+                        });
+                    }
+                    NodeFirstExpr::FallbackFull => {
+                        self.restore_simp_trial(before);
+                        self.txn.lctx = outer;
+                        return Ok(NodeFirstExpr::FallbackFull);
+                    }
+                }
+                let simplify_domain = is_forall
+                    && (!body.has_loose_bvars()
+                        || ({
+                            self.txn.lctx = enclosing.clone();
+                            self.simp_known_proposition(binder_type)?
+                                && self.has_canonical_forall_prop_congr_dom()
+                        }));
+                if simplify_domain {
+                    let domain_index = frames.len();
+                    frames.push(BinderFrame {
+                        parent: scan.parent,
+                        root: scan.root.clone(),
+                        binder: scan.term.clone(),
+                        local: None,
+                        outer: enclosing.clone(),
+                        inner: enclosing,
+                    });
+                    if body.has_loose_bvars() {
+                        self.txn.lctx = frames[domain_index].outer.clone();
+                        let before = self.rewrite_trial();
+                        match self.simp_post_node_first_expr(
+                            binder_type,
+                            rules,
+                            premise_rules,
+                            post_index,
+                            permute,
+                        )? {
+                            NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                                let (mut next, mut evidence) = self.simp_occurrence_equality(
+                                    binder_type,
+                                    &occurrence,
+                                    evidence,
+                                    reverse,
+                                )?;
+                                let mut current = Some(domain_index);
+                                while let Some(at) = current {
+                                    self.tick()?;
+                                    let frame = &frames[at];
+                                    let lifted =
+                                        self.simp_close_binder_equality(frame, next, evidence)?;
+                                    (next, evidence) = self.simp_occurrence_equality(
+                                        &frame.root,
+                                        &frame.binder,
+                                        lifted,
+                                        false,
+                                    )?;
+                                    current = frame.parent;
+                                }
+                                self.txn.lctx = outer;
+                                return Ok(NodeFirstExpr::Matched(evidence, target.clone(), false));
+                            }
+                            NodeFirstExpr::NoClosedMatch => {
+                                self.restore_simp_trial(before);
+                            }
+                            NodeFirstExpr::FallbackFull => {
+                                self.restore_simp_trial(before);
+                                self.txn.lctx = outer;
+                                return Ok(NodeFirstExpr::FallbackFull);
+                            }
+                        }
+                    }
+                    pending.push(Scan {
+                        root: binder_type.clone(),
+                        term: binder_type.clone(),
+                        parent: Some(domain_index),
+                        known_prop: false,
+                    });
+                }
+                continue;
+            }
+            if matches!(scan.term.node(), ExprNode::LetE { .. }) {
+                continue;
+            }
+            if let Some((exists_domain, _)) = quantifiers::exists_prop_app(&scan.term)
+                && self.has_canonical_exists_prop_congr_dom()
+            {
+                let exists_domain = exists_domain.clone();
+                self.txn.lctx = match scan.parent {
+                    Some(index) => frames[index].inner.clone(),
+                    None => outer.clone(),
+                };
+                if self.simp_known_proposition(&exists_domain)? {
+                    let enclosing = self.txn.lctx.clone();
+                    let domain_index = frames.len();
+                    frames.push(BinderFrame {
+                        parent: scan.parent,
+                        root: scan.root.clone(),
+                        binder: scan.term.clone(),
+                        local: None,
+                        outer: enclosing.clone(),
+                        inner: enclosing,
+                    });
+                    self.txn.lctx = frames[domain_index].outer.clone();
+                    let before = self.rewrite_trial();
+                    match self.simp_post_node_first_expr(
+                        &exists_domain,
+                        rules,
+                        premise_rules,
+                        post_index,
+                        permute,
+                    )? {
+                        NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                            let (mut next, mut evidence) = self.simp_occurrence_equality(
+                                &exists_domain,
+                                &occurrence,
+                                evidence,
+                                reverse,
+                            )?;
+                            let mut current = Some(domain_index);
+                            while let Some(at) = current {
+                                self.tick()?;
+                                let frame = &frames[at];
+                                let lifted =
+                                    self.simp_close_binder_equality(frame, next, evidence)?;
+                                (next, evidence) = self.simp_occurrence_equality(
+                                    &frame.root,
+                                    &frame.binder,
+                                    lifted,
+                                    false,
+                                )?;
+                                current = frame.parent;
+                            }
+                            self.txn.lctx = outer;
+                            return Ok(NodeFirstExpr::Matched(evidence, target.clone(), false));
+                        }
+                        NodeFirstExpr::NoClosedMatch => {
+                            self.restore_simp_trial(before);
+                        }
+                        NodeFirstExpr::FallbackFull => {
+                            self.restore_simp_trial(before);
+                            self.txn.lctx = outer;
+                            return Ok(NodeFirstExpr::FallbackFull);
+                        }
+                    }
+                    pending.push(Scan {
+                        root: exists_domain.clone(),
+                        term: exists_domain,
+                        parent: Some(domain_index),
+                        known_prop: false,
+                    });
+                }
+            }
+            for child in self.simp_visited_children(&scan.term).into_iter().rev() {
+                self.tick()?;
+                pending.push(Scan {
+                    root: scan.root.clone(),
+                    term: child.clone(),
+                    parent: scan.parent,
+                    known_prop: false,
+                });
+            }
+        }
+        self.txn.lctx = outer;
+        Ok(NodeFirstExpr::NoClosedMatch)
     }
 }
 

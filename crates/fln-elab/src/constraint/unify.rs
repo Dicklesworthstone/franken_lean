@@ -1228,7 +1228,18 @@ impl Engine<'_> {
             value = value
                 .abstract_fvar(&local, 0)
                 .map_err(|_| UnificationError::ExpressionScope)?;
-            value = Expr::lam(local.0.clone(), domain, value, style);
+            // Mirror `mkLambdaFVarsWithLetDeps` (`Lean/Meta/ExprDefEq.lean:716`,
+            // `etaReduce := true`): eta-contract `fun x => f x` to `f` when `f`
+            // has no loose bound variables (e.g. `funext fun a => funext fun h => ...`
+            // infers `f = g` rather than `(fun a h => f a h) = (fun a h => g a h)`).
+            if let ExprNode::App { f, a } = value.node()
+                && matches!(a.node(), ExprNode::BVar { idx: 0 })
+                && !f.has_loose_bvars()
+            {
+                value = f.clone();
+            } else {
+                value = Expr::lam(local.0.clone(), domain, value, style);
+            }
         }
         if value.has_loose_bvars() {
             return Err(UnificationError::LooseBoundVariable);
@@ -2112,6 +2123,11 @@ impl Engine<'_> {
         let instantiated_right = self.follow_assigned_head(right)?;
         let left = instantiated_left.as_ref().unwrap_or(left);
         let right = instantiated_right.as_ref().unwrap_or(right);
+        if (instantiated_left.is_some() || instantiated_right.is_some())
+            && self.same_up_to_assignment(left, right)?
+        {
+            return Ok(());
+        }
         // The pin's `isDefEqQuickOther` (vendored Meta/ExprDefEq.lean) assigns a
         // metavariable-headed side the other side as it stands, before either is
         // reduced, so it never unfolds a definition in order to assign. Reducing
@@ -2187,19 +2203,36 @@ impl Engine<'_> {
         if self.budget.offset_constraints && self.class_offset_step(left, right, locals, pending)? {
             return Ok(());
         }
-        // Mirror the pin's `whnfCore` -> `isDefEqDelta`'s `tryHeuristic` for
-        // `Abbreviations` transparency when metavariables are present: try
-        // shared-head argument congruence before unfolding a reducible head
-        // such as `MonadControlT.stM` (whose arguments carry `m =?= ?m`,
-        // unblocking `[MonadControlT ?m (ExceptT ε m)]`).
-        if self.budget.transparency == UnificationTransparency::Abbreviations
+        let orig_left = left;
+        let orig_right = right;
+        let orig_left_id = left.allocation_identity();
+        let orig_right_id = right.allocation_identity();
+        let pre_whnf_gen = self.generation();
+        let mut compared_left_id = orig_left_id;
+        let mut compared_right_id = orig_right_id;
+        let mut compared_gen = pre_whnf_gen;
+        let (left, right) = if self.budget.transparency == UnificationTransparency::Abbreviations
             && (left.has_expr_mvar() || right.has_expr_mvar())
         {
+            // Mirror the pin's `whnfCore` -> `isDefEqDelta`'s `tryHeuristic` for
+            // `Abbreviations` transparency when metavariables are present: try
+            // shared-head argument congruence before unfolding a reducible head
+            // such as `MonadControlT.stM` (whose arguments carry `m =?= ?m`,
+            // unblocking `[MonadControlT ?m (ExceptT ε m)]`).
             let lazy_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
             let lazy_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
-            if self.same_up_to_assignment(&lazy_left, &lazy_right)? {
+            let lazy_left_id = lazy_left.allocation_identity();
+            let lazy_right_id = lazy_right.allocation_identity();
+            if (lazy_left_id != compared_left_id
+                || lazy_right_id != compared_right_id
+                || self.generation() != compared_gen)
+                && self.same_up_to_assignment(&lazy_left, &lazy_right)?
+            {
                 return Ok(());
             }
+            compared_left_id = lazy_left_id;
+            compared_right_id = lazy_right_id;
+            compared_gen = self.generation();
             if self.try_shared_head_congruence(&lazy_left, &lazy_right, locals, pending)? {
                 return Ok(());
             }
@@ -2209,26 +2242,47 @@ impl Engine<'_> {
                 pending.push_front((left, right, locals.clone()));
                 return Ok(());
             }
-        }
-        // At instances and implicit transparency the pin's `isExprDefEqExpensive` reduces
-        // both sides with `whnfCore` alone. A shared head's arguments are then
-        // compared before it is unfolded (`isDefEqDelta`'s `tryHeuristic`, or
-        // `isDefEqApp` when the head cannot unfold), and a class projection of
-        // an instance unfolds only after both (`isDefEqProjInst`). Unfolding
-        // first turned `m + n + 1 =?= ?a + ?b + ?c` into `Nat.succ (m + n) =?=
-        // Nat.add (?a + ?b) ?c`, which `rw` reported as no occurrence, and
-        // assigned `?c` an unfolded `k + x` that `rfl` could not close; on
-        // ground non-trivial instances (`ExceptT.instMonad`), unfolding first
-        // blew up the full `Monad`/`Applicative`/`Functor` diamond before
-        // comparing the instance's own arguments and universe levels.
-        let orig_left = left;
-        let orig_right = right;
-        let (left, right) = if self.budget.transparency.projects_instances() {
+            // Only reducible definitions can change between `lazy_outer_delta = true`
+            // and `whnf_for_comparison` at `Abbreviations` transparency; reuse
+            // `lazy_left`/`lazy_right` directly for inductives, constructors,
+            // lambdas, foralls, locals, and non-definitions.
+            let left = if self.head_is_defn(&lazy_left) {
+                self.whnf_for_comparison(&lazy_left, locals)?
+            } else {
+                lazy_left
+            };
+            let right = if self.head_is_defn(&lazy_right) {
+                self.whnf_for_comparison(&lazy_right, locals)?
+            } else {
+                lazy_right
+            };
+            (left, right)
+        } else if self.budget.transparency.projects_instances() {
+            // At instances and implicit transparency the pin's `isExprDefEqExpensive` reduces
+            // both sides with `whnfCore` alone. A shared head's arguments are then
+            // compared before it is unfolded (`isDefEqDelta`'s `tryHeuristic`, or
+            // `isDefEqApp` when the head cannot unfold), and a class projection of
+            // an instance unfolds only after both (`isDefEqProjInst`). Unfolding
+            // first turned `m + n + 1 =?= ?a + ?b + ?c` into `Nat.succ (m + n) =?=
+            // Nat.add (?a + ?b) ?c`, which `rw` reported as no occurrence, and
+            // assigned `?c` an unfolded `k + x` that `rfl` could not close; on
+            // ground non-trivial instances (`ExceptT.instMonad`), unfolding first
+            // blew up the full `Monad`/`Applicative`/`Functor` diamond before
+            // comparing the instance's own arguments and universe levels.
             let lazy_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
             let lazy_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
-            if self.same_up_to_assignment(&lazy_left, &lazy_right)? {
+            let lazy_left_id = lazy_left.allocation_identity();
+            let lazy_right_id = lazy_right.allocation_identity();
+            if (lazy_left_id != compared_left_id
+                || lazy_right_id != compared_right_id
+                || self.generation() != compared_gen)
+                && self.same_up_to_assignment(&lazy_left, &lazy_right)?
+            {
                 return Ok(());
             }
+            compared_left_id = lazy_left_id;
+            compared_right_id = lazy_right_id;
+            compared_gen = self.generation();
             if self.try_shared_head_congruence(&lazy_left, &lazy_right, locals, pending)? {
                 return Ok(());
             }
@@ -2300,10 +2354,19 @@ impl Engine<'_> {
                 self.whnf_for_comparison(right, locals)?,
             )
         };
-        if self.same_up_to_assignment(&left, &right)? {
+        let post_left_id = left.allocation_identity();
+        let post_right_id = right.allocation_identity();
+        if (post_left_id != compared_left_id
+            || post_right_id != compared_right_id
+            || self.generation() != compared_gen)
+            && self.same_up_to_assignment(&left, &right)?
+        {
             return Ok(());
         }
         if self.budget.offset_constraints
+            && (post_left_id != orig_left_id
+                || post_right_id != orig_right_id
+                || self.generation() != pre_whnf_gen)
             && self.class_offset_step(&left, &right, locals, pending)?
         {
             return Ok(());
@@ -2321,6 +2384,7 @@ impl Engine<'_> {
             && same_terms(orig_left, &left, &mut self.meter)?
             && same_terms(orig_right, &right, &mut self.meter)?;
         let mut reason = UnificationDeferred::UnsupportedEquation;
+        let mut occurs_error = None;
         for (is_lr, (lhs, rhs)) in [(true, (&left, &right)), (false, (&right, &left))] {
             // `processAssignment'` after reduction: the same immediate first-order attempt
             // before the pattern rule, which leaves such an application unassigned.
@@ -2346,19 +2410,28 @@ impl Engine<'_> {
                         ..
                     }),
                 ) => {
-                    // The pin's `processAssignment'` retries after reduction.
-                    // Default comparison retains outer delta heads, so an
-                    // apparent cycle such as ?A = Identity ?A needs that rung
-                    // before its occurs failure is final. Only a permitted
-                    // delta step can retry; real cycles retain the same error.
-                    if let Some((left, right)) = self.lazy_delta(&left, &right, locals)? {
-                        pending.push_front((left, right, locals.clone()));
-                        return Ok(());
+                    // Try the reverse orientation before treating an occurs check
+                    // failure as final (e.g. `?α =?= ?β_lifted o` fails occurs check
+                    // when `?β_lifted`'s type mentions `?α`, whereas `?β_lifted o =?= ?α`
+                    // cleanly solves `?β_lifted := fun _ => ?α`).
+                    if occurs_error.is_none() {
+                        occurs_error = Some(error);
                     }
-                    return Err(error);
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if let Some(error) = occurs_error {
+            // The pin's `processAssignment'` retries after reduction.
+            // Default comparison retains outer delta heads, so an
+            // apparent cycle such as ?A = Identity ?A needs that rung
+            // before its occurs failure is final. Only a permitted
+            // delta step can retry; real cycles retain the same error.
+            if let Some((left, right)) = self.lazy_delta(&left, &right, locals)? {
+                pending.push_front((left, right, locals.clone()));
+                return Ok(());
+            }
+            return Err(error);
         }
         // Preserve successful existing pattern orientations. Eagerly unfolding
         // local lets could collapse two distinct arguments and turn a formerly
@@ -2483,6 +2556,9 @@ impl Engine<'_> {
                     return Err(UnificationError::Deferred(reason));
                 }
             }
+            (ExprNode::FVar { id: a }, ExprNode::FVar { id: b }) if a == b => {}
+            (ExprNode::BVar { idx: a }, ExprNode::BVar { idx: b }) if a == b => {}
+            (ExprNode::Lit { literal: a }, ExprNode::Lit { literal: b }) if a == b => {}
             (ExprNode::App { f: a, a: b }, ExprNode::App { f: c, a: d }) => {
                 if self.is_flexible_application(&left)? || self.is_flexible_application(&right)? {
                     // Keep the whole equation for the next assignment generation.
@@ -2974,11 +3050,15 @@ impl Engine<'_> {
                         }
                     }
                 }
-                if !progress {
+                if !progress && !self.first_order_trial {
                     // An application whose arguments are not distinct fresh locals: the pin
                     // approximates it first-order at once, unifying its arguments. Here that
                     // comes after ordinary constraints and pending instances, and before head
                     // recovery, which only aligns suffixes that are already equal.
+                    // Inside a `first_order_trial`, `eager_first_order` already invoked
+                    // `first_order_approximation` inside `compare` for every postponed
+                    // equation at this exact generation, so re-running it here only duplicates
+                    // the entire recursive search.
                     //
                     // Once `first_order_postponed` solves both function and argument equations
                     // via `try_congruence_equations_inner` (forwarding any deferred level
@@ -3126,7 +3206,7 @@ impl Engine<'_> {
         for typing in typings {
             self.meter.node()?;
             let target = ValidationTarget::Constraint(typing.id);
-            let (prepared, _) = self.prepare_value_check(
+            let (prepared, _, _) = self.prepare_value_check(
                 &target,
                 &typing.expr,
                 &typing.expected_type,

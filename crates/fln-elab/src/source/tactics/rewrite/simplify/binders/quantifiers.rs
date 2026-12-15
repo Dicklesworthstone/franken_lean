@@ -3,6 +3,42 @@
 //! selector transports it back into an equality of propositions.
 use super::*;
 
+/// If `expr` is `@Exists.{0} p q` (an existential over a `Prop` domain),
+/// return `(p, q)`.
+pub(in crate::source::tactics::rewrite::simplify) fn exists_prop_app(
+    expr: &Expr,
+) -> Option<(&Expr, &Expr)> {
+    let mut cursor = expr;
+    while let ExprNode::MData { expr, .. } = cursor.node() {
+        cursor = expr;
+    }
+    let ExprNode::App { f, a: pred } = cursor.node() else {
+        return None;
+    };
+    let mut f_cursor = f;
+    while let ExprNode::MData { expr, .. } = f_cursor.node() {
+        f_cursor = expr;
+    }
+    let ExprNode::App { f: head, a: domain } = f_cursor.node() else {
+        return None;
+    };
+    let mut head_cursor = head;
+    while let ExprNode::MData { expr, .. } = head_cursor.node() {
+        head_cursor = expr;
+    }
+    if matches!(
+        head_cursor.node(),
+        ExprNode::Const { name, levels }
+            if *name == Name::from_components(["Exists"])
+                && levels.len() == 1
+                && levels[0].normalize().is_zero()
+    ) {
+        Some((domain, pred))
+    } else {
+        None
+    }
+}
+
 impl Context {
     pub(super) fn simp_known_proposition(
         &mut self,
@@ -187,17 +223,65 @@ impl Context {
     ) -> Result<(Expr, Typed), NatDefinitionElabError> {
         let ExprNode::ForallE {
             binder_name,
+            binder_type: old_domain,
             body,
             binder_info,
-            ..
         } = frame.binder.node()
         else {
             return Err(error(TacticError::MalformedScript));
         };
-        if body.has_loose_bvars() {
-            return Err(error(TacticError::MalformedScript));
-        }
         self.txn.lctx = frame.outer.clone();
+        let prop = Expr::sort(Level::zero());
+        if body.has_loose_bvars() {
+            if !self.has_canonical_forall_prop_congr_dom() {
+                return Err(error(TacticError::MalformedScript));
+            }
+            // Mirror `simpForall` (`Lean/Meta/Tactic/Simp/Main.lean:372-402`) using
+            // `Init.SimpLemmas.forall_prop_congr_dom`:
+            // `(∀ a : p₁, q a) = (∀ a : p₂, q (h.substr a))`.
+            let a_local = self.equality_local(domain.clone())?;
+            let id_prop = Expr::lam(
+                Name::from_components(["x"]),
+                prop.clone(),
+                Expr::bvar(0).expect("bound variable"),
+                BinderInfo::Default,
+            );
+            let mut h_substr_a =
+                Expr::const_(Name::from_components(["Eq", "substr"]), vec![Level::one()]);
+            for arg in [
+                prop.clone(),
+                id_prop,
+                domain.clone(),
+                old_domain.clone(),
+                evidence.value.clone(),
+                Expr::fvar(a_local.id.clone()),
+            ] {
+                h_substr_a = Expr::app(h_substr_a, arg);
+            }
+            let opened = self.substitute(body, &h_substr_a)?;
+            let next_body = opened
+                .abstract_fvar(&a_local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let next = Expr::forall_e(binder_name.clone(), domain.clone(), next_body, *binder_info);
+            let q = Expr::lam(
+                binder_name.clone(),
+                old_domain.clone(),
+                body.clone(),
+                *binder_info,
+            );
+            let mut value =
+                Expr::const_(Name::from_components(["forall_prop_congr_dom"]), Vec::new());
+            for arg in [old_domain.clone(), domain, evidence.value, q] {
+                value = Expr::app(value, arg);
+            }
+            return Ok((
+                next.clone(),
+                Typed {
+                    value,
+                    type_: equality::equation(Level::one(), prop, frame.binder.clone(), next),
+                },
+            ));
+        }
         let next = Expr::forall_e(binder_name.clone(), domain, body.clone(), *binder_info);
         let (_, domain_sort, _, _) =
             equality_target(&evidence.type_).ok_or_else(|| error(TacticError::ExpectedEquality))?;
@@ -209,7 +293,6 @@ impl Context {
             *binder_info,
         );
         let selector = self.close_equality_binder(&domain_local, arrow, true)?;
-        let prop = Expr::sort(Level::zero());
         let value = self
             .selector_congruence(&evidence, &prop, &Level::one(), &selector)?
             .value;
@@ -220,6 +303,267 @@ impl Context {
                 type_: equality::equation(Level::one(), prop, frame.binder.clone(), next),
             },
         ))
+    }
+
+    pub(super) fn simp_close_exists_domain(
+        &mut self,
+        frame: &BinderFrame,
+        domain: Expr,
+        evidence: Typed,
+    ) -> Result<(Expr, Typed), NatDefinitionElabError> {
+        let Some((old_domain, pred)) = exists_prop_app(&frame.binder) else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        let old_domain = old_domain.clone();
+        let pred = pred.clone();
+        self.txn.lctx = frame.outer.clone();
+        if !self.has_canonical_exists_prop_congr_dom() {
+            return Err(error(TacticError::MalformedScript));
+        }
+        // Mirror `exists_prop_congr_dom` (`Init/SimpLemmas.lean:126-128`):
+        // `Exists (fun a : p₁ => q a) = Exists (fun a : p₂ => q (h.substr a))`.
+        let prop = Expr::sort(Level::zero());
+        let a_local = self.equality_local(domain.clone())?;
+        let id_prop = Expr::lam(
+            Name::from_components(["x"]),
+            prop.clone(),
+            Expr::bvar(0).expect("bound variable"),
+            BinderInfo::Default,
+        );
+        let mut h_substr_a =
+            Expr::const_(Name::from_components(["Eq", "substr"]), vec![Level::one()]);
+        for arg in [
+            prop.clone(),
+            id_prop,
+            domain.clone(),
+            old_domain.clone(),
+            evidence.value.clone(),
+            Expr::fvar(a_local.id.clone()),
+        ] {
+            h_substr_a = Expr::app(h_substr_a, arg);
+        }
+        let mut pred_unwrapped = &pred;
+        while let ExprNode::MData { expr, .. } = pred_unwrapped.node() {
+            pred_unwrapped = expr;
+        }
+        let next_pred = if let ExprNode::Lam {
+            binder_name,
+            body,
+            binder_info,
+            ..
+        } = pred_unwrapped.node()
+        {
+            let opened = self.substitute(body, &h_substr_a)?;
+            let next_body = opened
+                .abstract_fvar(&a_local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            Expr::lam(binder_name.clone(), domain.clone(), next_body, *binder_info)
+        } else {
+            let opened = Expr::app(pred.clone(), h_substr_a);
+            let next_body = opened
+                .abstract_fvar(&a_local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            Expr::lam(
+                Name::from_components(["a"]),
+                domain.clone(),
+                next_body,
+                BinderInfo::Default,
+            )
+        };
+        let next = Expr::app(
+            Expr::app(
+                Expr::const_(Name::from_components(["Exists"]), vec![Level::zero()]),
+                domain.clone(),
+            ),
+            next_pred,
+        );
+        let mut value = Expr::const_(Name::from_components(["exists_prop_congr_dom"]), Vec::new());
+        for arg in [old_domain, domain, evidence.value, pred] {
+            value = Expr::app(value, arg);
+        }
+        Ok((
+            next.clone(),
+            Typed {
+                value,
+                type_: equality::equation(Level::one(), prop, frame.binder.clone(), next),
+            },
+        ))
+    }
+
+    /// Whether `env` declares canonical `Init.SimpLemmas.exists_prop_congr_dom` and `Eq.substr`.
+    pub(in crate::source::tactics::rewrite::simplify) fn has_canonical_exists_prop_congr_dom(
+        &self,
+    ) -> bool {
+        let Some(info) = self
+            .txn
+            .env
+            .find(&Name::from_components(["exists_prop_congr_dom"]))
+        else {
+            return false;
+        };
+        if !self
+            .txn
+            .env
+            .contains(&Name::from_components(["Eq", "substr"]))
+        {
+            return false;
+        }
+        if matches!(info, ConstantInfo::Axiom(a) if a.is_unsafe)
+            || matches!(info, ConstantInfo::Defn(d) if d.safety != fln_env::constants::DefinitionSafety::Safe)
+        {
+            return false;
+        }
+        let val = info.constant_val();
+        if !val.level_params.is_empty() {
+            return false;
+        }
+        let is_prop =
+            |e: &Expr| matches!(e.node(), ExprNode::Sort { level } if level.normalize().is_zero());
+        let is_bvar = |e: &Expr, expected: u32| matches!(e.node(), ExprNode::BVar { idx } if *idx == expected);
+        let ExprNode::ForallE {
+            binder_type: p1_ty,
+            body: b1,
+            ..
+        } = val.type_.node()
+        else {
+            return false;
+        };
+        let ExprNode::ForallE {
+            binder_type: p2_ty,
+            body: b2,
+            ..
+        } = b1.node()
+        else {
+            return false;
+        };
+        let ExprNode::ForallE {
+            binder_type: h_ty,
+            body: b3,
+            ..
+        } = b2.node()
+        else {
+            return false;
+        };
+        let ExprNode::ForallE {
+            binder_type: q_ty,
+            body: concl,
+            ..
+        } = b3.node()
+        else {
+            return false;
+        };
+        if !is_prop(p1_ty) || !is_prop(p2_ty) {
+            return false;
+        }
+        let Some((h_lvl, h_dom, h_lhs, h_rhs)) = equality_target(h_ty) else {
+            return false;
+        };
+        if h_lvl.normalize() != Level::one()
+            || !is_prop(&h_dom)
+            || !is_bvar(&h_lhs, 1)
+            || !is_bvar(&h_rhs, 0)
+        {
+            return false;
+        }
+        if !matches!(q_ty.node(), ExprNode::ForallE { binder_type, body, .. } if is_bvar(binder_type, 2) && is_prop(body))
+        {
+            return false;
+        }
+        let Some((c_lvl, c_dom, c_lhs, c_rhs)) = equality_target(concl) else {
+            return false;
+        };
+        c_lvl.normalize() == Level::one()
+            && is_prop(&c_dom)
+            && exists_prop_app(&c_lhs).is_some_and(|(dom, _)| is_bvar(dom, 3))
+            && exists_prop_app(&c_rhs).is_some_and(|(dom, _)| is_bvar(dom, 2))
+    }
+
+    /// Whether `env` declares canonical `Init.SimpLemmas.forall_prop_congr_dom` and `Eq.substr`.
+    pub(in crate::source::tactics::rewrite::simplify) fn has_canonical_forall_prop_congr_dom(
+        &self,
+    ) -> bool {
+        let Some(info) = self
+            .txn
+            .env
+            .find(&Name::from_components(["forall_prop_congr_dom"]))
+        else {
+            return false;
+        };
+        if !self
+            .txn
+            .env
+            .contains(&Name::from_components(["Eq", "substr"]))
+        {
+            return false;
+        }
+        if matches!(info, ConstantInfo::Axiom(a) if a.is_unsafe)
+            || matches!(info, ConstantInfo::Defn(d) if d.safety != fln_env::constants::DefinitionSafety::Safe)
+        {
+            return false;
+        }
+        let val = info.constant_val();
+        if !val.level_params.is_empty() {
+            return false;
+        }
+        let is_prop =
+            |e: &Expr| matches!(e.node(), ExprNode::Sort { level } if level.normalize().is_zero());
+        let is_bvar = |e: &Expr, expected: u32| matches!(e.node(), ExprNode::BVar { idx } if *idx == expected);
+        let ExprNode::ForallE {
+            binder_type: p1_ty,
+            body: b1,
+            ..
+        } = val.type_.node()
+        else {
+            return false;
+        };
+        let ExprNode::ForallE {
+            binder_type: p2_ty,
+            body: b2,
+            ..
+        } = b1.node()
+        else {
+            return false;
+        };
+        let ExprNode::ForallE {
+            binder_type: h_ty,
+            body: b3,
+            ..
+        } = b2.node()
+        else {
+            return false;
+        };
+        let ExprNode::ForallE {
+            binder_type: q_ty,
+            body: concl,
+            ..
+        } = b3.node()
+        else {
+            return false;
+        };
+        if !is_prop(p1_ty) || !is_prop(p2_ty) {
+            return false;
+        }
+        let Some((h_lvl, h_dom, h_lhs, h_rhs)) = equality_target(h_ty) else {
+            return false;
+        };
+        if h_lvl.normalize() != Level::one()
+            || !is_prop(&h_dom)
+            || !is_bvar(&h_lhs, 1)
+            || !is_bvar(&h_rhs, 0)
+        {
+            return false;
+        }
+        if !matches!(q_ty.node(), ExprNode::ForallE { binder_type, body, .. } if is_bvar(binder_type, 2) && is_prop(body))
+        {
+            return false;
+        }
+        let Some((c_lvl, c_dom, c_lhs, c_rhs)) = equality_target(concl) else {
+            return false;
+        };
+        c_lvl.normalize() == Level::one()
+            && is_prop(&c_dom)
+            && matches!(c_lhs.node(), ExprNode::ForallE { binder_type, .. } if is_bvar(binder_type, 3))
+            && matches!(c_rhs.node(), ExprNode::ForallE { binder_type, .. } if is_bvar(binder_type, 2))
     }
 
     /// Whether `rules` rewrite `α → True` to `True`, as the pin's `implies_true`
