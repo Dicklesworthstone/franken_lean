@@ -33,6 +33,22 @@ impl AuxNames {
         &self.prefix
     }
 
+    pub(in crate::source) fn has_parents(&self) -> bool {
+        !self.parents.is_empty()
+    }
+
+    pub(in crate::source) fn indexed_name(&self, base: &Name, index: usize) -> Name {
+        self.parents
+            .iter()
+            .rev()
+            .copied()
+            .chain(std::iter::once(index as u64))
+            .fold(base.clone(), |name, idx| match name.leaf_view() {
+                LeafView::Str(last) => Name::str(name.parent(), format!("{last}_{idx}")),
+                _ => Name::str(name, format!("_{idx}")),
+            })
+    }
+
     pub(in crate::source) fn new(prefix: Name, child: bool) -> Self {
         Self {
             prefix,

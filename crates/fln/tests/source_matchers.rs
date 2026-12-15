@@ -1081,3 +1081,139 @@ theorem gridVal_eval : gridVal 0 0 (Grid.mk 0 0 99) = 99 := rfl
     }
     assert_eq!(after.logical_root(&KVMap::new()), root);
 }
+
+#[test]
+fn named_equation_discriminants_and_theorem_matchers_match_pin() {
+    let after = check(
+        &with_unit(),
+        r#"
+inductive Flag : Type where
+  | off
+  | on
+
+def zeroBranch (n : Nat) (h : n = Nat.zero) : Nat := n
+def succBranch (n k : Nat) (h : n = Nat.succ k) : Nat := k
+
+def predecessor (n : Nat) : Nat :=
+  match h : n with
+  | Nat.zero => zeroBranch n h
+  | Nat.succ k => succBranch n k h
+
+theorem predecessor_eval : predecessor 5 = 4 := rfl
+
+def classify (f : Flag) : Nat :=
+  match h : f with
+  | Flag.off => 0
+  | Flag.on => 1
+
+def anonClassify (f : Flag) : Nat :=
+  match _ : f with
+  | Flag.off => 0
+  | Flag.on => 1
+
+theorem classify_eval : classify Flag.on = 1 := rfl
+theorem anon_eval : anonClassify Flag.off = 0 := rfl
+
+theorem dependent (n : Nat) : n = n :=
+  match h : n with
+  | Nat.zero => rfl
+  | Nat.succ k => rfl
+
+theorem flag_self : forall f : Flag, f = f
+  | Flag.on => by
+    have h : Flag.on = Flag.on := rfl
+    exact h
+  | Flag.off => rfl
+
+def applyFlag (g : Flag -> Nat) (f : Flag) : Nat := g f
+theorem header_match : applyFlag (fun | Flag.on => 1 | Flag.off => 2) Flag.on = 1 := rfl
+"#,
+    );
+    let env = after.environment();
+
+    // `def predecessor` declares `predecessor.match_1` with `h` fields `[1, 2]`.
+    let pred_row = fln_elab::source::matcher::journal::find(env, &name("predecessor.match_1"))
+        .unwrap()
+        .expect("predecessor.match_1 must be declared for match h : n");
+    assert_eq!(
+        (
+            pred_row.num_params,
+            pred_row.num_discrs,
+            pred_row.alt_fields,
+            pred_row.u_elim_pos
+        ),
+        (0, 1, vec![1, 2], Some(0))
+    );
+    let Some(ConstantInfo::Defn(pred_def)) = env.find(&name("predecessor")) else {
+        panic!("predecessor missing");
+    };
+    assert!(mentions(&pred_def.value, &name("predecessor.match_1")));
+
+    // `def classify` declares `classify.match_1` (`[1, 1]`), and `anonClassify` (`match _ : f`)
+    // shares `classify.match_1`.
+    let class_row = fln_elab::source::matcher::journal::find(env, &name("classify.match_1"))
+        .unwrap()
+        .expect("classify.match_1 must be declared for match h : f");
+    assert_eq!(
+        (
+            class_row.num_params,
+            class_row.num_discrs,
+            class_row.alt_fields
+        ),
+        (0, 1, vec![1, 1])
+    );
+    assert!(env.find(&name("anonClassify.match_1")).is_none());
+    let Some(ConstantInfo::Defn(anon_def)) = env.find(&name("anonClassify")) else {
+        panic!("anonClassify missing");
+    };
+    assert!(mentions(&anon_def.value, &name("classify.match_1")));
+
+    // Theorem proof bodies use Lean's child DeclNameGenerator (`match_1_1`), whereas a match in a
+    // theorem's header/type uses the parent generator (`match_1`).
+    let dep_row = fln_elab::source::matcher::journal::find(env, &name("dependent.match_1_1"))
+        .unwrap()
+        .expect("dependent.match_1_1 must be declared for theorem proof-body match h : n");
+    assert_eq!(
+        (
+            dep_row.num_params,
+            dep_row.num_discrs,
+            dep_row.alt_fields,
+            dep_row.u_elim_pos
+        ),
+        (0, 1, vec![1, 2], None)
+    );
+    assert!(env.find(&name("dependent.match_1")).is_none());
+
+    let flag_row = fln_elab::source::matcher::journal::find(env, &name("flag_self.match_1_1"))
+        .unwrap()
+        .expect("flag_self.match_1_1 must be declared for equation-style theorem");
+    assert_eq!(
+        (
+            flag_row.num_params,
+            flag_row.num_discrs,
+            flag_row.alt_fields,
+            flag_row.u_elim_pos
+        ),
+        (0, 1, vec![0, 0], None)
+    );
+    assert!(env.find(&name("flag_self.match_1")).is_none());
+
+    assert!(env.find(&name("header_match.match_1")).is_some());
+    assert!(env.find(&name("header_match.match_1_1")).is_none());
+
+    // Negative controls: wrong values and mismatched equality types must fail cleanly.
+    let root = after.logical_root(&KVMap::new());
+    for bad in [
+        "theorem bad_pred : predecessor 5 = 5 := rfl",
+        "theorem bad_class : classify Flag.on = 0 := rfl",
+        "theorem bad_h (n : Nat) : n = n := match h : n with | Nat.zero => h | Nat.succ k => h",
+    ] {
+        assert!(
+            after
+                .check_source_files(&[bad.as_bytes()], &KVMap::new(), limits())
+                .is_err(),
+            "invalid statement must be refused: {bad}"
+        );
+    }
+    assert_eq!(after.logical_root(&KVMap::new()), root);
+}

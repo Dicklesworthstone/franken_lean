@@ -293,12 +293,13 @@ thread_local! {
     static INDEX_CACHE: RefCell<IndexCache> = const { RefCell::new(None) };
 }
 
-/// Whether `name` has the shape of a matcher's name, `….match_<n>`: the cheap test before
-/// the journal is read.
+/// Whether `name` has the shape of a matcher's name, `….match_<n>` or a forked child
+/// generator's `….match_<p>_<n>`: the cheap test before the journal is read.
 pub fn matcher_shaped(name: &Name) -> bool {
     matches!(name.leaf_view(), LeafView::Str(leaf)
-    if leaf.strip_prefix("match_").is_some_and(|index| {
-        !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+    if leaf.strip_prefix("match_").is_some_and(|rest| {
+        rest.split('_')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     }))
 }
 

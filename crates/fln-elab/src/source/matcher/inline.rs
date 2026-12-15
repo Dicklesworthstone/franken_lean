@@ -7,7 +7,7 @@
 //! engine for full dual-checker admission.
 use super::*;
 use crate::source::equation_theorems::capture::{
-    self, PatternBuilder, WrittenAlternative, mentions,
+    self, PatternBuilder, WrittenAlternative, WrittenDiscriminant, mentions,
 };
 
 impl Context {
@@ -29,7 +29,7 @@ impl Context {
             && self.root_def_match_syntax != Some(std::ptr::from_ref(original).addr())
             && self.txn.env.contains(&name("Unit"))
             && self.txn.env.contains(&name("Unit.unit"))
-            && capture::match_parts(node).is_some()
+            && capture::match_parts_with_eqs(node).is_some()
     }
 
     /// Attempt to elaborate a written `Term.match` expression as an application of a declared
@@ -57,7 +57,7 @@ impl Context {
         if !self.txn.env.contains(&name("Unit")) || !self.txn.env.contains(&name("Unit.unit")) {
             return Ok(None);
         }
-        let Some((discr_syntaxes, alt_syntaxes)) = capture::match_parts(syntax) else {
+        let Some((discr_syntaxes, alt_syntaxes)) = capture::match_parts_with_eqs(syntax) else {
             return Ok(None);
         };
         let owner_name = if self.inline_matcher_as_auxiliary {
@@ -105,7 +105,7 @@ impl Context {
     fn try_elaborate_inline_matcher_in(
         &mut self,
         owner_name: &Name,
-        discr_syntaxes: &[&Syntax],
+        discr_syntaxes: &[WrittenDiscriminant<'_>],
         alt_syntaxes: &[WrittenAlternative<'_>],
         expected: Option<&Expr>,
         finish: bool,
@@ -123,9 +123,9 @@ impl Context {
         let mut discriminants = Vec::with_capacity(discr_syntaxes.len());
         let mut motive_names = Vec::with_capacity(discr_syntaxes.len());
         let mut used_param_positions = Vec::new();
-        for (col, discr_syntax) in discr_syntaxes.iter().enumerate() {
+        for (col, discr) in discr_syntaxes.iter().enumerate() {
             self.tick()?;
-            let typed = self.term(discr_syntax, None)?;
+            let typed = self.term(discr.term, None)?;
             let discr_value = self.instantiate(&typed.value)?;
             let mut discr_type = self.instantiate(&typed.type_)?;
             if discr_type.has_expr_mvar() {
@@ -166,12 +166,16 @@ impl Context {
                     }
                 }
             }
+            if discr.h_name.is_some() && parameter.is_none() {
+                return Ok(None);
+            }
             discriminants.push(Discriminant {
                 value: discr_value,
                 type_: discr_type,
                 parameter,
                 binder_info: BinderInfo::Default,
                 is_index: false,
+                h_name: discr.h_name.clone(),
             });
             motive_names.push(m_name);
         }
@@ -206,6 +210,51 @@ impl Context {
                     return Ok(None);
                 };
                 elaborated_pats.push(pat);
+            }
+            let mut h_fields: Vec<Option<FVarId>> = vec![None; discriminants.len()];
+            for (col, (discr, pat)) in discriminants.iter().zip(&elaborated_pats).enumerate() {
+                let Some(h_name) = &discr.h_name else {
+                    continue;
+                };
+                let Some(pos) = discr.parameter else {
+                    self.txn.lctx.truncate(opened);
+                    return Ok(None);
+                };
+                if !self.txn.env.contains(&Name::from_components(["Eq"])) {
+                    self.txn.lctx.truncate(opened);
+                    return Ok(None);
+                }
+                let Some(u) = self.sort_level_of_type(&discr.type_)? else {
+                    self.txn.lctx.truncate(opened);
+                    return Ok(None);
+                };
+                let eq_ty = Expr::app(
+                    Expr::app(
+                        Expr::app(
+                            Expr::const_(Name::from_components(["Eq"]), vec![u]),
+                            discr.type_.clone(),
+                        ),
+                        Expr::fvar(locals[pos].clone()),
+                    ),
+                    pat.clone(),
+                );
+                let h_id = FVarId(self.fresh_name()?);
+                let anonymous = h_name.is_anonymous();
+                let field_name = if anonymous {
+                    Name::from_components(["h"])
+                } else {
+                    h_name.clone()
+                };
+                let lctx_name = if anonymous {
+                    self.fresh_inaccessible(&field_name)?
+                } else {
+                    h_name.clone()
+                };
+                self.txn
+                    .lctx
+                    .add_param(h_id.clone(), lctx_name, eq_ty, BinderInfo::Default);
+                builder.fields.push((h_id.clone(), field_name));
+                h_fields[col] = Some(h_id);
             }
             // Bind `x@p` aliases for RHS elaboration, then inline them back.
             let mut lets = Vec::new();
@@ -280,6 +329,7 @@ impl Context {
                 fields,
                 patterns,
                 rhs,
+                h_fields,
             });
         }
 

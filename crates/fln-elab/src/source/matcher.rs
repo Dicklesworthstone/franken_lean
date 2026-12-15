@@ -41,6 +41,8 @@ pub(in crate::source) struct Arm {
     pub fields: Vec<LocalDecl>,
     pub patterns: Vec<Expr>,
     pub rhs: Expr,
+    /// Optional per-discriminant equality-hypothesis field IDs (`match h : x with`).
+    pub h_fields: Vec<Option<FVarId>>,
 }
 
 /// One discriminant of a recorded root `match`, over the definition's opened parameters.
@@ -57,6 +59,8 @@ pub(in crate::source) struct Discriminant {
     /// inductive discriminant (its column carries inaccessible index patterns refined
     /// when the indexed inductive is case-split via `casesOn`).
     pub is_index: bool,
+    /// Optional equality binder name for `match h : x with` discriminants.
+    pub h_name: Option<Name>,
 }
 
 /// A recorded root `match` of a definition, over its opened parameters.
@@ -656,16 +660,57 @@ impl Context {
             }
             discriminant_types.push(type_);
         }
+        let has_named_eq = discriminants.iter().any(|discr| discr.h_name.is_some());
+        if has_named_eq {
+            for required in ["Eq", "Eq.refl"] {
+                if !self.txn.env.contains(&name(required)) {
+                    return Ok(None);
+                }
+            }
+            for (j, discr) in discriminants.iter().enumerate() {
+                if discr.h_name.is_some() {
+                    if discr.is_index || discr.parameter.is_none() {
+                        return Ok(None);
+                    }
+                    let pos = discr.parameter.unwrap();
+                    let discr_fvar = &parameters[pos];
+                    if discriminants
+                        .iter()
+                        .enumerate()
+                        .any(|(k, other)| k != j && mentions(&other.type_, discr_fvar))
+                    {
+                        return Ok(None);
+                    }
+                    if !arms.iter().all(|arm| {
+                        arm.h_fields
+                            .get(j)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|h_id| arm.fields.iter().any(|f| &f.id == h_id))
+                    }) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
         // Patterns and arm field types are elaborated after substituting earlier
         // discriminants with their patterns, so they must not mention any parameter
-        // discriminant directly.
+        // discriminant directly (except a `match h : x` equality field mentioning `x`).
         for arm in arms {
-            for root in arm
-                .patterns
-                .iter()
-                .chain(arm.fields.iter().map(|field| &field.type_))
-            {
+            for root in &arm.patterns {
                 if param_discriminants.iter().any(|id| mentions(root, id)) {
+                    return Ok(None);
+                }
+            }
+            for field in &arm.fields {
+                let allowed_discr = arm.h_fields.iter().enumerate().find_map(|(j, h_id)| {
+                    (h_id.as_ref() == Some(&field.id))
+                        .then(|| discriminants[j].parameter.map(|p| &parameters[p]))
+                        .flatten()
+                });
+                if param_discriminants
+                    .iter()
+                    .any(|id| Some(id) != allowed_discr && mentions(&field.type_, id))
+                {
                     return Ok(None);
                 }
             }
@@ -755,6 +800,7 @@ impl Context {
         // match whose sole pattern is an explicit identifier variable expands via
         // `expandSimpleMatch` (`let y := discr; rhs`) without declaring a matcher.
         if discriminants.len() == 1
+            && discriminants[0].h_name.is_none()
             && rows.len() == 1
             && let [Pattern::Variable(Some(var_id))] = rows[0].patterns.as_slice()
             && arms[0].fields.iter().any(|field| {
@@ -842,6 +888,22 @@ impl Context {
                     goal,
                     BinderInfo::Default,
                 )
+            } else if has_named_eq {
+                let mut alt_fields = arm.fields.clone();
+                for field in &mut alt_fields {
+                    for (j, discr) in discriminants.iter().enumerate() {
+                        if discr.h_name.is_some()
+                            && let Some(pos) = discr.parameter
+                        {
+                            field.type_ = replace(
+                                &field.type_,
+                                &parameters[pos],
+                                &Expr::fvar(matcher_discriminants[j].clone()),
+                            )?;
+                        }
+                    }
+                }
+                self.close_arm_fields(&alt_fields, goal, Binder::Pi)?
             } else {
                 self.close_arm_fields(&arm.fields, goal, Binder::Pi)?
             };
@@ -864,13 +926,107 @@ impl Context {
             alternatives: alternatives.clone(),
             motive_level: motive_level.clone(),
         };
-        let vars: Vec<Expr> = matcher_discriminants
-            .iter()
-            .cloned()
-            .map(Expr::fvar)
-            .collect();
-        let Some(body) = self.compile_match(&plan, vars, rows, goal.clone(), 0)? else {
-            return Ok(None);
+        let body = if !has_named_eq {
+            let vars: Vec<Expr> = matcher_discriminants
+                .iter()
+                .cloned()
+                .map(Expr::fvar)
+                .collect();
+            let Some(body) = self.compile_match(&plan, vars, rows, goal.clone(), 0)? else {
+                return Ok(None);
+            };
+            body
+        } else {
+            let eq_checkpoint = self.txn.lctx.len();
+            let mut compile_vars: Vec<Expr> = Vec::with_capacity(discriminants.len() * 2);
+            let mut eq_splits: Vec<(usize, FVarId, FVarId, Expr, Level)> = Vec::new();
+            for (j, ((discr, type_), binder)) in discriminants
+                .iter()
+                .zip(&discriminant_types)
+                .zip(motive_names)
+                .enumerate()
+            {
+                if let Some(h_name) = &discr.h_name {
+                    let Some(u_j) = self.sort_level_of_type(type_)? else {
+                        self.txn.lctx.truncate(eq_checkpoint);
+                        return Ok(None);
+                    };
+                    let split_id = FVarId(self.fresh_name()?);
+                    self.txn.lctx.add_param(
+                        split_id.clone(),
+                        binder.clone(),
+                        type_.clone(),
+                        BinderInfo::Default,
+                    );
+                    let h_eq_id = FVarId(self.fresh_name()?);
+                    let eq_ty = app(
+                        constant("Eq", vec![u_j.clone()]),
+                        [
+                            type_.clone(),
+                            Expr::fvar(matcher_discriminants[j].clone()),
+                            Expr::fvar(split_id.clone()),
+                        ],
+                    );
+                    self.txn.lctx.add_param(
+                        h_eq_id.clone(),
+                        h_name.clone(),
+                        eq_ty,
+                        BinderInfo::Default,
+                    );
+                    compile_vars.push(Expr::fvar(split_id.clone()));
+                    eq_splits.push((j, split_id, h_eq_id, type_.clone(), u_j));
+                } else {
+                    compile_vars.push(Expr::fvar(matcher_discriminants[j].clone()));
+                }
+            }
+            let compile_goal = compile_vars
+                .iter()
+                .fold(Expr::fvar(motive.clone()), |head, var| {
+                    Expr::app(head, var.clone())
+                });
+            for (j, _, h_eq_id, _, _) in &eq_splits {
+                compile_vars.push(Expr::fvar(h_eq_id.clone()));
+                for row in &mut rows {
+                    let Some(Some(arm_h_id)) = arms[row.arm].h_fields.get(*j) else {
+                        self.txn.lctx.truncate(eq_checkpoint);
+                        return Ok(None);
+                    };
+                    row.patterns.push(Pattern::Variable(Some(arm_h_id.clone())));
+                }
+            }
+            let compiled = match self.compile_match(&plan, compile_vars, rows, compile_goal, 0) {
+                Ok(Some(body)) => body,
+                Ok(None) => {
+                    self.txn.lctx.truncate(eq_checkpoint);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.txn.lctx.truncate(eq_checkpoint);
+                    return Err(err);
+                }
+            };
+            let mut wrap_locals = Vec::with_capacity(eq_splits.len() * 2);
+            for (_, split_id, _, _, _) in &eq_splits {
+                wrap_locals.push(split_id.clone());
+            }
+            for (_, _, h_eq_id, _, _) in &eq_splits {
+                wrap_locals.push(h_eq_id.clone());
+            }
+            let mut wrapped = self.close_over(&wrap_locals, compiled, Binder::Lam)?;
+            self.txn.lctx.truncate(eq_checkpoint);
+            for (j, _, _, _, _) in &eq_splits {
+                wrapped = Expr::app(wrapped, Expr::fvar(matcher_discriminants[*j].clone()));
+            }
+            for (j, _, _, type_, u_j) in &eq_splits {
+                wrapped = Expr::app(
+                    wrapped,
+                    app(
+                        constant("Eq.refl", vec![u_j.clone()]),
+                        [type_.clone(), Expr::fvar(matcher_discriminants[*j].clone())],
+                    ),
+                );
+            }
+            wrapped
         };
         if !alternatives.iter().all(|alt| mentions(&body, alt)) {
             return Ok(None);
@@ -946,9 +1102,17 @@ impl Context {
         let (matcher_name, declaration) = match &shared {
             Some(row) => (row.matcher.clone(), None),
             None => {
+                let match_base = Name::str(owner_name.clone(), "match");
+                let child_aux = self
+                    .aux_names
+                    .as_ref()
+                    .filter(|aux| aux.prefix() == owner_name && aux.has_parents());
                 let mut index = 1usize;
                 let matcher_name = loop {
-                    let candidate = Name::str(owner_name.clone(), format!("match_{index}"));
+                    let candidate = match child_aux {
+                        Some(aux) => aux.indexed_name(&match_base, index),
+                        None => Name::str(owner_name.clone(), format!("match_{index}")),
+                    };
                     if !self.txn.env.contains(&candidate)
                         && !self
                             .generated_name_environment
@@ -1021,7 +1185,9 @@ impl Context {
             // untouched in branch bodies (`tests/elab/splitIssue.lean`).
             let mut rhs = self.instantiate(&arm.rhs)?;
             for (discr, pattern) in discriminants.iter().zip(&arm.patterns) {
-                if let Some(position) = discr.parameter {
+                if discr.h_name.is_none()
+                    && let Some(position) = discr.parameter
+                {
                     rhs = replace(&rhs, &parameters[position], pattern)?;
                 }
             }
@@ -2469,7 +2635,10 @@ impl Context {
         Ok(Some(application))
     }
 
-    fn sort_level_of_type(&mut self, ty: &Expr) -> Result<Option<Level>, NatDefinitionElabError> {
+    pub(in crate::source) fn sort_level_of_type(
+        &mut self,
+        ty: &Expr,
+    ) -> Result<Option<Level>, NatDefinitionElabError> {
         let Some(sort) = self.known_type(ty)? else {
             return Ok(None);
         };

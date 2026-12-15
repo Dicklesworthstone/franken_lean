@@ -31,6 +31,13 @@ use fln_env::constants::{ConstantInfo, DefinitionVal};
 /// One elaborated alternative, over the opened parameters.
 use crate::source::matcher::Arm as Alternative;
 
+/// A written discriminant in a `Term.match` expression: its optional `h :`
+/// equality binder name and its discriminant term syntax.
+pub(in crate::source) struct WrittenDiscriminant<'a> {
+    pub h_name: Option<Name>,
+    pub term: &'a Syntax,
+}
+
 /// Per-written-discriminant metadata for an indexed inductive discriminant:
 /// its expected index expressions (from the discriminant's type) and the
 /// prepended discriminant column indices for any free parameter FVars embedded
@@ -136,7 +143,7 @@ impl Context {
         self.equation_patterns = None;
         self.equation_macros = self
             .equation_pattern_source
-            .and_then(|_| match_parts(body))
+            .and_then(|_| match_parts_with_eqs(body))
             .map(|(_, alternatives)| super::macro_replay::Rows::new(&alternatives));
         self.equation_macro_work = self
             .equation_macros
@@ -154,7 +161,7 @@ impl Context {
         sections: usize,
     ) -> Result<Option<Captured>, NatDefinitionElabError> {
         let body = under_lambdas(body);
-        let Some((discriminants, mut alternatives)) = match_parts(body) else {
+        let Some((discriminants, mut alternatives)) = match_parts_with_eqs(body) else {
             return Ok(None);
         };
         let prepared = (self.equation_pattern_source == Some(std::ptr::from_ref(body).addr()))
@@ -236,7 +243,7 @@ impl Context {
     fn capture(
         &mut self,
         definition: &DefinitionVal,
-        discriminants: &[&Syntax],
+        discriminants: &[WrittenDiscriminant<'_>],
         alternatives: &[(Vec<&Syntax>, &Syntax)],
         sections: usize,
         macros: Option<&super::macro_replay::Rows>,
@@ -316,10 +323,11 @@ impl Context {
             recursion.push(id);
         }
         recursion.push(self.bind_typed_predefinition(name, name.clone(), applied)?);
+        let has_named_eq = discriminants.iter().any(|discr| discr.h_name.is_some());
         let mut positions = Vec::new();
         let mut all_param_discrs = true;
-        for term in discriminants {
-            if let Syntax::Ident { val, .. } = term
+        for discr in discriminants {
+            if let Syntax::Ident { val, .. } = discr.term
                 && let Some(position) = parameters.iter().rposition(|id| {
                     self.txn
                         .lctx
@@ -333,6 +341,9 @@ impl Context {
                 all_param_discrs = false;
                 break;
             }
+        }
+        if has_named_eq && !all_param_discrs {
+            return Ok(None);
         }
         let written_positions = positions;
         let written_discr_count = written_positions.len();
@@ -349,7 +360,8 @@ impl Context {
             //    prepend those index parameters in order (matching `Match.addDepDiscrs`).
             // 3. Append any remaining parameters whose types transitively mention
             //    an active discriminant as trailing dependent discriminants.
-            let skip_simple_single = if written_discr_count == 1
+            let skip_simple_single = if !has_named_eq
+                && written_discr_count == 1
                 && alternatives.len() == 1
                 && let [ident @ Syntax::Ident { val, .. }] = alternatives[0].0.as_slice()
                 && !val.is_anonymous()
@@ -381,6 +393,9 @@ impl Context {
                     };
                     if inductive.num_indices == 0 {
                         continue;
+                    }
+                    if has_named_eq {
+                        return Ok(None);
                     }
                     let mut all_wild_or_var = true;
                     for (arm_patterns, _) in alternatives {
@@ -468,6 +483,12 @@ impl Context {
                     .ok_or_else(|| failure(SourceInferenceError::Scope))?;
                 let type_ = local.type_.clone();
                 let is_index = index < prepended_count;
+                let h_name =
+                    if index >= prepended_count && index < prepended_count + written_discr_count {
+                        discriminants[index - prepended_count].h_name.clone()
+                    } else {
+                        None
+                    };
                 let binder_info = if index < prepended_count + written_discr_count {
                     BinderInfo::Default
                 } else {
@@ -479,13 +500,16 @@ impl Context {
                     parameter: Some(position),
                     binder_info,
                     is_index,
+                    h_name,
                 });
             }
             out
         } else {
             let mut out = Vec::with_capacity(discriminants.len());
-            for term in discriminants {
-                let elaborated_discr = self.term(term, None).and_then(|typed| self.finish(typed));
+            for discr in discriminants {
+                let elaborated_discr = self
+                    .term(discr.term, None)
+                    .and_then(|typed| self.finish(typed));
                 let Some(typed) = super::macro_replay::capture_result(elaborated_discr)? else {
                     return Ok(None);
                 };
@@ -507,6 +531,7 @@ impl Context {
                     parameter: None,
                     binder_info: BinderInfo::Default,
                     is_index: false,
+                    h_name: None,
                 });
             }
             out
@@ -658,7 +683,7 @@ impl Context {
             arms: &elaborated,
         })?;
         Ok(Some(Captured {
-            record: Some(Record {
+            record: (!has_named_eq).then_some(Record {
                 declaration: definition.base.name.clone(),
                 arity: parameters.len(),
                 discriminants: positions,
@@ -834,6 +859,48 @@ impl Context {
             };
             elaborated.push(pat);
         }
+        let mut h_fields: Vec<Option<FVarId>> = vec![None; discriminants.len()];
+        for (column, (discr, pattern)) in discriminants.iter().zip(&elaborated).enumerate() {
+            let Some(h_name) = &discr.h_name else {
+                continue;
+            };
+            let Some(pos) = discr.parameter else {
+                return Ok(None);
+            };
+            if !self.txn.env.contains(&Name::from_components(["Eq"])) {
+                return Ok(None);
+            }
+            let Some(u) = self.sort_level_of_type(&discr.type_)? else {
+                return Ok(None);
+            };
+            let eq_ty = Expr::app(
+                Expr::app(
+                    Expr::app(
+                        Expr::const_(Name::from_components(["Eq"]), vec![u]),
+                        discr.type_.clone(),
+                    ),
+                    Expr::fvar(parameters[pos].clone()),
+                ),
+                pattern.clone(),
+            );
+            let h_id = FVarId(self.fresh_name()?);
+            let anonymous = h_name.is_anonymous();
+            let field_name = if anonymous {
+                Name::from_components(["h"])
+            } else {
+                h_name.clone()
+            };
+            let lctx_name = if anonymous {
+                self.fresh_inaccessible(&field_name)?
+            } else {
+                h_name.clone()
+            };
+            self.txn
+                .lctx
+                .add_param(h_id.clone(), lctx_name, eq_ty, BinderInfo::Default);
+            builder.fields.push((h_id.clone(), field_name));
+            h_fields[column] = Some(h_id);
+        }
         let mut expected = result.clone();
         for (column, pattern) in elaborated.iter().enumerate() {
             if let Some(position) = discriminants[column].parameter {
@@ -941,6 +1008,7 @@ impl Context {
             fields,
             patterns,
             rhs,
+            h_fields,
         }))
     }
 
@@ -2380,9 +2448,22 @@ pub(in crate::source) fn under_lambdas(mut body: &Syntax) -> &Syntax {
 
 /// The discriminant term syntaxes and alternatives (patterns, right-hand side) of a `match`
 /// with no motive, generalization or `h :` annotations.
+#[allow(dead_code)]
 pub(in crate::source) fn match_parts(
     body: &Syntax,
 ) -> Option<(Vec<&Syntax>, Vec<WrittenAlternative<'_>>)> {
+    let (discrs, alts) = match_parts_with_eqs(body)?;
+    if discrs.iter().any(|discr| discr.h_name.is_some()) {
+        return None;
+    }
+    Some((discrs.into_iter().map(|d| d.term).collect(), alts))
+}
+
+/// The discriminants (including optional `h :` equality binder names) and alternatives of a
+/// `match` with no explicit motive or `generalizing` modifier.
+pub(in crate::source) fn match_parts_with_eqs(
+    body: &Syntax,
+) -> Option<(Vec<WrittenDiscriminant<'_>>, Vec<WrittenAlternative<'_>>)> {
     let args = node_args(body, &parser_kind(&["Term", "match"]))?;
     let [
         keyword,
@@ -2407,10 +2488,28 @@ pub(in crate::source) fn match_parts(
         let [binder, term] = node_args(discriminant, &parser_kind(&["Term", "matchDiscr"]))? else {
             return None;
         };
-        if !null_args(binder)?.is_empty() {
-            return None;
-        }
-        terms.push(term);
+        let h_name = match null_args(binder)? {
+            [] => None,
+            [name_stx, colon] if matches!(colon, Syntax::Atom { val, .. } if val == ":") => {
+                match name_stx {
+                    Syntax::Ident { val, .. } => {
+                        let erased = val.erase_macro_scopes();
+                        if erased.is_anonymous() || !erased.parent().is_anonymous() {
+                            return None;
+                        }
+                        Some(val.clone())
+                    }
+                    _ if is_kind(name_stx, &hole_kind())
+                        || matches!(name_stx, Syntax::Atom { val, .. } if val == "_") =>
+                    {
+                        Some(Name::anonymous())
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        terms.push(WrittenDiscriminant { h_name, term });
     }
     let [rows] = node_args(alternatives, &parser_kind(&["Term", "matchAlts"]))? else {
         return None;
