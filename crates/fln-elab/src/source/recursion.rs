@@ -653,61 +653,18 @@ fn sunfold_regular_height(
     expr: &Expr,
     targets: &[Name],
     target_height: u32,
-) -> ReducibilityHints {
-    let mut max_height = 0u32;
-    let mut stack = vec![expr];
-    let mut seen = HashSet::new();
+) -> Option<ReducibilityHints> {
     let mut remaining = MAX_SUNFOLD_WORK;
-    while let Some(cur) = stack.pop() {
-        let Some(next) = remaining.checked_sub(1) else {
-            break;
-        };
-        remaining = next;
-        if !seen.insert(cur.allocation_identity()) {
-            continue;
-        }
-        match cur.node() {
-            ExprNode::Const { name, .. } => {
-                let h = if targets.contains(name) {
-                    target_height
-                } else {
-                    match env.find(name) {
-                        Some(ConstantInfo::Defn(d)) => match d.hints {
-                            ReducibilityHints::Regular(h) => h,
-                            ReducibilityHints::Opaque | ReducibilityHints::Abbrev => 0,
-                        },
-                        _ => 0,
-                    }
-                };
-                max_height = max_height.max(h);
-            }
-            ExprNode::App { f, a } => {
-                stack.push(a);
-                stack.push(f);
-            }
-            ExprNode::Lam {
-                binder_type, body, ..
-            }
-            | ExprNode::ForallE {
-                binder_type, body, ..
-            } => {
-                stack.push(body);
-                stack.push(binder_type);
-            }
-            ExprNode::LetE {
-                type_, value, body, ..
-            } => {
-                stack.push(body);
-                stack.push(value);
-                stack.push(type_);
-            }
-            ExprNode::MData { expr: inner, .. } | ExprNode::Proj { expr: inner, .. } => {
-                stack.push(inner);
-            }
-            _ => {}
-        }
-    }
-    ReducibilityHints::Regular(max_height.saturating_add(1))
+    height::regular(
+        env,
+        expr,
+        |name| targets.contains(name).then_some(target_height),
+        || {
+            remaining = remaining.checked_sub(1).ok_or(())?;
+            Ok::<_, ()>(())
+        },
+    )
+    .ok()
 }
 
 /// Construct `<f>._sunfold` (`Lean/Elab/PreDefinition/Structural/SmartUnfolding.lean`)
@@ -779,7 +736,7 @@ pub(super) fn structural_smart_unfolding(
         ReducibilityHints::Regular(h) => h,
         ReducibilityHints::Opaque | ReducibilityHints::Abbrev => 0,
     };
-    let hints = sunfold_regular_height(env, &value, targets, target_height);
+    let hints = sunfold_regular_height(env, &value, targets, target_height)?;
     let name = Name::str(definition.base.name.clone(), "_sunfold");
     Some(DefinitionVal {
         base: ConstantVal {
@@ -883,7 +840,7 @@ pub(super) fn structural_smart_unfolding_from_matcher(
         ReducibilityHints::Regular(h) => h,
         ReducibilityHints::Opaque | ReducibilityHints::Abbrev => 0,
     };
-    let hints = sunfold_regular_height(env, &value, targets, target_height);
+    let hints = sunfold_regular_height(env, &value, targets, target_height)?;
     let name = Name::str(definition.base.name.clone(), "_sunfold");
     Some(DefinitionVal {
         base: ConstantVal {
@@ -912,7 +869,7 @@ pub(in crate::source) fn mutual_smart_unfolding(
     if value.has_loose_bvars() || value.has_fvar() {
         return None;
     }
-    let hints = sunfold_regular_height(env, &value, component_names, target_height);
+    let hints = sunfold_regular_height(env, &value, component_names, target_height)?;
     let name = Name::str(original_body.base.name.clone(), "_sunfold");
     Some(DefinitionVal {
         base: ConstantVal {
@@ -2854,7 +2811,7 @@ impl Context {
             .expect("recursive lowering finishes its root"))
     }
 }
-fn children(expr: &Expr) -> [Option<&Expr>; 3] {
+pub(super) fn children(expr: &Expr) -> [Option<&Expr>; 3] {
     match expr.node() {
         ExprNode::App { f, a } => [Some(f), Some(a), None],
         ExprNode::Lam {

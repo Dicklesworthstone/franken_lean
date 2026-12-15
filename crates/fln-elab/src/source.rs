@@ -36,6 +36,7 @@ pub mod equation_theorems;
 mod equations;
 pub mod evaluation;
 pub mod grind_patterns;
+mod height;
 mod inductive;
 mod infer;
 mod instance_command;
@@ -10876,14 +10877,14 @@ fn definition_elaboration(
             .is_some_and(|state| state.reference.is_some());
         let mut definition = DefinitionVal {
             base,
-            value: term.value,
             hints: if recursive {
                 ReducibilityHints::Opaque
             } else if is_abbrev {
                 ReducibilityHints::Abbrev
             } else {
-                ReducibilityHints::Regular(1)
+                context.regular_hints(&term.value)?
             },
+            value: term.value,
             safety: DefinitionSafety::Unsafe,
             all: vec![name.clone()],
         };
@@ -10916,12 +10917,12 @@ fn definition_elaboration(
     } else {
         let mut definition = DefinitionVal {
             base,
-            value: term.value,
             hints: if is_abbrev {
                 ReducibilityHints::Abbrev
             } else {
-                ReducibilityHints::Regular(1)
+                context.regular_hints(&term.value)?
             },
+            value: term.value,
             safety: DefinitionSafety::Safe,
             all: vec![name.clone()],
         };
