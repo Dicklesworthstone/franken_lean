@@ -1353,6 +1353,7 @@ mod tests {
             scope: String::new(),
             entry_type: "git".to_owned(),
             dir: None,
+            copy: false,
             url: Some(repo.to_str().unwrap().to_owned()),
             rev: Some(old_commit.clone()),
             input_rev: Some("release".to_owned()),

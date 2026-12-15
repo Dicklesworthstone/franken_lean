@@ -325,14 +325,14 @@ impl ModuleFacet {
 
 #[derive(Clone, Copy)]
 pub(super) enum BuildCommand {
-    Build,
+    Build { quiet: bool },
     Query,
 }
 
 impl BuildCommand {
     fn failure(self, error: Failure, json: bool) -> MultiplexerOutput {
         match self {
-            Self::Build => error.render(json),
+            Self::Build { .. } => error.render(json),
             Self::Query => error.render_as(json, "fln.lake-query/1", "lake query"),
         }
     }
@@ -1547,12 +1547,7 @@ impl BuildPublication {
             .is_ok()
     }
 
-    fn publish_with(
-        &self,
-        artifacts: &BTreeMap<Name, ModuleArtifacts>,
-        destinations: &BTreeMap<Name, (PathBuf, PathBuf)>,
-        write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
-    ) -> Result<Vec<PathBuf>, Failure> {
+    fn publish_with<T>(&self, publish: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
         use std::sync::atomic::Ordering;
         match self.state.compare_exchange(
             Self::PENDING,
@@ -1560,7 +1555,7 @@ impl BuildPublication {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => publish_locations_with(artifacts, destinations, write),
+            Ok(_) => publish(),
             Err(Self::CANCELLED) => Err(Failure::new(
                 "cancelled",
                 "module build cancelled before artifact publication",
@@ -1664,10 +1659,14 @@ fn build(
     };
     let requested = requested_outputs(&plan, &artifacts, &destinations)?;
     sources.verify_configurations()?;
-    let paths =
-        control
-            .publication
-            .publish_with(&artifacts, &destinations, fln::publish_file_atomic)?;
+    let (paths, warnings) = control.publication.publish_with(|| {
+        let warnings = match command {
+            BuildCommand::Build { .. } => sources.publish_initial_manifest()?,
+            BuildCommand::Query => String::new(),
+        };
+        let paths = publish_locations_with(&artifacts, &destinations, fln::publish_file_atomic)?;
+        Ok((paths, warnings))
+    })?;
     let snapshot = record_snapshot(
         &root,
         &config,
@@ -1691,6 +1690,19 @@ fn build(
         });
         return Ok(MultiplexerOutput {
             stdout,
+            stderr,
+            exit_code: 0,
+        });
+    }
+    if !json && matches!(command, BuildCommand::Build { quiet: true }) {
+        let mut stderr = warnings;
+        if let Err(reason) = snapshot {
+            stderr.push_str(&format!(
+                "lake build: the build snapshot was not written: {reason}\n"
+            ));
+        }
+        return Ok(MultiplexerOutput {
+            stdout: String::new(),
             stderr,
             exit_code: 0,
         });
@@ -1779,13 +1791,19 @@ fn build(
                 .join(",");
             format!(",\"importedMacroBuilds\":[{reports}]")
         };
-        let snapshot = match &snapshot {
+        let mut snapshot = match &snapshot {
             Ok(()) => "\"snapshot\":\"written\"".to_owned(),
             Err(reason) => format!(
                 "\"snapshot\":\"failed\",\"snapshot_reason\":{}",
                 json_string(reason)
             ),
         };
+        if !warnings.is_empty() {
+            snapshot.push_str(&format!(
+                ",\"manifest_warnings\":{}",
+                json_string(&warnings)
+            ));
+        }
         format!(
             "{{\"schema\":\"fln.lake-build/2\",\"status\":\"success\",\"package\":{},\"facet\":{},\"modules_built\":{},\"modules_cached\":{cached_modules},\"module_elaborations\":{elaborated_modules},\"module_checks_reused\":{reused_modules},\"executable_modules\":{executable_count},\"metadata_modules\":{metadata_count},\"artifacts\":[{paths}],\"admission\":\"K1+independent-checker\",\"import_posture\":{},\"imports\":[{imports}]{configuration_imports},\"module_records\":{}{unavailable},\"modules\":[{rows}]{macro_json},{snapshot}}}\n",
             json_string(&config.name),
@@ -1832,7 +1850,11 @@ fn build(
             config.name
         )
     };
-    Ok(MultiplexerOutput::success(output))
+    Ok(MultiplexerOutput {
+        stdout: output,
+        stderr: if json { String::new() } else { warnings },
+        exit_code: 0,
+    })
 }
 
 /// Write the build snapshot `fln build explain` compares against (bead
@@ -2328,11 +2350,17 @@ mod publication_tests {
         let publication = BuildPublication::default();
         assert!(publication.request_cancel());
         let mut writes = 0;
-        for command in [BuildCommand::Build, BuildCommand::Query] {
+        for command in [
+            BuildCommand::Build { quiet: false },
+            BuildCommand::Build { quiet: true },
+            BuildCommand::Query,
+        ] {
             let error = publication
-                .publish_with(&artifacts, &destinations, |bytes, path| {
-                    writes += 1;
-                    fln::publish_file_atomic(bytes, path)
+                .publish_with(|| {
+                    publish_locations_with(&artifacts, &destinations, |bytes, path| {
+                        writes += 1;
+                        fln::publish_file_atomic(bytes, path)
+                    })
                 })
                 .unwrap_err();
             assert_eq!(error.class, "cancelled");
@@ -2371,12 +2399,14 @@ mod publication_tests {
         let publication = BuildPublication::default();
         let mut cancellation_attempted = false;
         let paths = publication
-            .publish_with(&artifacts, &destinations, |bytes, path| {
-                if !cancellation_attempted {
-                    cancellation_attempted = true;
-                    assert!(!publication.request_cancel());
-                }
-                fln::publish_file_atomic(bytes, path)
+            .publish_with(|| {
+                publish_locations_with(&artifacts, &destinations, |bytes, path| {
+                    if !cancellation_attempted {
+                        cancellation_attempted = true;
+                        assert!(!publication.request_cancel());
+                    }
+                    fln::publish_file_atomic(bytes, path)
+                })
             })
             .unwrap_or_else(|error| panic!("{}", error.detail));
         assert!(cancellation_attempted);
@@ -2498,17 +2528,19 @@ mod publication_tests {
         let mut failed = false;
         let publication = BuildPublication::default();
         let error = publication
-            .publish_with(&artifacts, &destinations, |bytes, path| {
-                for root in [&first, &second] {
-                    assert!(root.join(".fln-olean-build.lock").is_file());
-                }
-                fln::publish_file_atomic(bytes, path)?;
-                if path == second.join("B.olean") && !failed {
-                    failed = true;
-                    assert!(!publication.request_cancel());
-                    return Err(std::io::Error::other("failure after dependent publication"));
-                }
-                Ok(())
+            .publish_with(|| {
+                publish_locations_with(&artifacts, &destinations, |bytes, path| {
+                    for root in [&first, &second] {
+                        assert!(root.join(".fln-olean-build.lock").is_file());
+                    }
+                    fln::publish_file_atomic(bytes, path)?;
+                    if path == second.join("B.olean") && !failed {
+                        failed = true;
+                        assert!(!publication.request_cancel());
+                        return Err(std::io::Error::other("failure after dependent publication"));
+                    }
+                    Ok(())
+                })
             })
             .unwrap_err();
         assert!(failed);

@@ -391,7 +391,7 @@ rev = "v4.32.0"
     .unwrap();
     let manifest = fln_lake::update_manifest(&bare).expect("update with no requirements");
     assert_eq!(manifest.name, "math_project");
-    assert_eq!(manifest.version, "1.2.0");
+    assert_eq!(manifest.version, "1.3.0");
     assert!(manifest.packages.is_empty());
     let loaded = fln_lake::Manifest::load_from_dir(&bare)
         .expect("load manifest")
@@ -407,6 +407,7 @@ rev = "v4.32.0"
         scope: String::new(),
         entry_type: "git".to_owned(),
         dir: None,
+        copy: false,
         url: Some("https://github.com/leanprover-community/mathlib4.git".to_owned()),
         rev: Some("81a5d257c8e410db227a6665ed08f64fea08e997".to_owned()),
         input_rev: Some("v4.32.0".to_owned()),
@@ -1034,6 +1035,57 @@ fn manifest_budget_exhaustion_is_distinct_from_invalid_json() {
 }
 
 #[test]
+fn first_load_never_replaces_a_winning_manifest() {
+    let directory = fresh_temp_dir("manifest-first-load");
+    let mut proposed = fln_lake::Manifest::new("app");
+    let first = proposed.create_in_dir(&directory).unwrap();
+    assert_eq!(
+        first,
+        concat!(
+            "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n",
+            " \"packages\": [],\n \"name\": \"app\",\n \"lakeDir\": \".lake\",\n",
+            " \"fixedToolchain\": false}\n"
+        )
+    );
+    proposed
+        .packages
+        .push(update_path_entry("tools", "../tools", false));
+    let error = proposed.create_in_dir(&directory).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(directory.join("lake-manifest.json")).unwrap(),
+        first
+    );
+    proposed.packages[0].copy = true;
+    let copied = proposed.to_json();
+    assert_eq!(fln_lake::Manifest::parse_json(&copied).unwrap(), proposed);
+    assert!(
+        fln_lake::Manifest::parse_json(&copied.replace("\"copy\": true", "\"copy\": 1")).is_err()
+    );
+}
+
+#[test]
+fn path_fields_wrap_at_the_pinned_json_width_after_escaping() {
+    let mut manifest = fln_lake::Manifest::new("app");
+    for (path, separator) in [
+        ("a".repeat(67), " "),
+        ("a".repeat(68), "\n   "),
+        ("é".repeat(67), " "),
+        (format!("{}\"", "a".repeat(66)), "\n   "),
+    ] {
+        manifest.packages = vec![update_path_entry("tool", &path, false)];
+        let json = manifest.to_json();
+        let escaped = path.replace('"', "\\\"");
+        assert!(
+            json.contains(&format!("   \"dir\":{separator}\"{escaped}\",")),
+            "{json}"
+        );
+        assert_eq!(fln_lake::Manifest::parse_json(&json).unwrap(), manifest);
+    }
+}
+
+#[test]
 fn manifest_publication_preserves_old_data_and_unowned_temporary_files() {
     let directory = fresh_temp_dir("manifest-publication");
     let mut manifest = fln_lake::Manifest::new("original");
@@ -1048,6 +1100,7 @@ fn manifest_publication_preserves_old_data_and_unowned_temporary_files() {
         scope: String::new(),
         entry_type: "path".to_owned(),
         dir: None,
+        copy: false,
         url: None,
         rev: None,
         input_rev: None,
@@ -1185,6 +1238,7 @@ fn update_path_entry(
         scope: String::new(),
         entry_type: "path".to_owned(),
         dir: Some(PathBuf::from(directory)),
+        copy: false,
         url: None,
         rev: None,
         input_rev: None,
@@ -1230,7 +1284,7 @@ fn local_update_resolves_the_reverse_breadth_first_diamond_without_child_writes(
     let before = tree(&base);
     let manifest = fln_lake::update_manifest(&root).unwrap();
     assert_eq!(manifest.name, "root");
-    assert_eq!(manifest.version, "1.2.0");
+    assert_eq!(manifest.version, "1.3.0");
     assert!(!manifest.fixed_toolchain);
     assert_eq!(manifest.packages_dir, Some(PathBuf::from(".lake/packages")));
     assert_eq!(

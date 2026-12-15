@@ -881,6 +881,7 @@ fn dependency_drivers_keep_the_assigned_owner_and_root_configured_arguments() {
             ),
         );
     }
+    let mut first_lock = None;
     for (command, status, stdout, stderr) in [
         (
             "test",
@@ -890,13 +891,27 @@ fn dependency_drivers_keep_the_assigned_owner_and_root_configured_arguments() {
         ),
         ("lint", 9, "root:root-lint\nroot:cli\n", "root-stderr\n"),
     ] {
-        let args = [command, "--", "cli"];
+        let args = ["--quiet", command, "--", "cli"];
         let actual = native.run_with_jobs(&args, Some(reference), 1);
         assert_eq!(actual.status.code(), Some(status), "{actual:?}");
         assert_eq!(text(&actual.stdout), stdout, "{actual:?}");
-        assert_eq!(text(&actual.stderr), stderr, "{actual:?}");
+        let expected_stderr = |package: &Package| {
+            if command == "test" {
+                format!(
+                    "warning: toolAlias: ignoring missing manifest:\n  {}\n{stderr}",
+                    package
+                        .0
+                        .canonicalize()
+                        .unwrap()
+                        .join("tools/lake-manifest.json")
+                        .display()
+                )
+            } else {
+                stderr.to_owned()
+            }
+        };
+        assert_eq!(text(&actual.stderr), expected_stderr(&native), "{actual:?}");
         let pinned = Command::new(&reference.lake)
-            .arg("--quiet")
             .arg("--dir")
             .arg(&oracle.0)
             .args(args)
@@ -905,7 +920,14 @@ fn dependency_drivers_keep_the_assigned_owner_and_root_configured_arguments() {
             .unwrap();
         assert_eq!(pinned.status.code(), actual.status.code(), "{pinned:?}");
         assert_eq!(pinned.stdout, actual.stdout, "{pinned:?}");
-        assert_eq!(pinned.stderr, actual.stderr, "{pinned:?}");
+        assert_eq!(text(&pinned.stderr), expected_stderr(&oracle), "{pinned:?}");
+        let bytes = std::fs::read(native.0.join("lake-manifest.json")).unwrap();
+        assert_eq!(
+            bytes,
+            std::fs::read(oracle.0.join("lake-manifest.json")).unwrap()
+        );
+        assert_eq!(&bytes, first_lock.get_or_insert_with(|| bytes.clone()));
+        assert!(!native.0.join("tools/lake-manifest.json").exists());
     }
     let stopped = native.run_with_jobs(&["--fln-max-steps=1", "test"], Some(reference), 1);
     assert_eq!(stopped.status.code(), Some(3), "{stopped:?}");

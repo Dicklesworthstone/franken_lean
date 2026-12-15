@@ -281,14 +281,33 @@ requirement name determines package identity; a different `name` in the
 dependency's own TOML does not rename it. Package dependency cycles and modules
 claimed by distinct source owners are refused before checking or publication.
 
-Each source path remains confined to its owning package; explicitly naming a
+Each source path remains confined to its owning package. Explicitly naming a
 sibling dependency does not permit a package's `srcDir` to escape its root.
 Resolution is bounded to 64 packages and 4096 declared requirement edges, in
-addition to the source-closure limits. This local-package path requires TOML
-configurations without existing `lake-manifest.json` or
-`.lake/package-overrides.json` files. These files, Lean dependency
-configurations, and non-path requirements are explicitly refused rather than
-silently ignored. Package resolution writes no manifest.
+addition to the source-closure limits.
+
+When the root has no `lake-manifest.json`, the first checked artifact build
+publishes a version 1.3.0 root manifest before writing artifacts. The `exe`,
+`exec`, `test` and `lint` commands publish it after selecting the program and
+before running it. A later program or artifact failure can leave the manifest
+in place. Creation refuses to overwrite a concurrent writer's file. The build
+snapshot records the digest of the installed bytes.
+
+Direct path requirements take precedence over entries inherited from child
+manifests. An inherited path is relative to the package that supplied the
+entry. Repeated direct declarations appear in the lock in resolution order.
+Each missing child manifest produces a warning on that first load, before
+program stderr. A JSON artifact build reports these in `manifest_warnings`.
+`--quiet` and `-q` suppress the text build summary and preserve diagnostics,
+query results, JSON output and program streams.
+Child manifests remain untouched. Subsequent commands use the root lock and
+skip the initial warnings. Use `lake update` to reselect changed paths.
+
+Automatic first loads handle local paths with supported TOML or Lean
+configurations. They refuse malformed child locks, custom child manifest
+selectors, package overrides, copied dependencies and Git fetches. A root
+lock can select an existing Git checkout at its recorded revision.
+`query`, `lean`, `env` and `build explain` leave manifests unchanged.
 
 The same selected package graph serves `exe`, `exec`, explicit module artifact
 builds, and `build explain`. A dependency module can be selected directly:

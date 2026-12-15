@@ -1501,6 +1501,8 @@ pub struct ManifestPackageEntry {
     pub entry_type: String,
     /// Local package directory relative to the workspace containing the manifest.
     pub dir: Option<PathBuf>,
+    /// A copied path package must not be treated as its live source directory.
+    pub copy: bool,
     pub url: Option<String>,
     pub rev: Option<String>,
     pub input_rev: Option<String>,
@@ -2043,6 +2045,7 @@ fn manifest_package(value: &ManifestJson) -> Result<ManifestPackageEntry, String
     Ok(ManifestPackageEntry {
         name,
         scope: manifest_string(fields, "scope", Some(""))?,
+        copy: entry_type == "path" && manifest_bool(fields, "copy", Some(false))?,
         entry_type,
         dir,
         url,
@@ -2086,6 +2089,25 @@ fn manifest_optional_json(value: Option<&str>) -> String {
     value.map_or_else(|| "null".to_owned(), manifest_quote)
 }
 
+/// Lake's JSON printer groups each key and scalar at width 80. Count escaped
+/// characters, including the punctuation that follows on this same line.
+fn manifest_field(out: &mut String, indent: &str, key: &str, value: &str, trailing: usize) {
+    if !out.ends_with('{') {
+        out.push_str(",\n");
+        out.push_str(indent);
+    }
+    out.push('"');
+    out.push_str(key);
+    out.push_str("\":");
+    if indent.len() + key.len() + 4 + value.chars().count() + trailing > 80 {
+        out.push('\n');
+        out.push_str(indent);
+    } else {
+        out.push(' ');
+    }
+    out.push_str(value);
+}
+
 impl Manifest {
     pub fn new(name: impl Into<String>) -> Self {
         let name = name.into();
@@ -2094,7 +2116,7 @@ impl Manifest {
             lake_dir: PathBuf::from(".lake"),
             fixed_toolchain: false,
             packages_dir: Some(PathBuf::from(".lake/packages")),
-            version: "1.2.0".to_owned(),
+            version: "1.3.0".to_owned(),
             packages: Vec::new(),
         }
     }
@@ -2106,55 +2128,85 @@ impl Manifest {
             } else {
                 manifest_quote(&self.version)
             };
-        let mut out = format!(
-            "{{\n  \"name\": {},\n  \"version\": {version},\n  \"lakeDir\": {},\n  \"fixedToolchain\": {},\n  \"packagesDir\": {},\n  \"packages\": [\n",
-            manifest_quote(&self.name),
-            manifest_quote(&self.lake_dir.to_string_lossy()),
-            self.fixed_toolchain,
-            manifest_optional_json(
-                self.packages_dir
-                    .as_ref()
-                    .map(|p| p.to_string_lossy())
-                    .as_deref()
-            ),
+        // Lake writes descending object keys. Nonempty dependency arrays break
+        // after the field name, with each package indented one more column.
+        let path_json =
+            |p: Option<&Path>| manifest_optional_json(p.map(Path::to_string_lossy).as_deref());
+        let mut out = String::from("{");
+        manifest_field(&mut out, " ", "version", &version, 1);
+        manifest_field(
+            &mut out,
+            " ",
+            "packagesDir",
+            &path_json(self.packages_dir.as_deref()),
+            1,
         );
-        for (index, package) in self.packages.iter().enumerate() {
-            out.push_str(&format!(
-                "    {{\n      \"name\": {},\n      \"scope\": {},\n      \"type\": {},\n      \"inherited\": {},\n      \"configFile\": {},\n      \"manifestFile\": {}",
-                manifest_quote(&package.name),
-                manifest_quote(&package.scope),
-                manifest_quote(&package.entry_type),
-                package.inherited,
-                manifest_quote(&package.config_file),
-                manifest_optional_json(package.manifest_file.as_ref().map(|p| p.to_string_lossy()).as_deref()),
-            ));
-            if package.entry_type == "path" {
-                out.push_str(&format!(
-                    ",\n      \"dir\": {}",
-                    manifest_optional_json(
-                        package.dir.as_ref().map(|p| p.to_string_lossy()).as_deref()
-                    ),
-                ));
-            } else {
-                for (key, value) in [
-                    ("url", package.url.as_deref()),
-                    ("rev", package.rev.as_deref()),
-                    ("inputRev", package.input_rev.as_deref()),
-                    ("subDir", package.subdir.as_deref()),
-                ] {
-                    out.push_str(&format!(
-                        ",\n      \"{key}\": {}",
-                        manifest_optional_json(value),
-                    ));
-                }
-            }
-            out.push_str("\n    }");
-            if index + 1 < self.packages.len() {
-                out.push(',');
-            }
+        out.push_str(",\n \"packages\":");
+        if !self.packages.is_empty() {
             out.push('\n');
         }
-        out.push_str("  ]\n}\n");
+        out.push_str(" [");
+        for (index, package) in self.packages.iter().enumerate() {
+            if index != 0 {
+                out.push_str(",\n  ");
+            }
+            out.push('{');
+            let mut field = |key: &str, value: &str| manifest_field(&mut out, "   ", key, value, 1);
+            if package.entry_type == "git" {
+                field("url", &manifest_optional_json(package.url.as_deref()));
+            }
+            field("type", &manifest_quote(&package.entry_type));
+            if package.entry_type == "git" {
+                field("subDir", &manifest_optional_json(package.subdir.as_deref()));
+            }
+            field("scope", &manifest_quote(&package.scope));
+            if package.entry_type == "git" {
+                field("rev", &manifest_optional_json(package.rev.as_deref()));
+            }
+            field("name", &manifest_quote(&package.name));
+            field("manifestFile", &path_json(package.manifest_file.as_deref()));
+            if package.entry_type == "git" {
+                field(
+                    "inputRev",
+                    &manifest_optional_json(package.input_rev.as_deref()),
+                );
+            }
+            field("inherited", &package.inherited.to_string());
+            if package.entry_type == "path" {
+                field("dir", &path_json(package.dir.as_deref()));
+                field("copy", &package.copy.to_string());
+            }
+            let trailing = if index + 1 == self.packages.len() {
+                3
+            } else {
+                2
+            };
+            manifest_field(
+                &mut out,
+                "   ",
+                "configFile",
+                &manifest_quote(&package.config_file),
+                trailing,
+            );
+            out.push('}');
+        }
+        out.push(']');
+        manifest_field(&mut out, " ", "name", &manifest_quote(&self.name), 1);
+        manifest_field(
+            &mut out,
+            " ",
+            "lakeDir",
+            &path_json(Some(&self.lake_dir)),
+            1,
+        );
+        manifest_field(
+            &mut out,
+            " ",
+            "fixedToolchain",
+            &self.fixed_toolchain.to_string(),
+            1,
+        );
+        out.push_str("}\n");
         out
     }
 
@@ -2209,6 +2261,16 @@ impl Manifest {
     }
 
     pub fn save_to_dir(&self, dir: &Path) -> Result<(), io::Error> {
+        self.publish(dir, true).map(drop)
+    }
+
+    /// Install a first-load lock without replacing a concurrent writer's
+    /// selection. Return the exact bytes for the caller's configuration digest.
+    pub fn create_in_dir(&self, dir: &Path) -> io::Result<String> {
+        self.publish(dir, false)
+    }
+
+    fn publish(&self, dir: &Path, replace: bool) -> io::Result<String> {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
@@ -2249,11 +2311,17 @@ impl Manifest {
                 .write_all(content.as_bytes())
                 .and_then(|()| file.sync_all());
             drop(file);
-            let result = written.and_then(|()| fs::rename(&temporary, &destination));
-            if result.is_err() {
+            let result = written.and_then(|()| {
+                if replace {
+                    fs::rename(&temporary, &destination)
+                } else {
+                    fs::hard_link(&temporary, &destination)
+                }
+            });
+            if !replace || result.is_err() {
                 let _ = fs::remove_file(&temporary);
             }
-            return result;
+            return result.map(|()| content);
         }
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -2411,6 +2479,13 @@ where
             }
             let directory = match entry.entry_type.as_str() {
                 "path" => {
+                    if entry.copy {
+                        return Err(LakeUpdateError::Unsupported(format!(
+                            "copying path dependency {} is unavailable",
+                            entry.name
+                        ))
+                        .into());
+                    }
                     let path = entry.dir.as_deref().ok_or_else(|| {
                         LakeUpdateError::Parse(format!(
                             "path dependency {} has no directory",
@@ -2623,12 +2698,14 @@ struct LocalUpdateInput {
     bytes: Option<Vec<u8>>,
 }
 
-fn local_update_entry(name: String, dir: PathBuf, inherited: bool) -> ManifestPackageEntry {
+/// A local path selected by the workspace resolver, relative to its root.
+pub fn local_update_entry(name: String, dir: PathBuf, inherited: bool) -> ManifestPackageEntry {
     ManifestPackageEntry {
         name,
         scope: String::new(),
         entry_type: "path".to_owned(),
         dir: Some(dir),
+        copy: false,
         url: None,
         rev: None,
         input_rev: None,
@@ -2760,6 +2837,7 @@ fn update_requirement_entry(
         scope: String::new(),
         entry_type: "git".to_owned(),
         dir: None,
+        copy: false,
         url: Some(url),
         rev: None,
         input_rev: requirement.rev.clone(),

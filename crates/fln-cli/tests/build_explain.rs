@@ -688,12 +688,17 @@ fn workspace_source_edits_rebuild_only_the_selected_import_cone() {
     root.built("+Lib.Top:olean", None);
     let snapshot = std::fs::read_to_string(root.0.join("products/fln-build.snapshot")).unwrap();
     assert!(snapshot.starts_with("fln.lake-build-snapshot/6\n"));
+    let manifest = std::fs::read(root.0.join("lake-manifest.json")).unwrap();
+    assert!(snapshot.contains(&format!(
+        "configuration\tlake-manifest.json\t{}",
+        digest(&manifest)
+    )));
     assert_eq!(
         snapshot
             .lines()
             .filter(|line| line.starts_with("configuration\t"))
             .count(),
-        4,
+        5,
     );
     assert!(snapshot.contains(&digest(WORKSPACE_LEAF_CONFIG.as_bytes())));
     assert!(snapshot.contains(&digest(
@@ -769,6 +774,22 @@ fn workspace_configuration_changes_track_output_routes_and_package_reselection()
         "vendor/mid/lakefile.toml",
         mid_config.replace(&toml_path(&leaf.0), &toml_path(&replacement.0)),
     );
+    // The first build locked the original dependency. A changed requirement
+    // alone must not redirect its outputs. Refresh the lock to reselect it.
+    let locked = root.explained(&[], None);
+    assert!(
+        locked
+            .changed("changed_outputs")
+            .iter()
+            .all(|row| { row[0] != "Leaf" || row[1] != "output-path" })
+    );
+    let update = Command::new(env!("CARGO_BIN_EXE_lake"))
+        .arg("--dir")
+        .arg(&root.0)
+        .arg("update")
+        .output()
+        .unwrap();
+    assert!(update.status.success(), "{update:?}");
     let selected = root.explained(&[], None);
     assert_eq!(selected.field("reference_decision"), "rebuild");
     assert!(

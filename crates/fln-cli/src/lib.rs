@@ -17319,7 +17319,7 @@ pub fn run_lake_build_in_region(
         json,
         jobs,
         ImportPosture::ReuseVerified,
-        lake_build::BuildCommand::Build,
+        lake_build::BuildCommand::Build { quiet: false },
         cancel_rx,
         counters,
         sink,
@@ -18453,6 +18453,7 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
     let mut lean_arguments = Vec::new();
     let mut driver_arguments = Vec::new();
     let mut is_json = false;
+    let mut quiet = None;
     let mut ignored_options = Vec::new();
     // `lake build --jobs N`: external `.olean` closure modules checked at once.
     let mut jobs: Option<std::num::NonZeroUsize> = None;
@@ -18605,6 +18606,10 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
             dir = Some(PathBuf::from(rest));
             continue;
         }
+        if matches!(s, "--quiet" | "-q") {
+            quiet = Some(s.to_owned());
+            continue;
+        }
         if let Some(refusal) = lake_unknown_option(s) {
             return MultiplexerOutput::failure(refusal, 1);
         }
@@ -18651,6 +18656,15 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
     let Some(cmd) = command else {
         return MultiplexerOutput::success(LAKE_USAGE.to_owned());
     };
+    // Executables and drivers already emit only diagnostics and user streams.
+    // Keep rejecting unsupported options on the other personalities.
+    if !matches!(
+        cmd.as_str(),
+        "build" | "query" | "exe" | "exec" | "test" | "lint"
+    ) && let Some(flag) = quiet.take()
+    {
+        ignored_options.push(flag);
+    }
     let import_posture = import_posture.unwrap_or(ImportPosture::ReuseVerified);
 
     if cmd == "help" {
@@ -18703,7 +18717,9 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                 if cmd == "query" {
                     lake_build::BuildCommand::Query
                 } else {
-                    lake_build::BuildCommand::Build
+                    lake_build::BuildCommand::Build {
+                        quiet: quiet.is_some(),
+                    }
                 },
             )
         }

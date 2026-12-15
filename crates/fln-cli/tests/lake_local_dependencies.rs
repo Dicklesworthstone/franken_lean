@@ -83,11 +83,57 @@ impl Workspace {
     }
 
     fn no_manifests(&self) {
-        for package in ["root", "left", "right", "right/vendor/shared library"] {
+        assert!(!self.0.join("root/lake-manifest.json").exists());
+        self.no_dependency_manifests();
+    }
+
+    fn no_dependency_manifests(&self) {
+        for package in ["left", "right", "right/vendor/shared library"] {
             assert!(!self.0.join(package).join("lake-manifest.json").exists());
         }
     }
+
+    fn root_lock(&self, names: &[&str]) -> Vec<u8> {
+        self.no_dependency_manifests();
+        let bytes = std::fs::read(self.0.join("root/lake-manifest.json")).unwrap();
+        let lock = fln_lake::Manifest::parse_json(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(lock.version, "1.3.0");
+        assert_eq!(
+            lock.packages
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert!(
+            lock.packages
+                .iter()
+                .all(|p| p.entry_type == "path" && !p.copy)
+        );
+        bytes
+    }
+
+    fn diamond_warnings(&self) -> String {
+        let base = self.0.canonicalize().unwrap();
+        [
+            ("right", "right"),
+            ("right", "right"),
+            ("left", "left"),
+            ("shared", "right/vendor/shared library"),
+        ]
+        .into_iter()
+        .filter(|(_, dir)| !base.join(dir).join("lake-manifest.json").exists())
+        .map(|(name, dir)| {
+            format!(
+                "warning: {name}: ignoring missing manifest:\n  {}\n",
+                base.join(dir).join("lake-manifest.json").display(),
+            )
+        })
+        .collect()
+    }
 }
+
+const DIAMOND_LOCK: &[&str] = &["right", "right", "left", "shared"];
 
 fn reference() -> Option<(PathBuf, PathBuf)> {
     let lib = std::env::var_os("FLN_REFERENCE_LIB")
@@ -187,7 +233,7 @@ fn transitive_diamond_and_name_precedence_match_the_pin() {
     };
     let native = Workspace::new();
     let oracle = Workspace::new();
-    let args = ["exe", "runner", "--help", "", "λ with spaces"];
+    let args = ["--quiet", "exe", "runner", "--help", "", "λ with spaces"];
     let expected = concat!(
         "left:chosen:--help\nright:chosen:--help\n",
         "left:chosen:\nright:chosen:\n",
@@ -201,6 +247,7 @@ fn transitive_diamond_and_name_precedence_match_the_pin() {
         .output()
         .unwrap();
     assert_eq!(pinned.status.code(), Some(17), "{pinned:?}");
+    assert_eq!(pinned.stderr, oracle.diamond_warnings().as_bytes());
     assert_eq!(
         std::str::from_utf8(&pinned.stdout).unwrap(),
         expected,
@@ -211,9 +258,10 @@ fn transitive_diamond_and_name_precedence_match_the_pin() {
     let output = native.run(&args, Some(&lib));
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     assert_eq!(output.stdout, pinned.stdout, "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stderr, native.diamond_warnings().as_bytes());
     native.no_products();
-    native.no_manifests();
+    let first = native.root_lock(DIAMOND_LOCK);
+    assert_eq!(first, oracle.root_lock(DIAMOND_LOCK));
 
     eprintln!("[lake-local] native executable passed; checking a false dependency theorem");
     native.write(
@@ -241,7 +289,7 @@ fn transitive_diamond_and_name_precedence_match_the_pin() {
     );
     assert!(recovered.stderr.is_empty(), "{recovered:?}");
     native.no_products();
-    native.no_manifests();
+    assert_eq!(native.root_lock(DIAMOND_LOCK), first);
 
     // Consume a real pin-written lock after the declared paths have changed.
     // Both implementations must keep the lock's root-relative package choices.
@@ -325,13 +373,16 @@ fn dependency_executable_selectors_match_the_pinned_workspace_order() {
     // The reverse breadth-first package order chooses right before left.
     // An explicit package qualifier must still select left, and an empty
     // qualifier names the root executable rather than any dependency.
-    for (target, exit) in [
+    for (index, (target, exit)) in [
         ("tool-name", 23),
         ("@left/tool-name", 29),
         ("right/tool-name", 23),
         ("@right/«tool-name»", 23),
         ("@/runner", 17),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let args = ["exe", target, "--help", "", "λ with spaces"];
         let expected = Command::new(&lake)
             .arg("--dir")
@@ -344,7 +395,11 @@ fn dependency_executable_selectors_match_the_pinned_workspace_order() {
         let output = native.run(&args, Some(&lib));
         assert_eq!(output.status.code(), Some(exit), "{target}: {output:?}");
         assert_eq!(output.stdout, expected.stdout, "{target}: {output:?}");
-        assert!(output.stderr.is_empty(), "{target}: {output:?}");
+        if index == 0 {
+            assert_eq!(output.stderr, native.diamond_warnings().as_bytes());
+        } else {
+            assert!(output.stderr.is_empty(), "{target}: {output:?}");
+        }
     }
     // Running a tool from a dependency does not compile an unused root main.
     native.write("root/src/app/App/Main.lean", "not valid Lean source");
@@ -353,7 +408,10 @@ fn dependency_executable_selectors_match_the_pinned_workspace_order() {
     assert_eq!(selected.stdout, b"right:chosen:selected\n");
     assert!(selected.stderr.is_empty(), "{selected:?}");
     native.no_products();
-    native.no_manifests();
+    assert_eq!(
+        native.root_lock(DIAMOND_LOCK),
+        oracle.root_lock(DIAMOND_LOCK)
+    );
 }
 
 #[test]
@@ -871,6 +929,103 @@ fn build_success(output: Output) -> String {
 }
 
 #[test]
+fn first_build_locks_the_selected_graph_and_only_warns_once() {
+    let native = artifact_workspace();
+    let args = ["--quiet", "build", "+Feature.Right:olean"];
+    let first = native.run(&args, None);
+    assert!(first.status.success(), "{first:?}");
+    assert!(first.stdout.is_empty(), "{first:?}");
+    assert_eq!(first.stderr, native.diamond_warnings().as_bytes());
+    let bytes = native.root_lock(DIAMOND_LOCK);
+    let snapshot =
+        std::fs::read_to_string(native.0.join("root/output/fln-build.snapshot")).unwrap();
+    assert!(snapshot.contains("configuration\tlake-manifest.json\t"));
+    let second = native.run(&["build", "-q", "+Feature.Right:olean"], None);
+    assert!(second.status.success(), "{second:?}");
+    assert!(second.stdout.is_empty(), "{second:?}");
+    assert!(second.stderr.is_empty(), "{second:?}");
+    assert_eq!(native.root_lock(DIAMOND_LOCK), bytes);
+
+    if let Some((lake, lib)) = reference() {
+        let oracle = artifact_workspace();
+        for expected in [oracle.diamond_warnings(), String::new()] {
+            let pinned = Command::new(&lake)
+                .arg("--dir")
+                .arg(oracle.0.join("root"))
+                .args(args)
+                .env("LEAN_PATH", &lib)
+                .output()
+                .unwrap();
+            assert!(pinned.status.success(), "{pinned:?}");
+            assert_eq!(pinned.stdout, first.stdout);
+            assert_eq!(pinned.stderr, expected.as_bytes());
+            assert_eq!(oracle.root_lock(DIAMOND_LOCK), bytes);
+        }
+    }
+}
+
+#[test]
+fn child_lock_supplies_transitive_paths_without_replacing_direct_requirements() {
+    const CHILD: &str = r#"{"version":"1.3.0","name":"right","packages":[
+        {"name":"shared","type":"path","dir":"vendor/shared library","configFile":"lakefile.toml","inherited":false},
+        {"name":"left","type":"path","dir":"../missing","configFile":"lakefile.toml","inherited":false}]}"#;
+    let fixture = || {
+        let workspace = artifact_workspace();
+        workspace.write(
+            "right/lakefile.toml",
+            RIGHT.replace("vendor/shared library", "missing"),
+        );
+        workspace.write("right/lake-manifest.json", CHILD);
+        workspace
+    };
+    let native = fixture();
+    let args = ["build", "+Feature.Right:olean"];
+    let first = native.run(&args, None);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(first.stderr, native.diamond_warnings().as_bytes());
+    let bytes = std::fs::read(native.0.join("root/lake-manifest.json")).unwrap();
+    let lock = fln_lake::Manifest::parse_json(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let shared = lock.packages.iter().find(|p| p.name == "shared").unwrap();
+    assert!(shared.inherited);
+    assert_eq!(
+        shared.dir.as_deref(),
+        Some(Path::new("../right/vendor/shared library"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(native.0.join("right/lake-manifest.json")).unwrap(),
+        CHILD
+    );
+    if let Some((lake, lib)) = reference() {
+        let oracle = fixture();
+        let pinned = Command::new(lake)
+            .args(["--quiet", "--dir"])
+            .arg(oracle.0.join("root"))
+            .args(args)
+            .env("LEAN_PATH", lib)
+            .output()
+            .unwrap();
+        assert!(pinned.status.success(), "{pinned:?}");
+        assert_eq!(pinned.stderr, oracle.diamond_warnings().as_bytes());
+        assert_eq!(
+            std::fs::read(oracle.0.join("root/lake-manifest.json")).unwrap(),
+            bytes
+        );
+    }
+    // Once the root lock exists, changes to the child no longer select packages.
+    native.write(
+        "right/lake-manifest.json",
+        CHILD.replace("vendor/shared library", "missing"),
+    );
+    let second = native.run(&args, None);
+    assert!(second.status.success(), "{second:?}");
+    assert!(second.stderr.is_empty(), "{second:?}");
+    assert_eq!(
+        std::fs::read(native.0.join("root/lake-manifest.json")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
 fn lake_query_repairs_corrupt_outputs_from_checked_sources() {
     let workspace = artifact_workspace();
     let args = [
@@ -912,6 +1067,11 @@ fn package_qualified_modules_keep_owners_cache_records_and_rebuild_explanations(
         let report = build_success(workspace.run(&["--json", "build", target], None));
         assert!(report.contains("\"modules_built\":4"), "{report}");
         assert!(report.contains("\"snapshot\":\"written\""), "{report}");
+        assert_eq!(
+            report.contains("\"manifest_warnings\""),
+            index == 0,
+            "{report}"
+        );
         if index != 0 {
             assert!(report.contains("\"modules_cached\":4"), "{report}");
             assert!(report.contains("\"module_elaborations\":0"), "{report}");
@@ -965,7 +1125,7 @@ fn package_qualified_modules_keep_owners_cache_records_and_rebuild_explanations(
             .join("root/output/lib/lean/Feature/Right.olean")
             .exists(),
     );
-    workspace.no_manifests();
+    workspace.root_lock(DIAMOND_LOCK);
 }
 
 #[test]
@@ -1103,7 +1263,7 @@ fn package_names_take_precedence_over_unqualified_module_names() {
             .join("root/.lake/build/lib/lean/Shared.olean")
             .is_file()
     );
-    workspace.no_manifests();
+    workspace.root_lock(&[]);
 }
 
 #[test]
@@ -1182,7 +1342,7 @@ fn artifact_builds_follow_transitive_package_ownership_and_reuse_checked_records
     // A dependency module is also an explicit workspace target.
     let selected = build_success(workspace.run(&["--json", "build", "+Feature.Left:olean"], None));
     assert!(selected.contains("\"modules_built\":2"), "{selected}");
-    workspace.no_manifests();
+    workspace.root_lock(DIAMOND_LOCK);
 }
 
 #[test]
@@ -1358,7 +1518,7 @@ fn ir_facets_publish_complete_module_families_across_local_packages() {
         .unwrap();
     assert!(checked.status.success(), "{checked:?}");
     assert!(checked.stderr.is_empty(), "{checked:?}");
-    workspace.no_manifests();
+    workspace.root_lock(DIAMOND_LOCK);
 }
 
 #[test]
@@ -1940,9 +2100,10 @@ fn checked_lean_path_dependencies_build_update_and_match_the_pinned_resolver() {
         })
         .collect();
     assert!(!all_paths[2].exists());
-    workspace.no_manifests();
+    workspace.root_lock(&["left", "shared"]);
     let snapshot = workspace.0.join("root/output/fln-build.snapshot");
     let snapshot_text = std::fs::read_to_string(&snapshot).unwrap();
+    assert!(snapshot_text.contains("configuration\tlake-manifest.json\t"));
     assert!(snapshot_text.contains("lakefile.lean"), "{snapshot_text}");
     assert!(
         snapshot_text.contains("left/lakefile.lean"),
@@ -1957,7 +2118,7 @@ fn checked_lean_path_dependencies_build_update_and_match_the_pinned_resolver() {
             .lines()
             .filter(|line| line.starts_with("configuration\t"))
             .count(),
-        3
+        4
     );
 
     let warm = build_success(workspace.run(&["--json", "build", "+App.Top:olean"], Some(&lib)));

@@ -216,6 +216,19 @@ pub(crate) fn run(
                 &sources,
                 SOURCE_RUN_DEFAULT_MAX_BYTES,
             )?;
+            let warnings = sources.publish_initial_manifest()?;
+            if !warnings.is_empty() {
+                // Golem captures main's stdout, but IO.eprintln writes directly
+                // to stderr. Returning the warning in MultiplexerOutput would
+                // put it after the program's diagnostics.
+                use std::io::Write;
+                std::io::stderr()
+                    .lock()
+                    .write_all(warnings.as_bytes())
+                    .map_err(|error| {
+                        Failure::new("io", format!("could not write Lake warnings: {error}"))
+                    })?;
+            }
             Ok(source_check::run_package(
                 program,
                 Some(arguments),

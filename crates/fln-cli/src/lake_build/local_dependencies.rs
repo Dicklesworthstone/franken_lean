@@ -1,9 +1,10 @@
-//! Read-only local and locked Git package discovery for checked source builds and executables.
+//! Local and locked Git package discovery for checked source builds and executables.
 //!
 //! Package identity follows Lake's reverse, breadth-first requirement order.
 //! A root manifest locks the path for every reachable package by name; its paths
 //! are relative to that root, including transitive dependencies. Without a root
-//! manifest, explicitly declared local paths retain the existing discovery mode.
+//! manifest, discovery stays read-only until a build or executable commits
+//! the selected graph. Queries and explanations never request that step.
 //! Source containment is checked against each owning package.
 
 use super::*;
@@ -254,6 +255,9 @@ fn git_package_directory(name: &str) -> Result<String, Failure> {
 
 pub(super) struct Sources {
     pub(super) packages: Vec<Package>,
+    /// Selected package indices in reverse declaration order, including aliases.
+    edges: Vec<Vec<usize>>,
+    initial: BTreeMap<String, InitialPackage>,
     pub(super) configuration_imports: Vec<ImportPostureReport>,
     manifest: ManifestSelection,
     git_checkouts: Vec<GitCheckout>,
@@ -264,7 +268,9 @@ pub(super) struct Sources {
 struct ManifestSelection {
     root: PathBuf,
     path: PathBuf,
-    digest: Option<String>,
+    // A first build can install a manifest after module owners have borrowed
+    // the graph. Snapshot recording must see that exact publication.
+    digest: std::sync::OnceLock<String>,
     entries: Option<BTreeMap<String, fln_lake::ManifestPackageEntry>>,
     packages_dir: PathBuf,
 }
@@ -324,7 +330,7 @@ impl ManifestSelection {
         Ok(Self {
             root: root.to_path_buf(),
             path,
-            digest,
+            digest: digest.map(Into::into).unwrap_or_default(),
             entries,
             packages_dir,
         })
@@ -334,7 +340,7 @@ impl ManifestSelection {
         let current = manifest_bytes(&self.root, &self.path)?
             .as_deref()
             .map(snapshot::digest);
-        if current != self.digest {
+        if current.as_ref() != self.digest.get() {
             return Err(Failure::input(format!(
                 "Lake manifest changed during the build: {}",
                 self.path.display(),
@@ -343,41 +349,23 @@ impl ManifestSelection {
         Ok(())
     }
 
-    fn dependency(
+    fn resolve_entry(
         &self,
-        owner: &Path,
-        requirement: &fln_lake::LakeRequire,
-        metadata_guards: &mut Vec<(PathBuf, &'static str)>,
+        entry: &fln_lake::ManifestPackageEntry,
         git_checkouts: &mut Vec<GitCheckout>,
     ) -> Result<(PathBuf, ConfigurationSelection), Failure> {
-        let Some(entries) = &self.entries else {
-            let path = requirement.path.as_deref().ok_or_else(|| {
-                Failure::unsupported(
-                    "Git dependencies require a root lake-manifest.json and an existing checkout at its locked revision",
-                )
-            })?;
-            let directory = dependency_root(owner, path)?;
-            guard_metadata(
-                &directory,
-                &["lake-manifest.json", ".lake/package-overrides.json"],
-                metadata_guards,
-            )?;
-            return Ok((directory, ConfigurationSelection::Default));
-        };
-        let identity = fln_lake::canonical_package_name(&requirement.name);
-        let entry = entries.get(&identity).ok_or_else(|| {
-            Failure::input(format!(
-                "dependency '{}' of '{}' is not in lake-manifest.json; use lake update to generate a complete manifest",
-                requirement.name,
-                owner.display(),
-            ))
-        })?;
         let directory = match entry.entry_type.as_str() {
+            "path" if entry.copy => {
+                return Err(Failure::unsupported(format!(
+                    "copying path dependency '{}' is unavailable",
+                    entry.name
+                )));
+            }
             "path" => {
                 let path = entry.dir.as_deref().ok_or_else(|| {
                     Failure::input(format!(
                         "manifest path dependency '{}' has no directory",
-                        requirement.name,
+                        entry.name,
                     ))
                 })?;
                 dependency_root(&self.root, path)?
@@ -413,7 +401,7 @@ impl ManifestSelection {
             other => {
                 return Err(Failure::unsupported(format!(
                     "manifest dependency '{}' has unsupported source '{other}'",
-                    requirement.name,
+                    entry.name,
                 )));
             }
         };
@@ -424,13 +412,125 @@ impl ManifestSelection {
             file => {
                 return Err(Failure::unsupported(format!(
                     "manifest dependency '{}' selects unsupported configuration '{file}'; local locked packages require lakefile.lean or lakefile.toml",
-                    requirement.name,
+                    entry.name,
                 )));
             }
         };
-        // In locked mode only the root manifest selects packages. Dependency
-        // manifests and overrides do not replace entries in that root table.
         Ok((directory, selection))
+    }
+}
+
+struct InitialPackage {
+    entry: fln_lake::ManifestPackageEntry,
+    child_digest: Option<String>,
+}
+
+#[derive(Default)]
+struct InitialResolution {
+    packages: BTreeMap<String, InitialPackage>,
+    // A child lock can select a package required by a different branch.
+    // Keep the declaring name so only selected paths are ever expanded.
+    inherited: BTreeMap<String, (String, fln_lake::ManifestPackageEntry)>,
+}
+
+impl InitialResolution {
+    fn directory(&self, name: &str) -> Result<&Path, Failure> {
+        self.packages
+            .get(name)
+            .and_then(|p| p.entry.dir.as_deref())
+            .ok_or_else(|| Failure::input(format!("missing local package directory for '{name}'")))
+    }
+
+    fn select(
+        &mut self,
+        owner: Option<&str>,
+        identity: &str,
+        requirement: &fln_lake::LakeRequire,
+    ) -> Result<fln_lake::ManifestPackageEntry, Failure> {
+        // All direct requirements take precedence over child manifests.
+        if owner.is_some()
+            && let Some((declaring, mut entry)) = self.inherited.remove(identity)
+        {
+            if entry
+                .manifest_file
+                .as_deref()
+                .is_some_and(|p| p != Path::new("lake-manifest.json"))
+            {
+                return Err(Failure::unsupported(format!(
+                    "dependency {identity} has a custom manifest selector",
+                )));
+            }
+            if entry.entry_type != "path" {
+                return Err(Failure::unsupported(
+                    "a first load cannot fetch Git dependencies",
+                ));
+            }
+            if let Some(path) = &mut entry.dir {
+                *path = self.directory(&declaring)?.join(&*path);
+            }
+            entry.inherited = true;
+            return Ok(entry);
+        }
+        let path = requirement.path.as_deref().ok_or_else(|| {
+            Failure::unsupported(
+                "Git dependencies require a root lake-manifest.json and an existing checkout at its locked revision",
+            )
+        })?;
+        let parent = owner
+            .map(|name| self.directory(name))
+            .transpose()?
+            .unwrap_or(Path::new(""));
+        Ok(fln_lake::local_update_entry(
+            identity.to_owned(),
+            parent.join(path),
+            owner.is_some(),
+        ))
+    }
+
+    fn record(
+        &mut self,
+        directory: &Path,
+        mut entry: fln_lake::ManifestPackageEntry,
+        format: fln_lake::LakeConfigFormat,
+    ) -> Result<(), Failure> {
+        let path = directory.join("lake-manifest.json");
+        let bytes = manifest_bytes(directory, &path)?;
+        if let Some(bytes) = &bytes {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| Failure::unsupported(format!("{} is not UTF-8", path.display())))?;
+            let child = fln_lake::Manifest::parse_json(text).map_err(|error| {
+                let class = match &error {
+                    fln_lake::ManifestParseError::Invalid(_) => "unsupported",
+                    fln_lake::ManifestParseError::Resource(_) => "resource",
+                };
+                Failure::new(class, format!("{}: {error}", path.display()))
+            })?;
+            for package in child.packages {
+                self.inherited
+                    .entry(package.name.clone())
+                    .or_insert_with(|| (entry.name.clone(), package));
+                if self.inherited.len() > MAX_REQUIREMENTS {
+                    return Err(Failure::new(
+                        "resource",
+                        "inherited manifest package count exceeds 4096",
+                    ));
+                }
+            }
+        }
+        entry.config_file = match format {
+            fln_lake::LakeConfigFormat::Lean => "lakefile.lean",
+            fln_lake::LakeConfigFormat::Toml => "lakefile.toml",
+        }
+        .to_owned();
+        entry.manifest_file = Some(PathBuf::from("lake-manifest.json"));
+        self.packages.insert(
+            entry.name.clone(),
+            InitialPackage {
+                entry,
+                child_digest: bytes.as_deref().map(snapshot::digest),
+            },
+        );
+        Ok(())
     }
 }
 
@@ -480,6 +580,67 @@ impl Package {
 }
 
 impl Sources {
+    /// Lock the graph already selected by discovery, without reevaluating
+    /// Lean configurations or granting an implicit update permission to fetch.
+    pub(super) fn publish_initial_manifest(&self) -> Result<String, Failure> {
+        if self.manifest.digest.get().is_some() {
+            return Ok(String::new());
+        }
+        let mut manifest = fln_lake::Manifest::new(&self.packages[0].config.name);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut warnings = String::new();
+        let mut bytes = 0usize;
+        for (owner, edges) in self.edges.iter().enumerate() {
+            for &index in edges {
+                // Direct declarations are materialized in order, even for
+                // repeated names. A transitive diamond visits its winner once.
+                if !seen.insert(index) && owner != 0 {
+                    continue;
+                }
+                let package = &self.packages[index];
+                let selected = self
+                    .initial
+                    .get(&package.identity)
+                    .ok_or_else(|| Failure::input("missing initial package selection"))?;
+                let relative = selected
+                    .entry
+                    .dir
+                    .as_deref()
+                    .ok_or_else(|| Failure::input("missing initial package path"))?;
+                if dependency_root(&self.manifest.root, relative)? != package.root {
+                    return Err(Failure::input(
+                        "local package selection changed during resolution",
+                    ));
+                }
+                bytes = bytes
+                    .saturating_add(relative.as_os_str().len())
+                    .saturating_add(package.identity.len());
+                if bytes > MAX_MANIFEST_BYTES {
+                    return Err(Failure::new("resource", "local manifest exceeds 1 MiB"));
+                }
+                manifest.packages.push(selected.entry.clone());
+                if selected.child_digest.is_some() {
+                    continue;
+                }
+                let name = package.identity.replace(['«', '»'], "");
+                warnings.push_str(&format!(
+                    "warning: {name}: ignoring missing manifest:\n  {}\n",
+                    package.root.join("lake-manifest.json").display(),
+                ));
+            }
+        }
+        self.verify_configurations()?;
+        let content = manifest
+            .create_in_dir(&self.manifest.root)
+            .map_err(|error| Failure::io(&self.manifest.path, error))?;
+        self.manifest
+            .digest
+            .set(snapshot::digest(content.as_bytes()))
+            .map_err(|_| Failure::input("Lake manifest already initialized"))?;
+        self.manifest.verify()?;
+        Ok(warnings)
+    }
+
     /// Lake identifies `lake lean FILE` from the actual source path, including
     /// configured library directories and the exact roots of executables.
     /// Files outside these declarations remain external source inputs; their
@@ -677,7 +838,7 @@ impl Sources {
             .chain(
                 self.manifest
                     .digest
-                    .as_ref()
+                    .get()
                     .map(|digest| (&self.manifest.path, digest)),
             )
             .map(|(path, digest)| {
@@ -707,6 +868,21 @@ impl Sources {
         }
         for package in &self.packages {
             let (path, expected) = &package.configuration;
+            if self.manifest.digest.get().is_none()
+                && let Some(selected) = self.initial.get(&package.identity)
+            {
+                let child = package.root.join("lake-manifest.json");
+                if manifest_bytes(&package.root, &child)?
+                    .as_deref()
+                    .map(snapshot::digest)
+                    != selected.child_digest
+                {
+                    return Err(Failure::input(format!(
+                        "Lake manifest changed during the build: {}",
+                        child.display()
+                    )));
+                }
+            }
             if package.default_toml {
                 let lean = package.root.join("lakefile.lean");
                 check_path(&package.root, &lean, true)?;
@@ -966,6 +1142,7 @@ pub(super) fn load(
     evaluation: ConfigurationEvaluation,
 ) -> Result<Sources, Failure> {
     let manifest = ManifestSelection::load(root)?;
+    let mut initial = InitialResolution::default();
     let mut metadata_guards = Vec::new();
     let mut git_checkouts = Vec::new();
     let config = &configuration.config;
@@ -983,9 +1160,7 @@ pub(super) fn load(
     let mut packages = vec![(identity, root.to_path_buf(), configuration)];
     let mut next = 0;
     while next < packages.len() {
-        let (_, owner, configuration) = &packages[next];
-        let owner = owner.clone();
-        let declared = configuration.config.requires.clone();
+        let declared = packages[next].2.config.requires.clone();
         requirements = requirements
             .checked_add(declared.len())
             .filter(|count| *count <= MAX_REQUIREMENTS)
@@ -1003,13 +1178,30 @@ pub(super) fn load(
             if packages.len() >= MAX_PACKAGES {
                 return Err(Failure::new("resource", "local package count exceeds 64"));
             }
-            let (directory, selection) = manifest.dependency(
-                &owner,
-                requirement,
-                &mut metadata_guards,
-                &mut git_checkouts,
-            )?;
+            let entry = if let Some(entries) = &manifest.entries {
+                entries.get(&identity).ok_or_else(|| {
+                    Failure::input(format!(
+                        "dependency '{}' of '{}' is not in lake-manifest.json; use lake update to generate a complete manifest",
+                        requirement.name,
+                        packages[next].1.display(),
+                    ))
+                })?.clone()
+            } else {
+                let owner = (next != 0).then_some(packages[next].0.as_str());
+                initial.select(owner, &identity, requirement)?
+            };
+            let (directory, selection) = manifest.resolve_entry(&entry, &mut git_checkouts)?;
+            if manifest.entries.is_none() {
+                guard_metadata(
+                    &directory,
+                    &[".lake/package-overrides.json"],
+                    &mut metadata_guards,
+                )?;
+            }
             let configuration = load_configuration(&directory, selection, evaluation)?;
+            if manifest.entries.is_none() {
+                initial.record(&directory, entry, configuration.config.format)?;
+            }
             // Lake's loader uses the requirement name as package identity;
             // the dependency's own name field does not override that selection.
             let index = packages.len();
@@ -1061,6 +1253,8 @@ pub(super) fn load(
         .collect::<Result<_, Failure>>()?;
     let sources = Sources {
         packages,
+        edges,
+        initial: initial.packages,
         configuration_imports,
         manifest,
         git_checkouts,
@@ -1118,11 +1312,13 @@ mod tests {
     fn sources(packages: Vec<Package>) -> Sources {
         Sources {
             packages,
+            edges: Vec::new(),
+            initial: BTreeMap::new(),
             configuration_imports: Vec::new(),
             manifest: ManifestSelection {
                 root: PathBuf::from("/workspace/root"),
                 path: PathBuf::from("/workspace/root/lake-manifest.json"),
-                digest: None,
+                digest: std::sync::OnceLock::new(),
                 entries: None,
                 packages_dir: PathBuf::from(".lake/packages"),
             },
