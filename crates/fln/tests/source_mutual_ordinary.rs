@@ -75,6 +75,109 @@ mutual
 end
 "#;
 
+const NESTED_ROSE: &str = r#"
+inductive Children (A : Type) where
+ | nil
+ | cons : A -> Children A -> Children A
+inductive Rose where
+ | node : Children Rose -> Rose
+"#;
+
+#[test]
+fn mutual_structural_routes_nested_children_to_their_own_motive() {
+    for hint in ["", "\n termination_by structural value"] {
+        let source = format!(
+            r#"{NESTED_ROSE}
+mutual
+ def roseSize (value : Rose) : Nat := match value with
+  | .node children => childrenSize children + 1
+{hint}
+ def childrenSize (value : Children Rose) : Nat := match value with
+  | .nil => 0
+  | .cons child rest => roseSize child + childrenSize rest
+{hint}
+end
+example (xs : Children Rose) : roseSize (.node xs) = childrenSize xs + 1 := rfl
+example (x : Rose) (xs : Children Rose) :
+ childrenSize (.cons x xs) = roseSize x + childrenSize xs := rfl
+example : childrenSize .nil = 0 := rfl
+example : roseSize (.node (.cons (.node .nil) .nil)) = 2 := rfl
+"#
+        );
+        let base = check_below(&source);
+        run(
+            &base,
+            "#eval roseSize (.node (.cons (.node .nil) .nil))",
+            "2",
+        );
+    }
+}
+
+#[test]
+fn mutual_structural_nested_and_function_valued_children_share_the_dictionary() {
+    check_below(
+        r#"
+inductive Branches (A : Type u) : Type u where
+ | nil
+ | cons : A -> Branches A -> Branches A
+inductive RTree (A : Type u) : Type u where
+ | node : A -> (Bool -> RTree A) -> Branches (RTree A) -> RTree A
+mutual
+ def treeSize.{u} {A : Type u} (value : RTree A) : Nat := match value with
+  | .node _ f xs => 1 + treeSize (f true) + treeSize (f false) + branchSize xs
+ termination_by structural value
+ def branchSize.{u} {A : Type u} (value : Branches (RTree A)) : Nat := match value with
+  | .nil => 0
+  | .cons child rest => treeSize child + branchSize rest
+ termination_by structural value
+end
+example (A : Type u) (a : A) (f : Bool -> RTree A) (xs : Branches (RTree A)) :
+ treeSize (.node a f xs) = 1 + treeSize (f true) + treeSize (f false) + branchSize xs := rfl
+example (A : Type u) (x : RTree A) (xs : Branches (RTree A)) :
+ branchSize (.cons x xs) = treeSize x + branchSize xs := rfl
+
+mutual
+def RTree.map (f : α → β) : RTree α → RTree β
+  | .node x t ts => .node (f x) (fun b => (t b).map f) (map_aux f ts)
+def RTree.map_aux (f : α → β) : Branches (RTree α) → Branches (RTree β)
+  | _root_.Branches.nil => .nil
+  | .cons t ts => .cons (t.map f) (map_aux f ts)
+end
+example (f : α → β) (x : RTree α) (xs : Branches (RTree α)) :
+ RTree.map_aux f (.cons x xs) = .cons (x.map f) (RTree.map_aux f xs) := rfl
+"#,
+    );
+}
+
+#[test]
+fn nested_dictionary_cannot_authorize_a_reconstructed_parent() {
+    let source = format!(
+        r#"{NESTED_ROSE}
+mutual
+ def badRose (value : Rose) : Nat := match value with
+  | .node children => badChildren children
+ termination_by structural value
+ def badChildren (value : Children Rose) : Nat := badRose (.node value)
+ termination_by structural value
+end
+"#
+    );
+    oracle(&source, false);
+    let (base, limits) = below_engine();
+    let before = base.logical_root(&KVMap::new());
+    let result = base.check_source_files(
+        &[source.as_bytes()],
+        &KVMap::new(),
+        SourceCheckLimits::new(limits),
+    );
+    let error = result.expect_err("a reconstructed parent must be refused");
+    assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
+    assert_eq!(base.logical_root(&KVMap::new()), before);
+    for label in ["badRose", "badChildren", "badRose._mutual"] {
+        assert!(!base.environment().contains(&name(label)));
+    }
+}
+
 #[test]
 fn mutual_structural_crosses_mutually_inductive_families() {
     for hint in ["", "\n termination_by structural value"] {
@@ -1315,20 +1418,12 @@ fn polymorphic_forward_references_close_their_universe_parameters() {
 }
 #[test]
 fn every_cycle_is_refused_before_any_declaration_can_be_published() {
-    for (source, probes_well_founded) in [
-        (
-            "mutual\n def first : Nat := second\n def second : Nat := first\nend",
-            true,
-        ),
-        (
-            "mutual\n theorem first : False := second\n theorem second : False := first\nend",
-            false,
-        ),
-        (
-            "mutual\n def independent : Nat := 0\n def first (n : Nat) : Nat := second n\n def second (n : Nat) : Nat := first n\nend",
-            true,
-        ),
-        ("mutual\n def first (n : Nat) : Nat := first n\nend", false),
+    for source in [
+        "mutual\n def first : Nat := second\n def second : Nat := first\nend",
+        "mutual\n theorem first : False := second\n theorem second : False := first\nend",
+        "mutual\n def independent : Nat := 0\n def first (n : Nat) : Nat := second n\n def second (n : Nat) : Nat := first n\nend",
+        "mutual\n def first (n : Nat) : Nat := first n\nend",
+        "mutual\n def first (x y : Nat) : Nat := second x y\n def second (a b : Nat) : Nat := first a b\nend",
     ] {
         oracle(source, false);
         let (base, limits) = engine();
@@ -1346,26 +1441,19 @@ fn every_cycle_is_refused_before_any_declaration_can_be_published() {
         let error = result.err().unwrap_or_else(|| {
             panic!("a nonterminating group must not produce declarations:\n{source}")
         });
-        // These two definition cycles reach the well-founded relation probe
-        // before it checks for a varying measure. The bounded seed has no such
-        // class, so instance search rejects that exact target. The theorem and
-        // singleton cycles are refused before this probe. Keep each path exact.
-        let refused = if probes_well_founded {
+        // Missing WellFoundedRelation in the seed and an unsupported
+        // recursive shape must never satisfy this semantic rejection.
+        assert!(
             matches!(
                 &error,
                 fln_elab::NatDefinitionElabError::Inference(
-                    fln_elab::source::SourceInferenceError::InvalidInstanceBinder
+                    fln_elab::source::SourceInferenceError::Recursion(
+                        fln_elab::source::RecursionError::UnchangedArgumentCycle
+                    )
                 )
-            )
-        } else {
-            matches!(
-                &error,
-                fln_elab::NatDefinitionElabError::UnexpectedSyntax {
-                    expected: "recursive ordinary mutual component requires termination elaboration"
-                }
-            )
-        };
-        assert!(refused, "{source}\nactual refusal: {error:?}");
+            ),
+            "{source}\nactual refusal: {error:?}"
+        );
         let publication = base
             .check_source_files(
                 &[source.as_bytes()],

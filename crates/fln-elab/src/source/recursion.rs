@@ -47,6 +47,8 @@ pub enum RecursionError {
     RootMatchRequired,
     ExplicitParameterRequired,
     NotDecreasing,
+    /// Every member of a recursive component forwards its arguments unchanged.
+    UnchangedArgumentCycle,
     ChangedParameter,
     /// Internal request to rebuild this candidate's motive. The header local
     /// identifies its owner across nested local-function/proof checkpoints.
@@ -106,6 +108,7 @@ impl RecursionError {
             | Self::RootMatchRequired
             | Self::ExplicitParameterRequired
             | Self::NotDecreasing
+            | Self::UnchangedArgumentCycle
             | Self::ChangedParameter
             | Self::GeneralizeParameter { .. }
             | Self::ChangedIndex
@@ -155,6 +158,9 @@ impl std::fmt::Display for RecursionError {
             }
             Self::NotDecreasing => {
                 "recursive call is not on an immediate recursive constructor field"
+            }
+            Self::UnchangedArgumentCycle => {
+                "recursive calls form a cycle with unchanged arguments"
             }
             Self::ChangedParameter => "recursive call changes a fixed parameter",
             Self::GeneralizeParameter { .. } => "recursive parameter requires generalization",

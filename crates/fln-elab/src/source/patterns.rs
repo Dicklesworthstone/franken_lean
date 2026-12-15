@@ -204,8 +204,15 @@ fn complex(syntax: &Syntax, environment: &Environment) -> bool {
         // constructor recursor for an otherwise ordinary function argument.
         match pattern {
             Syntax::Ident { val, .. } => {
-                !matches!(environment.find(val), Some(ConstantInfo::Ctor(_)))
-                    && val != &Name::from_components(["true"])
+                // Collection syntax expands [] to _root_.List.nil. The root
+                // qualifier is absent from environment keys. Treating this
+                // constructor as a catch-all forces an unnecessary matrix
+                // split before the branch's universe arguments are known.
+                let rooted = scope::strip_root_prefix(val);
+                !matches!(
+                    environment.find(rooted.as_ref().unwrap_or(val)),
+                    Some(ConstantInfo::Ctor(_))
+                ) && val != &Name::from_components(["true"])
                     && val != &Name::from_components(["false"])
             }
             Syntax::Node { kind, .. } => kind == &parser_kind(&["Term", "hole"]),

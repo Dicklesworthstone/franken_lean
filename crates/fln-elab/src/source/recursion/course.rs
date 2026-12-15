@@ -835,7 +835,8 @@ impl Context {
         requested.push(argument);
         let mut result = self.select_course_entry(
             &below,
-            &recursion.family.as_ref().unwrap().0,
+            &Name::str(recursion.family.as_ref().unwrap().0.clone(), "below"),
+            0,
             parameters,
             &requested,
         )?;
@@ -858,7 +859,8 @@ impl Context {
     pub(super) fn select_course_entry(
         &mut self,
         below: &LocalDecl,
-        family: &Name,
+        expected_below: &Name,
+        target: usize,
         parameters: usize,
         requested: &[Expr],
     ) -> Result<Expr, NatDefinitionElabError> {
@@ -867,32 +869,34 @@ impl Context {
             return Err(error(RecursionError::NotDecreasing));
         };
         let owner = name.parent();
-        if name != &Name::str(owner.clone(), "below") {
+        if name != expected_below {
             return Err(error(RecursionError::NotDecreasing));
         }
         let Some(ConstantInfo::Induct(dictionary_family)) = self.txn.env.find(&owner) else {
-            return Err(error(RecursionError::NotDecreasing));
-        };
-        let Some(ConstantInfo::Induct(target_family)) = self.txn.env.find(family) else {
-            return Err(error(RecursionError::NotDecreasing));
-        };
-        let Some(target) = dictionary_family
-            .all
-            .iter()
-            .position(|candidate| candidate == family)
-        else {
             return Err(error(RecursionError::NotDecreasing));
         };
         let motives = dictionary_family
             .all
             .len()
             .saturating_add(dictionary_family.num_nested as usize);
-        if dictionary_family.all != target_family.all
+        if target >= motives
             || dictionary_family.num_params as usize != parameters
-            || target_family.num_params as usize != parameters
             || args.len() != parameters + motives + dictionary_family.num_indices as usize + 1
-            || requested.len() != target_family.num_indices as usize + 1
         {
+            return Err(error(RecursionError::NotDecreasing));
+        }
+        if let Some(family) = dictionary_family.all.get(target) {
+            let Some(ConstantInfo::Induct(target_family)) = self.txn.env.find(family) else {
+                return Err(error(RecursionError::NotDecreasing));
+            };
+            if dictionary_family.all != target_family.all
+                || target_family.num_params as usize != parameters
+                || requested.len() != target_family.num_indices as usize + 1
+            {
+                return Err(error(RecursionError::NotDecreasing));
+            }
+        } else if requested.len() != 1 {
+            // The mutual planner admits only nonindexed nested motives.
             return Err(error(RecursionError::NotDecreasing));
         }
         // The available dictionary belongs to the caller's family. Its entries can

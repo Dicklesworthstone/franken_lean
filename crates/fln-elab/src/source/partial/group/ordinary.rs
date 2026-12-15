@@ -352,6 +352,60 @@ pub(in crate::source) fn elaborate_computed_headers(
     Ok(headers)
 }
 
+/// A complete cycle of `fun x₁ … xₙ => peer x₁ … xₙ` returns to the
+/// same call. This also covers bare aliases. No inferred measure can
+/// decrease on every edge. Leave supplied termination proofs, matches
+/// and calls with changed arguments to the ordinary termination machinery.
+fn unchanged_argument_cycle(
+    meter: &mut Context,
+    component: &[usize],
+    bodies: &[DefinitionVal],
+    hints: &[MemberHint],
+) -> Result<bool, NatDefinitionElabError> {
+    let mut arity = None;
+    for &member in component {
+        meter.tick()?;
+        if !matches!(hints[member], MemberHint::None) {
+            return Ok(false);
+        }
+        let definition = &bodies[member];
+        let mut term = &definition.value;
+        let mut count = 0usize;
+        while let ExprNode::Lam { body, .. } = term.node() {
+            meter.tick()?;
+            count += 1;
+            term = body;
+        }
+        if arity.replace(count).is_some_and(|prior| prior != count) {
+            return Ok(false);
+        }
+        for position in 0..count {
+            meter.tick()?;
+            let ExprNode::App { f, a } = term.node() else {
+                return Ok(false);
+            };
+            if !matches!(a.node(), ExprNode::BVar { idx } if *idx as usize == position) {
+                return Ok(false);
+            }
+            term = f;
+        }
+        let ExprNode::Const { name, levels } = term.node() else {
+            return Ok(false);
+        };
+        if !component.iter().any(|&i| bodies[i].base.name == *name)
+            || !levels.iter().cloned().eq(definition
+                .base
+                .level_params
+                .iter()
+                .cloned()
+                .map(Level::param))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn elaborate_with_meter(
     members: &[Syntax],
     environment: &Environment,
@@ -555,6 +609,11 @@ fn elaborate_with_meter(
         })?]
         .clone();
         if component.len() > 1 || edges[component[0]][component[0]] {
+            if unchanged_argument_cycle(&mut meter, &component, &bodies, &hints)? {
+                return Err(failure(SourceInferenceError::Recursion(
+                    recursion::RecursionError::UnchangedArgumentCycle,
+                )));
+            }
             if theorem {
                 return Err(refusal(
                     "recursive ordinary mutual component requires termination elaboration",
