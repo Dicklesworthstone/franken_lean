@@ -40,6 +40,181 @@ fn edge(from: u64, to: u64, family: EdgeFamily, comp: CompletenessClass) -> Proo
 }
 
 #[test]
+fn trust_distinguishes_missing_roots_from_leaves_and_does_not_reverse_verifier_links() {
+    let mut graph = CausalProofGraph::new();
+    for (id, name) in [(1, "Proof"), (2, "Verifier"), (3, "Library"), (4, "Other")] {
+        graph.add_node(decl_node(id, &[name], CompletenessClass::Complete, 0));
+    }
+    for (from, to, family) in [
+        (1, 2, EdgeFamily::CheckedBy),
+        (4, 2, EdgeFamily::CrossCheckedBy),
+        (2, 3, EdgeFamily::LoadsLibrary),
+        (4, 3, EdgeFamily::SpawnsTool),
+    ] {
+        graph
+            .add_edge(
+                edge(from, to, family, CompletenessClass::Complete),
+                EdgeMetadata::default(),
+            )
+            .unwrap();
+    }
+    let auth = graph.authoritative_view();
+    let trust = |name| auth.compute_trust_cone(&n(&[name]), TraceLimits::default(), &mut || false);
+    let names = |name| {
+        trust(name)
+            .unwrap()
+            .path
+            .into_iter()
+            .map(|e| e.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("Proof"), [n(&["Verifier"]), n(&["Library"])]);
+    assert_eq!(names("Verifier"), [n(&["Library"])]);
+    assert!(names("Library").is_empty());
+    assert_eq!(
+        trust("Absent"),
+        Err(TraceError::UnknownDeclaration(n(&["Absent"])))
+    );
+}
+
+#[test]
+fn replay_orders_gapped_events_but_never_breaks_sequence_ties_by_input_order() {
+    let mut ring = TraceRingBuffer::with_capacity(3);
+    ring.record_node(decl_node(1, &["A"], CompletenessClass::Complete, 0), false);
+    ring.record_node(decl_node(2, &["B"], CompletenessClass::Complete, 0), false);
+    ring.record_edge(
+        edge(1, 2, EdgeFamily::ReadsValue, CompletenessClass::Complete),
+        EdgeMetadata::default(),
+        false,
+    );
+    let mut events = ring.snapshot();
+    events[2].seq = 50;
+    events.reverse();
+    let graph = CausalProofGraph::rebuild_from_journal(&events, TraceLimits::default()).unwrap();
+    assert_eq!((graph.node_count(), graph.edge_count()), (2, 1));
+    events[0].seq = events[1].seq;
+    for _ in 0..2 {
+        assert!(matches!(
+            CausalProofGraph::rebuild_from_journal(&events, TraceLimits::default()),
+            Err(TraceError::Encoding(_))
+        ));
+        events.reverse();
+    }
+}
+
+#[test]
+fn graph_queries_meter_the_root_and_each_distinct_edge() {
+    let mut graph = CausalProofGraph::new();
+    // The whole graph exceeds the query budget, but this edge is disconnected.
+    graph.add_node(decl_node(3, &["C"], CompletenessClass::Complete, 0));
+    graph.add_node(decl_node(4, &["D"], CompletenessClass::Complete, 0));
+    graph
+        .add_edge(
+            edge(3, 4, EdgeFamily::ReadsValue, CompletenessClass::Complete),
+            EdgeMetadata::default(),
+        )
+        .unwrap();
+    graph.add_node(decl_node(1, &["A"], CompletenessClass::Complete, 0));
+    graph.add_node(decl_node(2, &["B"], CompletenessClass::Complete, 0));
+    for _ in 0..2 {
+        graph
+            .add_edge(
+                edge(1, 2, EdgeFamily::ReadsValue, CompletenessClass::Complete),
+                EdgeMetadata::default(),
+            )
+            .unwrap();
+    }
+    let auth = graph.authoritative_view();
+    let queries = |limits| {
+        [
+            graph
+                .compute_conservative_potential_cone(TraceId(1), limits, &mut || false)
+                .map(|_| ()),
+            graph
+                .compute_blame_slice(TraceId(2), limits, &mut || false)
+                .map(|_| ()),
+            auth.compute_impact_cone(
+                TraceId(1),
+                ImpactConeKind::Definitional,
+                limits,
+                &mut || false,
+            )
+            .map(|_| ()),
+            auth.compute_trust_cone(&n(&["B"]), limits, &mut || false)
+                .map(|_| ()),
+        ]
+    };
+    let exact = TraceLimits {
+        max_nodes: 2,
+        max_edges: 2,
+        ..TraceLimits::default()
+    };
+    assert_eq!(queries(exact), [Ok(()), Ok(()), Ok(()), Ok(())]);
+    for result in queries(TraceLimits {
+        max_edges: 1,
+        ..exact
+    }) {
+        assert_eq!(
+            result,
+            Err(TraceError::Inconclusive(TraceInconclusive::EdgeLimit))
+        );
+    }
+    for result in queries(TraceLimits {
+        max_nodes: 0,
+        max_edges: 0,
+        ..exact
+    }) {
+        assert_eq!(
+            result,
+            Err(TraceError::Inconclusive(TraceInconclusive::NodeLimit))
+        );
+    }
+    let zero = TraceLimits {
+        max_nodes: 0,
+        ..exact
+    };
+    assert_eq!(
+        graph.compute_blame_slice(TraceId(1), zero, &mut || false),
+        Err(TraceError::Inconclusive(TraceInconclusive::NodeLimit))
+    );
+}
+
+#[test]
+fn bundle_header_and_events_share_one_decode_budget() {
+    let mut ring = TraceRingBuffer::with_capacity(1);
+    ring.record_node(decl_node(1, &["A"], CompletenessClass::Complete, 0), false);
+    let names = [n(&["A"]), Name::num(n(&["Σ", "B"]), 42)];
+    let bundle = pack_replay_bundle(&names, &ring.snapshot(), None);
+    let bytes = encode_replay_bundle(&bundle);
+    let exact = TraceLimits {
+        max_bytes: bytes.len(),
+        max_steps: 3,
+        ..TraceLimits::default()
+    };
+    let check = |limits| {
+        let from_wire = decode_replay_bundle(&bytes, limits).map(|(_, events)| events);
+        let in_memory = unpack_replay_bundle(&bundle, limits);
+        assert_eq!(from_wire, in_memory);
+        in_memory
+    };
+    assert_eq!(check(exact).unwrap(), ring.snapshot());
+    assert_eq!(
+        check(TraceLimits {
+            max_steps: 2,
+            ..exact
+        }),
+        Err(TraceError::Inconclusive(TraceInconclusive::StepLimit))
+    );
+    assert_eq!(
+        check(TraceLimits {
+            max_bytes: bytes.len() - 1,
+            ..exact
+        }),
+        Err(TraceError::Inconclusive(TraceInconclusive::ByteLimit))
+    );
+}
+
+#[test]
 fn welding_law_structurally_excludes_observed_opaque_and_inferred_edges_from_invalidation_and_trust()
  {
     // Direct unit law on AuthoritativeCompleteness & AuthoritativeEdge.

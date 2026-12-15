@@ -25,10 +25,14 @@ pub const TRACE_CODEC_VERSION: u32 = 1;
 /// Resource limits governing trace decoding and graph traversal (FL-INV-07).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceLimits {
+    /// Entire input, including the header and seal of a replay bundle.
     pub max_bytes: usize,
     pub max_events: usize,
     pub max_nodes: usize,
+    /// Edges decoded, stored or inspected by one query, counting parallel edges separately.
     pub max_edges: usize,
+    /// Bundle decoding charges one step per header declaration and per event.
+    /// Graph traversal charges each node visit and each edge inspection.
     pub max_steps: u64,
 }
 
@@ -79,6 +83,7 @@ pub enum TraceError {
         actual: [u8; 32],
     },
     UnknownNode(TraceId),
+    UnknownDeclaration(Name),
     Inconclusive(TraceInconclusive),
 }
 
@@ -95,6 +100,12 @@ impl fmt::Display for TraceError {
             Self::Encoding(msg) => write!(f, "malformed trace encoding: {msg}"),
             Self::HashMismatch { .. } => write!(f, "replay bundle SHA-256 checksum mismatch"),
             Self::UnknownNode(id) => write!(f, "unknown proof-graph node {id}"),
+            Self::UnknownDeclaration(name) => write!(
+                f,
+                "unknown proof-graph declaration {}",
+                fln_core::name::identifier::to_identifier_string(name, usize::MAX)
+                    .unwrap_or_else(|_| name.to_display_string())
+            ),
             Self::Inconclusive(reason) => write!(f, "trace operation inconclusive: {reason}"),
         }
     }
@@ -565,12 +576,54 @@ pub fn unpack_replay_bundle(
     bundle: &ReplayBundle,
     limits: TraceLimits,
 ) -> Result<Vec<JournalEvent>, TraceError> {
-    if bundle.trace_bytes.len() > limits.max_bytes {
-        return Err(TraceInconclusive::ByteLimit.into());
+    let payload_limits = bundle_payload_limits(limits, bundle.declarations.len())?;
+    // Match the file decoder without serializing a potentially over-budget
+    // header. The fixed fields are magic, version, seal and two u64 lengths.
+    let mut remaining = limits
+        .max_bytes
+        .checked_sub(REPLAY_BUNDLE_MAGIC.len() + 4 + bundle.hash.len() + 8 + 8)
+        .and_then(|n| n.checked_sub(bundle.trace_bytes.len()))
+        .ok_or(TraceInconclusive::ByteLimit)?;
+    for name in &bundle.declarations {
+        remaining = remaining
+            .checked_sub(4)
+            .ok_or(TraceInconclusive::ByteLimit)?;
+        let mut cursor = name.clone();
+        loop {
+            // Component tag, then a numeric value or a UTF-8 byte count.
+            let extra = match cursor.leaf_view() {
+                LeafView::Anonymous => break,
+                LeafView::Num(_) => 0,
+                LeafView::Str(text) => text.len(),
+            };
+            remaining = remaining
+                .checked_sub(9)
+                .and_then(|n| n.checked_sub(extra))
+                .ok_or(TraceInconclusive::ByteLimit)?;
+            cursor = cursor.parent();
+        }
     }
-    if bundle.declarations.len() > limits.max_nodes {
+    verify_and_decode(bundle, payload_limits)
+}
+
+fn bundle_payload_limits(
+    mut limits: TraceLimits,
+    declarations: usize,
+) -> Result<TraceLimits, TraceError> {
+    if declarations > limits.max_nodes {
         return Err(TraceInconclusive::NodeLimit.into());
     }
+    limits.max_steps = limits
+        .max_steps
+        .checked_sub(declarations as u64)
+        .ok_or(TraceInconclusive::StepLimit)?;
+    Ok(limits)
+}
+
+fn verify_and_decode(
+    bundle: &ReplayBundle,
+    limits: TraceLimits,
+) -> Result<Vec<JournalEvent>, TraceError> {
     let actual = replay_bundle_digest(&bundle.declarations, &bundle.trace_bytes);
     if actual != bundle.hash {
         return Err(TraceError::HashMismatch {
@@ -619,16 +672,9 @@ pub fn decode_replay_bundle(
     let mut hash = [0u8; 32];
     hash.copy_from_slice(hash_slice);
     let decl_count = usize::try_from(r.u64()?).map_err(|_| TraceInconclusive::NodeLimit)?;
-    if decl_count > limits.max_nodes {
-        return Err(TraceInconclusive::NodeLimit.into());
-    }
+    let payload_limits = bundle_payload_limits(limits, decl_count)?;
     let mut declarations = Vec::with_capacity(decl_count.min(1024));
-    let mut steps = 0u64;
     for _ in 0..decl_count {
-        steps = steps.saturating_add(1);
-        if steps > limits.max_steps {
-            return Err(TraceInconclusive::StepLimit.into());
-        }
         declarations.push(read_name(&mut r)?);
     }
     let trace_len = usize::try_from(r.u64()?).map_err(|_| TraceInconclusive::ByteLimit)?;
@@ -644,7 +690,7 @@ pub fn decode_replay_bundle(
         declarations,
         trace_bytes,
     };
-    let events = unpack_replay_bundle(&bundle, limits)?;
+    let events = verify_and_decode(&bundle, payload_limits)?;
     Ok((bundle, events))
 }
 

@@ -25,6 +25,56 @@ use crate::{
     ProofGraphNode, ProofGraphNodeKind, SemanticBlameSlice, TraceId, TrustCone, TrustConeEntry,
 };
 
+/// Every visit costs a step. A trust walk can inspect the same edge from
+/// both endpoints, but it consumes only one slot in the edge budget.
+struct WalkBudget<'a> {
+    steps_left: u64,
+    max_edges: usize,
+    inspected: Option<BTreeSet<usize>>,
+    cancel: &'a mut dyn FnMut() -> bool,
+}
+
+impl<'a> WalkBudget<'a> {
+    fn new(
+        limits: TraceLimits,
+        edge_count: usize,
+        cancel: &'a mut dyn FnMut() -> bool,
+    ) -> Result<Self, TraceError> {
+        // Each query starts with its root already in the visited set.
+        if limits.max_nodes == 0 {
+            return Err(TraceInconclusive::NodeLimit.into());
+        }
+        Ok(Self {
+            steps_left: limits.max_steps,
+            max_edges: limits.max_edges,
+            inspected: (edge_count > limits.max_edges).then(BTreeSet::new),
+            cancel,
+        })
+    }
+
+    fn step(&mut self) -> Result<(), TraceError> {
+        if (self.cancel)() {
+            return Err(TraceInconclusive::Cancelled.into());
+        }
+        self.steps_left = self
+            .steps_left
+            .checked_sub(1)
+            .ok_or(TraceInconclusive::StepLimit)?;
+        Ok(())
+    }
+
+    fn edge(&mut self, idx: usize) -> Result<(), TraceError> {
+        self.step()?;
+        if let Some(inspected) = &mut self.inspected
+            && inspected.insert(idx)
+            && inspected.len() > self.max_edges
+        {
+            return Err(TraceInconclusive::EdgeLimit.into());
+        }
+        Ok(())
+    }
+}
+
 /// Completeness classes permitted by the Welding Law to drive invalidation or
 /// trust decisions (§15.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -187,16 +237,19 @@ impl CausalProofGraph {
         if events.len() > limits.max_events {
             return Err(TraceInconclusive::EventLimit.into());
         }
+        if events.len() as u64 > limits.max_steps {
+            return Err(TraceInconclusive::StepLimit.into());
+        }
         let mut graph = Self::new();
         let mut sorted: Vec<&JournalEvent> = events.iter().collect();
-        sorted.sort_by_key(|ev| ev.seq);
+        sorted.sort_unstable_by_key(|ev| ev.seq);
+        // Redaction and ring eviction can leave gaps. Ties, however, let the
+        // input permutation decide which node an edge refers to.
+        if sorted.windows(2).any(|pair| pair[0].seq == pair[1].seq) {
+            return Err(TraceError::Encoding("duplicate journal sequence number"));
+        }
 
-        let mut steps = 0u64;
         for ev in sorted {
-            steps = steps.saturating_add(1);
-            if steps > limits.max_steps {
-                return Err(TraceInconclusive::StepLimit.into());
-            }
             match &ev.payload {
                 JournalEventPayload::Node(node) => {
                     if graph.node_count() >= limits.max_nodes && !graph.nodes.contains_key(&node.id)
@@ -255,29 +308,17 @@ impl CausalProofGraph {
         let mut visited: BTreeSet<TraceId> = BTreeSet::new();
         let mut opaque_barriers: BTreeSet<TraceId> = BTreeSet::new();
         let mut queue: VecDeque<TraceId> = VecDeque::new();
-        let mut steps = 0u64;
+        let mut budget = WalkBudget::new(limits, self.edges.len(), cancel)?;
         visited.insert(root);
         queue.push_back(root);
 
         while let Some(cur) = queue.pop_front() {
-            if cancel() {
-                return Err(TraceInconclusive::Cancelled.into());
-            }
-            steps = steps.saturating_add(1);
-            if steps > limits.max_steps {
-                return Err(TraceInconclusive::StepLimit.into());
-            }
+            budget.step()?;
             let Some(out_ids) = self.outgoing.get(&cur) else {
                 continue;
             };
             for &idx in out_ids {
-                if cancel() {
-                    return Err(TraceInconclusive::Cancelled.into());
-                }
-                steps = steps.saturating_add(1);
-                if steps > limits.max_steps {
-                    return Err(TraceInconclusive::StepLimit.into());
-                }
+                budget.edge(idx)?;
                 let e = &self.edges[idx].edge;
                 let permitted = matches!(
                     e.completeness,
@@ -323,29 +364,17 @@ impl CausalProofGraph {
         let mut visited: BTreeSet<TraceId> = BTreeSet::new();
         let mut slice_edge_indices: BTreeSet<usize> = BTreeSet::new();
         let mut queue: VecDeque<TraceId> = VecDeque::new();
-        let mut steps = 0u64;
+        let mut budget = WalkBudget::new(limits, self.edges.len(), cancel)?;
         visited.insert(target);
         queue.push_back(target);
 
         while let Some(cur) = queue.pop_front() {
-            if cancel() {
-                return Err(TraceInconclusive::Cancelled.into());
-            }
-            steps = steps.saturating_add(1);
-            if steps > limits.max_steps {
-                return Err(TraceInconclusive::StepLimit.into());
-            }
+            budget.step()?;
             let Some(in_ids) = self.incoming.get(&cur) else {
                 continue;
             };
             for &idx in in_ids {
-                if cancel() {
-                    return Err(TraceInconclusive::Cancelled.into());
-                }
-                steps = steps.saturating_add(1);
-                if steps > limits.max_steps {
-                    return Err(TraceInconclusive::StepLimit.into());
-                }
+                budget.edge(idx)?;
                 let e = &self.edges[idx].edge;
                 slice_edge_indices.insert(idx);
                 if visited.insert(e.from) {
@@ -483,29 +512,17 @@ impl<'a> AuthoritativeGraphView<'a> {
         let mut visited: BTreeSet<TraceId> = BTreeSet::new();
         let mut used_edges: BTreeSet<usize> = BTreeSet::new();
         let mut queue: VecDeque<TraceId> = VecDeque::new();
-        let mut steps = 0u64;
+        let mut budget = WalkBudget::new(limits, self.edges.len(), cancel)?;
         visited.insert(root);
         queue.push_back(root);
 
         while let Some(cur) = queue.pop_front() {
-            if cancel() {
-                return Err(TraceInconclusive::Cancelled.into());
-            }
-            steps = steps.saturating_add(1);
-            if steps > limits.max_steps {
-                return Err(TraceInconclusive::StepLimit.into());
-            }
+            budget.step()?;
             let Some(out_ids) = self.outgoing.get(&cur) else {
                 continue;
             };
             for &idx in out_ids {
-                if cancel() {
-                    return Err(TraceInconclusive::Cancelled.into());
-                }
-                steps = steps.saturating_add(1);
-                if steps > limits.max_steps {
-                    return Err(TraceInconclusive::StepLimit.into());
-                }
+                budget.edge(idx)?;
                 let auth_edge = &self.edges[idx];
                 if !edge_family_in_impact_cone(auth_edge.family(), kind) {
                     continue;
@@ -550,12 +567,10 @@ impl<'a> AuthoritativeGraphView<'a> {
         limits: TraceLimits,
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<TrustCone, TraceError> {
-        let Some(&root_id) = self.decl_nodes.get(root_decl) else {
-            return Ok(TrustCone {
-                root: root_decl.clone(),
-                path: Vec::new(),
-            });
-        };
+        let &root_id = self
+            .decl_nodes
+            .get(root_decl)
+            .ok_or_else(|| TraceError::UnknownDeclaration(root_decl.clone()))?;
 
         // Separate upstream-dependency traversal (`walk_incoming = true`) from
         // outgoing verifier/library/tool traversal (`walk_incoming = false`) so
@@ -567,32 +582,20 @@ impl<'a> AuthoritativeGraphView<'a> {
         let mut seen_entries: BTreeSet<(Name, EdgeFamily, u8)> = BTreeSet::new();
         let mut queue: VecDeque<(TraceId, bool)> = VecDeque::new();
         let mut path: Vec<TrustConeEntry> = Vec::new();
-        let mut steps = 0u64;
+        let mut budget = WalkBudget::new(limits, self.edges.len(), cancel)?;
         visited_upstream.insert(root_id);
         visited_any.insert(root_id);
         queue.push_back((root_id, true));
 
         while let Some((cur, walk_incoming)) = queue.pop_front() {
-            if cancel() {
-                return Err(TraceInconclusive::Cancelled.into());
-            }
-            steps = steps.saturating_add(1);
-            if steps > limits.max_steps {
-                return Err(TraceInconclusive::StepLimit.into());
-            }
+            budget.step()?;
             // Walk incoming trust/dependency edges ONLY for upstream dependencies,
             // never for shared verifier/checker/library targets.
             if walk_incoming && let Some(in_ids) = self.incoming.get(&cur) {
                 for &idx in in_ids {
-                    if cancel() {
-                        return Err(TraceInconclusive::Cancelled.into());
-                    }
-                    steps = steps.saturating_add(1);
-                    if steps > limits.max_steps {
-                        return Err(TraceInconclusive::StepLimit.into());
-                    }
+                    budget.edge(idx)?;
                     let e = &self.edges[idx];
-                    if !is_trust_edge(e.family()) {
+                    if !is_upstream_dependency(e.family()) {
                         continue;
                     }
                     if let Some(src_node) = self.nodes.get(&e.from()) {
@@ -622,13 +625,7 @@ impl<'a> AuthoritativeGraphView<'a> {
             // may load further libraries or spawn tools, but do NOT walk incoming.
             if let Some(out_ids) = self.outgoing.get(&cur) {
                 for &idx in out_ids {
-                    if cancel() {
-                        return Err(TraceInconclusive::Cancelled.into());
-                    }
-                    steps = steps.saturating_add(1);
-                    if steps > limits.max_steps {
-                        return Err(TraceInconclusive::StepLimit.into());
-                    }
+                    budget.edge(idx)?;
                     let e = &self.edges[idx];
                     let allowed_outgoing = if walk_incoming {
                         matches!(
@@ -711,17 +708,12 @@ fn edge_family_in_impact_cone(family: EdgeFamily, kind: ImpactConeKind) -> bool 
     }
 }
 
-const fn is_trust_edge(family: EdgeFamily) -> bool {
+// A library does not depend on each declaration that loads it. Verifier,
+// library and tool edges express trust in the opposite direction.
+const fn is_upstream_dependency(family: EdgeFamily) -> bool {
     matches!(
         family,
-        EdgeFamily::Imports
-            | EdgeFamily::ReadsType
-            | EdgeFamily::ReadsValue
-            | EdgeFamily::Proves
-            | EdgeFamily::CheckedBy
-            | EdgeFamily::CrossCheckedBy
-            | EdgeFamily::LoadsLibrary
-            | EdgeFamily::SpawnsTool
+        EdgeFamily::Imports | EdgeFamily::ReadsType | EdgeFamily::ReadsValue | EdgeFamily::Proves
     )
 }
 

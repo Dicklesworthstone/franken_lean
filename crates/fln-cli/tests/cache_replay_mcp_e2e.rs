@@ -24,14 +24,18 @@ struct ScratchDir(PathBuf);
 impl ScratchDir {
     fn new(tag: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "fln-cache-replay-mcp-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create scratch dir");
-        Self(dir)
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "fln-cache-replay-mcp-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create scratch directory {dir:?}: {err}"),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -355,6 +359,61 @@ fn fln_cache_put_stats_inspect_verify_corrupt_quarantine_and_t0_protected_clear(
         verify_bad_out.contains("\"quarantined\":1"),
         "{verify_bad_out}"
     );
+}
+
+#[test]
+fn fln_replay_resolves_quoted_trust_roots_and_refuses_unknown_declarations() {
+    let scratch = ScratchDir::new("replay-names");
+    let path = scratch.path().join("quoted.flnrply");
+    let (mut decls, mut events) = build_sample_trace_events();
+    let dotted = Name::from_components(["Demo.A"]);
+    decls[1] = dotted.clone();
+    for event in &mut events {
+        if let JournalEventPayload::Node(node) = &mut event.payload {
+            match &mut node.kind {
+                ProofGraphNodeKind::Declaration { name } if node.id == TraceId(2) => {
+                    *name = dotted.clone()
+                }
+                ProofGraphNodeKind::KernelVerdict { declaration, .. } => {
+                    *declaration = dotted.clone()
+                }
+                _ => {}
+            }
+        }
+    }
+    fs::File::create_new(&path)
+        .unwrap()
+        .write_all(&encode_replay_bundle(&pack_replay_bundle(
+            &decls, &events, None,
+        )))
+        .unwrap();
+    let replay = |root: &str, expected| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+            .args(["replay", "--json", "--impact", "1", "--trust-cone", root])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let plain = replay("Demo.A", 0);
+    assert_eq!(plain["trustCone"]["entries"], serde_json::json!([]));
+    let quoted = replay("«Demo.A»", 0);
+    assert_eq!(
+        quoted["declarations"],
+        serde_json::json!(["Demo.A", "«Demo.A»", "Demo.C"])
+    );
+    assert_eq!(
+        quoted["impact"]["affected"],
+        serde_json::json!(["Demo.A", "«Demo.A»"])
+    );
+    let cone = &quoted["trustCone"];
+    assert_eq!(cone["root"], "«Demo.A»");
+    assert_eq!(cone["entries"][0]["name"], "Demo.A");
+    assert_eq!(cone["entries"][1]["name"], "«Demo.A»");
+    let missing = replay("Missing", 1);
+    assert_eq!(missing["class"], "unknown-declaration");
+    assert!(missing.get("trustCone").is_none());
 }
 
 #[test]
@@ -747,6 +806,35 @@ fn fln_serve_mcp_e2e_stdio_jsonrpc_and_security_controls() {
     let (is_error, robot) = tool_payload(&replay);
     assert!(!is_error, "{replay}");
     assert_eq!(robot["data"]["authoritativeEdges"], 2, "{robot}");
+
+    // A valid checksum cannot disambiguate two events with the same sequence.
+    let mut tied = events.clone();
+    tied[1].seq = tied[0].seq;
+    let tied_path = scratch.path().join("tied.flnrply");
+    fs::File::create_new(&tied_path)
+        .unwrap()
+        .write_all(&encode_replay_bundle(&pack_replay_bundle(
+            &decls, &tied, None,
+        )))
+        .unwrap();
+    let refused = mcp.request(
+        101,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+            "params": {"name": "fln_replay_trace", "arguments": {"path": tied_path}}
+        })
+        .to_string(),
+    );
+    let (is_error, payload) = tool_payload(&refused);
+    assert!(is_error, "{refused}");
+    assert_eq!(payload["error"]["code"], -32602, "{payload}");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sequence"),
+        "{payload}"
+    );
 
     let write = mcp.request(
         11,

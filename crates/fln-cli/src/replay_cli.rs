@@ -4,11 +4,13 @@
 use crate::{MultiplexerOutput, UsageError, read_bounded};
 use fln_core::name::Name;
 use fln_server::json_string;
+use fln_syntax::source::{BytePos, SourceText};
+use fln_syntax::token::{TokenKind, TokenTable, lex_token};
 use fln_trace::{
     CausalProofGraph, ImpactConeKind, REPLAY_BUNDLE_MAGIC, TRACE_WIRE_MAGIC, TraceError, TraceId,
     TraceLimits, decode_events, decode_replay_bundle, journal_digest,
 };
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 const REPLAY_SCHEMA: &str = "fln.replay/1";
@@ -21,6 +23,8 @@ pub(crate) const REPLAY_USAGE: &str = concat!(
     "Verifies SHA-256 integrity of a Palimpsest replay bundle (FLNRPLY1) or decodes a\n",
     "canonical trace stream (FLNTRCE1), deterministically rebuilds the CausalProofGraph,\n",
     "and evaluates optional blame, Welding-Law impact-cone, or trust-cone queries.\n",
+    "Use Lean quotes for a component containing a dot, e.g. --trust-cone 'Demo.«a.b»'.\n",
+    "A numeric component is written as A.1, a string of digits as A.«1».\n",
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +36,7 @@ pub(crate) struct ReplayCommand {
     pub(crate) blame_node: Option<u64>,
     pub(crate) impact_node: Option<u64>,
     pub(crate) impact_kind: ImpactConeKind,
-    pub(crate) trust_cone_decl: Option<String>,
+    pub(crate) trust_cone_decl: Option<Name>,
     pub(crate) json: bool,
 }
 
@@ -72,6 +76,55 @@ fn parse_usize_opt(v: &OsString, flag: &str) -> Result<usize, UsageError> {
         .map_err(|_| UsageError(format!("{flag} requires an unsigned integer, got `{text}`")))
 }
 
+fn declaration_name(value: &OsStr) -> Result<Name, UsageError> {
+    let raw = value
+        .to_str()
+        .ok_or_else(|| UsageError("--trust-cone must be valid UTF-8".to_owned()))?;
+    let invalid = || {
+        UsageError(format!(
+            "--trust-cone requires a declaration name, got `{raw}`"
+        ))
+    };
+    // The source lexer stops before numeric projections. Replay names also
+    // contain numeric components, which must stay distinct from quoted digits.
+    let text = SourceText::from_utf8(raw.as_bytes()).map_err(|_| invalid())?;
+    let tokens = TokenTable::new();
+    let mut at = 0;
+    let mut name = Name::anonymous();
+    loop {
+        let rest = &raw[at..];
+        if rest.starts_with('«') {
+            let token = lex_token(&text, &tokens, BytePos(at)).map_err(|_| invalid())?;
+            let TokenKind::Ident(part) = token.kind else {
+                return Err(invalid());
+            };
+            name = name.append_core(&part);
+            at = token.extent.end().0;
+        } else {
+            let part = rest.split_once('.').map_or(rest, |(part, _)| part);
+            if part.is_empty() || part.contains(['«', '»']) {
+                return Err(invalid());
+            }
+            name = if part.bytes().all(|b| b.is_ascii_digit()) {
+                Name::num(name, part.parse().map_err(|_| invalid())?)
+            } else {
+                Name::str(name, part)
+            };
+            at += part.len();
+        }
+        match raw.as_bytes().get(at) {
+            None => return Ok(name),
+            Some(b'.') => at += 1,
+            _ => return Err(invalid()),
+        }
+    }
+}
+
+fn display_name(name: &Name) -> String {
+    fln_core::name::identifier::to_identifier_string(name, usize::MAX)
+        .unwrap_or_else(|_| name.to_display_string())
+}
+
 fn parse_impact_kind(raw: &str) -> Result<ImpactConeKind, UsageError> {
     match raw {
         "interface" => Ok(ImpactConeKind::Interface),
@@ -90,7 +143,7 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<ReplayCommand, UsageErro
     let mut max_events = TraceLimits::default().max_events;
     let mut blame_node = None;
     let mut impact_node = None;
-    let mut impact_kind = ImpactConeKind::Definitional;
+    let mut impact_kind = None;
     let mut trust_cone_decl = None;
     let mut json = false;
     let mut positional: Vec<PathBuf> = Vec::new();
@@ -109,7 +162,7 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<ReplayCommand, UsageErro
                 max_events,
                 blame_node,
                 impact_node,
-                impact_kind,
+                impact_kind: impact_kind.unwrap_or(ImpactConeKind::Definitional),
                 trust_cone_decl,
                 json,
             });
@@ -139,17 +192,11 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<ReplayCommand, UsageErro
                 continue;
             }
             if let Some(v) = take_opt("--impact-kind", &arg, &mut iter)? {
-                impact_kind = parse_impact_kind(&v.to_string_lossy())?;
+                impact_kind = Some(parse_impact_kind(&v.to_string_lossy())?);
                 continue;
             }
             if let Some(v) = take_opt("--trust-cone", &arg, &mut iter)? {
-                let raw = v.to_string_lossy().into_owned();
-                if raw.is_empty() || raw.split('.').any(str::is_empty) {
-                    return Err(UsageError(format!(
-                        "--trust-cone requires a non-empty dotted declaration name without empty components, got `{raw}`"
-                    )));
-                }
-                trust_cone_decl = Some(raw);
+                trust_cone_decl = Some(declaration_name(&v)?);
                 continue;
             }
             if arg.as_encoded_bytes().first() == Some(&b'-') {
@@ -168,6 +215,11 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<ReplayCommand, UsageErro
         ));
     }
 
+    if impact_kind.is_some() && impact_node.is_none() {
+        return Err(UsageError(
+            "--impact-kind requires --impact NODE_ID".to_owned(),
+        ));
+    }
     Ok(ReplayCommand {
         help: false,
         path: positional.remove(0),
@@ -175,7 +227,7 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<ReplayCommand, UsageErro
         max_events,
         blame_node,
         impact_node,
-        impact_kind,
+        impact_kind: impact_kind.unwrap_or(ImpactConeKind::Definitional),
         trust_cone_decl,
         json,
     })
@@ -216,6 +268,7 @@ fn trace_err_to_output(err: TraceError, json: bool) -> MultiplexerOutput {
         TraceError::UnsupportedVersion(_) => ("unsupported-version", 1),
         TraceError::Encoding(_) => ("malformed-trace", 1),
         TraceError::UnknownNode(_) => ("unknown-node", 1),
+        TraceError::UnknownDeclaration(_) => ("unknown-declaration", 1),
     };
     replay_error(class, &err.to_string(), code, json)
 }
@@ -243,7 +296,7 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
                 bundle
                     .declarations
                     .iter()
-                    .map(Name::to_display_string)
+                    .map(display_name)
                     .collect::<Vec<_>>(),
                 evs,
             ),
@@ -289,13 +342,10 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
         None => None,
     };
     let trust_cone = match &cmd.trust_cone_decl {
-        Some(decl) => {
-            let name = Name::from_components(decl.split('.'));
-            match auth.compute_trust_cone(&name, limits, &mut never_cancel) {
-                Ok(cone) => Some(cone),
-                Err(e) => return trace_err_to_output(e, cmd.json),
-            }
-        }
+        Some(decl) => match auth.compute_trust_cone(decl, limits, &mut never_cancel) {
+            Ok(cone) => Some(cone),
+            Err(e) => return trace_err_to_output(e, cmd.json),
+        },
         None => None,
     };
 
@@ -322,7 +372,7 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
                 let names: Vec<String> = c
                     .affected
                     .iter()
-                    .map(|n| json_string(&n.to_display_string()))
+                    .map(|n| json_string(&display_name(n)))
                     .collect();
                 format!(
                     "{{\"root\":{},\"kind\":{},\"affected\":[{}]}}",
@@ -341,7 +391,7 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
                     .map(|e| {
                         format!(
                             "{{\"name\":{},\"edge\":{},\"completeness\":{}}}",
-                            json_string(&e.name.to_display_string()),
+                            json_string(&display_name(&e.name)),
                             json_string(&e.edge.to_string()),
                             json_string(&e.completeness.to_string()),
                         )
@@ -349,7 +399,7 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
                     .collect();
                 format!(
                     "{{\"root\":{},\"entries\":[{}]}}",
-                    json_string(&t.root.to_display_string()),
+                    json_string(&display_name(&t.root)),
                     entries.join(","),
                 )
             }
@@ -390,7 +440,7 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
             ));
         }
         if let Some(c) = &impact {
-            let names: Vec<String> = c.affected.iter().map(Name::to_display_string).collect();
+            let names: Vec<String> = c.affected.iter().map(display_name).collect();
             out.push_str(&format!(
                 "  impact(trace:{}, {}): [{}]\n",
                 c.root.0,
@@ -401,7 +451,7 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
         if let Some(t) = &trust_cone {
             out.push_str(&format!(
                 "  trust-cone({}): {} authoritative entries\n",
-                t.root.to_display_string(),
+                display_name(&t.root),
                 t.path.len(),
             ));
         }
@@ -412,6 +462,53 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_names_preserve_quoted_components_and_consume_the_entire_option() {
+        assert_eq!(
+            declaration_name(&OsString::from("Demo.«x..y».z")).unwrap(),
+            Name::from_components(["Demo", "x..y", "z"])
+        );
+        for name in [
+            Name::num(Name::from_components(["Demo", "x.y"]), 42),
+            Name::from_components(["Demo", "42"]),
+            Name::str(Name::num(Name::anonymous(), u64::MAX), "x.y"),
+        ] {
+            assert_eq!(
+                declaration_name(OsStr::new(&display_name(&name))).unwrap(),
+                name
+            );
+        }
+        for invalid in [
+            "",
+            ".A",
+            "A..B",
+            "A.",
+            "«open",
+            "A.«x»extra",
+            "A.«x».",
+            "A»",
+            "A.18446744073709551616",
+        ] {
+            assert!(
+                declaration_name(&OsString::from(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn impact_kind_requires_an_impact_query_in_either_option_order() {
+        assert!(parse(vec!["--impact-kind=syntax".into(), "trace".into()]).is_err());
+        for opts in [
+            ["--impact-kind=syntax", "--impact=4", "trace"],
+            ["--impact=4", "--impact-kind=syntax", "trace"],
+        ] {
+            let command = parse(opts.into_iter().map(OsString::from).collect()).unwrap();
+            assert_eq!(command.impact_kind, ImpactConeKind::Syntax);
+            assert_eq!(command.impact_node, Some(4));
+        }
+    }
 
     #[test]
     fn parse_rejects_zero_max_bytes_and_allows_file_named_help() {
