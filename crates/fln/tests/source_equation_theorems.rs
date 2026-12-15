@@ -191,6 +191,8 @@ def Chain.depth : Chain → Nat
 
 #[test]
 fn an_equation_can_split_an_indexed_major_behind_a_wildcard() {
+    use fln_core::expr::ExprNode;
+
     // The recursive call keeps the flag. Even in the false case reduction
     // needs the constructor of the indexed argument.
     let base = check(
@@ -220,6 +222,20 @@ def countIf : Bool → Steps n → Nat
                 Some(ConstantInfo::Thm(_))
             ));
         }
+        // Specializing the flag leaves the vector as the second binder,
+        // still scoped at its original position after the index and flag.
+        let Some(ConstantInfo::Thm(first)) = after.environment().find(&name("countIf.eq_1")) else {
+            panic!("missing first equation");
+        };
+        let ExprNode::ForallE { body, .. } = first.base.type_.node() else {
+            panic!("missing index");
+        };
+        let ExprNode::ForallE { binder_name, .. } = body.node() else {
+            panic!("missing indexed argument");
+        };
+        let binder = fln_core::name::hygiene::extract_macro_scopes(binder_name).unwrap();
+        assert_eq!(binder.name, name("x"));
+        assert_eq!(binder.scopes, [2]);
         // Selecting this family in one simp call does not register it as
         // a nonrecursive definition for persistent simp export.
         assert!(

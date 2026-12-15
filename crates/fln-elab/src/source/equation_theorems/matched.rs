@@ -502,7 +502,17 @@ impl Context {
                 } else {
                     "x"
                 };
-                self.fresh_inaccessible(&Name::from_components([stem]))?
+                // The statement is reconstructed in a separate context for
+                // simp. Earlier inspections can have consumed fresh names in
+                // just one of them. Scope these binders by their original
+                // telescope positions, before specializing the discriminants.
+                self.tick()?;
+                fln_core::name::hygiene::add_macro_scope(
+                    &Name::from_components(["_internal"]),
+                    &Name::from_components([stem]),
+                    u64::try_from(parameters.len()).map_err(|_| scope_error())?,
+                )
+                .map_err(|_| scope_error())?
             } else {
                 binder_name.clone()
             };
