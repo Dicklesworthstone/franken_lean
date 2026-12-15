@@ -209,11 +209,7 @@ pub const ROWS: &[Row] = &[
         "bootstrap.genMatcherCode",
         Bool(true),
         "Lean/Meta/Match/Match.lean:1076",
-        Inert(
-            "disables code generation and `@[inline]` on auxiliary matcher definitions during \
-             bootstrap; this engine compiles source matches directly to recursors without \
-             auxiliary matcher codegen",
-        ),
+        Honored,
     ),
     // Read by every declaration, term and section instance-binder validator.
     row(
@@ -1225,6 +1221,7 @@ mod tests {
                 "backward.inferInstanceAs.wrap",
                 "backward.split",
                 "backward.proofsInPublic",
+                "bootstrap.genMatcherCode",
                 "checkBinderAnnotations",
                 "allowUnsafeReducibility",
                 "simprocs",

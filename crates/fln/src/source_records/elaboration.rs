@@ -268,7 +268,7 @@ impl Engine {
             batch.engine.environment =
                 fln_elab::source::matcher::journal::push(batch.engine.environment(), &matcher.info)
                     .map_err(elaborate)?;
-            if matcher.compile {
+            if matcher.info.compile {
                 batch.engine.environment = fln_elab::macro_inline::register_inline(
                     batch.engine.environment(),
                     &declaration.base.name,

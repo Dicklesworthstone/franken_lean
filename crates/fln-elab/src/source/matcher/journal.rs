@@ -23,6 +23,9 @@ use std::sync::Arc;
 
 const MAGIC: &[u8] = b"FLNMTCH\x01";
 const MAGIC_BATCH: &[u8] = b"FLNMTCH\x02";
+// The original local form is the default (compiled) matcher. Keep its
+// bytes stable and distinguish a logical-only matcher in the entry tag.
+const MAGIC_UNCOMPILED: &[u8] = b"FLNMTCH\x03";
 /// Rows the journal holds; each declared or imported matcher adds one.
 pub const MAX_ROWS: usize = 1 << 16;
 const MAX_ENTRY_BYTES: usize = 1 << 22;
@@ -91,7 +94,10 @@ pub struct Row {
     /// `uElimPos?`: the motive universe's position among the matcher's universe parameters,
     /// absent when the motive eliminates into `Prop` only.
     pub u_elim_pos: Option<usize>,
-    /// The closed value, binder names erased: equal keys share one matcher.
+    /// `bootstrap.genMatcherCode` at creation time. The pin includes this
+    /// in MatcherKey and adds @[inline] only for compiled matchers.
+    pub compile: bool,
+    /// The closed value, binder names erased. Sharing also requires the same compile flag.
     pub key: Expr,
 }
 
@@ -118,7 +124,7 @@ impl Row {
         pack(args)
     }
 
-    fn from_expr(matcher: Name, expr: &Expr) -> Option<Self> {
+    fn from_expr(matcher: Name, expr: &Expr, compile: bool) -> Option<Self> {
         let args = unpack(expr)?;
         let num_params = read_nat(args.first()?)?;
         let num_discrs = read_nat(args.get(1)?)?;
@@ -137,6 +143,7 @@ impl Row {
             num_discrs,
             alt_fields,
             u_elim_pos,
+            compile,
             key: args[4 + alternatives].clone(),
         })
     }
@@ -144,7 +151,7 @@ impl Row {
 
 /// Append `row` to the environment's journal.
 pub fn push(environment: &Environment, row: &Row) -> Result<Environment, NatDefinitionElabError> {
-    let mut payload = MAGIC.to_vec();
+    let mut payload = if row.compile { MAGIC } else { MAGIC_UNCOMPILED }.to_vec();
     write_name(&row.matcher, &mut payload);
     write_expr(&row.to_expr(), &mut payload)?;
     if payload.len() > MAX_ENTRY_BYTES {
@@ -220,7 +227,17 @@ pub fn read(environment: &Environment) -> Result<Vec<Row>, NatDefinitionElabErro
     let mut rows = Vec::new();
     let sentinel = imported_key();
     for entry in state.entries() {
-        if let Some(mut bytes) = entry.payload.strip_prefix(MAGIC) {
+        if let Some((mut bytes, compile)) = entry
+            .payload
+            .strip_prefix(MAGIC)
+            .map(|bytes| (bytes, true))
+            .or_else(|| {
+                entry
+                    .payload
+                    .strip_prefix(MAGIC_UNCOMPILED)
+                    .map(|bytes| (bytes, false))
+            })
+        {
             let matcher = read_name(&mut bytes)?;
             let expr = read_expr(&mut bytes)?;
             if !bytes.is_empty() {
@@ -229,7 +246,7 @@ pub fn read(environment: &Environment) -> Result<Vec<Row>, NatDefinitionElabErro
             if rows.len() >= MAX_ROWS {
                 return Err(failure(SourceInferenceError::ResourceLimit));
             }
-            rows.push(Row::from_expr(matcher, &expr).ok_or_else(malformed)?);
+            rows.push(Row::from_expr(matcher, &expr, compile).ok_or_else(malformed)?);
         } else if let Some(mut bytes) = entry.payload.strip_prefix(MAGIC_BATCH) {
             let count = read_usize(&mut bytes)?;
             if rows.len().saturating_add(count) > MAX_ROWS {
@@ -254,6 +271,9 @@ pub fn read(environment: &Environment) -> Result<Vec<Row>, NatDefinitionElabErro
                     num_discrs,
                     alt_fields,
                     u_elim_pos,
+                    // An imported row never participates in local sharing
+                    // or suppresses a source compilation prerequisite.
+                    compile: true,
                     key: sentinel.clone(),
                 });
             }
@@ -333,11 +353,13 @@ mod tests {
             num_discrs: 2,
             alt_fields: vec![0, 2, 1],
             u_elim_pos: Some(1),
+            compile: true,
             key: Expr::sort(Level::zero()),
         };
         let prop = Row {
             matcher: Name::from_components(["g", "match_1"]),
             u_elim_pos: None,
+            compile: false,
             ..row.clone()
         };
         let environment = push(&Environment::new(), &row).unwrap();
@@ -379,6 +401,7 @@ mod tests {
             num_discrs: 1,
             alt_fields: vec![0, 1],
             u_elim_pos: Some(0),
+            compile: true,
             key: Expr::sort(Level::zero()),
         };
         let env2 = push(&env, &local).unwrap();

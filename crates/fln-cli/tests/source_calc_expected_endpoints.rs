@@ -268,6 +268,57 @@ fn calc_deferred_tactics_and_congruence_pending_synthesis_work_without_imports()
     }
 }
 
+/// Nat's own logical helpers precede Nat.add and Nat.decEq. The two
+/// matchers of Nat.add and Nat.beq have code generation explicitly disabled.
+#[test]
+fn bootstrap_helpers_do_not_require_the_nat_operations_they_precede() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let empty_lib = root.join("empty-lib");
+    std::fs::create_dir(&empty_lib).unwrap();
+    let source = include_str!("../../../vendor/lean4-src/src/Init/Prelude.lean");
+    let (through_beq, _) = source
+        .split_once("\ntheorem Nat.eq_of_beq_eq_true")
+        .expect("first theorem following Nat.beq");
+    let entry = root.join("Bootstrap.lean");
+    std::fs::write(&entry, through_beq).unwrap();
+    assert_eq!(pinned(&lib, &entry).unwrap(), (0, String::new()));
+    assert_eq!(
+        ours(&empty_lib, &root, &entry),
+        (0, String::new(), String::new())
+    );
+
+    // Neither a suffix nor a tagged parent makes a user declaration
+    // exempt from compilation. Each definition still needs Nat.add.
+    let (through_nat, _) = through_beq
+        .split_once("\ninstance : Inhabited Nat where")
+        .expect("first declaration following Nat");
+    let control = root.join("Ordinary.lean");
+    std::fs::write(
+        &control,
+        format!(
+            "{through_nat}\nset_option linter.missingDocs false\n\
+             def Some.match_1 : Nat := Nat.succ Nat.zero\n\
+             def Some.noConfusion : Nat := Nat.succ Nat.zero\n\
+             def Nat.casesOn.go : Nat := Nat.succ Nat.zero\n"
+        ),
+    )
+    .unwrap();
+    let (code, stdout) = pinned(&lib, &control).unwrap();
+    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(
+        stdout.matches("Unknown constant `Nat.add`").count(),
+        3,
+        "{stdout}"
+    );
+    assert_eq!(
+        ours(&empty_lib, &root, &control),
+        (code, stdout, String::new())
+    );
+}
+
 /// Bead `fln-prelude-world-missing-pieces-tx8x`: in a `prelude` world that declares
 /// `Nat` without `Init.Prelude`'s auxiliary/compiler pieces (`PUnit`, `cond`,
 /// `Nat.decEq`, `Nat.add`, `getObjTagNat`), the `lean` door reports the pin's exact

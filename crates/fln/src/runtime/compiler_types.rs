@@ -80,6 +80,13 @@ pub(crate) fn check_prelude_constructions(
     let auxiliaries = preparation
         .compiler_aux_recursors()
         .map_err(EngineExecutionError::Ingress)?;
+    let logical_helpers = if has_nat_add && has_nat_dec_eq {
+        BTreeSet::new()
+    } else {
+        preparation
+            .uncompiled_prelude_helpers(admission, &auxiliaries)
+            .map_err(EngineExecutionError::Ingress)?
+    };
     let uncompiled_structure_helpers = preparation
         .uncompiled_structure_helpers(
             admission
@@ -170,6 +177,7 @@ pub(crate) fn check_prelude_constructions(
             Declaration::Defn(definition) if !has_nat_add || !has_nat_dec_eq => {
                 if admitted_ctor_idxs.contains(&definition.base.name)
                     || auxiliaries.contains(&definition.base.name)
+                    || logical_helpers.contains(&definition.base.name)
                     || uncompiled_structure_helpers.contains(&definition.base.name)
                     || preparation
                         .is_noncomputable_name(&definition.base.name)
@@ -298,6 +306,64 @@ pub(crate) fn check(
 }
 
 impl Preparation<'_> {
+    /// BRecOn.lean and NoConfusion.lean add logical definitions without
+    /// invoking compileDecl. Only a helper of a recursor tagged in this
+    /// command qualifies. An ordinary later definition can also end in .go.
+    fn uncompiled_prelude_helpers(
+        &mut self,
+        admission: &DeclarationBatchAdmission,
+        auxiliaries: &fln_elab::aux_recursors::AuxRecursors,
+    ) -> Result<BTreeSet<Name>, IngressError> {
+        use fln_elab::aux_recursors::{self, AuxRecursorError, AuxRecursors};
+        use fln_elab::source::matcher::journal;
+
+        let mut helpers = BTreeSet::new();
+        let mut has_matchers = false;
+        let mut has_inductive = false;
+        for row in &admission.admissions {
+            self.tick()?;
+            match &row.declaration {
+                Declaration::Inductive(_) => has_inductive = true,
+                Declaration::Defn(def) => {
+                    if auxiliaries.contains(&def.base.name) {
+                        helpers.insert(Name::str(def.base.name.clone(), "go"));
+                    }
+                    has_matchers |= journal::matcher_shaped(&def.base.name);
+                }
+                _ => {}
+            }
+        }
+        if has_inductive {
+            self.compiler_metadata_work(&aux_recursors::no_confusion_journal_name())?;
+            let names =
+                AuxRecursors::read_no_confusion(self.environment).map_err(|error| match error {
+                    AuxRecursorError::Limit => IngressError::MetadataResourceExhausted {
+                        kind: "native no-confusion journal capacity",
+                    },
+                    _ => unsupported("malformed native no-confusion journal"),
+                })?;
+            helpers.extend(names.iter().cloned());
+        }
+        if has_matchers {
+            // Match.lean's mkMatcherAuxDefinition registers every matcher
+            // but calls compileDecl only with bootstrap.genMatcherCode.
+            self.compiler_metadata_work(&journal::journal_name())?;
+            for row in journal::read(self.environment).map_err(|error| match error {
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::ResourceLimit,
+                ) => IngressError::MetadataResourceExhausted {
+                    kind: "native matcher journal capacity",
+                },
+                _ => unsupported("malformed native matcher journal"),
+            })? {
+                if !row.compile {
+                    helpers.insert(row.matcher);
+                }
+            }
+        }
+        Ok(helpers)
+    }
+
     /// Whether an already admitted declaration has no computational result at
     /// the pin's `shouldGenerateCode` boundary. Use a fresh type-only query so
     /// compiler transparency cannot change an executable preparation's caches.

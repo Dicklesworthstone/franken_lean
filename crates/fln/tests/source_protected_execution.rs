@@ -241,6 +241,59 @@ def bad : S := T.S.mk 1
 }
 
 #[test]
+fn scoped_matcher_codegen_separates_sharing_and_inline_tags() {
+    let checked = check(
+        r#"
+abbrev Unit : Type := PUnit
+abbrev Unit.unit : Unit := PUnit.unit
+inductive Flag where
+  | on
+  | off
+set_option bootstrap.genMatcherCode false in
+def logical (f : Flag) : Nat := match f with
+  | .on => 0
+  | .off => 1
+def compiled (f : Flag) : Nat := match f with
+  | .on => 1
+  | .off => 0
+set_option bootstrap.genMatcherCode false in
+def logicalAgain (f : Flag) : Nat := match f with
+  | .on => 2
+  | .off => 3
+def compiledAgain (f : Flag) : Nat := match f with
+  | .on => 3
+  | .off => 2
+"#,
+    )
+    .unwrap();
+    let env = checked.environment();
+    let inline = fln_elab::macro_inline::read_inline(env).unwrap();
+    for (owner, compile) in [("logical", false), ("compiled", true)] {
+        let matcher = Name::from_components([owner, "match_1"]);
+        assert!(env.contains(&matcher));
+        assert_eq!(inline.contains(&matcher), compile);
+        let row = fln_elab::source::matcher::journal::find(env, &matcher)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.compile, compile);
+        let again = format!("{owner}Again");
+        assert!(!env.contains(&Name::from_components([again.as_str(), "match_1"])));
+        let Some(ConstantInfo::Defn(def)) = env.find(&Name::from_components([again.as_str()]))
+        else {
+            panic!("missing {again}");
+        };
+        let ExprNode::Lam { body, .. } = def.value.node() else {
+            panic!("expected {again} to abstract its flag");
+        };
+        let mut head = body;
+        while let ExprNode::App { f, .. } = head.node() {
+            head = f;
+        }
+        assert!(matches!(head.node(), ExprNode::Const { name, .. } if name == &matcher));
+    }
+}
+
+#[test]
 fn borrowed_annotation_and_bootstrap_gen_matcher_code_match_pin() {
     let source = "\
 set_option bootstrap.genMatcherCode false in
