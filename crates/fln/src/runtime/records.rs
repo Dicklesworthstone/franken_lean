@@ -122,7 +122,7 @@ impl Preparation<'_> {
         let mut values = Vec::new();
         for parameter in &parameters {
             self.tick()?;
-            let normal = self.normalize_type(&family_type)?;
+            let normal = self.type_head(&family_type)?;
             let ExprNode::ForallE {
                 binder_type, body, ..
             } = normal.node()
@@ -147,7 +147,7 @@ impl Preparation<'_> {
                 return Ok(None);
             }
         } else {
-            let family_type = self.normalize_type(&family_type)?;
+            let family_type = self.type_head(&family_type)?;
             if !matches!(family_type.node(), ExprNode::Sort { level } if level.is_never_zero()) {
                 return Ok(None);
             }
@@ -737,7 +737,7 @@ impl Preparation<'_> {
         // recursor's layout never depends on them, and they are not evaluated.
         let source =
             self.runtime_family(family, &family_levels, &args[..rec.num_params as usize])?;
-        let source = self.normalize_type(&source)?;
+        let source = self.normalize_runtime_type(&source)?;
         if self.value_type(&source)? != Some(ValueType::Constructor) {
             return Ok(None);
         }
@@ -782,7 +782,7 @@ impl Preparation<'_> {
         // A value parameter is not stored in the object and, like a type
         // argument, is dropped here without being evaluated.
         let family = self.runtime_family(inductive, levels, &args[..parameters])?;
-        let family = self.normalize_type(&family)?;
+        let family = self.normalize_runtime_type(&family)?;
         if self.value_type(&family)? != Some(ValueType::Constructor) {
             return Ok(None);
         }

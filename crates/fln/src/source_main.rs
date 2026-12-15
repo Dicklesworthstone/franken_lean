@@ -392,11 +392,12 @@ impl Engine {
                         family: "Unit/PUnit",
                     });
                 }
+                let mut externs = None;
                 for label in ["PUnit", "PUnit.unit", "Unit"] {
                     crate::source_intrinsics::check_selected_extern_attribute(
                         &runtime.environment,
                         &name(label),
-                        &mut None,
+                        &mut externs,
                         &mut visited,
                         limits.ingress,
                     )

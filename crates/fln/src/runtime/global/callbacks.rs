@@ -6,6 +6,22 @@ use super::*;
 mod computed;
 mod instances;
 
+enum PendingSlot {
+    Binding(usize),
+    Value { expr: Expr, created_at_depth: usize },
+}
+
+fn pending_is_identity(
+    pending: &[PendingSlot],
+    target_depth: usize,
+    batch_start_depth: usize,
+) -> bool {
+    target_depth == batch_start_depth.saturating_add(pending.len())
+        && pending.iter().enumerate().all(|(index, slot)| {
+            matches!(slot, PendingSlot::Binding(slot_index) if *slot_index == batch_start_depth + index)
+        })
+}
+
 impl Preparation<'_> {
     /// A dictionary whose complete construction is inert can be substituted
     /// locally even when its method lambdas capture already-bound values.
@@ -229,7 +245,7 @@ impl Preparation<'_> {
         let mut selected = self.staged_callback(&value, &shifted_type)?;
         if !selected {
             let mut consumer = false;
-            let mut remaining = self.normalize_type(&shifted_type)?;
+            let mut remaining = self.type_head(&shifted_type)?;
             let mut lambda = value.clone();
             while let (
                 ExprNode::Lam { body: next, .. },
@@ -297,7 +313,7 @@ impl Preparation<'_> {
         if !self.staged_callback(&value, type_)? {
             return Ok(value);
         }
-        let type_ = self.normalize_type(type_)?;
+        let type_ = self.normalize_runtime_type(type_)?;
         let Some(result @ ValueType::Closure(_)) = self.value_type(&type_)? else {
             return Ok(value);
         };
@@ -316,7 +332,7 @@ impl Preparation<'_> {
         body: &Expr,
     ) -> Result<Expr, IngressError> {
         if !self.type_parameter(type_)? {
-            let type_ = self.normalize_type(type_)?;
+            let type_ = self.normalize_runtime_type(type_)?;
             if let Some(result @ ValueType::Closure(_)) = self.value_type(&type_)?
                 && !self.only_callee_uses(body)?
             {
@@ -435,7 +451,7 @@ impl Preparation<'_> {
             };
             depth = depth.saturating_add(1);
             self.producer_depth(depth)?;
-            if self.normalize_type(binder_type)? != self.normalize_type(domain)? {
+            if self.normalize_runtime_type(binder_type)? != self.normalize_runtime_type(domain)? {
                 return Ok(false);
             }
             if self.type_parameter(domain)? {
@@ -451,10 +467,18 @@ impl Preparation<'_> {
         input: &Expr,
         type_: &Expr,
     ) -> Result<bool, IngressError> {
-        let Some(mut value) = self.inert_callable(input)? else {
+        let Some(value) = self.inert_callable(input)? else {
             return Ok(false);
         };
-        let mut type_ = self.normalize_type(type_)?;
+        self.staged_callback_literal(value, type_)
+    }
+
+    fn staged_callback_literal(
+        &mut self,
+        mut value: Expr,
+        type_: &Expr,
+    ) -> Result<bool, IngressError> {
+        let mut type_ = self.type_head(type_)?;
         let mut depth = 0usize;
         loop {
             self.tick()?;
@@ -470,7 +494,7 @@ impl Preparation<'_> {
             depth = depth.saturating_add(1);
             self.producer_depth(depth)?;
             value = body.clone();
-            type_ = result.clone();
+            type_ = self.type_head(result)?;
         }
     }
 
@@ -519,16 +543,15 @@ impl Preparation<'_> {
         let mut candidate = false;
         for argument in args {
             self.tick()?;
-            if self.inert_callable(argument)?.is_some()
-                || matches!(
-                    argument.node(),
-                    ExprNode::Const { .. }
-                        | ExprNode::App { .. }
-                        | ExprNode::Proj { .. }
-                        | ExprNode::LetE { .. }
-                        | ExprNode::MData { .. }
-                )
-            {
+            if matches!(
+                argument.node(),
+                ExprNode::Lam { .. }
+                    | ExprNode::Const { .. }
+                    | ExprNode::App { .. }
+                    | ExprNode::Proj { .. }
+                    | ExprNode::LetE { .. }
+                    | ExprNode::MData { .. }
+            ) {
                 candidate = true;
                 break;
             }
@@ -546,35 +569,53 @@ impl Preparation<'_> {
         // Only Lam/MData constructors are read from the body here. Their shape
         // is unchanged by universe substitution, which can wait for selection.
         let mut type_ = definition.base.type_.clone();
+        let mut pending_substs = Vec::new();
         let mut value = definition.value.clone();
         let mut selected = false;
-        for argument in args {
+        let mut cached_instance = None;
+        let mut rejected_instances = Vec::new();
+        for (index, argument) in args.iter().enumerate() {
             self.tick()?;
             while let ExprNode::MData { expr, .. } = value.node() {
                 self.tick()?;
                 value = expr.clone();
             }
-            let normal = self.type_head(&type_)?;
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                if !pending_substs.is_empty() {
+                    type_ = self.substitutions(&type_, &pending_substs)?;
+                    pending_substs.clear();
+                }
+                type_ = self.type_head(&type_)?;
+            }
             let (
                 ExprNode::Lam { body: next, .. },
                 ExprNode::ForallE {
                     binder_type, body, ..
                 },
-            ) = (value.node(), normal.node())
+            ) = (value.node(), type_.node())
             else {
                 break;
             };
-            selected |= self.staged_callback(argument, binder_type)?;
-            if !selected && let Some(literal) = self.inert_callable(argument)? {
-                selected = self.generic_callable_literal(&literal, binder_type)?;
+            let binder_type = self.substitutions(binder_type, &pending_substs)?;
+            if let Some(literal) = self.inert_callable(argument)? {
+                selected = self.staged_callback_literal(literal.clone(), &binder_type)?
+                    || self.generic_callable_literal(&literal, &binder_type)?;
             }
-            if !selected
-                && self.value_type(binder_type)?.is_none()
-                && self.residual_instance_constructor(argument)?.is_some()
-            {
-                selected = true;
+            if !selected && self.value_type(&binder_type)?.is_none() {
+                if let Some(instance) = self.residual_instance_constructor(argument)? {
+                    selected = true;
+                    cached_instance = Some((index, instance));
+                } else {
+                    reserve(&mut rejected_instances, self.limits.max_application_args)?;
+                    rejected_instances.push(index);
+                }
             }
-            type_ = self.substitution(body, argument)?;
+            if selected {
+                break;
+            }
+            reserve(&mut pending_substs, self.limits.max_application_args)?;
+            pending_substs.push(argument.clone());
+            type_ = body.clone();
             value = next.clone();
         }
         if !selected {
@@ -596,7 +637,12 @@ impl Preparation<'_> {
             self.universe_instance(&definition.value, &definition.base.level_params, levels)?;
         definition.base.level_params.clear();
         let definition = self.normalize_definition_signature(&definition)?;
-        self.inline_callback_arguments(definition, args)
+        self.inline_callback_arguments_with_cached(
+            definition,
+            args,
+            cached_instance,
+            &rejected_instances,
+        )
     }
 
     fn inline_callback_arguments(
@@ -604,15 +650,125 @@ impl Preparation<'_> {
         definition: DefinitionVal,
         args: &[Expr],
     ) -> Result<Option<Expr>, IngressError> {
+        self.inline_callback_arguments_with_cached(definition, args, None, &[])
+    }
+
+    fn materialize_pending(
+        &mut self,
+        pending: &[PendingSlot],
+        target_depth: usize,
+    ) -> Result<Vec<Expr>, IngressError> {
+        let mut substs = Vec::new();
+        for slot in pending {
+            self.tick()?;
+            let expr = match slot {
+                PendingSlot::Binding(slot_index) => {
+                    let index = target_depth
+                        .checked_sub(slot_index.saturating_add(1))
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| unsupported("callback consumer scope"))?;
+                    Expr::bvar(index).map_err(|_| unsupported("callback consumer scope"))?
+                }
+                PendingSlot::Value {
+                    expr,
+                    created_at_depth,
+                } => {
+                    let shift = target_depth
+                        .checked_sub(*created_at_depth)
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| unsupported("callback consumer scope"))?;
+                    if shift == 0 {
+                        expr.clone()
+                    } else {
+                        self.lift(expr, shift)?
+                    }
+                }
+            };
+            reserve(&mut substs, self.limits.max_application_args)?;
+            substs.push(expr);
+        }
+        Ok(substs)
+    }
+
+    fn flush_pending(
+        &mut self,
+        expr: Expr,
+        pending: &mut Vec<PendingSlot>,
+        target_depth: usize,
+        batch_start_depth: usize,
+    ) -> Result<Expr, IngressError> {
+        if pending.is_empty() || pending_is_identity(pending, target_depth, batch_start_depth) {
+            pending.clear();
+            return Ok(expr);
+        }
+        let substs = self.materialize_pending(pending, target_depth)?;
+        pending.clear();
+        self.substitutions(&expr, &substs)
+    }
+
+    fn flush_pending_under_binder(
+        &mut self,
+        body: Expr,
+        pending: &mut Vec<PendingSlot>,
+        target_depth: usize,
+        batch_start_depth: usize,
+    ) -> Result<Expr, IngressError> {
+        if pending.is_empty() || pending_is_identity(pending, target_depth, batch_start_depth) {
+            pending.clear();
+            return Ok(body);
+        }
+        let substs = self.materialize_pending(pending, target_depth)?;
+        pending.clear();
+        let wrapped = Expr::lam(
+            Name::anonymous(),
+            Expr::sort(Level::zero()),
+            body,
+            BinderInfo::Default,
+        );
+        let flushed = self.substitutions(&wrapped, &substs)?;
+        let ExprNode::Lam {
+            body: flushed_body, ..
+        } = flushed.node()
+        else {
+            return Err(unsupported("callback consumer scope"));
+        };
+        Ok(flushed_body.clone())
+    }
+
+    fn inline_callback_arguments_with_cached(
+        &mut self,
+        definition: DefinitionVal,
+        args: &[Expr],
+        mut cached_instance: Option<(usize, instances::InstancePrefix)>,
+        rejected_instances: &[usize],
+    ) -> Result<Option<Expr>, IngressError> {
         let mut value = definition.value;
         let mut type_ = definition.base.type_;
         let mut bindings = Vec::new();
+        // Batch peeled binder substitutions across runtime args, instances, and
+        // generic lambdas while the unpeeled base is closed (so no variables
+        // live above the batch) or no new bindings have been added since the
+        // last flush. This turns repeated full-body walks into one simultaneous
+        // substitution.
+        let mut pending = Vec::new();
+        let mut batch_start_depth = 0usize;
+        let mut batch_base_closed = !value.has_loose_bvars();
         let mut consumed = 0;
         for argument in args {
             self.tick()?;
             while let ExprNode::MData { expr, .. } = value.node() {
                 self.tick()?;
                 value = expr.clone();
+            }
+            if !matches!(value.node(), ExprNode::Lam { .. }) && !pending.is_empty() {
+                value =
+                    self.flush_pending(value, &mut pending, bindings.len(), batch_start_depth)?;
+                batch_start_depth = bindings.len();
+                batch_base_closed = !value.has_loose_bvars();
+                while let ExprNode::MData { expr, .. } = value.node() {
+                    self.tick()?;
+                    value = expr.clone();
+                }
             }
             let normal = self.type_head(&type_)?;
             let (
@@ -625,16 +781,26 @@ impl Preparation<'_> {
                 ExprNode::ForallE {
                     binder_type: domain,
                     body: result,
-                    binder_info,
                     ..
                 },
             ) = (value.node(), normal.node())
             else {
                 break;
             };
+            let binder_type = if pending.is_empty()
+                || !binder_type.has_loose_bvars()
+                || pending_is_identity(&pending, bindings.len(), batch_start_depth)
+            {
+                binder_type.clone()
+            } else {
+                let substs = self.materialize_pending(&pending, bindings.len())?;
+                self.substitutions(binder_type, &substs)?
+            };
             // No representation is guessed for a genuinely dependent runtime
             // parameter or a type argument not handled by monomorphization.
-            if self.normalize_type(binder_type)? != self.normalize_type(domain)?
+            if (binder_type != *domain
+                && self.normalize_runtime_type(&binder_type)?
+                    != self.normalize_runtime_type(domain)?)
                 || domain.has_loose_bvars()
                 || result.has_loose_bvars()
             {
@@ -642,53 +808,84 @@ impl Preparation<'_> {
             }
             let offset = self.producer_depth(bindings.len())?;
             let argument = self.lift(argument, offset)?;
-            if self.value_type(domain)?.is_none()
-                && let Some(instance) = self.residual_instance_constructor(&argument)?
-            {
-                // Constructor syntax is now inert, with each ordinary
-                // computation named by a prefix slot. Introduce that prefix
-                // at this argument's position, before any later operand.
-                // Keep the dictionary placeholder while lifting outer captures
-                // across the new slots, then remove only that placeholder.
-                let extra = self.producer_depth(instance.bindings.len())?;
-                let (body, result) = if extra == 0 {
-                    (body.clone(), result.clone())
+            if self.value_type(domain)?.is_none() {
+                let instance = if cached_instance
+                    .as_ref()
+                    .is_some_and(|(index, _)| *index == consumed)
+                {
+                    let (_, instance) = cached_instance.take().expect("matched cached instance");
+                    Some(instance.lift(self, offset)?)
+                } else if rejected_instances.contains(&consumed) {
+                    None
                 } else {
+                    self.residual_instance_constructor(&argument)?
+                };
+                if let Some(instance) = instance {
+                    // Constructor syntax is now inert, with each ordinary
+                    // computation named by a prefix slot. Introduce that prefix
+                    // at this argument's position, before any later operand.
+                    // Keep the dictionary placeholder while lifting outer captures
+                    // across the new slots, then remove only that placeholder.
+                    let extra = self.producer_depth(instance.bindings.len())?;
+                    if extra == 0 {
+                        reserve(&mut pending, self.limits.max_application_args)?;
+                        pending.push(PendingSlot::Value {
+                            expr: instance.value,
+                            created_at_depth: bindings.len(),
+                        });
+                        value = body.clone();
+                        type_ = result.clone();
+                        consumed += 1;
+                        continue;
+                    }
+                    if batch_base_closed {
+                        self.producer_depth(
+                            bindings.len().saturating_add(instance.bindings.len()),
+                        )?;
+                        for binding in instance.bindings {
+                            reserve(&mut bindings, self.limits.max_context_depth)?;
+                            bindings.push(binding);
+                        }
+                        reserve(&mut pending, self.limits.max_application_args)?;
+                        pending.push(PendingSlot::Value {
+                            expr: instance.value,
+                            created_at_depth: bindings.len(),
+                        });
+                        value = body.clone();
+                        type_ = result.clone();
+                        consumed += 1;
+                        continue;
+                    }
+                    let body = self.flush_pending_under_binder(
+                        body.clone(),
+                        &mut pending,
+                        bindings.len(),
+                        batch_start_depth,
+                    )?;
                     let value_template = self.lift(
                         &Expr::lam(
-                            binder_name.clone(),
-                            binder_type.clone(),
-                            body.clone(),
-                            BinderInfo::Default,
-                        ),
-                        extra,
-                    )?;
-                    let type_template = self.lift(
-                        &Expr::forall_e(
                             Name::anonymous(),
-                            domain.clone(),
-                            result.clone(),
-                            *binder_info,
+                            Expr::sort(Level::zero()),
+                            body,
+                            BinderInfo::Default,
                         ),
                         extra,
                     )?;
                     let ExprNode::Lam { body, .. } = value_template.node() else {
                         return Err(unsupported("instance consumer prefix scope"));
                     };
-                    let ExprNode::ForallE { body: result, .. } = type_template.node() else {
-                        return Err(unsupported("instance consumer prefix scope"));
-                    };
-                    (body.clone(), result.clone())
-                };
-                self.producer_depth(bindings.len().saturating_add(instance.bindings.len()))?;
-                for binding in instance.bindings {
-                    reserve(&mut bindings, self.limits.max_context_depth)?;
-                    bindings.push(binding);
+                    self.producer_depth(bindings.len().saturating_add(instance.bindings.len()))?;
+                    for binding in instance.bindings {
+                        reserve(&mut bindings, self.limits.max_context_depth)?;
+                        bindings.push(binding);
+                    }
+                    value = self.substitution(body, &instance.value)?;
+                    type_ = result.clone();
+                    batch_start_depth = bindings.len();
+                    batch_base_closed = !value.has_loose_bvars();
+                    consumed += 1;
+                    continue;
                 }
-                value = self.substitution(&body, &instance.value)?;
-                type_ = self.substitution(&result, &instance.value)?;
-                consumed += 1;
-                continue;
             }
             let literal = self.inert_callable(&argument)?;
             let generic = match &literal {
@@ -704,17 +901,41 @@ impl Preparation<'_> {
                 // copied consumer body, where ordinary static application can
                 // specialize them. Every nonliteral operand still has a strict
                 // binding, and monomorphic callbacks retain their checked ABI.
+                // Checking callee-only uses on the un-flushed body is exact
+                // because pending outer substitutions never alter `BVar(0)` or
+                // perform beta reduction, allowing one combined substitution.
                 let lambda = if generic {
                     lambda
                 } else {
                     self.retain_substituted_callable_type(lambda, domain, body)?
                 };
-                // Captures already name runtime values, not initializer code.
-                // The charged capture-avoiding substitution adjusts both the
-                // removed parameter and all retained strict argument slots.
-                value = self.substitution(body, &lambda)?;
-                type_ = self.substitution(result, &lambda)?;
+                reserve(&mut pending, self.limits.max_application_args)?;
+                pending.push(PendingSlot::Value {
+                    expr: lambda,
+                    created_at_depth: bindings.len(),
+                });
+                value = body.clone();
+                type_ = result.clone();
+            } else if batch_base_closed {
+                let slot = bindings.len();
+                self.producer_depth(slot.saturating_add(1))?;
+                reserve(&mut bindings, self.limits.max_context_depth)?;
+                bindings.push(Binder {
+                    name: binder_name.clone(),
+                    domain: domain.clone(),
+                    value: argument,
+                });
+                reserve(&mut pending, self.limits.max_application_args)?;
+                pending.push(PendingSlot::Binding(slot));
+                value = body.clone();
+                type_ = result.clone();
             } else {
+                let body = self.flush_pending_under_binder(
+                    body.clone(),
+                    &mut pending,
+                    bindings.len(),
+                    batch_start_depth,
+                )?;
                 self.producer_depth(bindings.len().saturating_add(1))?;
                 reserve(&mut bindings, self.limits.max_context_depth)?;
                 bindings.push(Binder {
@@ -722,11 +943,14 @@ impl Preparation<'_> {
                     domain: domain.clone(),
                     value: argument,
                 });
-                value = body.clone();
+                value = body;
                 type_ = result.clone();
+                batch_start_depth = bindings.len();
+                batch_base_closed = !value.has_loose_bvars();
             }
             consumed += 1;
         }
+        value = self.flush_pending(value, &mut pending, bindings.len(), batch_start_depth)?;
         if consumed < args.len() {
             let Some(applied) =
                 self.apply_producer(value, type_, &args[consumed..], bindings.len())?

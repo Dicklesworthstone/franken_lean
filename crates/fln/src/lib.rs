@@ -9501,9 +9501,15 @@ fn executable_intrinsic_binding_cached(
         // Imported string models already require their explicit extern contracts.
         return Ok(generated_source_intrinsic_binding(name));
     } else {
-        source_intrinsics::imported_nat_matches(environment, name, visited_nodes, limits)?
-            .then(|| generated_source_intrinsic_binding(name))
-            .flatten()
+        source_intrinsics::imported_nat_matches_cached(
+            environment,
+            name,
+            externs,
+            visited_nodes,
+            limits,
+        )?
+        .then(|| generated_source_intrinsic_binding(name))
+        .flatten()
     };
     if binding.is_some() {
         source_intrinsics::check_selected_extern_attribute(

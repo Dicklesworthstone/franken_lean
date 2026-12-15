@@ -697,3 +697,114 @@ fn proof_representation_never_assumes_a_familiar_scalar_name_is_authoritative() 
     assert_eq!(prep.erase_type_argument(&motive, &[]).unwrap(), motive);
     assert!(prep.constructors.is_empty());
 }
+
+#[test]
+fn rigid_sort_and_binder_classification_distinguish_prop_data_sorts_and_aliases() {
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = engine()
+        .check_source_files(
+            &[br#"
+def aliasProp : Type := Prop
+def aliasNat : Type := Nat
+def aliasPropPred : Type := Nat -> Prop
+def polyId (A : Type u) (x : A) : A := x
+"#],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine;
+    let mut prep = Preparation::new(&engine.environment, IngressLimits::default());
+    let nat = Expr::const_(name("Nat"), vec![]);
+    let eq_nat = [nat.clone(), nat::literal(0), nat::literal(0)]
+        .into_iter()
+        .fold(Expr::const_(name("Eq"), vec![Level::one()]), Expr::app);
+
+    // Rigid inductive and Prop classifications.
+    assert!(matches!(
+        prep.rigid_binder_class(&nat).unwrap(),
+        specialize::RigidBinder::NonPropData
+    ));
+    assert!(matches!(
+        prep.rigid_binder_class(&eq_nat).unwrap(),
+        specialize::RigidBinder::Prop
+    ));
+    assert!(matches!(
+        prep.rigid_binder_class(&Expr::sort(Level::zero())).unwrap(),
+        specialize::RigidBinder::Sort(level) if level.is_zero()
+    ));
+
+    // Universe-polymorphic family PUnit.{0} (Prop) vs PUnit.{1} (Type 0).
+    let punit_prop = Expr::const_(name("PUnit"), vec![Level::zero()]);
+    let punit_type = Expr::const_(name("PUnit"), vec![Level::one()]);
+    assert!(matches!(
+        prep.rigid_binder_class(&punit_prop).unwrap(),
+        specialize::RigidBinder::Prop
+    ));
+    assert!(matches!(
+        prep.rigid_binder_class(&punit_type).unwrap(),
+        specialize::RigidBinder::NonPropData
+    ));
+    assert_eq!(prep.rigid_sort_class(&punit_prop, 0).unwrap(), Some(true));
+    assert_eq!(prep.rigid_sort_class(&punit_type, 0).unwrap(), Some(false));
+
+    // Type-returning definitions can unfold to `Prop` or `Nat -> Prop`, so
+    // `rigid_binder_class` must keep them `Unknown` (never `NonPropData`),
+    // while `rigid_sort_class` knows `Sort 1` inhabitants cannot be `Prop`.
+    for alias in ["aliasProp", "aliasNat", "aliasPropPred"] {
+        let expr = Expr::const_(name(alias), vec![]);
+        assert!(matches!(
+            prep.rigid_binder_class(&expr).unwrap(),
+            specialize::RigidBinder::Unknown
+        ));
+        assert_eq!(prep.rigid_sort_class(&expr, 0).unwrap(), Some(false));
+    }
+
+    // Universe-polymorphic `Eq.refl` and `Option.some` return rigid Prop/NonProp
+    // directly from `rigid_app_return_prop` without instantiating levels.
+    assert_eq!(
+        prep.rigid_app_return_prop(&Expr::const_(name("Eq.refl"), vec![Level::one()]), 2, 0)
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        prep.rigid_app_return_prop(
+            &Expr::const_(name("Option.some"), vec![Level::zero()]),
+            2,
+            0
+        )
+        .unwrap(),
+        Some(false)
+    );
+    // Polymorphic `polyId` returns `BVar(1)`, so `rigid_app_return_prop` stays `None`.
+    assert_eq!(
+        prep.rigid_app_return_prop(&Expr::const_(name("polyId"), vec![Level::zero()]), 2, 0)
+            .unwrap(),
+        None
+    );
+
+    // Context depth limit is enforced across peeled `ForallE` binders.
+    let nested_pi = Expr::forall_e(
+        name("a"),
+        nat.clone(),
+        Expr::forall_e(name("b"), nat, eq_nat, BinderInfo::Default),
+        BinderInfo::Default,
+    );
+    let mut shallow = Preparation::new(
+        &engine.environment,
+        IngressLimits {
+            max_context_depth: 1,
+            ..IngressLimits::default()
+        },
+    );
+    assert!(matches!(
+        shallow.rigid_sort_class(&nested_pi, 0),
+        Err(IngressError::ResourceLimit {
+            resource: IngressResource::ContextDepth,
+            limit: 1,
+            observed: 2,
+        })
+    ));
+}

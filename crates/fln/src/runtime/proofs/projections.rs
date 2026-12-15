@@ -4,6 +4,63 @@
 use super::*;
 
 impl Preparation<'_> {
+    /// A class projection only inlines via `known_instance_method` when its
+    /// projected field can be a callable (`Lam` or `ForallE`-typed primitive).
+    /// A rigid `Sort` or `Induct` head (e.g., `Decidable.decide : ... → Bool`,
+    /// `OfNat.ofNat Nat ... : Nat`, parent-class projections like
+    /// `Monad.toApplicative : ... → Applicative m`) can never have a callable
+    /// inhabitant, so evaluating the runtime receiver as an inert factory would
+    /// only unfold arbitrary runtime computations and discard the result.
+    fn rigid_noncallable_type(&mut self, type_: &Expr) -> Result<bool, IngressError> {
+        let mut head = type_;
+        loop {
+            self.tick()?;
+            match head.node() {
+                ExprNode::MData { expr, .. } => head = expr,
+                ExprNode::App { f, .. } => head = f,
+                ExprNode::Sort { .. } => return Ok(true),
+                ExprNode::Const { name, .. } => {
+                    return Ok(matches!(
+                        self.environment.find(name),
+                        Some(ConstantInfo::Induct(_))
+                    ));
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    fn class_projection_field_is_noncallable(
+        &mut self,
+        definition: &DefinitionVal,
+        levels: &[Level],
+        parameters: usize,
+        arguments: &[Expr],
+        raw_field_type: &Expr,
+    ) -> Result<bool, IngressError> {
+        if self.rigid_noncallable_type(raw_field_type)? {
+            return Ok(true);
+        }
+        let mut type_ = self.universe_instance(
+            &definition.base.type_,
+            &definition.base.level_params,
+            levels,
+        )?;
+        for _ in 0..parameters {
+            self.tick()?;
+            let ExprNode::ForallE { body, .. } = type_.node() else {
+                return Ok(false);
+            };
+            type_ = body.clone();
+        }
+        type_ = self.substitutions(&type_, &arguments[..parameters])?;
+        let ExprNode::ForallE { body, .. } = type_.node() else {
+            return Ok(false);
+        };
+        let head = self.type_head(body)?;
+        self.rigid_noncallable_type(&head)
+    }
+
     /// The pin inlines generated projection functions before visiting operands
     /// (ToLCNF.visitProjFn). Only their datatype parameters disappear: the
     /// receiver occurs once, and an overapplied callable field keeps every arg.
@@ -12,6 +69,23 @@ impl Preparation<'_> {
         &mut self,
         head: &Expr,
         arguments: &[Expr],
+    ) -> Result<Option<Expr>, IngressError> {
+        self.inline_generated_projection_with_barrier(head, arguments, false)
+    }
+
+    pub(in crate::runtime) fn inline_generated_projection_for_execution(
+        &mut self,
+        head: &Expr,
+        arguments: &[Expr],
+    ) -> Result<Option<Expr>, IngressError> {
+        self.inline_generated_projection_with_barrier(head, arguments, true)
+    }
+
+    fn inline_generated_projection_with_barrier(
+        &mut self,
+        head: &Expr,
+        arguments: &[Expr],
+        prepare_method: bool,
     ) -> Result<Option<Expr>, IngressError> {
         let ExprNode::Const { name, levels } = head.node() else {
             return Ok(None);
@@ -74,12 +148,28 @@ impl Preparation<'_> {
         {
             return Ok(None);
         }
-        let mut body =
-            self.universe_instance(&definition.value, &definition.base.level_params, levels)?;
         if class_receiver || generic_field {
             if arguments.len() <= parameters {
                 return Ok(None);
             }
+            if class_receiver
+                && !generic_field
+                && let ExprNode::ForallE {
+                    body: raw_field_type,
+                    ..
+                } = type_.node()
+                && self.class_projection_field_is_noncallable(
+                    definition,
+                    levels,
+                    parameters,
+                    arguments,
+                    raw_field_type,
+                )?
+            {
+                return Ok(None);
+            }
+            let mut body =
+                self.universe_instance(&definition.value, &definition.base.level_params, levels)?;
             for (index, argument) in arguments[..=parameters].iter().enumerate() {
                 self.tick()?;
                 if index < parameters && !self.inert_projection_argument(argument)? {
@@ -88,8 +178,9 @@ impl Preparation<'_> {
                 let ExprNode::Lam { body: next, .. } = body.node() else {
                     return Err(unsupported("generated callable projection telescope"));
                 };
-                body = self.substitution(next, argument)?;
+                body = next.clone();
             }
+            body = self.substitutions(&body, &arguments[..=parameters])?;
             let ExprNode::Proj {
                 struct_name,
                 idx,
@@ -120,6 +211,8 @@ impl Preparation<'_> {
                 Some(prefix) => prefix.depth(self)?,
                 None => 0,
             };
+            let mut type_arguments = Vec::new();
+            let mut runtime_arguments = Vec::new();
             for argument in &arguments[parameters + 1..] {
                 self.tick()?;
                 let argument = if extra == 0 {
@@ -127,31 +220,71 @@ impl Preparation<'_> {
                 } else {
                     self.lift(argument, extra)?
                 };
-                method = if let ExprNode::Lam {
-                    binder_type, body, ..
-                } = method.node()
-                    && self.type_parameter(binder_type)?
-                {
-                    self.substitution(body, &argument)?
-                } else {
-                    Expr::app(method, argument)
-                };
+                if runtime_arguments.is_empty() {
+                    if !matches!(method.node(), ExprNode::Lam { .. }) && !type_arguments.is_empty()
+                    {
+                        method = self.substitutions(&method, &type_arguments)?;
+                        type_arguments.clear();
+                    }
+                    if let ExprNode::Lam {
+                        binder_type, body, ..
+                    } = method.node()
+                    {
+                        let is_type = if self.syntactic_sort_terminal(binder_type)?.is_some() {
+                            true
+                        } else if self.rigid_non_sort_head(binder_type)? {
+                            false
+                        } else {
+                            let domain = self.substitutions(binder_type, &type_arguments)?;
+                            self.type_parameter(&domain)?
+                        };
+                        if is_type {
+                            reserve(&mut type_arguments, self.limits.max_application_args)?;
+                            type_arguments.push(argument);
+                            method = body.clone();
+                            continue;
+                        }
+                    }
+                }
+                reserve(&mut runtime_arguments, self.limits.max_application_args)?;
+                runtime_arguments.push(argument);
+            }
+            if !type_arguments.is_empty() {
+                method = self.substitutions(&method, &type_arguments)?;
+            }
+            if prepare_method {
+                // The selected method can come from an unfolded dictionary
+                // definition after the caller's initial proof-erasure and
+                // projection-lowering passes have already run. Reapply the
+                // representation barrier to the instantiated method before
+                // reattaching caller runtime operands and scheduling it for
+                // execution, matching `executable_projection`.
+                method = self.erase_proofs(&method, None)?;
+                method = self.lower_projections(&method)?;
+            }
+            for argument in runtime_arguments {
+                self.tick()?;
+                method = Expr::app(method, argument);
             }
             if let Some(prefix) = prefix {
                 method = prefix.bind(self, method)?;
             }
             return Ok(Some(method));
         }
-        for (index, argument) in arguments.iter().enumerate() {
+        let mut body =
+            self.universe_instance(&definition.value, &definition.base.level_params, levels)?;
+        let bound = arguments.len().min(parameters.saturating_add(1));
+        for _ in 0..bound {
             self.tick()?;
-            if index <= parameters {
-                let ExprNode::Lam { body: next, .. } = body.node() else {
-                    return Err(unsupported("generated projection telescope"));
-                };
-                body = self.substitution(next, argument)?;
-            } else {
-                body = Expr::app(body, argument.clone());
-            }
+            let ExprNode::Lam { body: next, .. } = body.node() else {
+                return Err(unsupported("generated projection telescope"));
+            };
+            body = next.clone();
+        }
+        body = self.substitutions(&body, &arguments[..bound])?;
+        for argument in &arguments[bound..] {
+            self.tick()?;
+            body = Expr::app(body, argument.clone());
         }
         Ok(Some(body))
     }

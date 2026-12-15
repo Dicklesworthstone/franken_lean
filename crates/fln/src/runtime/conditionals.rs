@@ -287,21 +287,31 @@ impl Preparation<'_> {
         self.tick()?;
         let mut body =
             self.universe_instance(&definition.value, &definition.base.level_params, levels)?;
-        let mut rest = arguments.iter();
-        for argument in rest.by_ref() {
-            self.tick()?;
-            // `Expr.beta` looks through metadata while arguments remain.
-            while let ExprNode::MData { expr, .. } = body.node() {
+        let mut cursor = 0usize;
+        let mut applied = Vec::new();
+        while cursor < arguments.len() {
+            applied.clear();
+            while cursor < arguments.len() {
                 self.tick()?;
-                body = expr.clone();
+                // `Expr.beta` looks through metadata while arguments remain.
+                while let ExprNode::MData { expr, .. } = body.node() {
+                    self.tick()?;
+                    body = expr.clone();
+                }
+                let ExprNode::Lam { body: next, .. } = body.node() else {
+                    break;
+                };
+                reserve(&mut applied, self.limits.max_application_args)?;
+                applied.push(arguments[cursor].clone());
+                body = next.clone();
+                cursor += 1;
             }
-            let ExprNode::Lam { body: next, .. } = body.node() else {
-                body = Expr::app(body, argument.clone());
+            if applied.is_empty() {
                 break;
-            };
-            body = self.substitution(next, argument)?;
+            }
+            body = self.substitutions(&body, &applied)?;
         }
-        for argument in rest {
+        for argument in &arguments[cursor..] {
             self.tick()?;
             body = Expr::app(body, argument.clone());
         }
@@ -415,13 +425,14 @@ impl Preparation<'_> {
             self.conditional_contracts[index] = true;
         }
         let mut body = self.universe_instance(&actual.value, &actual.base.level_params, levels)?;
-        for argument in &arguments[..5] {
+        for _ in 0..5 {
             self.tick()?;
             let ExprNode::Lam { body: next, .. } = body.node() else {
                 return Err(unsupported("conditional lambda telescope"));
             };
-            body = self.substitution(next, argument)?;
+            body = next.clone();
         }
+        body = self.substitutions(&body, &arguments[..5])?;
         for argument in &arguments[5..] {
             self.tick()?;
             body = Expr::app(body, argument.clone());
@@ -494,16 +505,26 @@ impl Preparation<'_> {
         }
         let mut body =
             self.universe_instance(&definition.value, &definition.base.level_params, levels)?;
-        let mut rest = arguments.iter();
-        for argument in rest.by_ref() {
-            self.tick()?;
-            let ExprNode::Lam { body: next, .. } = body.node() else {
-                body = Expr::app(body, argument.clone());
+        let mut cursor = 0usize;
+        let mut applied = Vec::new();
+        while cursor < arguments.len() {
+            applied.clear();
+            while cursor < arguments.len() {
+                self.tick()?;
+                let ExprNode::Lam { body: next, .. } = body.node() else {
+                    break;
+                };
+                reserve(&mut applied, self.limits.max_application_args)?;
+                applied.push(arguments[cursor].clone());
+                body = next.clone();
+                cursor += 1;
+            }
+            if applied.is_empty() {
                 break;
-            };
-            body = self.substitution(next, argument)?;
+            }
+            body = self.substitutions(&body, &applied)?;
         }
-        for argument in rest {
+        for argument in &arguments[cursor..] {
             self.tick()?;
             body = Expr::app(body, argument.clone());
         }

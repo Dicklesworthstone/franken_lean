@@ -59,7 +59,17 @@ impl Preparation<'_> {
         // The scoped path also enforces executable noncomputable/native-carrier
         // guards. Never inherit an entry from the closed metadata evaluator,
         // nor publish an expression whose de Bruijn indices belong to a caller.
-        if !allow_bound_locals && let Some(value) = self.specializations.factory_values.get(input) {
+        // Completed closed scoped evaluations may reuse their own separate table
+        // within the same canonical-definition generation.
+        let generation = self.canonical_definition_generation();
+        if !allow_bound_locals {
+            if let Some(value) = self.specializations.factory_values.get(input) {
+                return Ok(Some(value.clone()));
+            }
+        } else if closed(input)
+            && let Some((entry_gen, value)) = self.specializations.scoped_factory_values.get(input)
+            && *entry_gen == generation
+        {
             return Ok(Some(value.clone()));
         }
         let mut tasks = vec![Task::Value(input.clone())];
@@ -69,6 +79,7 @@ impl Preparation<'_> {
         // Remember completed administrative work by exact syntax, not allocation
         // identity. This table cannot cross caller scopes or evaluator policies.
         let mut completed: HashMap<Expr, Expr> = HashMap::new();
+        let mut completed_closed: Vec<(Expr, Expr)> = Vec::new();
         let limit = self.limits.max_nodes;
         while let Some(task) = tasks.pop() {
             self.tick()?;
@@ -80,6 +91,22 @@ impl Preparation<'_> {
                         ExprNode::App { .. } | ExprNode::LetE { .. } | ExprNode::Proj { .. }
                     ) {
                         if let Some(value) = completed.get(&expression) {
+                            values.push(value.clone());
+                            continue;
+                        }
+                        if allow_bound_locals
+                            && closed(&expression)
+                            && let Some((entry_gen, value)) =
+                                self.specializations.scoped_factory_values.get(&expression)
+                            && *entry_gen == generation
+                        {
+                            values.push(value.clone());
+                            continue;
+                        }
+                        if !allow_bound_locals
+                            && let Some(value) =
+                                self.specializations.factory_values.get(&expression)
+                        {
                             values.push(value.clone());
                             continue;
                         }
@@ -291,6 +318,10 @@ impl Preparation<'_> {
                     // Every operand, including an unselected field or unused
                     // initializer, has completed before this task is reached.
                     // An error or resource stop never inserts a partial value.
+                    if allow_bound_locals && additional == 1 && closed(&input) && closed(value) {
+                        reserve(&mut completed_closed, limit)?;
+                        completed_closed.push((input.clone(), value.clone()));
+                    }
                     completed.insert(input, value.clone());
                 }
                 Task::Constructor(mut head, count) => {
@@ -332,8 +363,22 @@ impl Preparation<'_> {
                     let function = values
                         .pop()
                         .ok_or_else(|| unsupported("instance factory function"))?;
-                    if let ExprNode::Lam { body, .. } = function.node() {
-                        let body = self.substitution(body, &argument)?;
+                    if matches!(function.node(), ExprNode::Lam { .. }) {
+                        let mut applied = Vec::new();
+                        let mut cursor = &function;
+                        let mut next_arg = Some(argument);
+                        while let Some(arg) = next_arg {
+                            let ExprNode::Lam { body, .. } = cursor.node() else {
+                                arguments.push_front(arg);
+                                break;
+                            };
+                            self.tick()?;
+                            reserve(&mut applied, self.limits.max_application_args)?;
+                            applied.push(arg);
+                            cursor = body;
+                            next_arg = arguments.pop_front();
+                        }
+                        let body = self.substitutions(cursor, &applied)?;
                         push(&mut tasks, Task::Continue(arguments), limit)?;
                         push(&mut tasks, Task::Value(body), limit)?;
                     } else {
@@ -387,29 +432,73 @@ impl Preparation<'_> {
         let value = values
             .pop()
             .ok_or_else(|| unsupported("instance factory result"))?;
-        if !allow_bound_locals && closed(&value) {
-            self.tick()?;
-            let entries = &mut self.specializations.factory_values;
-            let additional = usize::from(!entries.contains_key(input));
-            let observed = entries.len().saturating_add(additional);
-            if observed > self.limits.max_nodes {
-                return Err(IngressError::ResourceLimit {
-                    resource: IngressResource::Nodes,
-                    limit: self.limits.max_nodes,
-                    observed,
-                });
+        if self.canonical_definition_generation() == generation {
+            if !allow_bound_locals {
+                if closed(input) && closed(&value) {
+                    self.tick()?;
+                    let entries = &mut self.specializations.factory_values;
+                    let additional = usize::from(!entries.contains_key(input));
+                    let observed = entries.len().saturating_add(additional);
+                    if observed > self.limits.max_nodes {
+                        return Err(IngressError::ResourceLimit {
+                            resource: IngressResource::Nodes,
+                            limit: self.limits.max_nodes,
+                            observed,
+                        });
+                    }
+                    entries.try_reserve(additional).map_err(|_| {
+                        IngressError::AllocationFailure {
+                            resource: IngressResource::Nodes,
+                            requested: observed,
+                        }
+                    })?;
+                    // This cache records completed administrative evaluation, not a
+                    // kernel reduction or runtime result. The immutable environment
+                    // and canonical private definitions keep its full input identity
+                    // stable; every operand was checked before a successful insertion.
+                    entries.insert(input.clone(), value.clone());
+                }
+            } else {
+                if closed(input) && closed(&value) {
+                    self.tick()?;
+                    let entries = &mut self.specializations.scoped_factory_values;
+                    let additional = usize::from(!entries.contains_key(input));
+                    let observed = entries.len().saturating_add(additional);
+                    if observed > self.limits.max_nodes {
+                        return Err(IngressError::ResourceLimit {
+                            resource: IngressResource::Nodes,
+                            limit: self.limits.max_nodes,
+                            observed,
+                        });
+                    }
+                    entries.try_reserve(additional).map_err(|_| {
+                        IngressError::AllocationFailure {
+                            resource: IngressResource::Nodes,
+                            requested: observed,
+                        }
+                    })?;
+                    entries.insert(input.clone(), (generation, value.clone()));
+                }
+                let entries = &mut self.specializations.scoped_factory_values;
+                // Publish completed closed subexpressions in deterministic
+                // completion order only after the full evaluation succeeds.
+                for (sub_input, sub_value) in completed_closed {
+                    if entries.contains_key(&sub_input) {
+                        continue;
+                    }
+                    let observed = entries.len().saturating_add(1);
+                    if observed > self.limits.max_nodes {
+                        break;
+                    }
+                    entries
+                        .try_reserve(1)
+                        .map_err(|_| IngressError::AllocationFailure {
+                            resource: IngressResource::Nodes,
+                            requested: observed,
+                        })?;
+                    entries.insert(sub_input, (generation, sub_value));
+                }
             }
-            entries
-                .try_reserve(additional)
-                .map_err(|_| IngressError::AllocationFailure {
-                    resource: IngressResource::Nodes,
-                    requested: observed,
-                })?;
-            // This cache records completed administrative evaluation, not a
-            // kernel reduction or runtime result. The immutable environment
-            // and canonical private definitions keep its full input identity
-            // stable; every operand was checked before a successful insertion.
-            entries.insert(input.clone(), value.clone());
         }
         Ok(Some(value))
     }

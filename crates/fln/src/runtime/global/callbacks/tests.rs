@@ -719,3 +719,66 @@ fn a_doubly_anchored_staged_callback_does_not_cycle_through_exposure() {
     assert!(prepared.is_ok(), "{prepared:?}");
     assert!(preparation.visited < 10_000, "{}", preparation.visited);
 }
+
+#[test]
+fn static_apply_batches_consecutive_inert_callables_and_retains_non_callee_annotations() {
+    let environment = environment(DefinitionSafety::Safe);
+    let fn_ty = pi(nat(), nat());
+    let direct_cb = lam("x", nat(), b(0));
+    let forwarded_cb = lam("y", nat(), call("observe", [b(0)]));
+    // `fun (f : Nat -> Nat) (unused : Nat) (g : Nat -> Nat) (n : Nat) => use g (f n)`:
+    // `f` is callee-only (no closure annotation wrapper), `unused` is dropped,
+    // `g` is passed as a value to `use` (must retain its checked closure anchor),
+    // and `n` stays a strict runtime let binding.
+    let head = lam(
+        "f",
+        fn_ty.clone(),
+        lam(
+            "unused",
+            nat(),
+            lam(
+                "g",
+                fn_ty.clone(),
+                lam(
+                    "n",
+                    nat(),
+                    Expr::app(call("use", [b(1)]), Expr::app(b(3), b(0))),
+                ),
+            ),
+        ),
+    );
+    let args = [
+        direct_cb.clone(),
+        call("firstArgument", []),
+        forwarded_cb.clone(),
+        call("lastArgument", []),
+    ];
+    let mut preparation = Preparation::new(&environment, IngressLimits::default());
+    let reduced = preparation.static_apply(&head, &args).unwrap().unwrap();
+    // `firstArgument` was discarded because `unused` is dead; `lastArgument` is strict.
+    assert_eq!(occurrences(&reduced, "firstArgument"), 0);
+    assert_eq!(occurrences(&reduced, "lastArgument"), 1);
+    let ExprNode::LetE {
+        value: bound_n,
+        body,
+        ..
+    } = reduced.node()
+    else {
+        panic!("expected strict let for runtime argument n");
+    };
+    assert_eq!(bound_n, &call("lastArgument", []));
+    // Inside `body`, `g` is anchored by a `LetE` with type `Nat -> Nat`, while
+    // `f` was substituted directly as the literal lambda applied to `b(0)`.
+    let ExprNode::App { f: use_g, a: f_n } = body.node() else {
+        panic!("expected application of (use g) to (f n)");
+    };
+    let ExprNode::App { a: anchored_g, .. } = use_g.node() else {
+        panic!("expected use applied to g");
+    };
+    assert!(
+        matches!(anchored_g.node(), ExprNode::LetE { type_, value, body, .. }
+            if type_ == &fn_ty && value == &forwarded_cb && matches!(body.node(), ExprNode::BVar { idx: 0 })),
+        "non-callee monomorphic callback must keep checked closure anchor: {anchored_g:?}"
+    );
+    assert_eq!(f_n, &Expr::app(direct_cb, b(0)));
+}

@@ -168,9 +168,7 @@ impl Preparation<'_> {
         // traversing their children, just as ordinary layout discovery does;
         // hidden-carrier discovery must not normalize erased computations.
         let source = self.erase_data_indices(source)?;
-        let source = self.normalize_type(&source)?;
-        let mut work = vec![Work::Visit(source)];
-        let mut values = Vec::new();
+        let normalized = self.normalize_type_meta(&source)?;
         // The caller owns this immutable telescope. Retain its lexical depth
         // without cloning it on every metadata query; only binders entered by
         // this traversal need an owned suffix. Keep the original table bound
@@ -182,6 +180,18 @@ impl Preparation<'_> {
                 observed: self.limits.max_context_depth.saturating_add(1),
             });
         }
+        // Only unresolved `Proj` nodes can rewrite a normalized type here. When
+        // none is present and the complete nested binder depth fits within the
+        // context limit, the traversal is the identity.
+        if !normalized.has_proj
+            && context.len().saturating_add(normalized.binder_depth)
+                <= self.limits.max_context_depth
+        {
+            self.tick()?;
+            return Ok(normalized.value);
+        }
+        let mut work = vec![Work::Visit(normalized.value)];
+        let mut values = Vec::new();
         let mut locals = Vec::new();
         let mut memo = Memo::default();
         let mut scope = 0;

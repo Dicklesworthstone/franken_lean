@@ -138,14 +138,25 @@ pub(super) fn nat_add_matches(
     Ok(true)
 }
 
+#[cfg(test)]
 pub(super) fn imported_nat_matches(
     environment: &Environment,
     name: &Name,
     visited: &mut usize,
     limits: IngressLimits,
 ) -> Result<bool, IngressError> {
+    imported_nat_matches_cached(environment, name, &mut None, visited, limits)
+}
+
+pub(super) fn imported_nat_matches_cached(
+    environment: &Environment,
+    name: &Name,
+    externs: &mut Option<fln_elab::externs::ExternTable>,
+    visited: &mut usize,
+    limits: IngressLimits,
+) -> Result<bool, IngressError> {
     let Some(declarations) = fln_elab::seed::imported_nat_intrinsic_model_declarations(name) else {
-        return nat_div_mod::matches(environment, name, &mut None, visited, limits);
+        return nat_div_mod::matches(environment, name, externs, visited, limits);
     };
     let mut comparison = Comparison { visited, limits };
     for declaration in declarations {

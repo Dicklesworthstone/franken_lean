@@ -444,3 +444,97 @@ fn a_record_with_predicate_metadata_executes_and_replays_its_value_field() {
     );
     assert_eq!(engine.logical_root(&options), root);
 }
+
+#[test]
+fn linear_spine_projection_lowering_handles_many_predicates_and_data_args() {
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = Engine::with_source_seed(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .check_source_files(
+            &[br#"
+structure SpineBox (A : Type) where
+  value : A
+def spineSink
+    (p1 p2 p3 p4 : Nat -> Prop)
+    (a1 a2 a3 a4 : Nat) : Nat := a1 + a2 + a3 + a4
+"#],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine;
+    let box_ty = Expr::app(c("SpineBox"), c("Nat"));
+    let proj0 = Expr::proj(name("SpineBox"), 0, Expr::bvar(0).unwrap());
+    let pred = Expr::lam(
+        name("n"),
+        c("Nat"),
+        equality(
+            Expr::proj(name("SpineBox"), 0, Expr::bvar(1).unwrap()),
+            Expr::bvar(0).unwrap(),
+        ),
+        BinderInfo::Default,
+    );
+    let call_body = [
+        pred.clone(),
+        pred.clone(),
+        pred.clone(),
+        pred.clone(),
+        proj0.clone(),
+        proj0.clone(),
+        proj0.clone(),
+        proj0,
+    ]
+    .into_iter()
+    .fold(c("spineSink"), Expr::app);
+    let input = Expr::lam(name("box"), box_ty, call_body, BinderInfo::Default);
+    let mut preparation = Preparation::new(
+        engine.environment(),
+        IngressLimits {
+            max_nodes: 4096,
+            ..IngressLimits::default()
+        },
+    );
+    let output = preparation.lower_projections(&input).unwrap();
+    let ExprNode::Lam { body, .. } = output.node() else {
+        panic!("expected outer lambda");
+    };
+    let (head, args) = preparation.spine(body).unwrap();
+    assert_eq!(head, c("spineSink"));
+    assert_eq!(args.len(), 8);
+    for predicate_arg in &args[..4] {
+        assert_eq!(predicate_arg, &pred);
+        assert_eq!(
+            predicate_arg.allocation_identity(),
+            pred.allocation_identity()
+        );
+    }
+    for data_arg in &args[4..] {
+        let ExprNode::Proj {
+            struct_name,
+            idx,
+            expr,
+        } = data_arg.node()
+        else {
+            panic!("expected lowered data projection");
+        };
+        assert_ne!(struct_name, &name("SpineBox"));
+        assert_eq!(*idx, 0);
+        assert_eq!(expr, &Expr::bvar(0).unwrap());
+    }
+    // Tight budget refuses cleanly.
+    let mut stopped = Preparation::new(
+        engine.environment(),
+        IngressLimits {
+            max_nodes: 4,
+            ..IngressLimits::default()
+        },
+    );
+    assert!(matches!(
+        stopped.lower_projections(&input),
+        Err(IngressError::ResourceLimit { .. })
+    ));
+}

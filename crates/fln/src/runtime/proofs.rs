@@ -19,9 +19,25 @@ pub(super) fn erased_value() -> Expr {
     Expr::const_(name("Bool.false"), vec![])
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Expected {
+    Unknown,
+    NonProp,
+    Type(Expr),
+}
+
+impl Expected {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Unknown | Self::NonProp => true,
+            Self::Type(type_) => specialize::closed(type_),
+        }
+    }
+}
+
 enum Frame {
-    Visit(Expr, Option<Expr>),
-    Remember((Expr, Option<Expr>), usize),
+    Visit(Expr, Expected),
+    Remember((Expr, Expected), usize),
     Keep(Expr),
     Apply(usize, Vec<Option<Expr>>),
     Lambda(Name, Expr, BinderInfo),
@@ -272,6 +288,10 @@ impl Preparation<'_> {
         if !self.proof_erasure_available() {
             return self.erase_hidden_types(input, context);
         }
+        if self.rigid_induct_head(input)? {
+            self.proof_context_depth(context.len())?;
+            return self.erase_hidden_types(input, context);
+        }
         let mut locals = self.copy_proof_context(context)?;
         let mut binders = Vec::new();
         let mut body = input.clone();
@@ -314,6 +334,16 @@ impl Preparation<'_> {
             Domain(Name, Expr, Expr, BinderInfo),
             Body(Name, Expr, BinderInfo),
         }
+        self.proof_context_depth(context.len())?;
+        if !matches!(input.node(), ExprNode::ForallE { .. }) {
+            match self.rigid_binder_class(input)? {
+                specialize::RigidBinder::Prop => return Ok(erased_type()),
+                specialize::RigidBinder::NonPropData => {
+                    return self.erase_hidden_types(input, context);
+                }
+                specialize::RigidBinder::Sort(_) | specialize::RigidBinder::Unknown => {}
+            }
+        }
         let mut locals = self.copy_proof_context(context)?;
         let mut work = vec![Work::Visit(input.clone())];
         let mut values = Vec::new();
@@ -321,6 +351,22 @@ impl Preparation<'_> {
             self.tick()?;
             match task {
                 Work::Visit(source) => {
+                    if !matches!(source.node(), ExprNode::ForallE { .. }) {
+                        match self.rigid_binder_class(&source)? {
+                            specialize::RigidBinder::Prop => {
+                                reserve(&mut values, self.limits.max_nodes)?;
+                                values.push(erased_type());
+                                continue;
+                            }
+                            specialize::RigidBinder::NonPropData => {
+                                reserve(&mut values, self.limits.max_nodes)?;
+                                values.push(self.erase_hidden_types(&source, &locals)?);
+                                continue;
+                            }
+                            specialize::RigidBinder::Sort(_) | specialize::RigidBinder::Unknown => {
+                            }
+                        }
+                    }
                     if self.proposition_type(&source, &locals)? {
                         reserve(&mut values, self.limits.max_nodes)?;
                         values.push(erased_type());
@@ -368,6 +414,125 @@ impl Preparation<'_> {
         values.pop().ok_or_else(|| unsupported("proof type result"))
     }
 
+    fn rigid_applied_binder_class(
+        &mut self,
+        binder_type: &Expr,
+        pending_substs: &[Expr],
+        base_depth: usize,
+    ) -> Result<specialize::RigidBinder, IngressError> {
+        let mut cursor = binder_type;
+        let mut inner_binders = 0usize;
+        loop {
+            self.tick()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::ForallE { body, .. } => {
+                    inner_binders = inner_binders.saturating_add(1);
+                    cursor = body;
+                }
+                _ => break,
+            }
+        }
+        let mut head = cursor;
+        let mut cod_args = 0usize;
+        loop {
+            self.tick()?;
+            match head.node() {
+                ExprNode::MData { expr, .. } => head = expr,
+                ExprNode::App { f, .. } => {
+                    cod_args = cod_args.saturating_add(1);
+                    head = f;
+                }
+                ExprNode::BVar { idx } => {
+                    let Ok(idx) = usize::try_from(*idx) else {
+                        return Ok(specialize::RigidBinder::Unknown);
+                    };
+                    let Some(outer_idx) = idx.checked_sub(inner_binders) else {
+                        return Ok(specialize::RigidBinder::Unknown);
+                    };
+                    if outer_idx >= pending_substs.len() {
+                        return Ok(specialize::RigidBinder::Unknown);
+                    }
+                    let mut replacement = &pending_substs[pending_substs.len() - 1 - outer_idx];
+                    let mut remaining = cod_args;
+                    while remaining > 0 {
+                        self.tick()?;
+                        match replacement.node() {
+                            ExprNode::MData { expr, .. } => replacement = expr,
+                            ExprNode::Lam { body, .. } => {
+                                replacement = body;
+                                remaining -= 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let class = if remaining == 0 {
+                        self.rigid_binder_class(replacement)?
+                    } else {
+                        let mut rhead = replacement;
+                        let mut total_args = remaining;
+                        loop {
+                            self.tick()?;
+                            match rhead.node() {
+                                ExprNode::MData { expr, .. } => rhead = expr,
+                                ExprNode::App { f, .. } => {
+                                    total_args = total_args.saturating_add(1);
+                                    rhead = f;
+                                }
+                                ExprNode::Const { name, levels } => {
+                                    break self
+                                        .rigid_const_binder_class(name, levels, total_args)?;
+                                }
+                                _ => break specialize::RigidBinder::Unknown,
+                            }
+                        }
+                    };
+                    if matches!(class, specialize::RigidBinder::Prop) {
+                        self.proof_context_depth(base_depth.saturating_add(inner_binders))?;
+                    }
+                    return Ok(class);
+                }
+                _ => return Ok(specialize::RigidBinder::Unknown),
+            }
+        }
+    }
+
+    fn classify_app_return_prop(
+        &mut self,
+        head_type: Option<&Expr>,
+        args: &[Expr],
+        context: &[Expr],
+    ) -> Result<Option<bool>, IngressError> {
+        let Some(head_type) = head_type else {
+            return Ok(None);
+        };
+        let mut cur = head_type.clone();
+        let mut pending = Vec::new();
+        for arg in args {
+            self.tick()?;
+            if !matches!(cur.node(), ExprNode::ForallE { .. }) {
+                if !pending.is_empty() {
+                    cur = self.substitutions(&cur, &pending)?;
+                    pending.clear();
+                }
+                cur = self.type_head(&cur)?;
+            }
+            let ExprNode::ForallE { body, .. } = cur.node() else {
+                return Ok(None);
+            };
+            reserve(&mut pending, self.limits.max_nodes)?;
+            pending.push(arg.clone());
+            cur = body.clone();
+        }
+        if let Some(is_prop) = self.rigid_sort_class(&cur, context.len())? {
+            return Ok(Some(is_prop));
+        }
+        if !pending.is_empty() {
+            cur = self.substitutions(&cur, &pending)?;
+        }
+        Ok(Some(self.proposition_type(&cur, context)?))
+    }
+
     pub(super) fn erase_proofs(
         &mut self,
         input: &Expr,
@@ -377,7 +542,10 @@ impl Preparation<'_> {
             return Ok(input.clone());
         }
         let mut context = Vec::new();
-        let mut work = vec![Frame::Visit(input.clone(), expected)];
+        let mut work = vec![Frame::Visit(
+            input.clone(),
+            expected.map_or(Expected::Unknown, Expected::Type),
+        )];
         let mut values = Vec::new();
         // Closed inputs and closed expected types cannot depend on the caller's
         // lexical telescope. Reuse only completed closed output, keeping each
@@ -385,13 +553,12 @@ impl Preparation<'_> {
         // Exact syntax keys preserve the same work for shared and independently
         // allocated trees. A fresh table per pass cannot outlive later private
         // definition registration, and failed/partial work is never inserted.
-        let mut closed = std::collections::HashMap::<(Expr, Option<Expr>), Expr>::new();
+        let mut closed = std::collections::HashMap::<(Expr, Expected), Expr>::new();
         while let Some(task) = work.pop() {
             self.tick()?;
             match task {
                 Frame::Visit(expr, expected) => {
-                    if specialize::closed(&expr) && expected.as_ref().is_none_or(specialize::closed)
-                    {
+                    if specialize::closed(&expr) && expected.is_closed() {
                         self.tick()?;
                         let key = (expr.clone(), expected.clone());
                         if let Some(value) = closed.get(&key) {
@@ -402,26 +569,75 @@ impl Preparation<'_> {
                         reserve(&mut work, self.limits.max_nodes)?;
                         work.push(Frame::Remember(key, values.len()));
                     }
+                    let mut cached_app: Option<(Expr, Vec<Expr>, Option<Option<Expr>>)> = None;
                     let expected = match expected {
-                        Some(type_) => Some(type_),
+                        Expected::NonProp => Expected::NonProp,
+                        Expected::Type(type_) => {
+                            if self.proposition_type(&type_, &context)? {
+                                reserve(&mut values, self.limits.max_nodes)?;
+                                values.push(erased_value());
+                                continue;
+                            }
+                            Expected::NonProp
+                        }
                         // Typed parents classify proof-producing binders. Do
                         // not reinfer each suffix of a long lambda/let chain.
-                        None if matches!(
-                            expr.node(),
-                            ExprNode::Lam { .. } | ExprNode::LetE { .. } | ExprNode::Lit { .. }
-                        ) =>
+                        Expected::Unknown
+                            if matches!(
+                                expr.node(),
+                                ExprNode::Lam { .. } | ExprNode::LetE { .. } | ExprNode::Lit { .. }
+                            ) =>
                         {
-                            None
+                            Expected::Unknown
                         }
-                        None => self.projection_receiver_type(&expr, &context)?,
+                        Expected::Unknown if matches!(expr.node(), ExprNode::App { .. }) => {
+                            let (head, args) = self.spine(&expr)?;
+                            if let Some(is_prop) =
+                                self.rigid_app_return_prop(&head, args.len(), context.len())?
+                            {
+                                if is_prop {
+                                    reserve(&mut values, self.limits.max_nodes)?;
+                                    values.push(erased_value());
+                                    continue;
+                                }
+                                cached_app = Some((head, args, None));
+                                Expected::NonProp
+                            } else {
+                                let head_type = self.projection_receiver_type(&head, &context)?;
+                                match self.classify_app_return_prop(
+                                    head_type.as_ref(),
+                                    &args,
+                                    &context,
+                                )? {
+                                    Some(true) => {
+                                        reserve(&mut values, self.limits.max_nodes)?;
+                                        values.push(erased_value());
+                                        continue;
+                                    }
+                                    Some(false) => {
+                                        cached_app = Some((head, args, Some(head_type)));
+                                        Expected::NonProp
+                                    }
+                                    None => {
+                                        cached_app = Some((head, args, Some(head_type)));
+                                        Expected::Unknown
+                                    }
+                                }
+                            }
+                        }
+                        Expected::Unknown => {
+                            if let Some(type_) = self.projection_receiver_type(&expr, &context)? {
+                                if self.proposition_type(&type_, &context)? {
+                                    reserve(&mut values, self.limits.max_nodes)?;
+                                    values.push(erased_value());
+                                    continue;
+                                }
+                                Expected::NonProp
+                            } else {
+                                Expected::Unknown
+                            }
+                        }
                     };
-                    if let Some(type_) = &expected
-                        && self.proposition_type(type_, &context)?
-                    {
-                        reserve(&mut values, self.limits.max_nodes)?;
-                        values.push(erased_value());
-                        continue;
-                    }
                     // A bare `@[macro_inline]` constant is the pin's unfolding with no
                     // argument; it precedes every other compilation step, as there.
                     if matches!(expr.node(), ExprNode::Const { .. })
@@ -455,7 +671,13 @@ impl Preparation<'_> {
                     self.check_noncomputable_head(&expr)?;
                     match expr.node() {
                         ExprNode::App { .. } => {
-                            let (head, args) = self.spine(&expr)?;
+                            let (head, args, cached_head_type) = match cached_app {
+                                Some(cached) => cached,
+                                None => {
+                                    let (head, args) = self.spine(&expr)?;
+                                    (head, args, None)
+                                }
+                            };
                             // The pin unfolds `@[macro_inline]` applications over their
                             // unevaluated arguments before anything else is compiled.
                             if let Some(inlined) = self.macro_inline(&head, &args)? {
@@ -517,36 +739,101 @@ impl Preparation<'_> {
                                 },
                                 _ => None,
                             };
-                            let mut type_ = self.projection_receiver_type(&head, &context)?;
+                            let mut type_ = match cached_head_type {
+                                Some(cached) => cached,
+                                None => self.projection_receiver_type(&head, &context)?,
+                            };
                             let mut arguments = Vec::new();
                             let local_callbacks = matches!(head.node(), ExprNode::BVar { .. });
                             let recursor_callbacks =
                                 recursor.is_some_and(|(_, _, _, arity)| args.len() > arity);
                             let mut callback_types = Vec::new();
+                            let mut pending_substs = Vec::new();
                             for (index, arg) in args.iter().enumerate() {
                                 self.tick()?;
-                                let domain = if let Some(current) = type_ {
-                                    let normal = self.type_head(&current)?;
-                                    if let ExprNode::ForallE {
-                                        binder_type, body, ..
-                                    } = normal.node()
-                                    {
-                                        type_ = Some(self.substitution(body, arg)?);
-                                        Some(binder_type.clone())
+                                let callback_operand = local_callbacks
+                                    || recursor.is_some_and(|(_, _, _, arity)| index >= arity);
+                                let needs_callback_domain = (local_callbacks || recursor_callbacks)
+                                    && callback_operand
+                                    && self.has_literal_callable_tail(arg)?;
+                                let (domain, expected_arg, static_sort, rigid_prop) =
+                                    if let Some(current) = &mut type_ {
+                                        if !matches!(current.node(), ExprNode::ForallE { .. }) {
+                                            if !pending_substs.is_empty() {
+                                                *current =
+                                                    self.substitutions(current, &pending_substs)?;
+                                                pending_substs.clear();
+                                            }
+                                            *current = self.type_head(current)?;
+                                        }
+                                        if let ExprNode::ForallE {
+                                            binder_type, body, ..
+                                        } = current.node()
+                                        {
+                                            let binder_type = binder_type.clone();
+                                            *current = body.clone();
+                                            let rigid =
+                                                match self.rigid_binder_class(&binder_type)? {
+                                                    specialize::RigidBinder::Unknown
+                                                        if !pending_substs.is_empty() =>
+                                                    {
+                                                        self.rigid_applied_binder_class(
+                                                            &binder_type,
+                                                            &pending_substs,
+                                                            context.len(),
+                                                        )?
+                                                    }
+                                                    other => other,
+                                                };
+                                            let result = match rigid {
+                                                specialize::RigidBinder::Sort(level) => {
+                                                    (None, Expected::Unknown, Some(level), false)
+                                                }
+                                                specialize::RigidBinder::Prop
+                                                    if !needs_callback_domain =>
+                                                {
+                                                    (None, Expected::Unknown, None, true)
+                                                }
+                                                specialize::RigidBinder::NonPropData
+                                                    if !needs_callback_domain =>
+                                                {
+                                                    (None, Expected::NonProp, None, false)
+                                                }
+                                                _ if index < static_parameters
+                                                    && self
+                                                        .rigid_non_sort_head(&binder_type)? =>
+                                                {
+                                                    (None, Expected::Unknown, None, false)
+                                                }
+                                                _ => {
+                                                    let domain = self.substitutions(
+                                                        &binder_type,
+                                                        &pending_substs,
+                                                    )?;
+                                                    let static_sort =
+                                                        self.type_parameter_sort(&domain)?;
+                                                    let expected_arg =
+                                                        Expected::Type(domain.clone());
+                                                    (Some(domain), expected_arg, static_sort, false)
+                                                }
+                                            };
+                                            reserve(
+                                                &mut pending_substs,
+                                                self.limits.max_application_args,
+                                            )?;
+                                            pending_substs.push(arg.clone());
+                                            result
+                                        } else {
+                                            type_ = None;
+                                            pending_substs.clear();
+                                            (None, Expected::Unknown, None, false)
+                                        }
                                     } else {
-                                        type_ = None;
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
+                                        (None, Expected::Unknown, None, false)
+                                    };
                                 // Preserve motives and type arguments verbatim.
                                 // They are inputs to checked-family recognition,
                                 // not runtime proof computations.
-                                let static_sort = match &domain {
-                                    Some(domain) => self.type_parameter_sort(domain)?,
-                                    None => None,
-                                };
                                 let static_type = static_sort.is_some();
                                 if local_callbacks || recursor_callbacks {
                                     // Retain the checked domains before proof erasure.
@@ -555,13 +842,11 @@ impl Preparation<'_> {
                                     // function telescope. The recursor's own minors
                                     // keep their family-specific lowering; only trailing
                                     // operands need these ordinary callback anchors.
-                                    let callback_operand = local_callbacks
-                                        || recursor.is_some_and(|(_, _, _, arity)| index >= arity);
                                     let callback_type = match &domain {
                                         Some(domain)
                                             if callback_operand
                                                 && !static_type
-                                                && self.has_literal_callable_tail(arg)? =>
+                                                && needs_callback_domain =>
                                         {
                                             Some(self.erase_type_in(domain, &context)?)
                                         }
@@ -604,8 +889,10 @@ impl Preparation<'_> {
                                     // executable value. The same expression in a
                                     // field, minor, index or major must still visit.
                                     Frame::Keep(arg.clone())
+                                } else if rigid_prop {
+                                    Frame::Keep(erased_value())
                                 } else {
-                                    Frame::Visit(arg.clone(), domain)
+                                    Frame::Visit(arg.clone(), expected_arg)
                                 });
                             }
                             reserve(&mut work, self.limits.max_nodes)?;
@@ -615,7 +902,12 @@ impl Preparation<'_> {
                                 work.push(task);
                             }
                             reserve(&mut work, self.limits.max_nodes)?;
-                            work.push(Frame::Visit(head, None));
+                            let head_expected = if matches!(expected, Expected::NonProp) {
+                                Expected::NonProp
+                            } else {
+                                Expected::Unknown
+                            };
+                            work.push(Frame::Visit(head, head_expected));
                         }
                         ExprNode::Lam {
                             binder_name,
@@ -628,7 +920,7 @@ impl Preparation<'_> {
                             reserve(&mut work, self.limits.max_nodes)?;
                             work.push(Frame::Lambda(binder_name.clone(), type_, *binder_info));
                             reserve(&mut work, self.limits.max_nodes)?;
-                            work.push(Frame::Visit(body.clone(), None));
+                            work.push(Frame::Visit(body.clone(), Expected::Unknown));
                         }
                         ExprNode::LetE {
                             decl_name: binder_name,
@@ -687,7 +979,7 @@ impl Preparation<'_> {
                                 *nondep,
                             ));
                             reserve(&mut work, self.limits.max_nodes)?;
-                            work.push(Frame::Visit(value.clone(), Some(type_.clone())));
+                            work.push(Frame::Visit(value.clone(), Expected::Type(type_.clone())));
                         }
                         ExprNode::Proj {
                             struct_name,
@@ -697,7 +989,7 @@ impl Preparation<'_> {
                             reserve(&mut work, self.limits.max_nodes)?;
                             work.push(Frame::Projection(struct_name.clone(), *idx));
                             reserve(&mut work, self.limits.max_nodes)?;
-                            work.push(Frame::Visit(expr.clone(), None));
+                            work.push(Frame::Visit(expr.clone(), Expected::Unknown));
                         }
                         ExprNode::MData { expr, .. } => {
                             reserve(&mut work, self.limits.max_nodes)?;
@@ -773,7 +1065,7 @@ impl Preparation<'_> {
                     reserve(&mut work, self.limits.max_nodes)?;
                     work.push(Frame::LetBody(name, type_, value, nondep));
                     reserve(&mut work, self.limits.max_nodes)?;
-                    work.push(Frame::Visit(body, None));
+                    work.push(Frame::Visit(body, Expected::Unknown));
                 }
                 Frame::LetBody(name, type_, value, nondep) => {
                     context.pop();

@@ -265,8 +265,59 @@ fn open_inputs_and_results_do_not_publish_closed_type_evidence() {
                 .entries
                 .contains_key(&source)
         );
+        // Re-evaluating the same exact open syntax reuses `open_entries` in
+        // one charged visit without ever polluting closed `entries`.
+        assert!(
+            preparation
+                .specializations
+                .index_types
+                .open_entries
+                .contains_key(&source)
+        );
+        let before = preparation.visited;
+        assert_eq!(preparation.erase_data_indices(&source).unwrap(), expected);
+        assert_eq!(preparation.visited, before + 1);
     }
     assert!(preparation.specializations.index_types.entries.is_empty());
+
+    // Changing limits invalidates an `open_entries` hit and recomputes cleanly.
+    let open_sample = vector(c("Nat"), b(0));
+    preparation.limits.max_application_args =
+        preparation.limits.max_application_args.saturating_sub(1);
+    let before = preparation.visited;
+    assert_eq!(
+        preparation.erase_data_indices(&open_sample).unwrap(),
+        Expr::app(c("CacheVec"), c("Nat"))
+    );
+    assert!(preparation.visited > before + 1);
+    assert!(preparation.specializations.index_types.entries.is_empty());
+
+    // Combined closed + open entries obey `max_nodes`.
+    let mut bounded = Preparation::new(
+        &engine.environment,
+        IngressLimits {
+            max_nodes: 2048,
+            ..IngressLimits::default()
+        },
+    );
+    let first_open = vector(b(0), nat::literal(1));
+    assert_eq!(
+        bounded.erase_data_indices(&first_open).unwrap(),
+        Expr::app(c("CacheVec"), b(0))
+    );
+    assert_eq!(bounded.specializations.index_types.open_entries.len(), 1);
+    let second_open = vector(b(1), nat::literal(2));
+    // Lower limit to 1 after filling 1 entry -> attempting to remember a second
+    // distinct open entry refuses cleanly without exceeding `max_nodes`.
+    bounded.limits.max_nodes = 1;
+    assert!(matches!(
+        bounded.erase_data_indices(&second_open),
+        Err(IngressError::ResourceLimit {
+            resource: IngressResource::Nodes,
+            ..
+        })
+    ));
+    assert_eq!(bounded.specializations.index_types.open_entries.len(), 1);
 }
 
 #[test]

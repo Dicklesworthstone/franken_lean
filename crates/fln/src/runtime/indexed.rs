@@ -150,7 +150,7 @@ impl Preparation<'_> {
             let parameter = if value {
                 erased.clone()
             } else {
-                self.erased_proposition_argument(binder_type)?
+                self.erased_proposition_argument_in_scope(binder_type)?
                     .unwrap_or_else(|| parameter.clone())
             };
             // A later predicate may depend on earlier static parameters. A

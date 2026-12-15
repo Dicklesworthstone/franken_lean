@@ -221,3 +221,69 @@ fn variable_overflow_is_still_a_typed_refusal() {
             .is_err()
     );
 }
+
+#[test]
+fn lift_dag_memoization_and_simultaneous_substitution_match_sequential() {
+    let environment = Environment::new();
+    // 14-deep shared diamond of open applications (2^14 = 16,384 tree leaves)
+    // must lift within a tight node budget matching the core's DAG memo.
+    let mut diamond = Expr::app(b(0), b(1));
+    for _ in 0..14 {
+        diamond = Expr::app(diamond.clone(), diamond);
+    }
+    let mut preparation = Preparation::new(&environment, limits(300));
+    let lifted = preparation.lift(&diamond, 3).unwrap();
+    assert!(preparation.visited < 300, "{}", preparation.visited);
+    assert_eq!(lifted, diamond.lift_loose(0, 3).unwrap());
+
+    // Tighter budget still fails cleanly with ResourceLimit.
+    let mut too_tight = Preparation::new(&environment, limits(10));
+    assert!(matches!(
+        too_tight.lift(&diamond, 3),
+        Err(IngressError::ResourceLimit {
+            resource: IngressResource::Nodes,
+            limit: 10,
+            observed: 11,
+        })
+    ));
+
+    // Simultaneous substitution must match sequential outermost-to-innermost
+    // substitution, including open replacements lifted under nested binders.
+    let body = Expr::lam(
+        name("k"),
+        b(2),
+        Expr::app(
+            Expr::app(b(3), Expr::app(b(2), b(1))),
+            Expr::app(b(0), b(4)),
+        ),
+        BinderInfo::Default,
+    );
+    let replacements = [Expr::app(nat(), b(0)), b(2), Expr::app(b(1), nat())];
+    let mut batch = Preparation::new(&environment, limits(200));
+    let batched = batch.substitutions(&body, &replacements).unwrap();
+
+    // Sequential equivalent: `subst_loose(0, &[v0, v1, v2])` maps BVar(2) -> v0,
+    // BVar(1) -> v1, BVar(0) -> v2, and decrements BVar(j >= 3) by 3.
+    let expected = body.subst_loose(0, &replacements).unwrap();
+    assert_eq!(batched, expected);
+
+    // Empty simultaneous substitution is the identity with zero tree walk.
+    let before = batch.visited;
+    assert_eq!(batch.substitutions(&body, &[]).unwrap(), body);
+    assert_eq!(batch.visited, before);
+
+    // Shared vs independently allocated trees consume identical fuel.
+    let shared_leaf = Expr::app(b(0), b(1));
+    let shared = Expr::app(shared_leaf.clone(), shared_leaf);
+    let unshared = Expr::app(Expr::app(b(0), b(1)), Expr::app(b(0), b(1)));
+    let pair = [nat(), b(0)];
+    for budget in 0..=30 {
+        let mut left = Preparation::new(&environment, limits(budget));
+        let mut right = Preparation::new(&environment, limits(budget));
+        assert_eq!(
+            left.substitutions(&shared, &pair),
+            right.substitutions(&unshared, &pair)
+        );
+        assert_eq!(left.visited, right.visited);
+    }
+}

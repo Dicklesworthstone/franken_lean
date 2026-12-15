@@ -632,8 +632,11 @@ impl<'a> Preparation<'a> {
                         }
                         // Scoped dictionary specialization can expose a method
                         // after the initial projection pass. Instantiate its
-                        // polymorphic type arguments before visiting its body.
-                        if let Some(projected) = self.inline_generated_projection(&head, &args)? {
+                        // polymorphic type arguments and reapply the proof and
+                        // projection barriers before visiting its body.
+                        if let Some(projected) =
+                            self.inline_generated_projection_for_execution(&head, &args)?
+                        {
                             tasks.push(Task::Visit(projected));
                             continue;
                         }
@@ -991,7 +994,7 @@ impl<'a> Preparation<'a> {
                             };
                             tasks.push(Task::Lam {
                                 name: binder_name.clone(),
-                                type_: self.normalize_type(binder_type)?,
+                                type_: self.normalize_runtime_type(binder_type)?,
                                 info: *binder_info,
                             });
                             tasks.push(Task::Visit(body));
@@ -1020,7 +1023,7 @@ impl<'a> Preparation<'a> {
                             }
                             tasks.push(Task::Let {
                                 name: name.clone(),
-                                type_: self.normalize_type(type_)?,
+                                type_: self.normalize_runtime_type(type_)?,
                                 nondep: *nondep,
                             });
                             tasks.push(Task::Visit(body.clone()));
@@ -1170,7 +1173,7 @@ impl<'a> Preparation<'a> {
                     }
                     tasks.push(Task::Lam {
                         name: binder_name.clone(),
-                        type_: self.normalize_type(binder_type)?,
+                        type_: self.normalize_runtime_type(binder_type)?,
                         info: *binder_info,
                     });
                     tasks.push(if remaining == 1 {

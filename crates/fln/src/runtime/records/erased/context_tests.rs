@@ -268,6 +268,29 @@ fn borrowed_and_introduced_depths_keep_the_table_refusal_and_retry_boundary() {
     );
     assert_eq!(retry.erase_hidden_types(&two, &context).unwrap(), two);
     assert_eq!(context, vec![c("Nat"); 4]);
+
+    // Projection-free types normalized with nested binders still enforce
+    // `context.len() + binder_depth <= max_context_depth` and `max_nodes`.
+    let nested = pi("a", c("Nat"), pi("b", c("Nat"), c("String")));
+    let mut exact = Preparation::new(
+        &engine.environment,
+        IngressLimits {
+            max_context_depth: 6,
+            ..IngressLimits::default()
+        },
+    );
+    let meta = exact.normalize_type_meta(&nested).unwrap();
+    assert!(!meta.has_proj);
+    assert_eq!(meta.binder_depth, 2);
+    assert_eq!(exact.erase_hidden_types(&nested, &context).unwrap(), nested);
+    let mut too_shallow = Preparation::new(
+        &engine.environment,
+        IngressLimits {
+            max_context_depth: 5,
+            ..IngressLimits::default()
+        },
+    );
+    table_error(too_shallow.erase_hidden_types(&nested, &context), 5);
 }
 
 #[test]

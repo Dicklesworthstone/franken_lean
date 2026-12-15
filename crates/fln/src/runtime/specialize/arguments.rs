@@ -39,7 +39,105 @@ struct PreparedArguments {
     runtime_arguments: Vec<Expr>,
 }
 
+#[derive(Clone)]
+enum PendingSpecSlot {
+    Retained(usize),
+    Static(Expr),
+}
+
+struct LastStaticSnapshot {
+    type_: Expr,
+    value: Expr,
+    retained_len: usize,
+    type_retained: usize,
+    pending_type: Vec<PendingSpecSlot>,
+    pending_value: Vec<PendingSpecSlot>,
+    type_batch_start: usize,
+    value_batch_start: usize,
+}
+
+fn spec_pending_is_identity(
+    pending: &[PendingSpecSlot],
+    target_depth: usize,
+    batch_start_depth: usize,
+) -> bool {
+    target_depth == batch_start_depth.saturating_add(pending.len())
+        && pending.iter().enumerate().all(|(index, slot)| {
+            matches!(slot, PendingSpecSlot::Retained(slot_index) if *slot_index == batch_start_depth + index)
+        })
+}
+
 impl Preparation<'_> {
+    fn materialize_spec_pending(
+        &mut self,
+        pending: &[PendingSpecSlot],
+        target_depth: usize,
+    ) -> Result<Vec<Expr>, IngressError> {
+        let mut substs = Vec::new();
+        for slot in pending {
+            self.tick()?;
+            let expr = match slot {
+                PendingSpecSlot::Retained(slot_index) => {
+                    let index = target_depth
+                        .checked_sub(slot_index.saturating_add(1))
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| unsupported("runtime specialization scope"))?;
+                    Expr::bvar(index).map_err(|_| unsupported("runtime specialization scope"))?
+                }
+                PendingSpecSlot::Static(expr) => expr.clone(),
+            };
+            reserve(&mut substs, self.limits.max_application_args)?;
+            substs.push(expr);
+        }
+        Ok(substs)
+    }
+
+    fn flush_spec_pending(
+        &mut self,
+        expr: Expr,
+        pending: &mut Vec<PendingSpecSlot>,
+        target_depth: usize,
+        batch_start_depth: usize,
+    ) -> Result<Expr, IngressError> {
+        if pending.is_empty() || spec_pending_is_identity(pending, target_depth, batch_start_depth)
+        {
+            pending.clear();
+            return Ok(expr);
+        }
+        let substs = self.materialize_spec_pending(pending, target_depth)?;
+        pending.clear();
+        self.substitutions(&expr, &substs)
+    }
+
+    fn flush_spec_pending_under_binder(
+        &mut self,
+        body: Expr,
+        pending: &mut Vec<PendingSpecSlot>,
+        target_depth: usize,
+        batch_start_depth: usize,
+    ) -> Result<Expr, IngressError> {
+        if pending.is_empty() || spec_pending_is_identity(pending, target_depth, batch_start_depth)
+        {
+            pending.clear();
+            return Ok(body);
+        }
+        let substs = self.materialize_spec_pending(pending, target_depth)?;
+        pending.clear();
+        let wrapped = Expr::lam(
+            Name::anonymous(),
+            Expr::sort(Level::zero()),
+            body,
+            BinderInfo::Default,
+        );
+        let flushed = self.substitutions(&wrapped, &substs)?;
+        let ExprNode::Lam {
+            body: flushed_body, ..
+        } = flushed.node()
+        else {
+            return Err(unsupported("runtime specialization scope"));
+        };
+        Ok(flushed_body.clone())
+    }
     /// A runtime callback with a type parameter cannot use a single ground ABI.
     /// Classify its admitted telescope without evaluating the supplied value.
     pub(in crate::runtime) fn polymorphic_callback_type(
@@ -81,17 +179,36 @@ impl Preparation<'_> {
         let mut type_ = initial_type.clone();
         let mut value = initial_value.clone();
         let mut retained = Vec::new();
+        let mut type_retained = 0usize;
+        let mut pending_type = Vec::new();
+        let mut pending_value = Vec::new();
+        let mut type_batch_start = 0usize;
+        let mut value_batch_start = 0usize;
+        let mut type_base_closed = !type_.has_loose_bvars();
+        let mut value_base_closed = !value.has_loose_bvars();
         let mut static_arguments = Vec::new();
         let mut last_static = None;
         for (index, argument) in args.iter().enumerate() {
             self.tick()?;
-            let normal = self.type_head(&type_)?;
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                if !pending_type.is_empty() {
+                    type_ = self.flush_spec_pending(
+                        type_,
+                        &mut pending_type,
+                        type_retained,
+                        type_batch_start,
+                    )?;
+                    type_batch_start = type_retained;
+                    type_base_closed = !type_.has_loose_bvars();
+                }
+                type_ = self.type_head(&type_)?;
+            }
             let ExprNode::ForallE {
                 binder_name,
                 binder_type,
                 body,
                 binder_info,
-            } = normal.node()
+            } = type_.node()
             else {
                 break;
             };
@@ -99,41 +216,55 @@ impl Preparation<'_> {
             // duplicating, or dropping their strict initializers. Closed static
             // arguments can be substituted under these value-only binders;
             // ordinary runtime arguments stay outside the specialization key.
-            loop {
-                value = self.static_head(&value)?;
-                let ExprNode::LetE {
-                    decl_name,
-                    type_,
-                    value: initializer,
-                    body,
-                    non_dep,
-                } = value.node()
-                else {
-                    break;
-                };
-                self.tick()?;
-                // `let callback := initializer; callback` is the initializer
-                // itself, including all of its strict work. Removing only the
-                // administrative return slot exposes a literal polymorphic
-                // callback without substituting or evaluating its initializer.
-                // Its expression already lives outside the removed let scope.
-                let mut returned = body;
-                while let ExprNode::MData { expr, .. } = returned.node() {
+            if !matches!(value.node(), ExprNode::Lam { .. }) {
+                if !pending_value.is_empty() {
+                    value = self.flush_spec_pending(
+                        value,
+                        &mut pending_value,
+                        retained.len(),
+                        value_batch_start,
+                    )?;
+                    value_batch_start = retained.len();
+                    value_base_closed = !value.has_loose_bvars();
+                }
+                loop {
+                    value = self.static_head(&value)?;
+                    let ExprNode::LetE {
+                        decl_name,
+                        type_,
+                        value: initializer,
+                        body,
+                        non_dep,
+                    } = value.node()
+                    else {
+                        break;
+                    };
                     self.tick()?;
-                    returned = expr;
+                    // `let callback := initializer; callback` is the initializer
+                    // itself, including all of its strict work. Removing only the
+                    // administrative return slot exposes a literal polymorphic
+                    // callback without substituting or evaluating its initializer.
+                    // Its expression already lives outside the removed let scope.
+                    let mut returned = body;
+                    while let ExprNode::MData { expr, .. } = returned.node() {
+                        self.tick()?;
+                        returned = expr;
+                    }
+                    if matches!(returned.node(), ExprNode::BVar { idx: 0 }) {
+                        value = initializer.clone();
+                        continue;
+                    }
+                    reserve(&mut retained, self.limits.max_context_depth)?;
+                    retained.push(Retained::StrictLet {
+                        name: decl_name.clone(),
+                        type_: type_.clone(),
+                        value: initializer.clone(),
+                        non_dep: *non_dep,
+                    });
+                    value = body.clone();
+                    value_batch_start = retained.len();
+                    value_base_closed = !value.has_loose_bvars();
                 }
-                if matches!(returned.node(), ExprNode::BVar { idx: 0 }) {
-                    value = initializer.clone();
-                    continue;
-                }
-                reserve(&mut retained, self.limits.max_context_depth)?;
-                retained.push(Retained::StrictLet {
-                    name: decl_name.clone(),
-                    type_: type_.clone(),
-                    value: initializer.clone(),
-                    non_dep: *non_dep,
-                });
-                value = body.clone();
             }
             // A computed function result still is not a syntactic telescope.
             // Speculatively collected lets are discarded unless a later static
@@ -147,6 +278,15 @@ impl Preparation<'_> {
             else {
                 break;
             };
+            let binder_type = if pending_type.is_empty()
+                || !binder_type.has_loose_bvars()
+                || spec_pending_is_identity(&pending_type, type_retained, type_batch_start)
+            {
+                binder_type.clone()
+            } else {
+                let substs = self.materialize_spec_pending(&pending_type, type_retained)?;
+                self.substitutions(binder_type, &substs)?
+            };
             // A dictionary or callback indexed by an earlier retained value
             // is not a global specialization, even for a literal argument.
             // A type-valued motive can mention that value only in domains
@@ -154,9 +294,9 @@ impl Preparation<'_> {
             // example `fuel -> x < fuel -> Type`). Its represented domain must
             // be completely closed before a concrete motive may cross those
             // retained binders. Runtime arguments keep their original slots.
-            let proposition = self.erased_proposition_argument(binder_type)?;
+            let proposition = self.erased_proposition_argument(&binder_type)?;
             let is_proposition = proposition.is_some();
-            let type_argument = !is_proposition && self.type_parameter(binder_type)?;
+            let type_argument = !is_proposition && self.type_parameter(&binder_type)?;
             let runtime_type = if type_argument {
                 Some(if closed(argument) {
                     argument.clone()
@@ -168,7 +308,7 @@ impl Preparation<'_> {
             };
             let independent_domain = !binder_type.has_loose_bvars()
                 || (runtime_type.as_ref().is_some_and(closed)
-                    && closed(&self.erase_runtime_type(binder_type)?));
+                    && closed(&self.erase_runtime_type(&binder_type)?));
             let selected = if is_proposition {
                 proposition
             } else if !independent_domain {
@@ -177,7 +317,7 @@ impl Preparation<'_> {
                 closed(&type_).then_some(type_)
             } else if closed(argument)
                 && (*binder_info == BinderInfo::InstImplicit
-                    || self.polymorphic_callback_type(binder_type)?)
+                    || self.polymorphic_callback_type(&binder_type)?)
             {
                 // Explicit polymorphic callbacks need the same private static
                 // substitution as dictionaries. Only an independently closed,
@@ -188,8 +328,10 @@ impl Preparation<'_> {
                 None
             };
             if let Some(selected) = selected {
-                let next_type = self.substitution(body, &selected)?;
-                let next_value = self.substitution(value_body, &selected)?;
+                reserve(&mut pending_type, self.limits.max_application_args)?;
+                pending_type.push(PendingSpecSlot::Static(selected.clone()));
+                reserve(&mut pending_value, self.limits.max_application_args)?;
+                pending_value.push(PendingSpecSlot::Static(selected.clone()));
                 reserve(&mut static_arguments, self.limits.max_application_args)?;
                 // Hidden-type arguments use their verified closed form, never
                 // context-relative receiver indices in a global key. Ordinary
@@ -202,28 +344,95 @@ impl Preparation<'_> {
                         argument.clone()
                     },
                 ));
-                type_ = next_type;
-                value = next_value;
+                type_ = body.clone();
+                value = value_body.clone();
                 // Trailing runtime arguments must not change the cached body.
                 // Remember the exact boundary after the last erased argument;
                 // a partial and a saturated use then share one specialization.
-                last_static = Some((type_.clone(), value.clone(), retained.len()));
+                last_static = Some(LastStaticSnapshot {
+                    type_: type_.clone(),
+                    value: value.clone(),
+                    retained_len: retained.len(),
+                    type_retained,
+                    pending_type: pending_type.clone(),
+                    pending_value: pending_value.clone(),
+                    type_batch_start,
+                    value_batch_start,
+                });
             } else {
+                let value_domain = if pending_value.is_empty()
+                    || !value_domain.has_loose_bvars()
+                    || spec_pending_is_identity(&pending_value, retained.len(), value_batch_start)
+                {
+                    value_domain.clone()
+                } else {
+                    let substs = self.materialize_spec_pending(&pending_value, retained.len())?;
+                    self.substitutions(value_domain, &substs)?
+                };
+                let next_type = if type_base_closed {
+                    body.clone()
+                } else {
+                    self.flush_spec_pending_under_binder(
+                        body.clone(),
+                        &mut pending_type,
+                        type_retained,
+                        type_batch_start,
+                    )?
+                };
+                let next_value = if value_base_closed {
+                    value_body.clone()
+                } else {
+                    self.flush_spec_pending_under_binder(
+                        value_body.clone(),
+                        &mut pending_value,
+                        retained.len(),
+                        value_batch_start,
+                    )?
+                };
+                let type_slot = type_retained;
+                let value_slot = retained.len();
                 reserve(&mut retained, self.limits.max_context_depth)?;
                 retained.push(Retained::Parameter(RetainedBinder {
                     type_name: binder_name.clone(),
-                    type_domain: binder_type.clone(),
+                    type_domain: binder_type,
                     type_info: *binder_info,
                     value_name: value_name.clone(),
-                    value_domain: value_domain.clone(),
+                    value_domain,
                     value_info: *value_info,
                 }));
-                type_ = body.clone();
-                value = value_body.clone();
+                type_retained = type_retained.saturating_add(1);
+                if type_base_closed {
+                    reserve(&mut pending_type, self.limits.max_application_args)?;
+                    pending_type.push(PendingSpecSlot::Retained(type_slot));
+                } else {
+                    type_batch_start = type_retained;
+                    type_base_closed = !next_type.has_loose_bvars();
+                }
+                if value_base_closed {
+                    reserve(&mut pending_value, self.limits.max_application_args)?;
+                    pending_value.push(PendingSpecSlot::Retained(value_slot));
+                } else {
+                    value_batch_start = retained.len();
+                    value_base_closed = !next_value.has_loose_bvars();
+                }
+                type_ = next_type;
+                value = next_value;
             }
         }
-        let (type_, value) = if let Some((mut type_, mut value, count)) = last_static {
-            retained.truncate(count);
+        let (type_, value) = if let Some(mut snapshot) = last_static {
+            retained.truncate(snapshot.retained_len);
+            let mut type_ = self.flush_spec_pending(
+                snapshot.type_,
+                &mut snapshot.pending_type,
+                snapshot.type_retained,
+                snapshot.type_batch_start,
+            )?;
+            let mut value = self.flush_spec_pending(
+                snapshot.value,
+                &mut snapshot.pending_value,
+                snapshot.retained_len,
+                snapshot.value_batch_start,
+            )?;
             for binder in retained.into_iter().rev() {
                 self.tick()?;
                 match binder {

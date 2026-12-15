@@ -337,3 +337,30 @@ fn field_layout_erases_value_parameters_before_normalizing_the_receiver() {
         ));
     }
 }
+
+#[test]
+fn noncallable_class_projection_returns_none_without_evaluating_large_receiver() {
+    let environment = engine().environment();
+    let head = Expr::const_(name("Weight.weight"), vec![]);
+    let arguments = [nat::literal(5), large_parameter()];
+    let mut preparation = Preparation::new(
+        environment,
+        IngressLimits {
+            max_nodes: 256,
+            ..IngressLimits::default()
+        },
+    );
+    assert_eq!(
+        preparation
+            .inline_generated_projection(&head, &arguments)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        preparation
+            .inline_generated_projection_for_execution(&head, &arguments)
+            .unwrap(),
+        None
+    );
+    assert!(preparation.visited < 256, "{}", preparation.visited);
+}

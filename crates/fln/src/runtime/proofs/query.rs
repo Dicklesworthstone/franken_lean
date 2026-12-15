@@ -146,6 +146,9 @@ fn classify(
     input: &Expr,
     context: &[Expr],
 ) -> Result<Option<bool>, IngressError> {
+    if let Some(proposition) = preparation.rigid_sort_class(input, context.len())? {
+        return Ok(Some(proposition));
+    }
     // Borrow the caller's original telescope. Only domains introduced while
     // inspecting this Pi spine belong to the local suffix. A closed input has
     // no outer captures, but its lexical depth still bounds added binders.

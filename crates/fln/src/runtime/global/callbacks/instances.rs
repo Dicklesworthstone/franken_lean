@@ -27,6 +27,56 @@ impl InstancePrefix {
         }
         Ok(body)
     }
+
+    pub(super) fn lift(
+        self,
+        preparation: &mut Preparation<'_>,
+        amount: u32,
+    ) -> Result<Self, IngressError> {
+        if amount == 0 {
+            return Ok(self);
+        }
+        let count = self.bindings.len();
+        if count == 0 {
+            let value = preparation.lift(&self.value, amount)?;
+            return Ok(Self {
+                bindings: Vec::new(),
+                value,
+            });
+        }
+        let value = self.value;
+        let bound = Self {
+            bindings: self.bindings,
+            value: Expr::sort(Level::zero()),
+        }
+        .bind(preparation, value)?;
+        let mut cursor = preparation.lift(&bound, amount)?;
+        let mut bindings = Vec::new();
+        for _ in 0..count {
+            preparation.tick()?;
+            let ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                ..
+            } = cursor.node()
+            else {
+                return Err(unsupported("instance prefix scope"));
+            };
+            reserve(&mut bindings, preparation.limits.max_context_depth)?;
+            bindings.push(Binder {
+                name: decl_name.clone(),
+                domain: type_.clone(),
+                value: value.clone(),
+            });
+            cursor = body.clone();
+        }
+        Ok(Self {
+            bindings,
+            value: cursor,
+        })
+    }
 }
 
 struct Scoped {
@@ -113,19 +163,59 @@ impl Preparation<'_> {
         &mut self,
         input: &Expr,
     ) -> Result<Option<InstancePrefix>, IngressError> {
+        self.tick()?;
+        if let Some(value) = self.scoped_instance_factory_value(input)? {
+            let (head, arguments) = self.spine(&value)?;
+            let ExprNode::Const { name, .. } = head.node() else {
+                return Ok(None);
+            };
+            let Some(ConstantInfo::Ctor(constructor)) = self.environment.find(name) else {
+                return Ok(None);
+            };
+            if constructor.is_unsafe
+                || arguments.len()
+                    != (constructor.num_params as usize)
+                        .saturating_add(constructor.num_fields as usize)
+            {
+                return Ok(None);
+            }
+            return Ok(Some(InstancePrefix {
+                bindings: Vec::new(),
+                value,
+            }));
+        }
         let mut work = vec![Work::Value(Scoped::new(input.clone(), 0), None)];
         let mut values: Vec<Scoped> = Vec::new();
         let mut bindings = Vec::new();
+        let mut failed_inert = HashSet::new();
+        failed_inert
+            .try_reserve(1)
+            .map_err(|_| IngressError::AllocationFailure {
+                resource: IngressResource::Nodes,
+                requested: 1,
+            })?;
+        failed_inert.insert(input.clone());
         while let Some(task) = work.pop() {
             self.tick()?;
             let depth = bindings.len();
             match task {
                 Work::Value(source, expected) => {
                     let source = source.reopen(self, depth)?;
-                    if let Some(value) = self.scoped_instance_factory_value(&source)? {
-                        reserve(&mut values, self.limits.max_nodes)?;
-                        values.push(Scoped::new(value, depth));
-                        continue;
+                    if !failed_inert.contains(&source) {
+                        if let Some(value) = self.scoped_instance_factory_value(&source)? {
+                            reserve(&mut values, self.limits.max_nodes)?;
+                            values.push(Scoped::new(value, depth));
+                            continue;
+                        }
+                        if failed_inert.len() < self.limits.max_nodes {
+                            failed_inert.try_reserve(1).map_err(|_| {
+                                IngressError::AllocationFailure {
+                                    resource: IngressResource::Nodes,
+                                    requested: failed_inert.len().saturating_add(1),
+                                }
+                            })?;
+                            failed_inert.insert(source.clone());
+                        }
                     }
                     if let Some(expected) = expected {
                         let domain = expected.reopen(self, depth)?;
@@ -370,17 +460,34 @@ impl Preparation<'_> {
             &constructor.base.level_params,
             levels,
         )?;
+        let mut pending = Vec::new();
         for argument in arguments {
             self.tick()?;
-            let normal = self.type_head(&type_)?;
-            let ExprNode::ForallE { body, .. } = normal.node() else {
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                if !pending.is_empty() {
+                    type_ = self.substitutions(&type_, &pending)?;
+                    pending.clear();
+                }
+                type_ = self.type_head(&type_)?;
+            }
+            let ExprNode::ForallE { body, .. } = type_.node() else {
                 return Ok(None);
             };
-            type_ = self.substitution(body, &argument)?;
+            reserve(&mut pending, self.limits.max_application_args)?;
+            pending.push(argument);
+            type_ = body.clone();
         }
-        let normal = self.type_head(&type_)?;
-        Ok(match normal.node() {
-            ExprNode::ForallE { binder_type, .. } => Some(binder_type.clone()),
+        if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+            if !pending.is_empty() {
+                type_ = self.substitutions(&type_, &pending)?;
+                pending.clear();
+            }
+            type_ = self.type_head(&type_)?;
+        }
+        Ok(match type_.node() {
+            ExprNode::ForallE { binder_type, .. } => {
+                Some(self.substitutions(binder_type, &pending)?)
+            }
             _ => None,
         })
     }

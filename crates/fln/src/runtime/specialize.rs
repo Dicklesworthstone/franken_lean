@@ -23,6 +23,21 @@ struct NormalizedDefinition {
     normalized: DefinitionVal,
 }
 
+#[derive(Clone)]
+pub(in crate::runtime) struct NormalizedType {
+    pub(in crate::runtime) value: Expr,
+    pub(in crate::runtime) has_proj: bool,
+    pub(in crate::runtime) binder_depth: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum RigidBinder {
+    Sort(Level),
+    Prop,
+    NonPropData,
+    Unknown,
+}
+
 #[derive(Default)]
 pub(super) struct Store {
     // Cached only after the complete immutable decision-family contract checks.
@@ -42,9 +57,10 @@ pub(super) struct Store {
     pub(super) index_types: super::indexed::cache::Store,
     pub(super) receiver_queries: super::projections::query::Store,
     factory_values: HashMap<Expr, Expr>,
+    scoped_factory_values: HashMap<Expr, (usize, Expr)>,
     pub(super) executable_projections: HashMap<(Name, u64, Expr), Expr>,
     pub(super) instances: HashMap<arguments::InstanceKey, Name>,
-    types: HashMap<Expr, Expr>,
+    types: HashMap<Expr, NormalizedType>,
     constructor_types: HashMap<Name, Expr>,
 }
 
@@ -102,6 +118,21 @@ impl Preparation<'_> {
         &mut self,
         domain: &Expr,
     ) -> Result<Option<Expr>, IngressError> {
+        Ok(self
+            .erased_proposition_argument_in_scope(domain)?
+            .filter(closed))
+    }
+
+    /// Like `erased_proposition_argument`, but permits caller-relative bound
+    /// variables in the predicate's binder domains so top-down data-index
+    /// erasure can discard a predicate (e.g. `Subtype`'s `p : α → Prop`) even
+    /// when `α` still contains a value parameter that child erasure will remove.
+    /// Free variables (`pending_parameter`), metavariables and level params
+    /// remain refused.
+    pub(super) fn erased_proposition_argument_in_scope(
+        &mut self,
+        domain: &Expr,
+    ) -> Result<Option<Expr>, IngressError> {
         let mut type_ = domain.clone();
         let mut binders = Vec::new();
         loop {
@@ -128,7 +159,11 @@ impl Preparation<'_> {
             self.tick()?;
             value = Expr::lam(name, domain, value, info);
         }
-        Ok(closed(&value).then_some(value))
+        let valid = !value.has_fvar()
+            && !value.has_expr_mvar()
+            && !value.has_level_mvar()
+            && !value.has_level_param();
+        Ok(valid.then_some(value))
     }
 
     pub(super) fn forget_constructor_type(&mut self, name: &Name) {
@@ -310,6 +345,21 @@ impl Preparation<'_> {
     pub(super) fn substitution(&mut self, body: &Expr, value: &Expr) -> Result<Expr, IngressError> {
         pure::substitution(self, body, value)
     }
+    pub(super) fn substitutions(
+        &mut self,
+        body: &Expr,
+        values: &[Expr],
+    ) -> Result<Expr, IngressError> {
+        match values {
+            [] => Ok(body.clone()),
+            [value] => self.substitution(body, value),
+            _ => {
+                scope::charge(self, body, scope::Operation::SubstituteMany(values))?;
+                body.subst_loose(0, values)
+                    .map_err(|_| unsupported("runtime substitution scope"))
+            }
+        }
+    }
     pub(super) fn lift(&mut self, expr: &Expr, amount: u32) -> Result<Expr, IngressError> {
         scope::charge(self, expr, scope::Operation::Lift(amount))?;
         expr.lift_loose(0, amount)
@@ -339,8 +389,18 @@ impl Preparation<'_> {
                 }
                 ExprNode::MData { expr, .. } => head = expr.clone(),
                 ExprNode::LetE { body, value, .. } => head = self.substitution(body, value)?,
-                ExprNode::Lam { body, .. } if !args.is_empty() => {
-                    head = self.substitution(body, &args.pop().expect("type argument"))?
+                ExprNode::Lam { .. } if !args.is_empty() => {
+                    let mut applied = Vec::new();
+                    while !args.is_empty() {
+                        let ExprNode::Lam { body, .. } = head.node() else {
+                            break;
+                        };
+                        self.tick()?;
+                        reserve(&mut applied, self.limits.max_application_args)?;
+                        applied.push(args.pop().expect("type argument"));
+                        head = body.clone();
+                    }
+                    head = self.substitutions(&head, &applied)?;
                 }
                 ExprNode::Proj { expr, .. } => {
                     let receiver = expr.clone();
@@ -438,6 +498,357 @@ impl Preparation<'_> {
         Ok(self.type_parameter_sort(type_)?.is_some())
     }
 
+    /// Inspect whether `type_` syntactically ends in `Sort level` through
+    /// `ForallE`/`MData` without reducing or substituting earlier arguments.
+    pub(super) fn syntactic_sort_terminal(
+        &mut self,
+        type_: &Expr,
+    ) -> Result<Option<Level>, IngressError> {
+        let mut cursor = type_;
+        loop {
+            self.tick()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::ForallE { body, .. } => cursor = body,
+                ExprNode::Sort { level } => return Ok(Some(level.clone())),
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    /// Classify a binder's un-substituted domain syntactically whenever its
+    /// head alone settles whether it is a `Sort`/predicate type, a `Prop`
+    /// (proof), or a non-`Prop` data/function type (e.g. a saturated inductive
+    /// family whose sort is `is_never_zero()`). Substitution cannot alter
+    /// `ForallE` structure, `Sort`, or rigid `Induct`/`Defn` heads.
+    pub(super) fn rigid_binder_class(&mut self, type_: &Expr) -> Result<RigidBinder, IngressError> {
+        let mut cursor = type_;
+        loop {
+            self.tick()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::ForallE { body, .. } => cursor = body,
+                ExprNode::Sort { level } => return Ok(RigidBinder::Sort(level.clone())),
+                _ => break,
+            }
+        }
+        let mut head = cursor;
+        let mut args = 0usize;
+        loop {
+            self.tick()?;
+            match head.node() {
+                ExprNode::MData { expr, .. } => head = expr,
+                ExprNode::App { f, .. } => {
+                    args = args.saturating_add(1);
+                    head = f;
+                }
+                ExprNode::Const { name, levels } => {
+                    return self.rigid_const_binder_class(name, levels, args);
+                }
+                _ => return Ok(RigidBinder::Unknown),
+            }
+        }
+    }
+
+    pub(super) fn rigid_const_binder_class(
+        &mut self,
+        name: &Name,
+        levels: &[Level],
+        args: usize,
+    ) -> Result<RigidBinder, IngressError> {
+        let (base_type, level_params, is_induct) = match self.environment.find(name) {
+            Some(ConstantInfo::Induct(ind))
+                if !ind.is_unsafe && ind.base.level_params.len() == levels.len() =>
+            {
+                (&ind.base.type_, &ind.base.level_params, true)
+            }
+            Some(ConstantInfo::Defn(def))
+                if def.safety == DefinitionSafety::Safe
+                    && def.base.level_params.len() == levels.len() =>
+            {
+                (&def.base.type_, &def.base.level_params, false)
+            }
+            _ => return Ok(RigidBinder::Unknown),
+        };
+        let mut ty = base_type;
+        let mut remaining = args;
+        while remaining > 0 {
+            self.tick()?;
+            match ty.node() {
+                ExprNode::MData { expr, .. } => ty = expr,
+                ExprNode::ForallE { body, .. } => {
+                    ty = body;
+                    remaining -= 1;
+                }
+                _ => return Ok(RigidBinder::Unknown),
+            }
+        }
+        while let ExprNode::MData { expr, .. } = ty.node() {
+            self.tick()?;
+            ty = expr;
+        }
+        let ExprNode::Sort { level } = ty.node() else {
+            return Ok(RigidBinder::Unknown);
+        };
+        if level.is_zero() {
+            return Ok(RigidBinder::Prop);
+        }
+        if is_induct && level.is_never_zero() {
+            return Ok(RigidBinder::NonPropData);
+        }
+        if level.has_param() {
+            let level = level.clone();
+            let params = level_params.clone();
+            let inst = self.universe_instance(&Expr::sort(level), &params, levels)?;
+            if let ExprNode::Sort { level } = inst.node() {
+                if level.is_zero() {
+                    return Ok(RigidBinder::Prop);
+                }
+                if is_induct && level.is_never_zero() {
+                    return Ok(RigidBinder::NonPropData);
+                }
+            }
+        }
+        Ok(RigidBinder::Unknown)
+    }
+
+    /// Classify whether a checked type expression (potentially open in
+    /// un-substituted outer arguments) is syntactically a `Prop` (`Some(true)`)
+    /// or provably non-`Prop` (`Some(false)`) from its rigid head alone.
+    /// Respects `max_context_depth` across any peeled `ForallE` binders.
+    pub(super) fn rigid_sort_class(
+        &mut self,
+        type_: &Expr,
+        base_depth: usize,
+    ) -> Result<Option<bool>, IngressError> {
+        self.rigid_sort_class_inner(type_, base_depth, true)
+    }
+
+    fn rigid_sort_class_inner(
+        &mut self,
+        type_: &Expr,
+        base_depth: usize,
+        allow_level_instantiation: bool,
+    ) -> Result<Option<bool>, IngressError> {
+        let mut cursor = type_;
+        let mut extra_binders = 0usize;
+        loop {
+            self.tick()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::ForallE { body, .. } => {
+                    extra_binders = extra_binders.saturating_add(1);
+                    self.proof_context_depth(base_depth.saturating_add(extra_binders))?;
+                    cursor = body;
+                }
+                ExprNode::Sort { .. } => return Ok(Some(false)),
+                _ => break,
+            }
+        }
+        let mut head = cursor;
+        let mut args = 0usize;
+        loop {
+            self.tick()?;
+            match head.node() {
+                ExprNode::MData { expr, .. } => head = expr,
+                ExprNode::App { f, .. } => {
+                    args = args.saturating_add(1);
+                    head = f;
+                }
+                ExprNode::Const { name, levels } => {
+                    return self.rigid_const_sort_class(
+                        name,
+                        levels,
+                        args,
+                        allow_level_instantiation,
+                    );
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    fn rigid_const_sort_class(
+        &mut self,
+        name: &Name,
+        levels: &[Level],
+        args: usize,
+        allow_level_instantiation: bool,
+    ) -> Result<Option<bool>, IngressError> {
+        let owned;
+        let (base_type, level_params): (&Expr, &[Name]) =
+            if let Some(info) = self.environment.find(name) {
+                let base = info.constant_val();
+                if base.level_params.len() != levels.len() {
+                    return Ok(None);
+                }
+                (&base.type_, &base.level_params)
+            } else if let Some(definition) = self.specializations.definitions.get(name) {
+                if definition.base.level_params.len() != levels.len() {
+                    return Ok(None);
+                }
+                owned = definition.base.clone();
+                (&owned.type_, &owned.level_params)
+            } else {
+                return Ok(None);
+            };
+        let mut ty = base_type;
+        let mut remaining = args;
+        while remaining > 0 {
+            self.tick()?;
+            match ty.node() {
+                ExprNode::MData { expr, .. } => ty = expr,
+                ExprNode::ForallE { body, .. } => {
+                    ty = body;
+                    remaining -= 1;
+                }
+                _ => return Ok(None),
+            }
+        }
+        while let ExprNode::MData { expr, .. } = ty.node() {
+            self.tick()?;
+            ty = expr;
+        }
+        let ExprNode::Sort { level } = ty.node() else {
+            return Ok(None);
+        };
+        if level.is_zero() {
+            return Ok(Some(true));
+        }
+        if level.is_never_zero() {
+            return Ok(Some(false));
+        }
+        if allow_level_instantiation && level.has_param() {
+            let level = level.clone();
+            let params = level_params.to_vec();
+            let inst = self.universe_instance(&Expr::sort(level), &params, levels)?;
+            if let ExprNode::Sort { level } = inst.node() {
+                if level.is_zero() {
+                    return Ok(Some(true));
+                }
+                if level.is_never_zero() {
+                    return Ok(Some(false));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Classify whether an application of `head` to `arity` arguments has a
+    /// rigid `Prop` (`Some(true)`) or non-`Prop` (`Some(false)`) return type
+    /// directly from `head`'s declared telescope, avoiding instantiating all
+    /// universe parameters in `head`'s type or substituting arguments.
+    pub(super) fn rigid_app_return_prop(
+        &mut self,
+        head: &Expr,
+        arity: usize,
+        base_depth: usize,
+    ) -> Result<Option<bool>, IngressError> {
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
+        let owned;
+        let (base_type, level_params): (&Expr, &[Name]) =
+            if let Some(info) = self.environment.find(name) {
+                let base = info.constant_val();
+                if base.level_params.len() != levels.len() {
+                    return Ok(None);
+                }
+                (&base.type_, &base.level_params)
+            } else if let Some(definition) = self.specializations.definitions.get(name) {
+                if definition.base.level_params.len() != levels.len() {
+                    return Ok(None);
+                }
+                owned = definition.base.clone();
+                (&owned.type_, &owned.level_params)
+            } else {
+                return Ok(None);
+            };
+        let mut ty = base_type;
+        let mut remaining = arity;
+        while remaining > 0 {
+            self.tick()?;
+            match ty.node() {
+                ExprNode::MData { expr, .. } => ty = expr,
+                ExprNode::ForallE { body, .. } => {
+                    ty = body;
+                    remaining -= 1;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let allow_level_instantiation = level_params.is_empty() || !ty.has_level_param();
+        self.rigid_sort_class_inner(ty, base_depth, allow_level_instantiation)
+    }
+
+    /// Check whether `expr` has an inductive family head (`Induct`), which
+    /// cannot head-reduce to a `Lam`, `ForallE`, or `Sort` in `type_head`.
+    pub(super) fn rigid_induct_head(&mut self, expr: &Expr) -> Result<bool, IngressError> {
+        let mut head = expr;
+        loop {
+            self.tick()?;
+            match head.node() {
+                ExprNode::MData { expr, .. } => head = expr,
+                ExprNode::App { f, .. } => head = f,
+                ExprNode::Const { name, .. } => {
+                    return Ok(matches!(
+                        self.environment.find(name),
+                        Some(ConstantInfo::Induct(_))
+                    ));
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    /// Check whether `type_` has a rigid head that cannot reduce to `Sort` or
+    /// a Pi type ending in `Sort`: an inductive family (`Induct`), or a
+    /// `Prop`-valued definition applied to its full parameter telescope (since
+    /// every `Sort u` and `∀ _, Sort u` lives in `Sort (u + 1) ≠ Prop`).
+    pub(super) fn rigid_non_sort_head(&mut self, type_: &Expr) -> Result<bool, IngressError> {
+        let mut head = type_;
+        let mut args = 0usize;
+        loop {
+            self.tick()?;
+            match head.node() {
+                ExprNode::MData { expr, .. } => head = expr,
+                ExprNode::App { f, .. } => {
+                    args = args.saturating_add(1);
+                    head = f;
+                }
+                ExprNode::Const { name, levels } => {
+                    return Ok(match self.environment.find(name) {
+                        Some(ConstantInfo::Induct(_)) => true,
+                        Some(ConstantInfo::Defn(def))
+                            if def.base.level_params.len() == levels.len() =>
+                        {
+                            let mut ty = &def.base.type_;
+                            let mut remaining = args;
+                            while remaining > 0 {
+                                self.tick()?;
+                                match ty.node() {
+                                    ExprNode::MData { expr, .. } => ty = expr,
+                                    ExprNode::ForallE { body, .. } => {
+                                        ty = body;
+                                        remaining -= 1;
+                                    }
+                                    _ => return Ok(false),
+                                }
+                            }
+                            while let ExprNode::MData { expr, .. } = ty.node() {
+                                self.tick()?;
+                                ty = expr;
+                            }
+                            matches!(ty.node(), ExprNode::Sort { level } if level.is_zero())
+                        }
+                        _ => false,
+                    });
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
     /// A type parameter or type-valued function is classified from its admitted
     /// domain alone. The terminal universe also distinguishes propositions and
     /// predicates, whose supplied bodies remain inert logical metadata.
@@ -445,13 +856,24 @@ impl Preparation<'_> {
         &mut self,
         type_: &Expr,
     ) -> Result<Option<Level>, IngressError> {
-        let mut type_ = self.type_head(type_)?;
+        let mut type_ = type_.clone();
         loop {
             self.tick()?;
             match type_.node() {
+                ExprNode::MData { expr, .. } => type_ = expr.clone(),
                 ExprNode::Sort { level } => return Ok(Some(level.clone())),
-                ExprNode::ForallE { body, .. } => type_ = self.type_head(body)?,
-                _ => return Ok(None),
+                ExprNode::ForallE { body, .. } => type_ = body.clone(),
+                _ => {
+                    if self.rigid_non_sort_head(&type_)? {
+                        return Ok(None);
+                    }
+                    let normal = self.type_head(&type_)?;
+                    match normal.node() {
+                        ExprNode::Sort { level } => return Ok(Some(level.clone())),
+                        ExprNode::ForallE { body, .. } => type_ = body.clone(),
+                        _ => return Ok(None),
+                    }
+                }
             }
         }
     }
@@ -500,9 +922,27 @@ impl Preparation<'_> {
         Ok((parameters, self.visited - before))
     }
 
+    /// Normalize a runtime type annotation after erasing representation-
+    /// irrelevant data parameters and indices so computed value arguments
+    /// inside dependent families (such as `Std.Iterators.Types.FilterMap` or
+    /// `String.Slice.Pos`) are never unfolded by type normalization.
+    pub(super) fn normalize_runtime_type(&mut self, input: &Expr) -> Result<Expr, IngressError> {
+        let erased = self.erase_data_indices(input)?;
+        self.normalize_type(&erased)
+    }
+
     /// Normalize only type expressions; executable values do not pass through
     /// this delta/beta/zeta reducer. The memo table owns its expression keys.
     pub(crate) fn normalize_type(&mut self, input: &Expr) -> Result<Expr, IngressError> {
+        self.normalize_type_meta(input).map(|entry| entry.value)
+    }
+
+    /// Normalize a type expression and return summary metadata (`has_proj` and
+    /// maximum nested binder depth) recorded during the same postorder walk.
+    pub(in crate::runtime) fn normalize_type_meta(
+        &mut self,
+        input: &Expr,
+    ) -> Result<NormalizedType, IngressError> {
         enum Work {
             Enter(Expr),
             Finish(Expr, Expr),
@@ -548,31 +988,68 @@ impl Preparation<'_> {
                             .cloned()
                             .ok_or_else(|| unsupported("runtime type postorder"))
                     };
-                    let value = match head.node() {
-                        ExprNode::App { f, a } => Expr::app(child(f)?, child(a)?),
+                    let entry = match head.node() {
+                        ExprNode::App { f, a } => {
+                            let f = child(f)?;
+                            let a = child(a)?;
+                            NormalizedType {
+                                value: Expr::app(f.value, a.value),
+                                has_proj: f.has_proj || a.has_proj,
+                                binder_depth: f.binder_depth.max(a.binder_depth),
+                            }
+                        }
                         ExprNode::Lam {
                             binder_name,
                             binder_type,
                             body,
                             binder_info,
-                        } => Expr::lam(
-                            binder_name.clone(),
-                            child(binder_type)?,
-                            child(body)?,
-                            *binder_info,
-                        ),
+                        } => {
+                            let domain = child(binder_type)?;
+                            let body = child(body)?;
+                            NormalizedType {
+                                value: Expr::lam(
+                                    binder_name.clone(),
+                                    domain.value,
+                                    body.value,
+                                    *binder_info,
+                                ),
+                                has_proj: domain.has_proj || body.has_proj,
+                                binder_depth: domain
+                                    .binder_depth
+                                    .max(body.binder_depth.saturating_add(1)),
+                            }
+                        }
                         ExprNode::ForallE {
                             binder_name,
                             binder_type,
                             body,
                             binder_info,
-                        } => Expr::forall_e(
-                            binder_name.clone(),
-                            child(binder_type)?,
-                            child(body)?,
-                            *binder_info,
-                        ),
-                        _ => head,
+                        } => {
+                            let domain = child(binder_type)?;
+                            let body = child(body)?;
+                            NormalizedType {
+                                value: Expr::forall_e(
+                                    binder_name.clone(),
+                                    domain.value,
+                                    body.value,
+                                    *binder_info,
+                                ),
+                                has_proj: domain.has_proj || body.has_proj,
+                                binder_depth: domain
+                                    .binder_depth
+                                    .max(body.binder_depth.saturating_add(1)),
+                            }
+                        }
+                        ExprNode::Proj { .. } => NormalizedType {
+                            value: head,
+                            has_proj: true,
+                            binder_depth: 0,
+                        },
+                        _ => NormalizedType {
+                            value: head,
+                            has_proj: false,
+                            binder_depth: 0,
+                        },
                     };
                     self.specializations.types.try_reserve(1).map_err(|_| {
                         IngressError::AllocationFailure {
@@ -580,7 +1057,7 @@ impl Preparation<'_> {
                             requested: self.specializations.types.len() + 1,
                         }
                     })?;
-                    self.specializations.types.insert(source, value);
+                    self.specializations.types.insert(source, entry);
                 }
             }
         }
@@ -659,7 +1136,7 @@ impl Preparation<'_> {
             reserve(&mut binders, self.limits.max_context_depth)?;
             binders.push((
                 binder_name.clone(),
-                self.normalize_type(binder_type)?,
+                self.normalize_runtime_type(binder_type)?,
                 *binder_info,
             ));
             body = inner.clone();
@@ -969,36 +1446,90 @@ impl Preparation<'_> {
         // A let in function position must finish its strict initializer before
         // evaluating any application argument. Reassociate without substituting
         // the initializer, preserving sharing and exposing literal lambda tails.
-        if let ExprNode::LetE {
-            decl_name,
-            type_,
-            value,
-            body,
-            non_dep,
-        } = head.node()
-        {
-            if matches!(body.node(), ExprNode::BVar { idx: 0 })
-                && self.applied_variant_ascription(value, type_, args.len())?
-            {
-                // Keep supplied operands with their selected branch instead
-                // of first joining at an unspecialized callback interface.
-                // Partial application retains the residual checked type;
-                // incompatible escaping stages still fail ordinary ingress.
-                // The initializer occurs once and strict prefixes stay intact.
-                return Ok(Some(application(value.clone(), args.iter().cloned())));
+        // Peel consecutive lets and ordinary runtime lambdas in one pass so
+        // trailing open arguments are lifted once by the full prefix depth.
+        if matches!(head.node(), ExprNode::LetE { .. }) {
+            let mut cursor = head.clone();
+            let mut lets = Vec::new();
+            let mut next_arg = 0usize;
+            while lets.len() < self.limits.max_context_depth && next_arg < args.len() {
+                match cursor.node() {
+                    ExprNode::LetE {
+                        decl_name,
+                        type_,
+                        value,
+                        body,
+                        non_dep,
+                    } => {
+                        if !lets.is_empty()
+                            && let Some(literal) = self.inert_callable(&cursor)?
+                        {
+                            cursor = literal;
+                            break;
+                        }
+                        if matches!(body.node(), ExprNode::BVar { idx: 0 })
+                            && self.applied_variant_ascription(
+                                value,
+                                type_,
+                                args.len() - next_arg,
+                            )?
+                        {
+                            cursor = value.clone();
+                            break;
+                        }
+                        self.tick()?;
+                        reserve(&mut lets, self.limits.max_context_depth)?;
+                        lets.push((decl_name.clone(), type_.clone(), value.clone(), *non_dep));
+                        cursor = body.clone();
+                    }
+                    ExprNode::Lam {
+                        binder_name,
+                        binder_type,
+                        body,
+                        ..
+                    } => {
+                        self.tick()?;
+                        let next_argument = &args[next_arg];
+                        if !body.has_loose_bvar(0)
+                            || self.erased_proposition_argument(binder_type)?.is_some()
+                            || self.inert_callable(next_argument)?.is_some()
+                            || (self.type_parameter(binder_type)? && closed(next_argument))
+                        {
+                            break;
+                        }
+                        let depth = u32::try_from(lets.len())
+                            .map_err(|_| unsupported("static application scope"))?;
+                        let lifted_arg = if depth == 0 {
+                            next_argument.clone()
+                        } else {
+                            self.lift(next_argument, depth)?
+                        };
+                        let normalized_type = self.normalize_runtime_type(binder_type)?;
+                        reserve(&mut lets, self.limits.max_context_depth)?;
+                        lets.push((binder_name.clone(), normalized_type, lifted_arg, false));
+                        cursor = body.clone();
+                        next_arg += 1;
+                    }
+                    _ => break,
+                }
             }
+            let depth =
+                u32::try_from(lets.len()).map_err(|_| unsupported("static application scope"))?;
             let mut lifted = Vec::new();
-            for argument in args {
+            for argument in &args[next_arg..] {
                 reserve(&mut lifted, self.limits.max_application_args)?;
-                lifted.push(self.lift(argument, 1)?);
+                lifted.push(if depth == 0 {
+                    argument.clone()
+                } else {
+                    self.lift(argument, depth)?
+                });
             }
-            return Ok(Some(Expr::let_e(
-                decl_name.clone(),
-                type_.clone(),
-                value.clone(),
-                application(body.clone(), lifted),
-                *non_dep,
-            )));
+            let mut result = application(cursor, lifted);
+            for (decl_name, type_, value, non_dep) in lets.into_iter().rev() {
+                self.tick()?;
+                result = Expr::let_e(decl_name, type_, value, result, non_dep);
+            }
+            return Ok(Some(result));
         }
         let original = head.clone();
         let mut head = head.clone();
@@ -1014,8 +1545,13 @@ impl Preparation<'_> {
             head = field;
         }
         let mut consumed = 0;
+        let mut pending = Vec::new();
         loop {
             self.tick()?;
+            if !matches!(head.node(), ExprNode::Lam { .. }) && !pending.is_empty() {
+                head = self.substitutions(&head, &pending)?;
+                pending.clear();
+            }
             let ExprNode::Lam {
                 binder_name,
                 binder_type,
@@ -1032,43 +1568,143 @@ impl Preparation<'_> {
             // before runtime preparation, including diagnostic computations.
             // Do not visit the discarded argument or duplicate a used one.
             if !body.has_loose_bvar(0) {
-                head = self.substitution(body, argument)?;
+                reserve(&mut pending, self.limits.max_application_args)?;
+                pending.push(erased_proposition());
+                head = body.clone();
                 consumed += 1;
                 continue;
             }
+            let binder_type = if pending.is_empty() || !binder_type.has_loose_bvars() {
+                binder_type.clone()
+            } else {
+                self.substitutions(binder_type, &pending)?
+            };
             // Constructing a syntactic lambda executes none of its body. It
             // can be substituted capture-avoidantly without duplicating or
             // dropping an action. This also exposes mutual-match minor
             // premises hidden behind the elaborator's local helper lambdas.
             // A call that *returns* a function must still use the strict let.
-            if let Some(proposition) = self.erased_proposition_argument(binder_type)? {
-                head = self.substitution(body, &proposition)?;
+            if let Some(proposition) = self.erased_proposition_argument(&binder_type)? {
+                reserve(&mut pending, self.limits.max_application_args)?;
+                pending.push(proposition);
+                head = body.clone();
                 consumed += 1;
                 continue;
             }
             if let Some(literal) = self.inert_callable(argument)? {
-                let literal = self.retain_substituted_callable_type(literal, binder_type, body)?;
-                head = self.substitution(body, &literal)?;
+                // Checking callee-only uses on the un-flushed body is exact
+                // because pending outer substitutions never alter `BVar(0)` or
+                // perform beta reduction, allowing one combined substitution.
+                let literal = self.retain_substituted_callable_type(literal, &binder_type, body)?;
+                reserve(&mut pending, self.limits.max_application_args)?;
+                pending.push(literal);
+                head = body.clone();
                 consumed += 1;
                 continue;
             }
-            if self.type_parameter(binder_type)? && closed(argument) {
-                head = self.substitution(body, argument)?;
+            if self.type_parameter(&binder_type)? && closed(argument) {
+                reserve(&mut pending, self.limits.max_application_args)?;
+                pending.push(argument.clone());
+                head = body.clone();
                 consumed += 1;
                 continue;
             }
-            let mut remaining = Vec::new();
-            for argument in &args[consumed + 1..] {
-                reserve(&mut remaining, self.limits.max_application_args)?;
-                remaining.push(self.lift(argument, 1)?);
-            }
-            return Ok(Some(Expr::let_e(
+            let mut body = if pending.is_empty() {
+                body.clone()
+            } else {
+                let wrapped = Expr::lam(
+                    Name::anonymous(),
+                    Expr::sort(Level::zero()),
+                    body.clone(),
+                    BinderInfo::Default,
+                );
+                let flushed = self.substitutions(&wrapped, &pending)?;
+                pending.clear();
+                let ExprNode::Lam { body, .. } = flushed.node() else {
+                    return Err(unsupported("static application scope"));
+                };
+                body.clone()
+            };
+            let mut lets = Vec::new();
+            reserve(&mut lets, self.limits.max_context_depth)?;
+            lets.push((
                 binder_name.clone(),
-                self.normalize_type(binder_type)?,
+                self.normalize_runtime_type(&binder_type)?,
                 argument.clone(),
-                application(body.clone(), remaining),
                 false,
-            )));
+            ));
+            let mut next_arg = consumed + 1;
+            while lets.len() < self.limits.max_context_depth && next_arg < args.len() {
+                match body.node() {
+                    ExprNode::LetE {
+                        decl_name,
+                        type_,
+                        value,
+                        body: next_body,
+                        non_dep,
+                    } => {
+                        if let Some(literal) = self.inert_callable(&body)? {
+                            body = literal;
+                            break;
+                        }
+                        if matches!(next_body.node(), ExprNode::BVar { idx: 0 })
+                            && self.applied_variant_ascription(
+                                value,
+                                type_,
+                                args.len() - next_arg,
+                            )?
+                        {
+                            body = value.clone();
+                            break;
+                        }
+                        self.tick()?;
+                        reserve(&mut lets, self.limits.max_context_depth)?;
+                        lets.push((decl_name.clone(), type_.clone(), value.clone(), *non_dep));
+                        body = next_body.clone();
+                    }
+                    ExprNode::Lam {
+                        binder_name,
+                        binder_type,
+                        body: next_body,
+                        ..
+                    } => {
+                        self.tick()?;
+                        let next_argument = &args[next_arg];
+                        if !next_body.has_loose_bvar(0)
+                            || self.erased_proposition_argument(binder_type)?.is_some()
+                            || self.inert_callable(next_argument)?.is_some()
+                            || (self.type_parameter(binder_type)? && closed(next_argument))
+                        {
+                            break;
+                        }
+                        let depth = u32::try_from(lets.len())
+                            .map_err(|_| unsupported("static application scope"))?;
+                        let lifted_arg = self.lift(next_argument, depth)?;
+                        let normalized_type = self.normalize_runtime_type(binder_type)?;
+                        reserve(&mut lets, self.limits.max_context_depth)?;
+                        lets.push((binder_name.clone(), normalized_type, lifted_arg, false));
+                        body = next_body.clone();
+                        next_arg += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let total_depth =
+                u32::try_from(lets.len()).map_err(|_| unsupported("static application scope"))?;
+            let mut remaining = Vec::new();
+            for argument in &args[next_arg..] {
+                reserve(&mut remaining, self.limits.max_application_args)?;
+                remaining.push(self.lift(argument, total_depth)?);
+            }
+            let mut result = application(body, remaining);
+            for (binder_name, binder_type, argument, non_dep) in lets.into_iter().rev() {
+                self.tick()?;
+                result = Expr::let_e(binder_name, binder_type, argument, result, non_dep);
+            }
+            return Ok(Some(result));
+        }
+        if !pending.is_empty() {
+            head = self.substitutions(&head, &pending)?;
         }
         if consumed == 0 && head == original {
             return Ok(None);
@@ -1097,18 +1733,28 @@ impl Preparation<'_> {
         let Some(mut type_) = self.callable_type(head)? else {
             return Ok(args);
         };
+        let mut pending = Vec::new();
         for arg in &mut args {
             self.tick()?;
-            let normal = self.type_head(&type_)?;
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                if !pending.is_empty() {
+                    type_ = self.substitutions(&type_, &pending)?;
+                    pending.clear();
+                }
+                type_ = self.type_head(&type_)?;
+            }
             let ExprNode::ForallE {
                 binder_type, body, ..
-            } = normal.node()
+            } = type_.node()
             else {
                 break;
             };
-            let next = self.substitution(body, arg)?;
+            let binder_type = binder_type.clone();
+            let next_body = body.clone();
+            let original_arg = arg.clone();
             if let Some(lambda) = annotated_lambda(arg) {
-                let parameter = self.normalize_type(binder_type)?;
+                let domain = self.substitutions(&binder_type, &pending)?;
+                let parameter = self.normalize_runtime_type(&domain)?;
                 if let Some(expanded) = self.eta_expand_lambda(lambda, &parameter)? {
                     *arg = match arg.node() {
                         ExprNode::LetE {
@@ -1128,7 +1774,9 @@ impl Preparation<'_> {
                     };
                 }
             }
-            type_ = next;
+            reserve(&mut pending, self.limits.max_application_args)?;
+            pending.push(original_arg);
+            type_ = next_body;
         }
         Ok(args)
     }
@@ -1338,27 +1986,44 @@ impl Preparation<'_> {
             }
         }
         let mut supplied = Vec::new();
+        let mut pending = Vec::new();
         for argument in args {
             self.tick()?;
-            let normal = self.type_head(&type_)?;
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                if !pending.is_empty() {
+                    type_ = self.substitutions(&type_, &pending)?;
+                    pending.clear();
+                }
+                type_ = self.type_head(&type_)?;
+            }
             let ExprNode::ForallE {
                 binder_name,
                 binder_type,
                 body,
                 ..
-            } = normal.node()
+            } = type_.node()
             else {
                 return Ok(None);
             };
-            let domain = self.normalize_type(binder_type)?;
+            let binder_type = self.substitutions(binder_type, &pending)?;
+            let domain = self.normalize_runtime_type(&binder_type)?;
             if self.value_type(&domain)?.is_none() {
                 return Ok(None);
             }
             reserve(&mut supplied, self.limits.max_context_depth)?;
             supplied.push((binder_name.clone(), domain, argument.clone()));
-            type_ = self.substitution(body, argument)?;
+            reserve(&mut pending, self.limits.max_application_args)?;
+            pending.push(argument.clone());
+            type_ = body.clone();
         }
-        let remaining_type = self.normalize_type(concrete_remaining.unwrap_or(&type_))?;
+        let remaining_type = if let Some(concrete) = concrete_remaining {
+            self.normalize_runtime_type(concrete)?
+        } else {
+            if !pending.is_empty() {
+                type_ = self.substitutions(&type_, &pending)?;
+            }
+            self.normalize_runtime_type(&type_)?
+        };
         if !matches!(remaining_type.node(), ExprNode::ForallE { .. }) {
             return Ok(None);
         }
@@ -1459,18 +2124,26 @@ impl Preparation<'_> {
         };
         let mut needs_annotation = false;
         let mut bindings = Vec::new();
+        let mut pending = Vec::new();
         for argument in args {
             self.tick()?;
-            let normal = self.type_head(&type_)?;
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                if !pending.is_empty() {
+                    type_ = self.substitutions(&type_, &pending)?;
+                    pending.clear();
+                }
+                type_ = self.type_head(&type_)?;
+            }
             let ExprNode::ForallE {
                 binder_name,
                 binder_type,
                 body,
                 ..
-            } = normal.node()
+            } = type_.node()
             else {
                 return Ok(None);
             };
+            let binder_type = self.substitutions(binder_type, &pending)?;
             // A motive is literal lambda syntax too, but its Sort-valued
             // domain gives it no runtime closure. Wrapping that argument alone
             // in a type let would be undone by static let elimination and
@@ -1478,7 +2151,7 @@ impl Preparation<'_> {
             // domain, including preceding real arguments, before selecting an
             // annotation for an executable callback.
             if !needs_annotation
-                && !self.type_parameter(binder_type)?
+                && !self.type_parameter(&binder_type)?
                 && self.has_literal_callable_tail(argument)?
             {
                 needs_annotation = true;
@@ -1486,10 +2159,12 @@ impl Preparation<'_> {
             reserve(&mut bindings, self.limits.max_context_depth)?;
             bindings.push((
                 binder_name.clone(),
-                self.normalize_type(binder_type)?,
+                self.normalize_runtime_type(&binder_type)?,
                 argument.clone(),
             ));
-            type_ = self.substitution(body, argument)?;
+            reserve(&mut pending, self.limits.max_application_args)?;
+            pending.push(argument.clone());
+            type_ = body.clone();
         }
         if !needs_annotation {
             return Ok(None);

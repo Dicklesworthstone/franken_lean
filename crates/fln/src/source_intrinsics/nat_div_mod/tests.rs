@@ -618,5 +618,65 @@ fn missing_foreign_and_exhausted_division_contracts_never_grant_native_authority
             !selected(&fixture.environment, "Nat.modCore").unwrap(),
             "this feature selects only the two public source operations"
         );
+
+        // Threading a shared `ExternTable` cache through `imported_nat_matches_cached`
+        // populates the table once and avoids re-reading the extern journal on the
+        // second operation, while still refusing foreign extern overrides.
+        let mut cached_externs = None;
+        let mut first_cached = 0usize;
+        assert!(
+            crate::source_intrinsics::imported_nat_matches_cached(
+                &fixture.environment,
+                &name("Nat.div"),
+                &mut cached_externs,
+                &mut first_cached,
+                IngressLimits::default(),
+            )
+            .unwrap()
+        );
+        assert!(cached_externs.is_some());
+        let mut second_cached = 0usize;
+        assert!(
+            crate::source_intrinsics::imported_nat_matches_cached(
+                &fixture.environment,
+                &name("Nat.mod"),
+                &mut cached_externs,
+                &mut second_cached,
+                IngressLimits::default(),
+            )
+            .unwrap()
+        );
+        let mut second_uncached = 0usize;
+        assert!(
+            crate::source_intrinsics::imported_nat_matches_cached(
+                &fixture.environment,
+                &name("Nat.mod"),
+                &mut None,
+                &mut second_uncached,
+                IngressLimits::default(),
+            )
+            .unwrap()
+        );
+        assert!(
+            second_cached < second_uncached,
+            "expected cached extern table ({second_cached}) to avoid re-reading journal ({second_uncached})"
+        );
+        let foreign = externs::register(
+            &fixture.environment,
+            &name("Nat.mod"),
+            vec![ExternEntry::Opaque],
+        )
+        .unwrap();
+        let mut foreign_externs = None;
+        assert!(matches!(
+            crate::source_intrinsics::imported_nat_matches_cached(
+                &foreign,
+                &name("Nat.mod"),
+                &mut foreign_externs,
+                &mut 0,
+                IngressLimits::default(),
+            ),
+            Err(IngressError::UnsupportedNode { .. })
+        ));
     });
 }

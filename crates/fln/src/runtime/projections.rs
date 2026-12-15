@@ -38,7 +38,7 @@ enum ProjectionFrame {
     Visit(Expr),
     Keep(Expr),
     Remember(Expr, usize),
-    Apply,
+    Apply(usize),
     Lambda(Name, Expr, BinderInfo),
     LetValue(Name, Expr, Expr, bool),
     LetBody(Name, Expr, Expr, bool),
@@ -401,37 +401,58 @@ impl Preparation<'_> {
             reserve(&mut frames, self.limits.max_nodes)?;
             frames.push(frame);
         };
+        let mut pending = Vec::new();
         while let Some(frame) = frames.pop() {
             self.tick()?;
-            type_ = match frame {
+            match frame {
                 TypeFrame::Apply(argument) => {
-                    // Recover only the next domain/codomain. Normalizing every
-                    // descendant here also unfolds value indices and predicate
-                    // bodies that proof erasure will discard, once per argument.
-                    // Ground layout decisions normalize their selected type.
-                    let normal = self.type_head(&type_)?;
-                    let ExprNode::ForallE { body, .. } = normal.node() else {
+                    // Peel consecutive Pi binders and substitute simultaneously
+                    // only when head reduction, another frame, or completion
+                    // needs the instantiated type. This avoids quadratic
+                    // re-traversal of large earlier arguments across long spines.
+                    if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                        if !pending.is_empty() {
+                            type_ = self.substitutions(&type_, &pending)?;
+                            pending.clear();
+                        }
+                        type_ = self.type_head(&type_)?;
+                    }
+                    let ExprNode::ForallE { body, .. } = type_.node() else {
                         return Ok(None);
                     };
-                    self.substitution(body, &argument)?
+                    reserve(&mut pending, self.limits.max_nodes)?;
+                    pending.push(argument);
+                    type_ = body.clone();
                 }
-                TypeFrame::Projection(family, index, receiver) => {
-                    let Some(field) =
-                        self.original_projection_type(&type_, &family, index, &receiver)?
-                    else {
-                        return Ok(None);
+                other => {
+                    if !pending.is_empty() {
+                        type_ = self.substitutions(&type_, &pending)?;
+                        pending.clear();
+                    }
+                    type_ = match other {
+                        TypeFrame::Apply(_) => unreachable!(),
+                        TypeFrame::Projection(family, index, receiver) => {
+                            let Some(field) =
+                                self.original_projection_type(&type_, &family, index, &receiver)?
+                            else {
+                                return Ok(None);
+                            };
+                            field
+                        }
+                        TypeFrame::Lambda(name, domain, info) => {
+                            locals.pop();
+                            Expr::forall_e(name, domain, type_, info)
+                        }
+                        TypeFrame::Let(value) => {
+                            locals.pop();
+                            self.substitution(&type_, &value)?
+                        }
                     };
-                    field
                 }
-                TypeFrame::Lambda(name, domain, info) => {
-                    locals.pop();
-                    Expr::forall_e(name, domain, type_, info)
-                }
-                TypeFrame::Let(value) => {
-                    locals.pop();
-                    self.substitution(&type_, &value)?
-                }
-            };
+            }
+        }
+        if !pending.is_empty() {
+            type_ = self.substitutions(&type_, &pending)?;
         }
         Ok(Some(type_))
     }
@@ -587,32 +608,103 @@ impl Preparation<'_> {
                         tasks.push(ProjectionFrame::Remember(expr.clone(), values.len()));
                     }
                     match expr.node() {
-                        ExprNode::App { f, a } => {
+                        ExprNode::App { .. } => {
                             // Proof erasure retains admitted propositions and predicates
                             // as exact static arguments. Their logical projections must
-                            // not reenter executable layout discovery here. Recover this
-                            // argument's domain from the original function prefix, so
-                            // earlier actual arguments and the lexical context still
-                            // determine it. Unknown and Type-valued operands keep the
-                            // ordinary traversal, including hidden carrier projections.
-                            let mut predicate = false;
-                            if affected.contains(a)
-                                && let Some(type_) = self.projection_receiver_type(f, &locals)?
-                            {
-                                let normal = self.type_head(&type_)?;
-                                if let ExprNode::ForallE { binder_type, .. } = normal.node() {
-                                    predicate = self
-                                        .type_parameter_sort(binder_type)?
-                                        .is_some_and(|level| level.is_zero());
+                            // not reenter executable layout discovery here. Peel the
+                            // application spine once, infer the head's type once, and
+                            // batch earlier arguments with `substitutions` so long spines
+                            // stay linear instead of re-inferring every prefix.
+                            let mut head = &expr;
+                            let mut args = Vec::new();
+                            while let ExprNode::App { f, a } = head.node() {
+                                if !args.is_empty() && closed.contains_key(head) {
+                                    break;
+                                }
+                                self.tick()?;
+                                reserve(&mut args, self.limits.max_nodes)?;
+                                args.push(a.clone());
+                                head = f;
+                            }
+                            args.reverse();
+                            let last_affected = args.iter().rposition(|arg| affected.contains(arg));
+                            let mut predicates = Vec::new();
+                            if let Some(last_affected) = last_affected {
+                                let mut type_ = self.projection_receiver_type(head, &locals)?;
+                                let mut pending_substs = Vec::new();
+                                for (index, arg) in args[..=last_affected].iter().enumerate() {
+                                    self.tick()?;
+                                    let mut predicate = false;
+                                    if let Some(current) = &mut type_ {
+                                        if !matches!(current.node(), ExprNode::ForallE { .. }) {
+                                            if !pending_substs.is_empty() {
+                                                *current =
+                                                    self.substitutions(current, &pending_substs)?;
+                                                pending_substs.clear();
+                                            }
+                                            *current = self.type_head(current)?;
+                                        }
+                                        if let ExprNode::ForallE {
+                                            binder_type, body, ..
+                                        } = current.node()
+                                        {
+                                            let binder_type = binder_type.clone();
+                                            *current = body.clone();
+                                            if affected.contains(arg) {
+                                                if let Some(level) =
+                                                    self.syntactic_sort_terminal(&binder_type)?
+                                                {
+                                                    predicate = level.is_zero();
+                                                } else if !self.rigid_non_sort_head(&binder_type)? {
+                                                    let domain = self.substitutions(
+                                                        &binder_type,
+                                                        &pending_substs,
+                                                    )?;
+                                                    predicate = self
+                                                        .type_parameter_sort(&domain)?
+                                                        .is_some_and(|level| level.is_zero());
+                                                }
+                                            }
+                                            if index < last_affected {
+                                                reserve(
+                                                    &mut pending_substs,
+                                                    self.limits.max_nodes,
+                                                )?;
+                                                pending_substs.push(arg.clone());
+                                            }
+                                        } else {
+                                            type_ = None;
+                                            pending_substs.clear();
+                                        }
+                                    }
+                                    reserve(&mut predicates, self.limits.max_nodes)?;
+                                    predicates.push(predicate);
                                 }
                             }
-                            tasks.push(ProjectionFrame::Apply);
-                            tasks.push(if predicate {
-                                ProjectionFrame::Keep(a.clone())
-                            } else {
-                                ProjectionFrame::Visit(a.clone())
-                            });
-                            tasks.push(ProjectionFrame::Visit(f.clone()));
+                            let needed = args.len().saturating_add(2);
+                            if tasks.len().saturating_add(needed) > self.limits.max_nodes {
+                                return Err(IngressError::ResourceLimit {
+                                    resource: IngressResource::PendingTasks,
+                                    limit: self.limits.max_nodes,
+                                    observed: tasks.len().saturating_add(needed),
+                                });
+                            }
+                            tasks.try_reserve(needed).map_err(|_| {
+                                IngressError::AllocationFailure {
+                                    resource: IngressResource::PendingTasks,
+                                    requested: tasks.len().saturating_add(needed),
+                                }
+                            })?;
+                            tasks.push(ProjectionFrame::Apply(args.len()));
+                            for (index, arg) in args.into_iter().enumerate().rev() {
+                                let predicate = predicates.get(index).copied().unwrap_or(false);
+                                tasks.push(if predicate || !affected.contains(&arg) {
+                                    ProjectionFrame::Keep(arg)
+                                } else {
+                                    ProjectionFrame::Visit(arg)
+                                });
+                            }
+                            tasks.push(ProjectionFrame::Visit(head.clone()));
                         }
                         ExprNode::Lam {
                             binder_name,
@@ -726,10 +818,19 @@ impl Preparation<'_> {
                         closed.insert(source, result.clone());
                     }
                 }
-                ProjectionFrame::Apply => {
-                    let argument = pop(&mut values)?;
-                    let function = pop(&mut values)?;
-                    values.push(Expr::app(function, argument));
+                ProjectionFrame::Apply(count) => {
+                    let start = values
+                        .len()
+                        .checked_sub(count.saturating_add(1))
+                        .ok_or_else(|| unsupported("projection preparation stack"))?;
+                    let mut items = values.drain(start..);
+                    let mut result = items
+                        .next()
+                        .ok_or_else(|| unsupported("projection preparation stack"))?;
+                    for argument in items {
+                        result = Expr::app(result, argument);
+                    }
+                    values.push(result);
                 }
                 ProjectionFrame::Lambda(name, type_, info) => {
                     let body = pop(&mut values)?;

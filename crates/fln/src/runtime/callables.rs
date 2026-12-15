@@ -294,7 +294,7 @@ impl Preparation<'_> {
             return Ok(value.clone());
         }
         let mut body = value.clone();
-        let mut result_type = self.normalize_type(type_)?;
+        let mut result_type = self.normalize_runtime_type(type_)?;
         let mut binders = Vec::new();
         while let (
             ExprNode::Lam {
@@ -311,7 +311,7 @@ impl Preparation<'_> {
         ) = (body.node(), result_type.node())
         {
             self.tick()?;
-            if self.normalize_type(binder_type)? != self.normalize_type(domain)? {
+            if self.normalize_runtime_type(binder_type)? != self.normalize_runtime_type(domain)? {
                 return Ok(value.clone());
             }
             // Each binder deepens the context. Charge it as context depth

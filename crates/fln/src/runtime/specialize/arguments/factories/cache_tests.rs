@@ -416,7 +416,10 @@ fn local_factory_reuse_keeps_unselected_computations_and_callers_separate() {
     );
     let input = call(
         "CacheTree.pair",
-        [shared.clone(), call("CacheTree.pair", [shared, computed])],
+        [
+            shared.clone(),
+            call("CacheTree.pair", [shared, computed.clone()]),
+        ],
     );
     assert!(
         preparation
@@ -429,5 +432,54 @@ fn local_factory_reuse_keeps_unselected_computations_and_callers_separate() {
             .specializations
             .factory_values
             .contains_key(&input)
+    );
+
+    // Completed closed subexpressions inside a successful scoped evaluation
+    // publish into `scoped_factory_values` (never `factory_values`) and reuse
+    // in one visit on later scoped queries, while failed/None runs publish none.
+    let closed_leaf = call("cacheLeafFactory", [nat::literal(99)]);
+    let open_pair = call(
+        "CacheTree.pair",
+        [
+            closed_leaf.clone(),
+            call("cacheLeafFactory", [Expr::bvar(0).unwrap()]),
+        ],
+    );
+    let mut scoped = Preparation::new(&engine.environment, IngressLimits::default());
+    assert!(
+        scoped
+            .scoped_instance_factory_value(&open_pair)
+            .unwrap()
+            .is_some()
+    );
+    assert!(scoped.specializations.factory_values.is_empty());
+    assert!(
+        scoped
+            .specializations
+            .scoped_factory_values
+            .contains_key(&closed_leaf)
+    );
+    let before = scoped.visited;
+    assert_eq!(
+        scoped.scoped_instance_factory_value(&closed_leaf).unwrap(),
+        Some(call("CacheTree.leaf", [nat::literal(99)]))
+    );
+    assert_eq!(scoped.visited, before + 1);
+
+    // A scoped evaluation that returns `None` due to a computed sibling must
+    // not publish any completed closed subexpression.
+    let mut rejected = Preparation::new(&engine.environment, IngressLimits::default());
+    let mixed = call("CacheTree.pair", [closed_leaf.clone(), computed]);
+    assert!(
+        rejected
+            .scoped_instance_factory_value(&mixed)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !rejected
+            .specializations
+            .scoped_factory_values
+            .contains_key(&closed_leaf)
     );
 }
