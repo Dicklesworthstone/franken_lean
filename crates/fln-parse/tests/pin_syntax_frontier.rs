@@ -187,6 +187,7 @@ fn scope_name(command: &ScopeCommand) -> &'static str {
         ScopeCommand::Trivia => "trivia",
         ScopeCommand::InitQuot => "init_quot",
         ScopeCommand::AddDeclDoc(_) => "add_decl_doc",
+        ScopeCommand::RecommendedSpelling(_) => "recommended_spelling",
         ScopeCommand::Exit => "exit",
     }
 }
@@ -382,6 +383,41 @@ fn classify_file(
         check_declarations(module, grammar.declared(), check);
     }
     outcomes
+}
+
+#[test]
+fn documentation_scope_commands_keep_their_generated_trees() {
+    for (source, label, kind) in [
+        (
+            r#"recommended_spelling "comp" for "∘" in [Function.comp, «term_∘_»]"#,
+            "recommended_spelling",
+            "recommended_spelling",
+        ),
+        (
+            "/-- Composition. -/\nrecommended_spelling \"comp\" for \"∘\" in [Function.comp]",
+            "recommended_spelling",
+            "recommended_spelling",
+        ),
+        (
+            "/-- Successor. -/\nadd_decl_doc Nat.succ",
+            "add_decl_doc",
+            "addDocString",
+        ),
+    ] {
+        let bytes = source.as_bytes();
+        let command = command_scope::parse(bytes).unwrap().expect(source);
+        assert_eq!(scope_name(&command), label);
+        let parsed = parse_source_command(bytes).unwrap();
+        let expected = parsed.syntax();
+        assert_eq!(
+            expected.kind(),
+            Some(&Name::from_components(["Lean", "Parser", "Command", kind]))
+        );
+        let tree = command_scope::trees::tree(bytes).unwrap().expect(source);
+        assert_eq!(&tree, expected, "{source}");
+        assert_eq!(command_scope::trees::head_tree(bytes).unwrap(), Some(tree));
+    }
+    assert_eq!(command_scope::trees::tree(b"def x := 1").unwrap(), None);
 }
 
 #[test]

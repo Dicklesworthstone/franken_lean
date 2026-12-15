@@ -12,6 +12,8 @@ fn is_scope_command_kind(kind: Option<&Name>) -> bool {
         return false;
     };
     *kind == parser_kind(&["Command", "moduleDoc"])
+        || *kind == parser_kind(&["Command", "addDocString"])
+        || *kind == parser_kind(&["Command", "recommended_spelling"])
         || *kind == parser_kind(&["Command", "init_quot"])
         || *kind == parser_kind(&["Command", "exit"])
         || *kind == parser_kind(&["Command", "namespace"])
@@ -30,7 +32,7 @@ fn is_scope_command_kind(kind: Option<&Name>) -> bool {
 }
 
 /// The pin's tree for a scope command (`namespace`, `section`, `end`, `open`, `universe`,
-/// `variable`, `include`, `omit`, `set_option`, `attribute`, a module doc, and
+/// `variable`, `include`, `omit`, `set_option`, `attribute`, documentation commands, and
 /// `open`/`set_option … in <command>`), or `None` for any other command or a form this module
 /// does not build.
 pub fn tree(source: &[u8]) -> Result<Option<Syntax>, DefinitionParseError> {
