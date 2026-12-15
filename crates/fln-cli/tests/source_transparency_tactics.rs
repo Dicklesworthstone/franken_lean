@@ -96,6 +96,10 @@ def down : Nat → Nat → Nat
   | _+1, 0 => 0
   | n+1, y+1 => down (n+1) y
 theorem inside (y : Nat) : down 0 (down 0 y) = y := by unfold down; unfold down; rfl
+theorem openCase (n x : Nat) : down n x = down n x := by unfold down; rfl
+theorem inContext (n x y : Nat) (h : down n x = y) : down n x = y := by
+  unfold down at h ⊢
+  exact h
 theorem under : ∀ y : Nat, down 0 y = y := by unfold down; intro y; rfl
 theorem decl (x : Nat) : (fun a : Nat => down 0 a) x = x := by unfold down; rfl
 theorem overlap (y : Nat) : down 0 (down 0 y) = down 0 y := by unfold down; unfold down; rfl

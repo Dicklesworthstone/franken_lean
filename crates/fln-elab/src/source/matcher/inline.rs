@@ -178,7 +178,13 @@ impl Context {
                         param_positions[later_col].is_none()
                             && (mentions(val, id) || mentions(ty, id))
                     });
-            if external_dep || earlier_discr_mentions || unpromoted_later_discr_mentions {
+            // A dependent local must become an extra discriminant, even
+            // for a constant result type. Let ordinary matching generalize
+            // that telescope instead of capturing the local as a parameter.
+            if external_dep {
+                return Ok(None);
+            }
+            if earlier_discr_mentions || unpromoted_later_discr_mentions {
                 if expected_inst.as_ref().is_some_and(|e| mentions(e, id)) {
                     return Ok(None);
                 }

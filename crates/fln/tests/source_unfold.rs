@@ -80,6 +80,17 @@ theorem missing (x y : Nat) (h : x = y) : down 0 x = y := by unfold down other; 
     for start in [&base, &admitted] {
         check(
             start,
+            "theorem openCase (n x : Nat) : down n x = down n x := by unfold down; rfl
+theorem inContext (n x y : Nat) (h : down n x = y) : down n x = y := by
+  unfold down at h ⊢
+  exact h",
+        );
+        reject(
+            start,
+            "theorem bad (n x : Nat) : down n x = 1 := by unfold down; rfl",
+        );
+        check(
+            start,
             "theorem under : ∀ y : Nat, down 0 y = y := by unfold down; intro y; rfl
 theorem nestedUnder : ∀ y : Nat, down 0 (down 0 y) = y := by
   unfold down
@@ -208,23 +219,44 @@ fn unfold_refuses_missing_nondefinitions_and_unsafe_definitions_atomically() {
 /// equation (vendored `Lean/Meta/Tactic/Unfold.lean`), so an occurrence whose match the argument
 /// does not reduce becomes a `match`. Over `fib (n + 2) = fib n + fib (n + 1)` it leaves
 /// `fib n + fib (n + 1) = (match n with …) + match n + 1 with …`, and `rfl` fails there
-/// (pinned v4.32.0, measured 2026-10-22). This engine's compiled recursor application is not
-/// that `match`, so such an `unfold` is refused, never left folded: folded, `rfl` would close it.
-/// An `unfold` whose occurrences all reduce is unchanged.
+/// (pinned v4.36.0). Leaving those two calls folded would let `rfl` close the goal.
+/// Unfolding both sides of a reflexive equality still succeeds.
 #[test]
-fn unfold_refuses_an_occurrence_whose_match_does_not_reduce() {
-    let base = check(
-        &engine(),
-        r#"def fib : Nat → Nat
+fn unfold_exposes_the_equation_when_the_match_does_not_reduce() {
+    let source = r#"def fib : Nat → Nat
   | 0 => 0
   | 1 => 1
-  | n+2 => fib n + fib (n+1)"#,
-    );
-    reject(
-        &base,
-        r#"theorem bad (n : Nat) : fib (n+2) = fib n + fib (n+1) := by
+  | n+2 => fib n + fib (n+1)"#;
+    let invalid = r#"theorem bad (n : Nat) : fib (n+2) = fib n + fib (n+1) := by
   unfold fib
-  rfl"#,
+  rfl"#;
+    // Without the Prelude's Unit abbreviations the seed has no recorded
+    // matcher for these thunked branches. It must still fail closed.
+    let seed = engine();
+    let base = check(&seed, source);
+    reject(&base, invalid);
+    let prelude = check(
+        &seed,
+        "abbrev Unit : Type := PUnit\nabbrev Unit.unit : Unit := PUnit.unit",
+    );
+    let recorded = check(&prelude, source);
+    reject(&recorded, invalid);
+    // The written match must generalize h, which depends on n. Its
+    // motive differs from the equation matcher produced in h's type.
+    reject(
+        &recorded,
+        "theorem different (n x : Nat) (h : fib n = x) :
+    (match n with | 0 => 0 | 1 => 1 | k+2 => fib k + fib (k+1)) = x := by
+  unfold fib at h
+  exact h",
+    );
+    check(
+        &recorded,
+        "theorem same (n : Nat) : fib n = fib n := by unfold fib; rfl
+theorem unchanged (n x : Nat) (h : fib n = x) :
+    (match (generalizing := false) n with | 0 => 0 | 1 => 1 | k+2 => fib k + fib (k+1)) = x := by
+  unfold fib at h
+  exact h",
     );
     check(
         &base,

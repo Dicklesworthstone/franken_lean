@@ -18,6 +18,13 @@ pub(super) enum UnfoldResult {
     Changed(Expr),
 }
 
+struct StructuralExpansion {
+    call: Expr,
+    expanded: Expr,
+    // A stuck matcher already needed its equation to expose the right side.
+    equation: Option<Typed>,
+}
+
 impl Context {
     pub(super) fn unfold_simp_rule(
         &mut self,
@@ -613,13 +620,18 @@ impl Context {
         // Keep every selected root opaque until it is that root's turn.
         let mut slots: HashMap<_, _> = calls
             .iter()
-            .map(|(call, _)| (call.allocation_identity(), call.clone()))
+            .map(|item| (item.call.allocation_identity(), item.call.clone()))
             .collect();
         let (scoped, closed): (Vec<_>, Vec<_>) = calls
             .into_iter()
-            .partition(|(call, _)| call.has_loose_bvars());
-        for (call, expanded) in closed.into_iter().chain(scoped) {
+            .partition(|item| item.call.has_loose_bvars());
+        for item in closed.into_iter().chain(scoped) {
             self.tick()?;
+            let StructuralExpansion {
+                call,
+                expanded,
+                equation,
+            } = item;
             let (next, step) = if call.has_loose_bvars() {
                 // Binder congruence can cover several calls in one step.
                 if self.coercion_kernel_eq(current.clone(), result.clone())? {
@@ -632,20 +644,10 @@ impl Context {
                 if slots.len() > 1 && self.coercion_kernel_eq(call.clone(), expanded.clone())? {
                     continue;
                 }
-                let rule = self.structural_unfold_rule(name)?.ok_or_else(stuck)?;
-                let matched = self
-                    .instantiate_rewrite_rule_occs(
-                        rule,
-                        &call,
-                        false,
-                        false,
-                        &[],
-                        &RewriteOccs::All,
-                    )?
-                    .ok_or_else(stuck)?;
-                if !matched.premises.is_empty() || !self.rewrite_same(&matched.occurrence, &call)? {
-                    return Err(stuck());
-                }
+                let evidence = match equation {
+                    Some(evidence) => evidence,
+                    None => self.unfold_call_equation(name, &call)?,
+                };
                 let marker = FVarId(self.fresh_name()?);
                 let key = call.allocation_identity();
                 slots.insert(key, Expr::fvar(marker.clone()));
@@ -655,8 +657,8 @@ impl Context {
                 slots.insert(key, expanded);
                 self.conv_congr_arg_step_with_template(
                     &current,
-                    matched.rule,
-                    &matched.occurrence,
+                    evidence,
+                    &call,
                     false,
                     true,
                     Some((marker, template)),
@@ -683,6 +685,52 @@ impl Context {
             value: proof.ok_or_else(stuck)?,
         };
         Ok((result, true, Some(evidence)))
+    }
+
+    fn structural_expansion(
+        &mut self,
+        call: &Expr,
+        definition: &DefinitionVal,
+    ) -> Result<Option<StructuralExpansion>, NatDefinitionElabError> {
+        let (expanded, equation) = match self.unfold_selected_definition(call, definition) {
+            Ok(value) if value.allocation_identity() == call.allocation_identity() => {
+                return Ok(None);
+            }
+            Ok(value) => (value, None),
+            // With an unknown discriminant, expose the equation's actual
+            // matcher. Leaving this call folded could make rfl succeed
+            // after unfolding only the opposite side of an equality.
+            Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                TacticError::UnfoldStuckMatch(name),
+            ))) if name == definition.base.name && !call.has_loose_bvars() => {
+                let proof = self.unfold_call_equation(&name, call)?;
+                let (_, _, _, rhs) = equality_target(&self.whnf(&proof.type_)?)
+                    .ok_or_else(|| error(TacticError::UnfoldStuckMatch(name)))?;
+                (self.instantiate(&rhs)?, Some(proof))
+            }
+            Err(problem) => return Err(problem),
+        };
+        Ok(Some(StructuralExpansion {
+            call: call.clone(),
+            expanded: self.simp_beta_zeta(&expanded)?,
+            equation,
+        }))
+    }
+
+    fn unfold_call_equation(
+        &mut self,
+        name: &Name,
+        call: &Expr,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        let stuck = || error(TacticError::UnfoldStuckMatch(name.clone()));
+        let rule = self.structural_unfold_rule(name)?.ok_or_else(stuck)?;
+        let matched = self
+            .instantiate_rewrite_rule_occs(rule, call, false, false, &[], &RewriteOccs::All)?
+            .ok_or_else(stuck)?;
+        if !matched.premises.is_empty() || !self.rewrite_same(&matched.occurrence, call)? {
+            return Err(stuck());
+        }
+        Ok(matched.rule)
     }
 
     // Open the binder with fresh locals and lift the pointwise equation
@@ -715,7 +763,7 @@ impl Context {
         &mut self,
         root: &Expr,
         selection: Option<&Selection>,
-        mut calls: Option<&mut Vec<(Expr, Expr)>>,
+        mut calls: Option<&mut Vec<StructuralExpansion>>,
     ) -> Result<Expr, NatDefinitionElabError> {
         enum UnfoldTask<'a> {
             Visit {
@@ -785,14 +833,11 @@ impl Context {
                         if !function_position
                             && let Some(calls) = calls.as_deref_mut()
                             && let Some(Selection::Global(definition)) = selection
+                            && let Some(item) = self.structural_expansion(term, definition)?
                         {
-                            let expanded = self.unfold_selected_definition(term, definition)?;
-                            if expanded.allocation_identity() != term.allocation_identity() {
-                                let expanded = self.simp_beta_zeta(&expanded)?;
-                                calls.push((term.clone(), expanded.clone()));
-                                done.insert(key, expanded);
-                                continue;
-                            }
+                            done.insert(key, item.expanded.clone());
+                            calls.push(item);
+                            continue;
                         }
                         match term.node() {
                             ExprNode::App { f, a } => {
