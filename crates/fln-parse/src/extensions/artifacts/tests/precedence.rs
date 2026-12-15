@@ -83,6 +83,49 @@ fn kind(syntax: &Syntax, expected: &str) {
 }
 
 #[test]
+fn imported_postfix_consumes_the_completed_left_term_without_a_right_operand() {
+    let mut file = at_precedence(0);
+    file.import_artifact(&ImportedSyntaxModule {
+        entries: vec![
+            token("+++", None),
+            parser(
+                "Library.after",
+                "term",
+                None,
+                Descr::TrailingNode {
+                    kind: name("Library.after"),
+                    prec: 75,
+                    lhs_prec: 75,
+                    body: Box::new(symbol("+++")),
+                },
+            ),
+        ],
+    })
+    .unwrap();
+    let syntax = operand(&file, "a <+> b <^> c +++ +++");
+    kind(&syntax, "Library.plus");
+    let outer = &node(&syntax, "Library.plus")[2];
+    kind(outer, "Library.after");
+    let children = node(outer, "Library.after");
+    assert_eq!(children.len(), 2);
+    kind(&children[0], "Library.after");
+    kind(&node(&children[0], "Library.after")[0], "Library.power");
+    let app = operand(&file, "f x +++");
+    kind(&node(&app, "Library.after")[0], "Lean.Parser.Term.app");
+    assert!(parse(&file, "def bad := bounded! [+++]").is_err());
+    for continuation in ["<^> b", "b"] {
+        assert!(
+            parse(
+                &file,
+                &format!("def bad := bounded! [a +++ {continuation}]")
+            )
+            .is_err()
+        );
+        let _ = operand(&file, &format!("(a +++) {continuation}"));
+    }
+}
+
+#[test]
 fn imported_operand_precedences_admit_the_complete_bounded_interval() {
     for precedence in 0..=MAX_PREC {
         let file = at_precedence(precedence);

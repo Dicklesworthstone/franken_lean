@@ -184,6 +184,43 @@ impl SourceScope {
         Ok(effective)
     }
 
+    /// Only the argument-free global inherit_doc can select the resolved
+    /// notation head implicitly. This attribute does not expose a body.
+    pub fn for_notation_attributes(&self, syntax: &Syntax) -> Result<Self, NatDefinitionElabError> {
+        let tags = attributes(syntax)?;
+        if let [tag] = tags.as_slice() {
+            let instance = expect_node(
+                tag,
+                &parser_kind(&["Term", "attrInstance"]),
+                2,
+                "notation attribute",
+            )?;
+            let scope = expect_node(
+                &instance[0],
+                &parser_kind(&["Term", "attrKind"]),
+                1,
+                "attribute scope",
+            )?;
+            expect_empty_null(&scope[0], "global notation attribute")?;
+            let simple = expect_node(
+                &instance[1],
+                &parser_kind(&["Attr", "simple"]),
+                2,
+                "simple notation attribute",
+            )?;
+            if !matches!(&simple[0], Syntax::Ident { val, .. } if val == &Name::from_components(["inherit_doc"]))
+            {
+                return Err(refused("inherit_doc on a notation parser"));
+            }
+            expect_empty_null(&simple[1], "inherit_doc without an explicit target")?;
+        } else if !tags.is_empty() {
+            return Err(refused("at most one notation parser attribute"));
+        }
+        let mut effective = self.clone();
+        effective.expose_definitions = false;
+        Ok(effective)
+    }
+
     /// Compute one declaration's visibility without mutating section defaults.
     /// The caller must choose the corresponding environment *before* elaboration.
     /// This native slice exports fully exposed definitions, data instances and
@@ -429,6 +466,34 @@ mod tests {
         )
         .unwrap();
         command[1].clone()
+    }
+
+    #[test]
+    fn notation_parser_attributes_only_inherit_docs_without_exposing_the_body() {
+        let scope = SourceScope {
+            expose_definitions: true,
+            ..SourceScope::default()
+        };
+        for tags in ["", "@[inherit_doc] "] {
+            let effective = scope
+                .for_notation_attributes(&parser_attributes(tags))
+                .unwrap();
+            assert!(!effective.expose_definitions);
+        }
+        assert!(scope.expose_definitions);
+        for tags in [
+            "@[expose] ",
+            "@[inherit_doc Nat.sub] ",
+            "@[local inherit_doc] ",
+            "@[inherit_doc, inherit_doc] ",
+        ] {
+            assert!(
+                scope
+                    .for_notation_attributes(&parser_attributes(tags))
+                    .is_err(),
+                "{tags}"
+            );
+        }
     }
 
     #[test]

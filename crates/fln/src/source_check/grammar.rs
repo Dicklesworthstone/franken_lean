@@ -1185,12 +1185,34 @@ impl SourceGrammar {
                 "Command",
                 "macro_rules",
             ]));
+        // FileGrammar lowers notation to its parser and hygienic term rule.
+        // Keep the pair on the same checked path as a direct macro.
+        let notation = fln_parse::extensions::notation_application_head(syntax);
         let public_macro = (macro_rules
+            || notation.is_some()
             || syntax.kind()
                 == Some(&Name::from_components([
                     "Lean", "Parser", "Command", "macro",
                 ])))
             && !Self::is_local_declaration(syntax);
+        if self.module_system
+            && public_macro
+            && let Some(head) = notation
+        {
+            match resolve(head) {
+                Resolution::Global(_) | Resolution::Constructor(_) | Resolution::Unchecked => {}
+                Resolution::Nothing => {
+                    return Err(EngineExecutionError::ScopeTransition {
+                        message: format!("unknown identifier '{}'", head.to_display_string()),
+                    });
+                }
+                _ => {
+                    return Err(EngineExecutionError::NotImplemented {
+                        feature: "an exported notation requires a unique global target",
+                    });
+                }
+            }
+        }
         let category = match syntax {
             Syntax::Node { kind, args, .. }
                 if *kind == Name::from_components(["Lean", "Parser", "Command", "syntaxCat"]) =>
@@ -1518,6 +1540,16 @@ impl SourceGrammar {
             .ok_or(EngineExecutionError::UnexpectedPublication {
                 detail: "a generated parser must retain its declaring attributes",
             })?;
+        if self.module_system
+            && !self.pending_macros.is_empty()
+            && fln_parse::extensions::notation_application_head(parsed.syntax()).is_some()
+        {
+            return scope.for_notation_attributes(attributes).map_err(|_| {
+                EngineExecutionError::NotImplemented {
+                    feature: "only global inherit_doc without arguments on generated notation parsers",
+                }
+            });
+        }
         if *kind == Name::from_components(["Lean", "Parser", "Command", "syntax"]) {
             return scope.for_parser_attributes(attributes).map_err(|_| {
                 EngineExecutionError::NotImplemented {

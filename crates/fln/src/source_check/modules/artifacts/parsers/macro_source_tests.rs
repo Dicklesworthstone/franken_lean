@@ -767,6 +767,75 @@ fn source_macro_artifacts_refuse_quotation_without_the_source_kind_coercion() {
 }
 
 #[test]
+fn module_notation_executes_after_physical_reimport() {
+    if notation_fixture().is_none() {
+        return;
+    }
+    const PROVIDER: &str = r#"module
+prelude
+public import Init.Notation
+public meta import Init.Notation
+public section
+@[inherit_doc] infixr:66 (name := rightSub) " <->> " => Nat.sub
+infixl:66 (name := leftSub) " <<-> " => Nat.sub
+infix:50 (name := plainSub) " <--> " => Nat.sub
+prefix:75 (name := before) "+++" => Nat.succ
+postfix:90 (name := after) "+++" => Nat.succ
+@[inherit_doc] notation:64 (name := reverseSub) a:65 " <~> " b:65 => Nat.sub b a
+"#;
+    const USE: &str = r#"module
+prelude
+public import Exported
+public meta import Exported
+public section
+theorem rightOk : Eq (9 <->> 5 <->> 2) 6 := rfl
+theorem leftOk : Eq (9 <<-> 5 <<-> 2) 2 := rfl
+theorem plainOk : Eq (9 <--> 2) 7 := rfl
+theorem nestedOk : Eq (+++ (2 +++)) 4 := rfl
+theorem reverseOk : Eq (2 <~> 9) 7 := rfl
+theorem appOk : Eq (Nat.pred 0 +++) 1 := rfl
+"#;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let (artifact, ir, code) = build_source(PROVIDER);
+            let mut imported = load(&[&artifact], &name("Exported"));
+            imported
+                .enable_imported_syntax(&[name("Exported")], ParserRegistryLimits::default())
+                .unwrap();
+            let consumer = name("Consumer");
+            let checked = imported.check_source_modules_with_deferred_imported_macros(
+                &[SourceModuleInput {
+                    name: &consumer,
+                    source: USE.as_bytes(),
+                }],
+                &consumer,
+                &KVMap::new(),
+                limits(),
+                macro_inputs(&code),
+                None,
+            );
+            assert!(checked.states.is_some(), "{checked:?}");
+            assert!(checked.completed_vm_usage.steps > 0);
+            if let Some(lean) = reference() {
+                let directory = reference_directory();
+                write_artifact(&directory, &artifact, &ir);
+                std::fs::write(directory.join("Consumer.lean"), USE).unwrap();
+                run(&lean, &directory, "Consumer.lean", true);
+                std::fs::write(
+                    directory.join("Wrong.lean"),
+                    format!("{USE}theorem wrong : Eq (9 <->> 5 <->> 2) 2 := rfl\n"),
+                )
+                .unwrap();
+                run(&lean, &directory, "Wrong.lean", false);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn source_macros_publish_checked_code_and_execute_after_physical_reimport() {
     if notation_fixture().is_none() {
         return;

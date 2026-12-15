@@ -2,6 +2,83 @@
 use super::*;
 
 #[test]
+fn module_mixfix_preflight_tracks_each_registration_without_exporting_code() {
+    let module = Name::from_components(["Mix"]);
+    let imports = [Name::from_components(["Init", "Notation"])];
+    let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+    for (index, command) in [
+        r#"@[inherit_doc] infixr:66 (name := rightSub) " <->> " => Nat.sub"#,
+        r#"infixl:66 (name := leftSub) " <<-> " => Nat.sub"#,
+        r#"infix:50 (name := plainSub) " <--> " => Nat.sub"#,
+        r#"prefix:75 (name := before) "+++" => Nat.succ"#,
+        r#"postfix:90 (name := after) "+++" => Nat.succ"#,
+        r#"@[inherit_doc] notation:64 (name := reverseSub) a:65 " <~> " b:65 => Nat.sub b a"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(grammar.preflight_declaration(command.as_bytes()).unwrap());
+        let data = grammar.export_native().unwrap();
+        assert_eq!(data.declarations.len(), index + 1);
+        assert!(data.rules.is_empty());
+        let definition = &grammar.preflight_macros[index];
+        assert_eq!(definition.key, data.declarations[index].decl);
+        assert!(definition.uses_raw_coercions);
+        assert_eq!(
+            definition.rule.variables.len(),
+            if matches!(index, 3 | 4) { 1 } else { 2 }
+        );
+    }
+    assert!(grammar.own_macros.is_empty());
+    assert!(matches!(
+        grammar.validate_macros(Engine::builder().build_empty().environment(), None),
+        Err(EngineExecutionError::UnexpectedPublication { .. })
+    ));
+}
+
+#[test]
+fn module_notation_requires_a_global_application_of_each_operand_once() {
+    let module = Name::from_components(["Mix"]);
+    let imports = [Name::from_components(["Init", "Notation"])];
+    for rhs in [
+        "Nat.sub a a",
+        "Nat.sub a",
+        "Nat.sub b a a",
+        "a b",
+        "Nat.sub (Nat.succ a) b",
+    ] {
+        let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+        let command = format!(r#"notation:64 a:65 " <~> " b:65 => {rhs}"#);
+        assert!(
+            grammar.preflight_declaration(command.as_bytes()).is_err(),
+            "{rhs}"
+        );
+        assert!(grammar.preflight_macros.is_empty());
+        assert!(grammar.export_native().unwrap().declarations.is_empty());
+    }
+    let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+    let command = br#"infix:50 " <--> " => unknown"#;
+    assert!(matches!(
+        grammar.declare(command, |_| Resolution::Nothing, |_| false),
+        Err(EngineExecutionError::ScopeTransition { message }) if message == "unknown identifier 'unknown'"
+    ));
+    assert!(grammar.export_native().unwrap().declarations.is_empty());
+    assert!(matches!(
+        grammar.declare(
+            command,
+            |_| Resolution::Overloaded(vec![
+                Name::from_components(["Nat", "sub"]),
+                Name::from_components(["Int", "sub"])
+            ]),
+            |_| false
+        ),
+        Err(EngineExecutionError::NotImplemented { .. })
+    ));
+    assert!(grammar.export_native().unwrap().declarations.is_empty());
+    assert!(grammar.own_macros.is_empty());
+}
+
+#[test]
 fn preflight_keeps_distinct_quoted_rules_without_authorizing_publication() {
     let module = Name::from_components(["Init", "Notation"]);
     let imports = [Name::from_components(["Init", "Coe"])];

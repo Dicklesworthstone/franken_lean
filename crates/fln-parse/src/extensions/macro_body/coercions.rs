@@ -11,6 +11,18 @@ pub(in crate::extensions) fn macro_command_requirements(
     builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
 ) -> Result<(ScalarMacroCoercions, Vec<MacroRuleRegistration>), &'static str> {
     let mut compiler = Compiler::new(builtin);
+    if notation_application_head(command).is_some() {
+        // elabNotation generates a term quotation in macro_rules, plus an
+        // app_unexpander whose withRef argument is a typed identifier.
+        // Both typed values must retain their raw syntax at the use site.
+        let term = Name::from_components(["term"]);
+        compiler.kind_literals.insert(term.clone());
+        compiler.raw_results.insert(term);
+        compiler
+            .raw_results
+            .insert(Name::from_components(["ident"]));
+        return Ok((requirements(compiler), Vec::new()));
+    }
     if kind_is(command, &["Lean", "Parser", "Command", "macro_rules"]) {
         let Some([_, _, _, _, _, alternatives]) = node_args(command) else {
             return Err("a macro_rules command's shape");

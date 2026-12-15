@@ -587,7 +587,7 @@ impl BoundedInfix {
     /// The precedence an operator waiting for its right operand holds against the next one.
     const fn right_precedence(self) -> u16 {
         match self {
-            Self::Extension(operator) => operator.rhs_prec,
+            Self::Extension(operator) => operator.rhs_prec.expect("postfix has no pending operand"),
             _ if self.is_range() => 0,
             // Each pattern is a `term:51`.
             Self::Matches | Self::MatchesBar => 51,
@@ -597,7 +597,7 @@ impl BoundedInfix {
 
     const fn right_operand_minimum(self) -> u16 {
         match self {
-            Self::Extension(operator) => operator.rhs_prec,
+            Self::Extension(operator) => operator.rhs_prec.expect("postfix has no pending operand"),
             _ if self.is_range() => 0,
             Self::Matches | Self::MatchesBar => 51,
             _ => self.precedence() as u16 + !self.is_right_associative() as u16,
@@ -2452,7 +2452,7 @@ fn reduce_bounded_infix(
             vec![binders, operator.syntax, right],
         )
     } else if let BoundedInfix::Extension(extension) = operator.operator {
-        extensions::infix_node(extension, left, operator.syntax, right)
+        extensions::infix_node(extension, left, operator.syntax, Some(right))
     } else {
         Syntax::node(
             operator.operator.syntax_kind(),
@@ -2599,6 +2599,15 @@ fn push_bounded_operand(
     empty_at: usize,
 ) -> Result<(), NatDefinitionParseError> {
     let application = std::mem::take(&mut frame.application);
+    if let [(head, _), (_, argument), ..] = application.as_slice()
+        && extensions::postfix_precedence(head).is_some()
+    {
+        // These postfix operators bind below application.
+        return Err(NatDefinitionParseError::OutsideSeedGrammar {
+            at: original_position(view, tokens, *argument),
+            expected: NatDefinitionExpectation::EndOfCommand,
+        });
+    }
     // `Term.argument := checkWsBefore >> checkColGt >> …` (vendored `Lean/Parser/Term.lean:885`):
     // an argument starts right of the saved position. A command saves its own start
     // (`withPosition`, `Lean/Parser/Module.lean:133`), and a bracket clears it
@@ -2664,6 +2673,12 @@ fn push_bounded_infix(
         at: original_position(view, tokens, index),
         expected: NatDefinitionExpectation::EndOfCommand,
     };
+    if let [(left, _)] = frame.application.as_slice()
+        && extensions::postfix_precedence(left)
+            .is_some_and(|p| p < operator.minimum_left_precedence())
+    {
+        return Err(refuse());
+    }
     if let [(left, start)] = frame.application.as_slice()
         && let Some(TokenKind::Symbol(symbol)) = tokens.get(*start).map(|token| &token.kind)
         && let Some((kind, _)) = extensions::prefix(symbol)
@@ -2759,6 +2774,17 @@ fn push_bounded_infix(
             && !previous.operator.is_right_associative()
     }) {
         reduce_bounded_infix(view, tokens, frame, grammar)?;
+    }
+    // A postfix consumes the completed left expression, including application
+    // and any tighter operators. It leaves a term for the next trailing parser.
+    if let BoundedInfix::Extension(extension) = operator
+        && extension.rhs_prec.is_none()
+    {
+        let (left, at) = frame.operands.pop().ok_or_else(refuse)?;
+        frame
+            .application
+            .push((extensions::infix_node(extension, left, syntax, None), at));
+        return Ok(());
     }
     frame.operators.push(BoundedInfixToken {
         operator,

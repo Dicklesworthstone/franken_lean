@@ -122,6 +122,52 @@ pub fn scalar_macro_coercion_requirements(
     Ok(macro_command_requirements(command, builtin)?.0)
 }
 
+/// The declaration head of a mixfix or scalar application notation. For
+/// notation, each operand must occur once as a direct argument. Argument
+/// order need not match parser order, as in membership notation.
+pub fn notation_application_head(command: &Syntax) -> Option<&Name> {
+    let [_, _, _, _, _, _, _, items, _, rhs] = node_args(command)? else {
+        return None;
+    };
+    if kind_is(command, &["Lean", "Parser", "Command", "mixfix"]) {
+        return match rhs {
+            Syntax::Ident { val, .. } => Some(val),
+            _ => None,
+        };
+    }
+    if !kind_is(command, &["Lean", "Parser", "Command", "notation"])
+        || !kind_is(rhs, &["Lean", "Parser", "Term", "app"])
+    {
+        return None;
+    }
+    let [Syntax::Ident { val: head, .. }, args] = node_args(rhs)? else {
+        return None;
+    };
+    let mut operands = BTreeSet::new();
+    for item in null_args(items)? {
+        if kind_is(item, &["Lean", "Parser", "Command", "identPrec"]) {
+            let Syntax::Ident { val, .. } = node_args(item)?.first()? else {
+                return None;
+            };
+            if val == head || !operands.insert(val) {
+                return None;
+            }
+        }
+    }
+    if operands.is_empty() {
+        return None;
+    }
+    for arg in null_args(args)? {
+        let Syntax::Ident { val, .. } = arg else {
+            return None;
+        };
+        if !operands.remove(val) {
+            return None;
+        }
+    }
+    operands.is_empty().then_some(head)
+}
+
 /// Validate the conversions for the command and retain the pin's grouping
 /// of standalone macro_rules alternatives by first occurrence of their kind.
 pub fn macro_command_requirements(
@@ -787,9 +833,8 @@ pub fn extension_census() -> &'static ExtensionCensus {
     })
 }
 
-/// The active trailing `term` declarations of the infix shape `trailingNode k p lhs (andthen
-/// (symbol s) (cat term rhs))` spelled by one symbol: what `infixl`, `infixr`, `infix` and
-/// `notation:p a:lhs s b:rhs` compile to. Copy, so the bounded term parser's operator stack can
+/// A trailing term operator with one symbol and an optional right operand.
+/// Copy, so the bounded term parser's operator stack can
 /// hold it; `id` indexes the active grammar's kinds for the symbol (several when several such
 /// declarations are active, as two namespaces' `~m` are under `namespace Std.DTreeMap.Raw`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -797,19 +842,41 @@ pub(crate) struct ExtensionInfix {
     pub(crate) id: u32,
     pub(crate) prec: u8,
     pub(crate) lhs_prec: u16,
-    pub(crate) rhs_prec: u16,
+    /// A postfix parser completes immediately after its symbol.
+    pub(crate) rhs_prec: Option<u16>,
 }
 
 impl ExtensionInfix {
     /// `infixr:p`: the left operand binds tighter, the right one admits the operator again.
     pub(crate) const fn is_right_associative(self) -> bool {
-        self.lhs_prec == self.prec as u16 + 1 && self.rhs_prec == self.prec as u16
+        self.lhs_prec == self.prec as u16 + 1
+            && matches!(self.rhs_prec, Some(p) if p == self.prec as u16)
     }
 
     /// `infix:p`: neither operand admits the operator.
     pub(crate) const fn is_non_associative(self) -> bool {
-        self.lhs_prec == self.prec as u16 + 1 && self.rhs_prec == self.prec as u16 + 1
+        self.lhs_prec == self.prec as u16 + 1
+            && matches!(self.rhs_prec, Some(p) if p == self.prec as u16 + 1)
     }
+}
+
+/// The scalar Pratt parser handles a single symbol followed by either
+/// a term at a given minimum or no right operand. Share the shape check
+/// with the artifact reader so every admitted operator can be dispatched.
+fn trailing_operator(body: &Descr) -> Option<(&Descr, Option<u32>)> {
+    let (symbol, rhs) = match body {
+        Descr::Binary(alias, left, right) if simple(alias).as_deref() == Some("andthen") => {
+            let Descr::Cat(category, minimum) = right.as_ref() else {
+                return None;
+            };
+            if simple(category).as_deref() != Some("term") {
+                return None;
+            }
+            (left.as_ref(), Some(*minimum))
+        }
+        symbol => (symbol, None),
+    };
+    matches!(symbol, Descr::Symbol(_) | Descr::UnicodeSymbol(..)).then_some((symbol, rhs))
 }
 
 /// The grammar one command is parsed under: its token table and the active declarations.
@@ -1192,31 +1259,28 @@ impl ActiveGrammar {
                         body,
                     },
                 ) if *category == term && *prec < 256 => {
-                    let Descr::Binary(andthen, left, right) = body.as_ref() else {
-                        continue;
-                    };
-                    let Descr::Cat(operand, rhs_prec) = right.as_ref() else {
+                    let Some((left, rhs_prec)) = trailing_operator(body) else {
                         continue;
                     };
                     // The operator's spellings: one symbol, or both of a unicode one
                     // (`unicode(" ≤ ", " <= ")`), each the same notation.
-                    let spellings = match left.as_ref() {
+                    let spellings = match left {
                         Descr::Symbol(symbol) => vec![symbol.trim().to_string()],
                         Descr::UnicodeSymbol(text, ascii, _) => {
                             vec![text.trim().to_string(), ascii.trim().to_string()]
                         }
                         _ => continue,
                     };
-                    if simple(andthen).as_deref() != Some("andthen") || *operand != term {
-                        continue;
-                    }
                     for spelling in spellings {
+                        if rhs_prec.is_none() && builtin_tokens().contains(spelling.as_str()) {
+                            continue;
+                        }
                         operators.entry(spelling).or_default().push((
                             ExtensionInfix {
                                 id: 0,
                                 prec: *prec as u8,
                                 lhs_prec: (*lhs_prec).min(u32::from(u16::MAX)) as u16,
-                                rhs_prec: (*rhs_prec).min(u32::from(u16::MAX)) as u16,
+                                rhs_prec: rhs_prec.map(|p| p.min(u32::from(u16::MAX)) as u16),
                             },
                             kind.clone(),
                             decl.priority,
@@ -4833,6 +4897,30 @@ pub(crate) fn infix(symbol: &str) -> Option<ExtensionInfix> {
     active()?.infix.get(symbol).copied()
 }
 
+/// A completed postfix still has a left binding power. Parentheses wrap
+/// its node and, as for infix results, allow a tighter parser to follow.
+pub(crate) fn postfix_precedence(term: &Syntax) -> Option<u16> {
+    let Syntax::Node { kind, args, .. } = term else {
+        return None;
+    };
+    let (kind, args) =
+        if kind.leaf_view() == LeafView::Str("choice") && kind.parent().is_anonymous() {
+            let Syntax::Node { kind, args, .. } = args.first()? else {
+                return None;
+            };
+            (kind, args)
+        } else {
+            (kind, args)
+        };
+    let [_, Syntax::Atom { val, .. }] = args.as_slice() else {
+        return None;
+    };
+    let grammar = active()?;
+    let operator = grammar.infix.get(val)?;
+    (operator.rhs_prec.is_none() && grammar.infix_kinds[operator.id as usize].contains(kind))
+        .then_some(u16::from(operator.prec))
+}
+
 /// The active infix declarations spelled `symbol` when they outrank the default priority, so
 /// that they replace a builtin operator spelled the same.
 pub(crate) fn overriding_infix(symbol: &str) -> Option<ExtensionInfix> {
@@ -4850,12 +4938,14 @@ pub(crate) fn infix_node(
     operator: ExtensionInfix,
     left: Syntax,
     atom: Syntax,
-    right: Syntax,
+    right: Option<Syntax>,
 ) -> Syntax {
     let grammar =
         active().expect("invariant: an extension operator is built and reduced under one grammar");
     let kinds = &grammar.infix_kinds[operator.id as usize];
-    let args = vec![left, atom, right];
+    debug_assert_eq!(operator.rhs_prec.is_some(), right.is_some());
+    let mut args = vec![left, atom];
+    args.extend(right);
     match kinds.as_slice() {
         [kind] => Syntax::node(kind.clone(), args),
         _ => Syntax::node(

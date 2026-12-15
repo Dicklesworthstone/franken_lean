@@ -380,7 +380,7 @@ impl FileGrammar {
     /// The supported subset is data-only descriptions with native aliases,
     /// reserved first tokens or a custom category's symbol/both identifier
     /// dispatch, leading `term` syntax with an atom, custom category or term
-    /// endpoint, simple Pratt prefixes, ordinary symbol/term infix syntax, and
+    /// endpoint, simple Pratt prefixes, single-symbol postfix and infix syntax, and
     /// leading/trailing custom-category syntax.
     /// A lone primitive production (such as `num`) is supported in a custom
     /// category. Term operands admit every minimum through `max`; intermediate
@@ -708,29 +708,23 @@ fn registration(
             }
             check_root_kind(kind)?;
             if term {
-                let Descr::Binary(alias, left, right) = body.as_ref() else {
-                    return Err("artifact trailing term parser is not a supported infix");
+                let Some((left, rhs_prec)) = trailing_operator(body) else {
+                    return Err("unsupported artifact trailing term operator");
                 };
-                let Descr::Cat(operand, rhs_prec) = right.as_ref() else {
-                    return Err("artifact trailing term parser is not a supported infix");
-                };
-                if *prec >= 256
-                    || simple(alias).as_deref() != Some("andthen")
-                    || simple(operand).as_deref() != Some("term")
-                    || *rhs_prec > MAX_PREC
-                    || !matches!(left.as_ref(), Descr::Symbol(_) | Descr::UnicodeSymbol(..))
-                {
-                    return Err("artifact trailing term parser is not a supported infix");
+                if *prec >= 256 || rhs_prec.is_some_and(|p| p > MAX_PREC) {
+                    return Err("unsupported artifact trailing term operator precedence");
                 }
-                charge(remaining)?; // andthen
-                charge(remaining)?; // the RHS is dispatched by the infix Pratt parser
+                if rhs_prec.is_some() {
+                    charge(remaining)?; // andthen
+                    charge(remaining)?; // the RHS is dispatched by the infix Pratt parser
+                }
                 descriptor(left, categories, remaining, 1)?;
                 let first = heads(left, 0);
                 if first
                     .iter()
                     .any(|token| builtin_tokens().contains(token.as_str()))
                 {
-                    return Err("artifact infix overlaps a builtin token");
+                    return Err("artifact trailing operator overlaps a builtin token");
                 }
                 return Ok((first, None));
             }
