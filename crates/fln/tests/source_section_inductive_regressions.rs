@@ -229,15 +229,36 @@ fn mutual_header_dependencies_and_indexed_recursion_keep_lexical_locals() {
 }
 
 #[test]
+fn prop_ascriptions_keep_the_section_parameter_on_every_sibling() {
+    // Lean 4.36.0 accepts both inferred headers. Only the explicit Type
+    // headers in the refusal cases below conflict with these ascriptions.
+    let base = engine();
+    let single = checked(
+        &base,
+        "variable (A : Type)\ninductive Bad where | mk (a : A) : (Bad : Prop)\n\
+         def predicate : Prop := Bad Nat",
+    );
+    assert_eq!(names(&single, "Bad"), ["A"]);
+    let mutual = checked(
+        &base,
+        "variable (A : Type)\nmutual\n inductive Bad where | mk (a : A)\n inductive Other where | mk : (Other : Prop)\nend\n\
+         def first : Prop := Bad Nat\ndef second : Prop := Other Nat",
+    );
+    for name in ["Bad", "Other"] {
+        assert_eq!(names(&mutual, name), ["A"]);
+    }
+}
+
+#[test]
 fn malformed_ascriptions_negative_occurrences_and_wrong_indices_still_refuse() {
     let base = engine();
     let root = base.logical_root(&KVMap::new());
     for source in [
         "variable (A : Type)\ninductive Bad where | mk (a : A) (f : Bad -> Nat)",
-        "variable (A : Type)\ninductive Bad where | mk (a : A) : (Bad : Prop)",
+        "variable (A : Type)\ninductive Bad : Type where | mk (a : A) : (Bad : Prop)",
         "variable (A : Type)\ninductive Bad where | mk (a : A) (x : (let unused : String := 7; A))",
         "variable (A : Type)\nmutual\n inductive Bad where | mk (a : A) (f : Other -> Nat)\n inductive Other where | mk (x : Bad)\nend",
-        "variable (A : Type)\nmutual\n inductive Bad where | mk (a : A)\n inductive Other where | mk : (Other : Prop)\nend",
+        "variable (A : Type)\nmutual\n inductive Bad : Type where | mk (a : A)\n inductive Other where | mk : (Other : Prop)\nend",
         "variable (A : Type)\nmutual\n inductive Bad (x : A) where | mk\n inductive Other (x : (let unused : String := 7; A)) where | mk\nend",
         "variable (A : Type) (x : A)\ninductive At : A -> Type where | mk : At x\ndef bad : At Nat 7 8 := At.mk",
     ] {

@@ -255,17 +255,36 @@ def forest : Forest Nat 7 := Forest.cons 7 (Tree.node 7 (Forest.nil 7)) (Forest.
 }
 
 #[test]
+fn prop_ascriptions_do_not_capture_unused_section_variables() {
+    let base = engine();
+    let single = checked(
+        &base,
+        "variable (A : Type)\ninductive Bad where | bad : (Bad : Prop)\n\
+         theorem sample : Bad := Bad.bad",
+    );
+    assert!(params(&single, "Bad").is_empty());
+    let mutual = checked(
+        &base,
+        "variable (A : Type)\nmutual\ninductive T where | node (f : F)\ninductive F where | nil : (F : Prop)\nend\n\
+         theorem sample : T := T.node F.nil",
+    );
+    for name in ["T", "F"] {
+        assert!(params(&mutual, name).is_empty());
+    }
+}
+
+#[test]
 fn invalid_inductive_groups_preserve_the_original_environment_and_can_retry() {
     let base = engine();
     let root = base.logical_root(&KVMap::new());
     for source in [
         "variable (A : Type)\ninductive Bad where | bad (f : Bad -> A)",
         "variable (A : Type)\ninductive Bad : A -> Type where | bad : Bad true",
-        "variable (A : Type)\ninductive Bad where | bad : (Bad : Prop)",
+        "variable (A : Type)\ninductive Bad : Type where | bad : (Bad : Prop)",
         "section\nvariable (A : Type)\nend\ninductive Bad where | bad (x : A)",
         "variable (A : Type)\nmutual\ninductive T where | node (f : F -> A)\ninductive F where | nil\nend",
         "variable (A : Type)\nmutual\ninductive T (x : A) where | node (f : F A)\ninductive F (B : Type) where | nil\nend",
-        "variable (A : Type)\nmutual\ninductive T where | node (f : F)\ninductive F where | nil : (F : Prop)\nend",
+        "variable (A : Type)\nmutual\ninductive T : Type where | node (f : F)\ninductive F where | nil : (F : Prop)\nend",
         "variable (A : Type)\nmutual\ninductive T where | node (f : F)\ninductive F where | leaf (x : A)\nend\ntheorem wrong : 0 = 1 := by rfl",
     ] {
         assert!(

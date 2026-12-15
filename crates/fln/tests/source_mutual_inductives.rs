@@ -299,6 +299,62 @@ fn inferred_result_universe_is_shared_even_when_a_later_member_raises_it() {
     );
     check(&e, "def value : Tree := Tree.node (Forest.package Nat 7)");
 }
+
+#[test]
+fn a_constructor_ascription_constrains_sibling_universes() {
+    let sibling = "inductive Forest where | package (A : Type) (value : A) : Forest | cons (head : Tree) : Forest";
+    let scope = SourceScope::default();
+    let good = admit(
+        &[
+            "inductive Tree where | node (children : Forest) : (Tree : Type 1)",
+            sibling,
+        ],
+        &scope,
+    );
+    check(
+        &good,
+        "def value : Tree := Tree.node (Forest.package Nat 7)",
+    );
+    let e = engine();
+    let root = e.logical_root(&KVMap::new());
+    let bad = candidate(
+        &e,
+        &[
+            "inductive Tree where | node (children : Forest) : (Tree : Type)",
+            sibling,
+        ],
+        &scope,
+        RecordBudget::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        e.admit_declaration(bad, &KVMap::new(), limits()),
+        Err(fln::EngineAdmissionError::KernelRejected { .. })
+    ));
+    assert_eq!(e.logical_root(&KVMap::new()), root);
+}
+
+#[test]
+fn a_later_prop_ascription_constrains_both_implicit_families() {
+    // Lean 4.36.0 reports both Tree : Prop and Forest : Prop. With an
+    // explicit Tree : Type the same ascription is a mismatch (below).
+    let e = admit(
+        &[
+            "inductive Tree where | node (f : Forest)",
+            "inductive Forest where | nil : (Forest : Prop)",
+        ],
+        &SourceScope::default(),
+    );
+    for name in ["Tree", "Forest"] {
+        let family = e.environment().find(&n(name)).unwrap();
+        assert_eq!(
+            family.constant_val().type_,
+            fln_core::expr::Expr::sort(fln_core::level::Level::zero())
+        );
+    }
+    check(&e, "theorem sample : Tree := Tree.node Forest.nil");
+}
+
 #[test]
 fn negative_nonuniform_and_malformed_source_never_install_a_prefix() {
     let e = engine();
@@ -321,7 +377,7 @@ fn negative_nonuniform_and_malformed_source_never_install_a_prefix() {
             "inductive Forest where | nil",
         ],
         vec![
-            "inductive Tree where | node (f : Forest)",
+            "inductive Tree : Type where | node (f : Forest)",
             "inductive Forest where | nil : (Forest : Prop)",
         ],
         vec![

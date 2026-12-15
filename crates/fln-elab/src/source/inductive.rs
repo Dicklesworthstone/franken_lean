@@ -596,7 +596,6 @@ struct Header<'a> {
     parameters: Vec<LocalDecl>,
     indices: Vec<LocalDecl>,
     explicit: Option<Level>,
-    family_type: Expr,
     ctors: &'a [Syntax],
 }
 
@@ -789,21 +788,13 @@ fn header<'a>(
         None
     };
     context.txn.lctx = parameter_context;
-    let provisional = explicit.clone().unwrap_or_else(Level::one);
-    if !check_resulting_universe(&scope, &provisional) {
+    if let Some(level) = &explicit
+        && !check_resulting_universe(&scope, level)
+    {
         return Err(failure(SourceInferenceError::Inductive(
             InductiveError::UnsupportedSort,
         )));
     }
-    let mut closer = Builder {
-        remaining: budget.max_nodes,
-    };
-    let indexed_result = closer
-        .close(&indices, Expr::sort(provisional), false, false)
-        .map_err(|e| failure(SourceInferenceError::Inductive(e.into())))?;
-    let family_type = closer
-        .close(&parameters, indexed_result, false, false)
-        .map_err(|e| failure(SourceInferenceError::Inductive(e.into())))?;
     Ok(Header {
         context,
         name,
@@ -812,7 +803,6 @@ fn header<'a>(
         parameters,
         indices,
         explicit,
-        family_type,
         ctors,
     })
 }
@@ -846,17 +836,7 @@ fn elaborate_inductive_core(
     scope: &SourceScope,
     allow_auxiliary_declarations: bool,
 ) -> Result<SourceInductive, NatDefinitionElabError> {
-    let Header {
-        mut context,
-        name,
-        short_name: _,
-        is_protected,
-        mut parameters,
-        mut indices,
-        explicit,
-        family_type,
-        ctors,
-    } = header(
+    let mut header = header(
         syntax,
         env,
         kernel,
@@ -865,6 +845,23 @@ fn elaborate_inductive_core(
         allow_auxiliary_declarations,
         None,
     )?;
+    // A constructor can fix the universe through a field or a result
+    // ascription. Giving the family Type here would erase that constraint
+    // when the term elaborator discharges the ascription.
+    let provisional = match &header.explicit {
+        Some(level) => level.clone(),
+        None => header.context.level()?,
+    };
+    let family_type = mutual::family_type(&header, &provisional, budget)?;
+    let Header {
+        mut context,
+        name,
+        is_protected,
+        mut parameters,
+        mut indices,
+        ctors,
+        ..
+    } = header;
     if is_protected {
         context.protected_declarations.push(name.clone());
     }
@@ -906,20 +903,28 @@ fn elaborate_inductive_core(
         .map(|local| local.type_.clone())
         .collect();
     context.generalize_declaration_universes(&universe_roots)?;
-    let instantiate_level =
-        |context: &mut Context, level: &Level| -> Result<Level, NatDefinitionElabError> {
-            match context.instantiate(&Expr::sort(level.clone()))?.node() {
-                ExprNode::Sort { level } if !level.has_mvar() => Ok(level.clone()),
-                ExprNode::Sort { .. } => Err(failure(SourceInferenceError::UnresolvedUniverses)),
-                _ => Err(failure(SourceInferenceError::ExpectedType)),
-            }
-        };
-    inferred = instantiate_level(&mut context, &inferred)?;
-    for universes in &mut field_universes {
-        for level in universes {
-            *level = instantiate_level(&mut context, level)?;
-        }
-    }
+    let (fixed, allows_prop) = constructor_universes(
+        &mut context,
+        &provisional,
+        &mut inferred,
+        &mut field_universes,
+        scope,
+    )?;
+    let result_level = if let Some(level) = fixed {
+        level
+    } else if allows_prop
+        && prop_candidate(
+            &mut context,
+            &[(&constructors, &field_universes)],
+            std::slice::from_ref(&self_id),
+        )?
+    {
+        Level::zero()
+    } else {
+        // Use the pin's single normalization pass for the stored declaration.
+        inferred.normalize()
+    };
+    settle_result_sort(&mut context, &provisional, &result_level)?;
     for ctor in &mut constructors {
         for field in &mut ctor.fields {
             field.type_ = context.instantiate(&field.type_)?;
@@ -962,19 +967,6 @@ fn elaborate_inductive_core(
         )?;
         parameters.extend(promoted_indices);
     }
-    let result_level = if let Some(explicit) = explicit {
-        explicit
-    } else if prop_candidate(
-        &mut context,
-        &[(&constructors, &field_universes)],
-        std::slice::from_ref(&self_id),
-    )? {
-        Level::zero()
-    } else {
-        // This level is observable in the stored declaration. Use the pin's
-        // single normalization pass, not our cache-key fixpoint normalizer.
-        inferred.normalize()
-    };
     let mut closer = Builder {
         remaining: budget.max_nodes,
     };
@@ -1109,6 +1101,78 @@ struct Bodies {
     field_universes: Vec<Vec<Level>>,
     annotations: Vec<(Expr, LocalContext)>,
     inferred: Level,
+}
+
+// Recursive occurrences contribute the unknown result itself to the
+// maximum. Evaluate that lower bound at Type in a copy, leaving the real
+// hole available for the final sort (including the Prop heuristic).
+fn constructor_universes(
+    context: &mut Context,
+    provisional: &Level,
+    inferred: &mut Level,
+    fields: &mut [Vec<Level>],
+    scope: &SourceScope,
+) -> Result<(Option<Level>, bool), NatDefinitionElabError> {
+    let mut store = context.txn.universes.clone();
+    let error = |err| failure(SourceInferenceError::Universe(err));
+    let actual = store.instantiate(provisional).map_err(error)?;
+    let allows_prop = !actual.is_never_zero();
+    let fixed = if let fln_core::level::LevelView::MVar(id) = actual.get_level_offset().view() {
+        // A nested field such as List Tree constrains Tree to Type ?u,
+        // i.e. Sort (succ ?u). Its least possible ?u is zero.
+        let offset = actual.get_offset();
+        let floor = if offset == 0 {
+            Level::one()
+        } else {
+            Level::zero()
+        };
+        store.assign_scoped(id.clone(), floor).map_err(|id| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Deferred(UnificationDeferred::ReadOnlyUniverse(id)),
+            )))
+        })?;
+        // A written Type (_ + n) contributes a lower bound of its own
+        // even if the constructor has no fields.
+        if offset > 1 {
+            *inferred = Level::max(inferred.clone(), store.instantiate(&actual).map_err(error)?)
+                .map_err(|_| invalid())?;
+        }
+        None
+    } else if actual.has_mvar() {
+        None
+    } else if check_resulting_universe(scope, &actual) {
+        Some(actual)
+    } else {
+        return Err(failure(SourceInferenceError::Inductive(
+            InductiveError::UnsupportedSort,
+        )));
+    };
+    for level in std::iter::once(inferred).chain(fields.iter_mut().flatten()) {
+        context.tick()?;
+        *level = store.instantiate(level).map_err(error)?;
+        if level.has_mvar() {
+            return Err(failure(SourceInferenceError::UnresolvedUniverses));
+        }
+    }
+    Ok((fixed, allows_prop))
+}
+
+fn settle_result_sort(
+    context: &mut Context,
+    provisional: &Level,
+    result: &Level,
+) -> Result<(), NatDefinitionElabError> {
+    if provisional.has_mvar() {
+        context
+            .txn
+            .unify(
+                &Expr::sort(provisional.clone()),
+                &Expr::sort(result.clone()),
+                UnificationBudget::new(context.kernel),
+            )
+            .map_err(|e| failure(SourceInferenceError::Unification(Box::new(e))))?;
+    }
+    Ok(())
 }
 
 fn bodies(

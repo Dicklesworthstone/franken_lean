@@ -17,7 +17,7 @@ fn check(text: &str) -> fln::SourceFileCheck {
             &KVMap::new(),
             SourceCheckLimits::new(limits()),
         )
-        .unwrap()
+        .unwrap_or_else(|error| panic!("{text}\n{error}"))
         .into_complete()
         .unwrap()
 }
@@ -352,12 +352,46 @@ fn zero_field_constructors_cannot_erase_unresolved_header_or_result_obligations(
 }
 
 #[test]
+fn constructor_ascriptions_can_name_the_final_inferred_sort() {
+    check("inductive Large where | mk (T : Type) : (Large : Type 1)");
+    check("inductive Param (A : Type) where | mk (T : Type) : (Param : Type -> Type 1) A");
+    check("inductive Later where | empty : (Later : Type 1) | pack (A : Type)");
+    check("inductive Small where | mk : (Small : Type 1)\ndef higher : Type 1 := Small");
+    check("inductive Sized where | mk (A : Type) : (Sized : Type _)");
+    check("inductive Wrapped where | step (prev : (Wrapped : Type 1)) | pack (A : Type)");
+    check(
+        "inductive Boxed (A : Type) where | mk (T : Type) : (Boxed A : Type 1)\ndef sample : Boxed Nat := Boxed.mk Nat",
+    );
+    check(
+        "universe u\ninductive Pack (A : Type u) where | mk (T : Type u) : (Pack A : Type (u+1))",
+    );
+}
+
+#[test]
+fn nested_fields_and_partial_sort_constraints_fix_the_result_universe() {
+    check(
+        "inductive LevelRose where | leaf (T : Type) | branch (kids : List LevelRose)\n\
+         def high : Type 1 := LevelRose\n\
+         def rose : LevelRose := LevelRose.branch (List.cons (LevelRose.leaf Nat) List.nil)",
+    );
+    check(
+        "inductive Choice where | prove (h : True) : (Choice : Type _)\n\
+         def dataSort : Type := Choice",
+    );
+    check("inductive Family where | mk : (Family : Type (_+1))\ndef high : Type 1 := Family");
+    check(
+        "inductive Recursive (A : Type) where | unit | step (prior : (Recursive : Type → Type 1) A)\n\
+         def high : Type → Type 1 := Recursive",
+    );
+}
+
+#[test]
 fn discarded_type_assertions_are_checked_before_constructor_publication() {
     let e = engine();
     let root = e.logical_root(&KVMap::new());
     // The pin refuses the first two with "Type mismatch" (a sort is not `Nat`, `Bad : Type`
     // is not `Nat`): rigid mismatches, refused at elaboration here too (fln-azxg). The other
-    // three are the pin's "Invalid universe level in constructor"; here K1 refuses them.
+    // cases are the pin's "Invalid universe level in constructor"; here K1 refuses them.
     let elaboration = ("elaboration", false, 1);
     let kernel = ("kernel-rejection", true, 1);
     for (source, stage) in [
@@ -373,6 +407,14 @@ fn discarded_type_assertions_are_checked_before_constructor_publication() {
         ),
         (
             "inductive Bad (A : Type) where | mk (T : Type) : (Bad : Type -> Type) A",
+            kernel,
+        ),
+        (
+            "inductive Bad (A : Type) where | mk (T : Type) : (Bad A : Type)",
+            kernel,
+        ),
+        (
+            "inductive Bad where | step (prev : (Bad : Type)) | pack (A : Type)",
             kernel,
         ),
     ] {

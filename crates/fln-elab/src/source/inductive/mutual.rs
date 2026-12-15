@@ -32,7 +32,7 @@ fn generated(name: &Name) -> bool {
             && name.parent() == Name::from_components(["_fln_source"]))
 }
 
-fn family_type(
+pub(super) fn family_type(
     header: &Header<'_>,
     level: &Level,
     budget: RecordBudget,
@@ -270,7 +270,6 @@ fn elaborate_mutual_core(
             explicit = Some(level.clone());
         }
     }
-    let provisional = explicit.clone().unwrap_or_else(Level::one);
     let ids: Vec<_> = (0..headers.len())
         .map(|i| {
             FVarId(Name::num(
@@ -279,10 +278,8 @@ fn elaborate_mutual_core(
             ))
         })
         .collect();
-    let initial_types = headers
-        .iter()
-        .map(|h| family_type(h, &provisional, budget))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut provisionals = Vec::new();
+    let mut allows_prop = true;
     let family_names: Vec<_> = headers.iter().map(|h| h.name.clone()).collect();
     let protected_families: Vec<_> = headers
         .iter()
@@ -292,7 +289,18 @@ fn elaborate_mutual_core(
     let mut all_bodies = Vec::new();
     let mut inferred = Level::one();
     let mut base = LocalContext::new();
-    for (i, h) in headers.iter_mut().enumerate() {
+    for i in 0..headers.len() {
+        // The siblings share a result sort, but each elaborator owns its
+        // own universe store. Never export a hole to the next context.
+        let provisional = match &explicit {
+            Some(level) => level.clone(),
+            None => headers[i].context.level()?,
+        };
+        let initial_types = headers
+            .iter()
+            .map(|h| family_type(h, &provisional, budget))
+            .collect::<Result<Vec<_>, _>>()?;
+        let h = &mut headers[i];
         h.context.txn.env = auxiliary_environment.clone();
         h.context.aux_names = aux_names.clone();
         h.context.protected_declarations = protected_families.clone();
@@ -317,20 +325,16 @@ fn elaborate_mutual_core(
         auxiliary_environment = h.context.txn.env.clone();
         aux_names = h.context.aux_names.clone();
         auxiliary_declarations.append(&mut h.context.auxiliary_declarations);
-        // A universe hole only a constructor mentions stays refused, as in a single family.
-        for ctor in &mut result.constructors {
-            for field in &mut ctor.fields {
-                field.type_ = h.context.instantiate(&field.type_)?;
-                h.context
-                    .require_resolved(std::slice::from_ref(&field.type_))?;
-            }
-        }
-        if h.context
-            .instantiate(&Expr::sort(result.inferred.clone()))?
-            .has_level_mvar()
-        {
-            return Err(failure(SourceInferenceError::UnresolvedUniverses));
-        }
+        let (fixed, member_allows_prop) = constructor_universes(
+            &mut h.context,
+            &provisional,
+            &mut result.inferred,
+            &mut result.field_universes,
+            scope,
+        )?;
+        explicit = fixed;
+        allows_prop &= member_allows_prop;
+        provisionals.push(provisional);
         inferred = Level::max(inferred, result.inferred.clone()).map_err(|_| invalid())?;
         for name in &h.context.level_params {
             if !levels.contains(name) {
@@ -341,6 +345,37 @@ fn elaborate_mutual_core(
     }
     for header in &mut headers {
         header.context.txn.env = auxiliary_environment.clone();
+    }
+    let result_level = if let Some(level) = explicit {
+        level
+    } else if allows_prop
+        && prop_candidate(
+            &mut headers[0].context,
+            &all_bodies
+                .iter()
+                .map(|body| {
+                    (
+                        body.constructors.as_slice(),
+                        body.field_universes.as_slice(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            &ids,
+        )?
+    {
+        Level::zero()
+    } else {
+        inferred.normalize()
+    };
+    for ((h, body), provisional) in headers.iter_mut().zip(&mut all_bodies).zip(&provisionals) {
+        settle_result_sort(&mut h.context, provisional, &result_level)?;
+        for ctor in &mut body.constructors {
+            for field in &mut ctor.fields {
+                field.type_ = h.context.instantiate(&field.type_)?;
+                h.context
+                    .require_resolved(std::slice::from_ref(&field.type_))?;
+            }
+        }
     }
     // The pin promotes a prefix of indices fixed across the whole block to
     // parameters (`fixedIndicesToParams` over every member): measured at the pin,
@@ -398,25 +433,6 @@ fn elaborate_mutual_core(
                 }));
         }
     }
-    let result_level = if let Some(explicit) = explicit {
-        explicit
-    } else if prop_candidate(
-        &mut headers[0].context,
-        &all_bodies
-            .iter()
-            .map(|body| {
-                (
-                    body.constructors.as_slice(),
-                    body.field_universes.as_slice(),
-                )
-            })
-            .collect::<Vec<_>>(),
-        &ids,
-    )? {
-        Level::zero()
-    } else {
-        inferred.normalize()
-    };
     let final_types = headers
         .iter()
         .map(|h| family_type(h, &result_level, budget))
