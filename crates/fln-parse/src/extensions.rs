@@ -143,18 +143,8 @@ pub fn notation_application_head(command: &Syntax) -> Option<&Name> {
     let [Syntax::Ident { val: head, .. }, args] = node_args(rhs)? else {
         return None;
     };
-    let mut operands = BTreeSet::new();
-    for item in null_args(items)? {
-        if kind_is(item, &["Lean", "Parser", "Command", "identPrec"]) {
-            let Syntax::Ident { val, .. } = node_args(item)?.first()? else {
-                return None;
-            };
-            if val == head || !operands.insert(val) {
-                return None;
-            }
-        }
-    }
-    if operands.is_empty() {
+    let mut operands = notation_operands(items)?;
+    if operands.contains(head) {
         return None;
     }
     for arg in null_args(args)? {
@@ -166,6 +156,85 @@ pub fn notation_application_head(command: &Syntax) -> Option<&Name> {
         }
     }
     operands.is_empty().then_some(head)
+}
+
+fn notation_operands(items: &Syntax) -> Option<BTreeSet<&Name>> {
+    let mut operands = BTreeSet::new();
+    for item in null_args(items)? {
+        if kind_is(item, &["Lean", "Parser", "Command", "identPrec"]) {
+            let Syntax::Ident { val, .. } = node_args(item)?.first()? else {
+                return None;
+            };
+            if !operands.insert(val) {
+                return None;
+            }
+        }
+    }
+    (!operands.is_empty()).then_some(operands)
+}
+
+impl FileGrammar {
+    /// A composition quotes the earlier operators' syntax, including the
+    /// parentheses. Do not expand it here: their dispatch belongs to the use.
+    /// Every leaf must be a distinct operand, with no new free identifiers.
+    pub fn is_notation_composition(
+        &self,
+        command: &Syntax,
+        exported: impl Fn(&Name) -> bool,
+    ) -> bool {
+        if !kind_is(command, &["Lean", "Parser", "Command", "notation"]) {
+            return false;
+        }
+        let Some([_, _, _, _, _, _, _, items, _, rhs]) = node_args(command) else {
+            return false;
+        };
+        let Some(mut operands) = notation_operands(items) else {
+            return false;
+        };
+        let rules = self.active_template_rules();
+        let mut pending = vec![rhs];
+        let mut has_operator = false;
+        while let Some(term) = pending.pop() {
+            match term {
+                Syntax::Ident { val, .. } if operands.remove(val) => {}
+                Syntax::Node { args, .. }
+                    if kind_is(term, &["Lean", "Parser", "Term", "paren"]) =>
+                {
+                    let [_, body, _] = args.as_slice() else {
+                        return false;
+                    };
+                    pending.push(body);
+                }
+                Syntax::Node { kind, args, .. } => {
+                    let Some(rule) = rules.get(kind) else {
+                        return false;
+                    };
+                    if !rule.prechecked || !rule.fallbacks.is_empty() || !exported(kind) {
+                        return false;
+                    }
+                    has_operator = true;
+                    // Both mixfix and identPrec record direct operands in
+                    // parser order. Consume each path exactly once.
+                    let mut variables = rule.variables.iter().peekable();
+                    for (index, arg) in args.iter().enumerate() {
+                        if variables
+                            .next_if(|(path, _)| path.as_slice() == [index])
+                            .is_some()
+                        {
+                            pending.push(arg);
+                        } else if !matches!(arg, Syntax::Atom { .. }) {
+                            return false;
+                        }
+                    }
+                    if variables.next().is_some() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        has_operator && operands.is_empty()
+    }
 }
 
 /// Validate the conversions for the command and retain the pin's grouping

@@ -37,6 +37,36 @@ fn module_mixfix_preflight_tracks_each_registration_without_exporting_code() {
 }
 
 #[test]
+fn exported_compositions_require_checked_operators_and_account_for_all_operands() {
+    let module = Name::from_components(["Mix"]);
+    let imports = [Name::from_components(["Init", "Coe"])];
+    let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+    for command in [
+        r#"macro "max" : prec => `(prec| 1024)"#,
+        r#"notation:max "¬" p:40 => Not p"#,
+        r#"notation:50 a:50 " ∈ " b:50 => Membership.mem b a"#,
+        r#"notation:50 a:50 " ∉ " b:50 => ¬ (a ∈ b)"#,
+    ] {
+        assert!(
+            grammar.preflight_declaration(command.as_bytes()).unwrap(),
+            "{command}"
+        );
+    }
+    assert_eq!(grammar.preflight_macros.len(), 4);
+    assert!(grammar.preflight_macros[3].uses_raw_coercions);
+    assert!(grammar.own_macros.is_empty());
+    for rhs in ["¬ (a ∈ a)", "¬ (a ∈ missing)", "¬ a", "¬ (f a b)"] {
+        let command = format!(r#"notation:50 a:50 " <!!> " b:50 => {rhs}"#);
+        assert!(
+            grammar.preflight_declaration(command.as_bytes()).is_err(),
+            "{rhs}"
+        );
+        assert_eq!(grammar.preflight_macros.len(), 4);
+        assert_eq!(grammar.export_native().unwrap().declarations.len(), 4);
+    }
+}
+
+#[test]
 fn module_notation_requires_a_global_application_of_each_operand_once() {
     let module = Name::from_components(["Mix"]);
     let imports = [Name::from_components(["Init", "Notation"])];

@@ -782,6 +782,7 @@ infix:50 (name := plainSub) " <--> " => Nat.sub
 prefix:75 (name := before) "+++" => Nat.succ
 postfix:90 (name := after) "+++" => Nat.succ
 @[inherit_doc] notation:64 (name := reverseSub) a:65 " <~> " b:65 => Nat.sub b a
+notation:64 (name := nextReverseSub) a:65 " <~~> " b:65 => +++ (a <~> b)
 "#;
     const USE: &str = r#"module
 prelude
@@ -793,6 +794,7 @@ theorem leftOk : Eq (9 <<-> 5 <<-> 2) 2 := rfl
 theorem plainOk : Eq (9 <--> 2) 7 := rfl
 theorem nestedOk : Eq (+++ (2 +++)) 4 := rfl
 theorem reverseOk : Eq (2 <~> 9) 7 := rfl
+theorem composedOk : Eq (2 <~~> 9) 8 := rfl
 theorem appOk : Eq (Nat.pred 0 +++) 1 := rfl
 "#;
     std::thread::Builder::new()

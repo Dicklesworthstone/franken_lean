@@ -11,16 +11,19 @@ pub(in crate::extensions) fn macro_command_requirements(
     builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
 ) -> Result<(ScalarMacroCoercions, Vec<MacroRuleRegistration>), &'static str> {
     let mut compiler = Compiler::new(builtin);
-    if notation_application_head(command).is_some() {
-        // elabNotation generates a term quotation in macro_rules, plus an
-        // app_unexpander whose withRef argument is a typed identifier.
-        // Both typed values must retain their raw syntax at the use site.
+    let direct = notation_application_head(command).is_some();
+    if direct || kind_is(command, &["Lean", "Parser", "Command", "notation"]) {
+        // elabNotation always generates a term quotation. Only the direct
+        // head form here also generates an app_unexpander with a typed
+        // identifier passed to withRef (Notation.lean, mkUnexpander).
         let term = Name::from_components(["term"]);
         compiler.kind_literals.insert(term.clone());
         compiler.raw_results.insert(term);
-        compiler
-            .raw_results
-            .insert(Name::from_components(["ident"]));
+        if direct {
+            compiler
+                .raw_results
+                .insert(Name::from_components(["ident"]));
+        }
         return Ok((requirements(compiler), Vec::new()));
     }
     if kind_is(command, &["Lean", "Parser", "Command", "macro_rules"]) {

@@ -1190,6 +1190,15 @@ impl SourceGrammar {
         let notation = fln_parse::extensions::notation_application_head(syntax);
         let public_macro = (macro_rules
             || notation.is_some()
+            || (self.module_system
+                && self.file.is_notation_composition(syntax, |kind| {
+                    self.own_macros
+                        .iter()
+                        .chain(&self.preflight_macros)
+                        .any(|entry| {
+                            entry.key == *kind && entry.scope.is_none() && entry.rule.prechecked
+                        })
+                }))
             || syntax.kind()
                 == Some(&Name::from_components([
                     "Lean", "Parser", "Command", "macro",
