@@ -208,7 +208,11 @@ def countIf : Bool → Steps n → Nat
     assert!(!base.environment().contains(&name("countIf.eq_1")));
     let refused = reject(&base, &format!("{statement} := rfl"));
     assert!(refused.starts_with("elaboration"), "{refused}");
-    for proof in ["countIf.eq_1 xs", "by rw [countIf]"] {
+    for proof in [
+        "countIf.eq_1 xs",
+        "by rw [countIf]",
+        "by simp only [countIf]",
+    ] {
         let after = check(&base, &format!("{statement} := {proof}"));
         for theorem in ["countIf.eq_1", "countIf.eq_2", "countIf.eq_3", "zero"] {
             assert!(matches!(
@@ -216,7 +220,24 @@ def countIf : Bool → Steps n → Nat
                 Some(ConstantInfo::Thm(_))
             ));
         }
+        // Selecting this family in one simp call does not register it as
+        // a nonrecursive definition for persistent simp export.
+        assert!(
+            fln_elab::source::scope::simp::equations::prepare_pattern_owned(
+                after.environment(),
+                &name("countIf"),
+                limits().admission.kernel
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
+    let collision = unrelated_theorem(&base, "countIf.eq_1");
+    let refused = reject(
+        &collision,
+        &format!("{statement} := by simp only [countIf]"),
+    );
+    assert!(refused.contains("UnsupportedDeclaration"), "{refused}");
     let refused = reject(
         &base,
         "theorem wrong (xs : Steps n) : countIf false xs = 1 := countIf.eq_1 xs",

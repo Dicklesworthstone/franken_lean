@@ -252,6 +252,17 @@ theorem misuse {n : Nat} (a : Nat) (xs : V n) : hd (V.cons a xs) = a := hd.eq_1 
 /// `Lean.Meta.Match.MatchEqs` and the names `Lean.Meta.Split`'s `unifyEqs` leaves.
 const MATCHED: &[(&str, &str, &str)] = &[
     (
+        "simp_uses_a_nonreflexive_recursive_equation",
+        "def down : Nat → Nat → Nat
+  | 0, y => y
+  | _+1, 0 => 0
+  | n+1, y+1 => down (n+1) y
+theorem left (y : Nat) : down 0 y = y := by simp only [down]
+theorem right : down 2 1 = 0 := by simp only [down]
+",
+        "",
+    ),
+    (
         "mutual_nested_equations",
         "inductive RTree (α : Type u) : Type u where
   | node : α → (Bool → RTree α) → List (RTree α) → RTree α

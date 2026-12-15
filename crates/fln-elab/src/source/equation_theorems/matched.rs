@@ -36,6 +36,34 @@ use fln_env::constants::{ConstantInfo, ConstantVal, DefinitionVal, TheoremVal};
 /// one `Nat` layer per unit costs one split each.
 const MAX_DEPTH: usize = 160;
 
+/// Reconstruct the family selected by an explicit simp argument for
+/// comparison with the admitted theorems. Unlike persistent registration,
+/// this can also reuse structural equations. They need not be reflexive
+/// even when the original match reaches an alternative.
+pub(in crate::source) fn explicit_pattern_equation_candidates(
+    env: &Environment,
+    name: &Name,
+    kernel: Budget,
+) -> Result<Option<Vec<Declaration>>, NatDefinitionElabError> {
+    if !scope::structurally_recursive(env, name) {
+        return super::pattern_equation_candidates(env, name, kernel);
+    }
+    let Some(definition) = super::safe_definition(env, name) else {
+        return Ok(None);
+    };
+    if super::is_matcher_name(name) {
+        return Ok(None);
+    }
+    let Some(record) = journal::find(env, name)? else {
+        return Ok(None);
+    };
+    let mut context = Context::new(env, kernel);
+    if context.proposition_typed(definition)? {
+        return Ok(None);
+    }
+    context.matched_equations(definition, &record).map(Some)
+}
+
 fn scope_error() -> NatDefinitionElabError {
     failure(SourceInferenceError::Scope)
 }

@@ -673,7 +673,7 @@ pub fn prepare_pattern_owned(
     origin: &Name,
     kernel: Budget,
 ) -> Result<Vec<(Declaration, bool)>, NatDefinitionElabError> {
-    Ok(checked_patterns(env, origin, kernel)?
+    Ok(checked_patterns(env, origin, kernel, false)?
         .into_iter()
         .map(|(theorem, existing)| (Declaration::Thm(theorem), existing))
         .collect())
@@ -691,7 +691,7 @@ pub(in crate::source) fn admitted_patterns(
     {
         return Ok(Vec::new());
     }
-    let equations = checked_patterns(env, origin, kernel)?;
+    let equations = checked_patterns(env, origin, kernel, true)?;
     if equations.iter().any(|(_, existing)| !existing) {
         return Ok(Vec::new());
     }
@@ -705,6 +705,7 @@ fn checked_patterns(
     env: &Environment,
     origin: &Name,
     kernel: Budget,
+    explicit: bool,
 ) -> Result<Vec<(TheoremVal, bool)>, NatDefinitionElabError> {
     let mut meter = super::export::Meter {
         remaining: MAX_WORK,
@@ -722,18 +723,22 @@ fn checked_patterns(
     {
         return Ok(Vec::new());
     }
-    let candidates =
-        match crate::source::equation_theorems::pattern_equation_candidates(env, origin, kernel) {
-            Ok(Some(candidates)) => candidates,
-            // The recorded matcher may still be outside the existing producer's
-            // capability. Preserve source unfolding in that case; resource and
-            // malformed-state errors are not optional capabilities.
-            Ok(None)
-            | Err(NatDefinitionElabError::Inference(SourceInferenceError::EquationTheorem(_))) => {
-                return Ok(Vec::new());
-            }
-            Err(error) => return Err(error),
-        };
+    let candidates = if explicit {
+        equation_theorems::matched::explicit_pattern_equation_candidates(env, origin, kernel)
+    } else {
+        equation_theorems::pattern_equation_candidates(env, origin, kernel)
+    };
+    let candidates = match candidates {
+        Ok(Some(candidates)) => candidates,
+        // The recorded matcher may still be outside the existing producer's
+        // capability. Preserve source unfolding in that case; resource and
+        // malformed-state errors are not optional capabilities.
+        Ok(None)
+        | Err(NatDefinitionElabError::Inference(SourceInferenceError::EquationTheorem(_))) => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
     let mut prepared = Vec::new();
     for candidate in candidates {
         charge(&mut meter.remaining, 1).map_err(failure_set)?;
