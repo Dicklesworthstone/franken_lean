@@ -54,18 +54,24 @@ fn app(f: Expr, args: impl IntoIterator<Item = Expr>) -> Expr {
     args.into_iter().fold(f, Expr::app)
 }
 
-pub fn existential_seed_declarations() -> [Declaration; 2] {
+// The anonymous arrow binder in Init.Core's predicate and minor premise.
+fn arrow(domain: Expr, codomain: Expr) -> Expr {
+    Expr::forall_e(
+        Name::num(name("a._@._internal._hyg"), 0),
+        domain,
+        codomain,
+        BinderInfo::Default,
+    )
+}
+
+pub(super) fn existential_seed_declarations() -> [Declaration; 2] {
     let u_name = name("u");
     let u = Level::param(u_name.clone());
     let implicit = BinderInfo::Implicit;
     let explicit = BinderInfo::Default;
-    let alpha = local("A", Expr::sort(u.clone()), implicit);
+    let alpha = local("α", Expr::sort(u.clone()), implicit);
     let witness = local("w", fv(&alpha), explicit);
-    let predicate = local(
-        "p",
-        close(&[&witness], Expr::sort(Level::zero()), false),
-        explicit,
-    );
+    let predicate = local("p", arrow(fv(&alpha), Expr::sort(Level::zero())), explicit);
     let evidence = local("h", Expr::app(fv(&predicate), fv(&witness)), explicit);
     let family = inductive_with_field_universes(
         &InductiveSpec {
@@ -88,14 +94,24 @@ pub fn existential_seed_declarations() -> [Declaration; 2] {
     let mut predicate = predicate;
     predicate.binder_info = implicit;
     let result = local("b", Expr::sort(Level::zero()), implicit);
+    // Init.Core states the major premise with an eta-expanded predicate.
+    // Keep that binder in the public type. The proof uses the ordinary
+    // small recursor, with the result restricted to Prop.
+    let x = local("x", fv(&alpha), explicit);
+    let eta = close(&[&x], Expr::app(fv(&predicate), fv(&x)), true);
     let exists = app(
         Expr::const_(name("Exists"), vec![u.clone()]),
-        [fv(&alpha), fv(&predicate)],
+        [fv(&alpha), eta],
     );
-    let major = local("major", exists, explicit);
+    let major = local("h₁", exists, explicit);
+    let a = local("a", fv(&alpha), explicit);
     let minor = local(
-        "minor",
-        close(&[&witness, &evidence], fv(&result), false),
+        "h₂",
+        close(
+            &[&a],
+            arrow(Expr::app(fv(&predicate), fv(&a)), fv(&result)),
+            false,
+        ),
         explicit,
     );
     let motive = close(&[&major], fv(&result), true);

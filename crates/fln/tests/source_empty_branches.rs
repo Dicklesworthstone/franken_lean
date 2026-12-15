@@ -76,16 +76,6 @@ fn empty_branches_and_functions_pass_both_checkers() {
             .unwrap()
             .into_complete()
             .unwrap();
-    let engine = engine
-        .check_source_files(
-            &[b"universe u\ninductive Exists {A : Sort u} (p : A -> Prop) : Prop where | intro (w : A) (h : p w)"],
-            &KVMap::new(),
-            SourceCheckLimits::new(EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK))),
-        )
-        .expect("admit the ordinary Exists declaration for the minimal-seed fixture")
-        .into_complete()
-        .expect("both checkers admit Exists")
-        .engine;
     verify(&engine, STACK);
 }
 

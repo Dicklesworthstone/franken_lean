@@ -133,12 +133,12 @@ fn recursive_calls_inside_pattern_functions_cannot_evade_structural_checks() {
 fn pattern_functions_preserve_small_elimination_restrictions() {
     reject(
         "inductive Witness (A : Type) where | intro (x : A)\n\
- inductive Exists (A : Type) : Prop where | intro (x : A)\n\
- def extract (A : Type) : Exists A -> A := fun | .intro x => x",
+ inductive Hidden (A : Type) : Prop where | intro (x : A)\n\
+ def extract (A : Type) : Hidden A -> A := fun | .intro x => x",
     );
     check(
-        "inductive Exists (A : Type) (P : A -> Prop) : Prop where | intro (x : A) (h : P x)\n\
- theorem preserve (A : Type) (P : A -> Prop) : Exists A P -> Exists A P := fun | .intro x h => Exists.intro x h",
+        "inductive Packed (A : Type) (P : A -> Prop) : Prop where | intro (x : A) (h : P x)\n\
+ theorem preserve (A : Type) (P : A -> Prop) : Packed A P -> Packed A P := fun | .intro x h => Packed.intro x h",
     );
 }
 #[test]

@@ -1376,28 +1376,33 @@ fn bare_binders_are_read_as_explicit_binders() {
     }
 }
 
-/// `a <|> b` (`HOrElse.hOrElse a fun _ => b`) and `exists e, …` (a macro for
-/// `refine ⟨e, …, ?_⟩; try trivial`) parse as the pin's trees; the checker reads neither, so it
-/// refuses both files, which the pin accepts.
+/// The seeded checker still lacks the pin's `HOrElse.hOrElse` elaboration.
 #[test]
-fn or_else_and_exists_are_refused_not_misread() {
+fn or_else_reports_a_missing_capability() {
     let (engine, limits) = engine();
-    for source in [
+    elaboration_error(
+        &engine,
+        limits,
         "def oe (a b : Option Nat) : Option Nat := a <|> b\n",
-        "theorem ex2 : ∃ a b : Nat, a + b = 3 := by exists 1, 2\n",
-    ] {
-        assert!(
-            !matches!(
-                engine.check_source_files(
-                    &[source.as_bytes()],
-                    &KVMap::new(),
-                    SourceCheckLimits::new(limits),
-                ),
-                Ok(fln::Outcome::Complete(_))
-            ),
-            "{source}"
-        );
-    }
+        ("capability", false, 5),
+    );
+}
+
+#[test]
+fn exists_tactic_checks_the_obligation_after_both_witnesses() {
+    check("theorem ex2 : ∃ a b : Nat, a + b = 3 := by exists 1, 2\n");
+    let (engine, limits) = engine();
+    assert_eq!(
+        elaboration_error(
+            &engine,
+            limits,
+            "theorem ex2 : ∃ a b : Nat, a + b = 3 := by exists 1, 3\n",
+            ("elaboration", false, 1),
+        ),
+        NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+            TacticError::UnsolvedGoals { count: 1 },
+        )),
+    );
 }
 
 /// `|>` and `<|` share precedence `min`, and `|>`'s right operand is `term:min1`, so
@@ -1850,8 +1855,7 @@ fn a_declaration_where_body_is_its_structure_instance() {
 
 /// `∀ n ≠ k, p` is `∀ n, n ≠ k → p`, the pin's `macro_rules` in `Init/BinderPredicates.lean`:
 /// a hypothesis of the hand-written expansion proves the notation exactly, and its twin with
-/// another bound is refused. (The seed has no `Exists`, and its `<` is the scalar `Nat.decLt`
-/// rather than `LT.lt`, so `∃` and `<` are covered by their parse rows only.)
+/// another bound is refused. The existential form uses conjunction.
 #[test]
 fn a_binder_predicate_is_its_hypothesis() {
     check("theorem same (h : ∀ n, n ≠ (0 : Nat) → n = n) : ∀ n ≠ (0 : Nat), n = n := h\n");
@@ -1867,6 +1871,18 @@ fn a_binder_predicate_is_its_hypothesis() {
             Ok(fln::Outcome::Complete(_))
         ),
         "{source}"
+    );
+}
+
+#[test]
+fn existential_binder_predicate_preserves_its_bound_and_conjunction() {
+    check("theorem same (h : ∃ n : Nat, n ≠ 0 ∧ n = n) : ∃ n ≠ (0 : Nat), n = n := h\n");
+    let (engine, limits) = engine();
+    elaboration_error(
+        &engine,
+        limits,
+        "theorem other (h : ∃ n : Nat, n ≠ 0 ∧ n = n) : ∃ n ≠ (1 : Nat), n = n := h\n",
+        ("elaboration", false, 1),
     );
 }
 

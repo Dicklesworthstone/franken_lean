@@ -446,7 +446,6 @@ def untouched : String := "not marked"
 #[test]
 fn identifier_rules_preserve_binder_declaration_and_field_names() {
     let source = r#"
-inductive Exists.{u} {A : Sort u} (P : A -> Prop) : Prop where | intro (w : A) (h : P w)
 macro_rules | `(magic) => `(7)
 def magic : Nat := 9
 def binder (magic : Nat) : Nat := 3

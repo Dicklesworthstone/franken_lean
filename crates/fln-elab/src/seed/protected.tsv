@@ -49,6 +49,10 @@ Div.rec	unprotected
 Eq	unprotected
 Eq.rec	unprotected
 Eq.refl	unprotected
+Exists	unprotected
+Exists.elim	unprotected
+Exists.intro	unprotected
+Exists.rec	unprotected
 False	unprotected
 False.elim	unprotected
 False.rec	unprotected

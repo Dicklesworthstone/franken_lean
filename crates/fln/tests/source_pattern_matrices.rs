@@ -282,8 +282,8 @@ fn unselected_nested_branches_cannot_hide_bad_source() {
 #[test]
 fn proof_family_restrictions_survive_matrix_compilation() {
     reject(
-        "inductive Exists (A : Type) (P : A -> Prop) : Prop where | intro (x : A) (h : P x)
-      def leak (A : Type) (P : A -> Prop) (h : Exists A P) (b : Bool) : A := match h, b with
+        "inductive Packed (A : Type) (P : A -> Prop) : Prop where | intro (x : A) (h : P x)
+      def leak (A : Type) (P : A -> Prop) (h : Packed A P) (b : Bool) : A := match h, b with
       | .intro x evidence, true => x
       | .intro x evidence, false => x",
     );

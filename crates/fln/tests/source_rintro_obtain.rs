@@ -85,21 +85,46 @@ fn recursive_introductions_and_obtained_witnesses_pass_both_checkers() {
             .unwrap()
             .into_complete()
             .unwrap();
-    // The bounded seed intentionally has no Exists. Admit its ordinary
-    // polymorphic declaration for these source fixtures; imported testing
-    // below still uses the actual Reference declaration and full metadata.
-    assert!(
-        !engine
-            .environment()
-            .contains(&fln::Name::from_components(["Exists"]))
-    );
-    let initialized = engine.check_source_files(
-        &[b"inductive Exists.{u} {A : Sort u} (P : A -> Prop) : Prop where | intro (w : A) (h : P w)"],
-        &KVMap::new(),
-        SourceCheckLimits::new(EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK))),
-    ).expect("source existential fixture admitted by both checkers")
-        .into_complete().expect("source existential fixture completes");
-    verify(&initialized.engine, STACK);
+    verify(&engine, STACK);
+}
+
+#[test]
+fn seeded_exists_eliminates_into_prop_and_keeps_witnesses_out_of_data() {
+    let admission = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = Engine::with_source_seed(admission)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let options = KVMap::new();
+    let root = engine.logical_root(&options);
+    let check = |source: &str| {
+        engine.check_source_files(
+            &[source.as_bytes()],
+            &options,
+            SourceCheckLimits::new(admission),
+        )
+    };
+    for source in [
+        "def leak (p : Nat → Prop) (h : Exists p) : Nat := Exists.elim h (fun x _ => x)",
+        "def leak (p : Nat → Prop) (h : Exists p) : Nat := match h with | .intro x _ => x",
+    ] {
+        let Err(error) = check(source) else {
+            panic!("expected a rejection for {source}");
+        };
+        assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
+        assert_eq!(engine.logical_root(&options), root);
+    }
+    let checked = check(
+        "universe u\n\
+         theorem pack {α : Sort u} (p : α → Prop) (a : α) (ha : p a) : Exists p := Exists.intro a ha\n\
+         theorem unpack {α : Sort u} (p : α → Prop) (b : Prop) (h : Exists p) (k : ∀ a, p a → b) : b := Exists.elim h k\n\
+         theorem witness : ∃ n : Nat, n = 0 := ⟨0, rfl⟩",
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    assert_eq!(checked.theorems, 3);
+    assert_eq!(engine.logical_root(&options), root);
 }
 
 #[test]
@@ -175,6 +200,25 @@ fn actual_imported_rcases_checks_introductions_and_obtained_witnesses() {
                 .expect("actual artifacts admitted through both checkers")
                 .into_complete()
                 .expect("actual import completes");
+            let seed = Engine::with_source_seed(EngineAdmissionLimits::new(
+                Budget::for_stack_bytes(STACK),
+            ))
+            .unwrap()
+            .into_complete()
+            .unwrap();
+            for label in ["Exists", "Exists.intro", "Exists.rec", "Exists.elim"] {
+                let name = Name::from_components(label.split('.'));
+                let actual = seed.environment().find(&name).expect("seed declaration");
+                let pinned = imported
+                    .engine
+                    .environment()
+                    .find(&name)
+                    .expect("Init declaration");
+                assert_eq!(actual.kind_name(), pinned.kind_name(), "{label}");
+                // Compare the full public signature, including binder names
+                // and annotations. The private match helper is not seeded.
+                assert_eq!(actual.constant_val(), pinned.constant_val(), "{label}");
+            }
             verify(&imported.engine, STACK);
         })
         .unwrap()

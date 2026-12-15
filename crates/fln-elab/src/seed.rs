@@ -29,6 +29,7 @@
 
 mod collections;
 mod decidable;
+mod exists;
 mod float;
 mod logic;
 mod logic_support;
@@ -803,6 +804,7 @@ pub fn source_seed_declarations_iter() -> impl Iterator<Item = Declaration> {
             declarations.next();
             SourceSeedBatch::Many(declarations)
         },
+        || SourceSeedBatch::Many(Vec::from(exists::existential_seed_declarations()).into_iter()),
         || {
             SourceSeedBatch::One(Some(
                 decidable_option::option_equality_decision_seed_declaration(),
@@ -946,6 +948,10 @@ mod tests {
             inhabited::function_inhabited_seed_declaration(true)
         );
         assert_eq!(
+            declarations[105..107],
+            exists::existential_seed_declarations()
+        );
+        assert_eq!(
             declarations.last(),
             Some(&decidable_option::option_equality_decision_seed_declaration())
         );
@@ -965,7 +971,7 @@ mod tests {
             .name("bounded-source-seed".into())
             .stack_size(64 * 1024)
             .spawn(move || {
-                assert_eq!(expected.len(), 106);
+                assert_eq!(expected.len(), 108);
                 // Include every boundary inside a multi-declaration batch and
                 // the exhausted iterator, not just a completed traversal.
                 for prefix in 0..=expected.len() {

@@ -90,12 +90,7 @@ fn search_constructs_nested_propositions_and_closed_data_without_default_lemmas(
 
 #[test]
 fn search_constructor_witnesses_share_backtracking_with_later_dependent_premises() {
-    // Exists is deliberately absent from the small source seed. Admit the
-    // ordinary polymorphic inductive rather than manufacturing seed evidence.
-    let base = check(
-        &engine(),
-        "inductive Exists.{u} {A : Sort u} (P : A -> Prop) : Prop where | intro (w : A) (h : P w)",
-    );
+    let base = engine();
     for source in [
         "theorem result (P : Nat -> Prop) (x y : Nat) (hx : P x) : Exists P := by solve_by_elim",
         "theorem result (P Q : Nat -> Prop) (x y : Nat) (hx : P x) (hy : Q x) : Exists (fun n => P n ∧ Q n) := by solve_by_elim",
