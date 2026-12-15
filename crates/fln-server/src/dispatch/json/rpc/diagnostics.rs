@@ -2,7 +2,7 @@
 //! The pin uses DiagnosticWith (TaggedText MsgEmbed). Plain text is a valid
 //! TaggedText; it must not be advertised as a retained proof or widget reference.
 use super::*;
-use crate::dispatch::{CallbackMessageClass, DiagnosticCompletion, classify_callback_message};
+use crate::dispatch::{DiagnosticCompletion, classify_callback_message, diagnostic_terminal};
 use std::collections::BTreeSet;
 
 const MAX_CALLBACK_BYTES: usize = 4 * 1024 * 1024;
@@ -101,8 +101,15 @@ fn range(value: &str) -> Result<(Position, Position), Refusal> {
     Ok((start, end))
 }
 
-impl Diagnostic {
-    fn decode(value: &str) -> Result<Self, Refusal> {
+/// The legacy publication callback permits message-only diagnostics.
+/// A widget needs an actual range before it can select a diagnostic by line.
+pub(in crate::dispatch) struct DiagnosticFields<'a> {
+    fields: Vec<(String, &'a str)>,
+    range: Option<(Position, Position)>,
+}
+
+impl<'a> DiagnosticFields<'a> {
+    fn decode(value: &'a str) -> Result<Self, Refusal> {
         let fields = members(value)?;
         let get = |key: &str| {
             fields
@@ -110,11 +117,11 @@ impl Diagnostic {
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| *value)
         };
-        let ordinary_range = range(get("range").ok_or("diagnostic has no range")?)?;
-        let full_range = match get("fullRange") {
-            None | Some("null") => ordinary_range,
-            Some(value) => range(value)?,
-        };
+        let ordinary_range = get("range").map(range).transpose()?;
+        let full_range = get("fullRange")
+            .filter(|value| *value != "null")
+            .map(range)
+            .transpose()?;
         let message = get("message").ok_or("diagnostic has no message")?;
         if decode_json_string_value(message).is_none() {
             return Err("native diagnostic message is not a valid string");
@@ -124,8 +131,18 @@ impl Diagnostic {
         {
             return Err("diagnostic severity is invalid");
         }
+        Ok(Self {
+            fields,
+            range: ordinary_range.map(|ordinary| full_range.unwrap_or(ordinary)),
+        })
+    }
+}
+
+impl Diagnostic {
+    fn from_fields(diagnostic: DiagnosticFields<'_>) -> Result<Self, Refusal> {
+        let full_range = diagnostic.range.ok_or("diagnostic has no range")?;
         let mut wire = String::from("{");
-        for (index, (key, value)) in fields.iter().enumerate() {
+        for (index, (key, value)) in diagnostic.fields.iter().enumerate() {
             if index != 0 {
                 wire.push(',');
             }
@@ -179,87 +196,21 @@ impl Batch {
         if total.is_none_or(|bytes| bytes > MAX_CALLBACK_BYTES) {
             return Err("diagnostic callback exceeds its byte budget");
         }
-        let mut diagnostics = None;
-        let mut outcome = None;
-        for notification in notifications {
-            match classify_callback_message(notification, uri) {
-                CallbackMessageClass::Invalid => return Err("invalid diagnostic callback output"),
-                CallbackMessageClass::Auxiliary => {}
-                CallbackMessageClass::DiagnosticOutcome(completion) => {
-                    if outcome.replace(completion).is_some() {
-                        return Err("duplicate diagnostic completion outcomes");
-                    }
-                }
-                CallbackMessageClass::CurrentDiagnostics => {
-                    let envelope = parse_envelope(notification)
-                        .map_err(|_| "invalid diagnostic notification")?;
-                    let raw = object(envelope.params)?;
-                    match direct_version(envelope.params) {
-                        VersionField::Missing => {}
-                        VersionField::Valid(current) if current == version => {}
-                        // Native projection has no editor version and emits
-                        // null. The synchronous workspace cache binds this
-                        // batch to the exact checked source/version; null has
-                        // the same meaning as an omitted optional version.
-                        VersionField::Invalid
-                            if matches!(object_field(raw, "version"), RawField::Value("null")) => {}
-                        _ => {
-                            return Err(
-                                "diagnostics do not belong to the current document version",
-                            );
-                        }
-                    }
-                    let RawField::Value(array) = object_field(raw, "diagnostics") else {
-                        return Err("diagnostic notification requires one diagnostics array");
-                    };
-                    if diagnostics.replace(Self::decode_array(array)?).is_some() {
-                        return Err("duplicate current-document diagnostic notifications");
-                    }
-                }
-            }
-        }
-        if outcome == Some(DiagnosticCompletion::Failed) {
-            return Err("diagnostic processing reached a non-authoritative terminal outcome");
-        }
-        match (diagnostics, outcome) {
-            (Some(batch), Some(DiagnosticCompletion::Complete))
-                if !batch.diagnostics.is_empty() =>
-            {
-                Err("zero-diagnostic outcome contradicts the diagnostic payload")
-            }
-            (Some(batch), _) => Ok(batch),
-            (None, Some(DiagnosticCompletion::Complete)) => Ok(Self::default()),
-            _ => Err("current diagnostic processing has no authoritative result"),
-        }
-    }
-
-    fn decode_array(array: &str) -> Result<Self, Refusal> {
-        let bytes = array.as_bytes();
-        let start = skip_ws(bytes, 0);
-        let end = parse_value_end(array, start, 0).ok_or("malformed diagnostics array")?;
-        if bytes.get(start) != Some(&b'[') || skip_ws(bytes, end) != bytes.len() {
-            return Err("diagnostics must be an array");
-        }
-        let mut cursor = skip_ws(bytes, start + 1);
+        let classes = notifications
+            .iter()
+            .map(|message| classify_callback_message(message, uri, version));
         let mut batch = Self::default();
-        if bytes.get(cursor) == Some(&b']') {
-            return Ok(batch);
-        }
-        loop {
+        let (completion, _) = diagnostic_terminal(classes, |fields| {
             if batch.diagnostics.len() >= MAX_DIAGNOSTICS {
                 return Err("diagnostic count exceeds its limit");
             }
-            let end = parse_value_end(array, cursor, 0).ok_or("malformed diagnostic")?;
-            batch
-                .diagnostics
-                .push(Diagnostic::decode(&array[cursor..end])?);
-            cursor = skip_ws(bytes, end);
-            match bytes.get(cursor) {
-                Some(b']') => return Ok(batch),
-                Some(b',') => cursor = skip_ws(bytes, cursor + 1),
-                _ => return Err("malformed diagnostics array"),
-            }
+            batch.diagnostics.push(Diagnostic::from_fields(fields)?);
+            Ok(())
+        })?;
+        if completion == DiagnosticCompletion::Failed {
+            return Err("diagnostic processing reached a non-authoritative terminal outcome");
         }
+        Ok(batch)
     }
 
     pub(in crate::dispatch) fn retained_bytes(&self) -> Option<usize> {
@@ -307,6 +258,29 @@ impl Batch {
         }
         result.push(']');
         Ok(result)
+    }
+}
+
+/// The envelope already established JSON syntax. Validate every element
+/// before publication, without constructing widget markup on the wire path.
+pub(in crate::dispatch) fn visit_array(
+    array: &str,
+    mut visit: impl FnMut(DiagnosticFields<'_>) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    let bytes = array.as_bytes();
+    let mut cursor = skip_ws(bytes, 1);
+    if bytes.get(cursor) == Some(&b']') {
+        return Ok(());
+    }
+    loop {
+        let end = parse_value_end(array, cursor, 0).ok_or("malformed diagnostic")?;
+        visit(DiagnosticFields::decode(&array[cursor..end])?)?;
+        cursor = skip_ws(bytes, end);
+        match bytes.get(cursor) {
+            Some(b']') => return Ok(()),
+            Some(b',') => cursor = skip_ws(bytes, cursor + 1),
+            _ => return Err("malformed diagnostics array"),
+        }
     }
 }
 

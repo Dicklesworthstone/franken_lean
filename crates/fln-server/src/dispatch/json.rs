@@ -5,6 +5,32 @@ include!("json/core.rs");
 
 mod edits;
 pub(super) use edits::{Position, byte_offset, position};
+
+/// A synchronous native check emits null in place of an editor version. Only
+/// an omitted or null version may inherit the checked snapshot's version.
+pub(super) fn diagnostic_version_matches(params: RawField<'_>, version: i64) -> bool {
+    match direct_version(params) {
+        VersionField::Missing => true,
+        VersionField::Valid(current) => current == version,
+        VersionField::Invalid => matches!(
+            params_object(params),
+            RawField::Value(raw) if object_field(raw, "version") == RawField::Value("null")
+        ),
+    }
+}
+
+/// The envelope parser has already verified the complete JSON value. Keep
+/// the exact array for the interactive diagnostic decoder.
+pub(super) fn diagnostic_array(params: RawField<'_>) -> Option<&str> {
+    let RawField::Value(raw) = params_object(params) else {
+        return None;
+    };
+    let RawField::Value(array) = object_field(raw, "diagnostics") else {
+        return None;
+    };
+    array.starts_with('[').then_some(array)
+}
+
 pub(super) fn query_position(params: RawField<'_>) -> Result<Position, &'static str> {
     let RawField::Value(params) = params_object(params) else {
         return Err("position parameters require an object");

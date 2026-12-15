@@ -117,7 +117,9 @@ pub fn classify_incoming_for_active_check(
     let Ok(envelope) = parse_envelope(text) else {
         return IncomingCheckAction::Barrier;
     };
-    if !matches!(&envelope.id, RequestIdField::Absent) {
+    // The FIFO consumer rejects an invalid envelope before handling an edit.
+    // Cancelling here would leave the current version with no replacement check.
+    if !is_notification(&envelope) {
         return IncomingCheckAction::Barrier;
     }
     let DecodedField::Valid(method) = &envelope.method else {
@@ -151,8 +153,8 @@ pub fn classify_incoming_for_active_check(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CallbackMessageClass {
-    CurrentDiagnostics,
+enum CallbackMessageClass<'a> {
+    CurrentDiagnostics(&'a str),
     DiagnosticOutcome(DiagnosticCompletion),
     Auxiliary,
     Invalid,
@@ -175,15 +177,15 @@ fn write_retention_outcome(output: &mut dyn Write, retention: RetentionOutcome) 
     Ok(())
 }
 
-fn classify_callback_message(message: &str, document_uri: &str) -> CallbackMessageClass {
+fn classify_callback_message<'a>(
+    message: &'a str,
+    document_uri: &str,
+    version: i64,
+) -> CallbackMessageClass<'a> {
     let Ok(envelope) = parse_envelope(message) else {
         return CallbackMessageClass::Invalid;
     };
-    if !matches!(
-        &envelope.jsonrpc,
-        DecodedField::Valid(version) if version == "2.0"
-    ) || !matches!(&envelope.id, RequestIdField::Absent)
-    {
+    if !is_notification(&envelope) {
         return CallbackMessageClass::Invalid;
     }
     let DecodedField::Valid(method) = &envelope.method else {
@@ -193,6 +195,16 @@ fn classify_callback_message(message: &str, document_uri: &str) -> CallbackMessa
         return CallbackMessageClass::Invalid;
     }
     match method.as_str() {
+        "$/lean/diagnosticOutcome"
+            if !json::diagnostic_version_matches(envelope.params, version)
+                || match direct_uri(envelope.params) {
+                    DecodedField::Missing => false,
+                    DecodedField::Valid(uri) => uri != document_uri,
+                    DecodedField::Invalid => true,
+                } =>
+        {
+            CallbackMessageClass::Invalid
+        }
         "$/lean/diagnosticOutcome" => match direct_authority(envelope.params) {
             // Canonical zero-diagnostic success is a four-part covenant: schema,
             // outcome:"complete", authority:true, AND an exact unsigned-zero
@@ -216,14 +228,62 @@ fn classify_callback_message(message: &str, document_uri: &str) -> CallbackMessa
                 CallbackMessageClass::Invalid
             }
         },
-        "textDocument/publishDiagnostics" => match direct_uri(envelope.params) {
-            DecodedField::Valid(uri) if uri == document_uri => {
-                CallbackMessageClass::CurrentDiagnostics
+        "textDocument/publishDiagnostics" => {
+            let DecodedField::Valid(uri) = direct_uri(envelope.params) else {
+                return CallbackMessageClass::Invalid;
+            };
+            let Some(array) = json::diagnostic_array(envelope.params) else {
+                return CallbackMessageClass::Invalid;
+            };
+            if uri.is_empty() {
+                CallbackMessageClass::Invalid
+            } else if uri != document_uri {
+                CallbackMessageClass::Auxiliary
+            } else if json::diagnostic_version_matches(envelope.params, version) {
+                CallbackMessageClass::CurrentDiagnostics(array)
+            } else {
+                CallbackMessageClass::Invalid
             }
-            DecodedField::Valid(_) => CallbackMessageClass::Auxiliary,
-            DecodedField::Missing | DecodedField::Invalid => CallbackMessageClass::Invalid,
-        },
+        }
         _ => CallbackMessageClass::Auxiliary,
+    }
+}
+
+/// Publication, diagnostic waits and the interactive cache must agree on
+/// which terminal belongs to this check, regardless of notification order.
+fn diagnostic_terminal<'a>(
+    classes: impl Iterator<Item = CallbackMessageClass<'a>>,
+    mut visit: impl FnMut(json::rpc::diagnostics::DiagnosticFields<'_>) -> Result<(), &'static str>,
+) -> Result<(DiagnosticCompletion, bool), &'static str> {
+    let mut diagnostics = None;
+    let mut outcome = None;
+    for class in classes {
+        let duplicate = match class {
+            CallbackMessageClass::Invalid => {
+                return Err("FrankenLean discarded malformed diagnostic callback output");
+            }
+            CallbackMessageClass::Auxiliary => continue,
+            CallbackMessageClass::CurrentDiagnostics(array) => diagnostics.replace(array).is_some(),
+            CallbackMessageClass::DiagnosticOutcome(done) => outcome.replace(done).is_some(),
+        };
+        if duplicate {
+            return Err(
+                "FrankenLean refused ambiguous diagnostic callback output with duplicate terminal message classes",
+            );
+        }
+    }
+    if let Some(array) = diagnostics {
+        json::rpc::diagnostics::visit_array(array, |fields| {
+            if outcome == Some(DiagnosticCompletion::Complete) {
+                return Err("zero-diagnostic outcome contradicts the diagnostic payload");
+            }
+            visit(fields)
+        })?;
+        Ok((outcome.unwrap_or(DiagnosticCompletion::Complete), true))
+    } else {
+        outcome
+            .map(|completion| (completion, false))
+            .ok_or("current diagnostic processing has no authoritative result")
     }
 }
 
@@ -254,65 +314,27 @@ fn check_document(
     };
     let classes = notifications
         .iter()
-        .map(|message| classify_callback_message(message, uri))
+        .map(|message| classify_callback_message(message, uri, version))
         .collect::<Vec<_>>();
-    let diagnostic_count = classes
-        .iter()
-        .filter(|class| **class == CallbackMessageClass::CurrentDiagnostics)
-        .count();
-    let outcomes = classes
-        .iter()
-        .filter_map(|class| match class {
-            CallbackMessageClass::DiagnosticOutcome(completion) => Some(*completion),
-            CallbackMessageClass::CurrentDiagnostics
-            | CallbackMessageClass::Auxiliary
-            | CallbackMessageClass::Invalid => None,
-        })
-        .collect::<Vec<_>>();
-    let invalid = classes.contains(&CallbackMessageClass::Invalid);
-    let ambiguous = diagnostic_count > 1 || outcomes.len() > 1;
-    let has_terminal = diagnostic_count == 1 || outcomes.len() == 1;
-    let completion = outcomes.first().copied().unwrap_or({
-        if diagnostic_count == 1 {
-            DiagnosticCompletion::Complete
-        } else {
-            DiagnosticCompletion::Failed
-        }
-    });
-    let callback_valid = !invalid && !ambiguous && has_terminal;
-
-    if invalid {
-        write_warning(
-            output,
-            "FrankenLean discarded malformed diagnostic callback output",
-        )?;
+    let terminal = diagnostic_terminal(classes.iter().copied(), |_| Ok(()));
+    if let Err(message) = terminal {
+        write_warning(output, message)?;
     }
-    if ambiguous {
-        write_warning(
-            output,
-            "FrankenLean refused ambiguous diagnostic callback output with duplicate terminal message classes",
-        )?;
-    }
-    for (notification, class) in notifications.into_iter().zip(classes) {
-        if callback_valid || class == CallbackMessageClass::Auxiliary {
+    for (notification, class) in notifications.iter().zip(classes) {
+        if terminal.is_ok() || class == CallbackMessageClass::Auxiliary {
             transport::write_message(output, notification.as_bytes())?;
         }
     }
-    if callback_valid {
-        if diagnostic_count == 0 || completion == DiagnosticCompletion::Failed {
-            write_protocol_message(output, clear_diagnostics_notification(uri))?;
-        }
-    } else {
+    let (completion, published) = terminal.unwrap_or((DiagnosticCompletion::Failed, false));
+    if !published || completion == DiagnosticCompletion::Failed {
         write_protocol_message(output, clear_diagnostics_notification(uri))?;
+    }
+    if terminal.is_err() {
         write_protocol_message(output, diagnostic_callback_failure_notification(uri))?;
     }
     write_protocol_message(output, file_progress_notification(uri, false))?;
     output.flush()?;
-    Ok(Some(if callback_valid {
-        completion
-    } else {
-        DiagnosticCompletion::Failed
-    }))
+    Ok(Some(completion))
 }
 
 fn complete_waits(output: &mut dyn Write, ids: Vec<RequestId>) -> io::Result<()> {
@@ -835,6 +857,10 @@ fn method(envelope: &Envelope<'_>, id: Option<&RequestId>) -> Result<String, Str
     }
 }
 
+fn is_notification(envelope: &Envelope<'_>) -> bool {
+    matches!(envelope.id, RequestIdField::Absent) && validate_version(envelope, None).is_ok()
+}
+
 fn validate_version(envelope: &Envelope<'_>, id: Option<&RequestId>) -> Result<(), String> {
     match &envelope.jsonrpc {
         DecodedField::Valid(version) if version == "2.0" => Ok(()),
@@ -1344,6 +1370,33 @@ mod tests {
             )]
         });
         (outcome, output, seen)
+    }
+
+    #[test]
+    fn only_dispatchable_notifications_can_supersede_an_active_check() {
+        use IncomingCheckAction::{Barrier, NonBarrier, Supersedes};
+        let classify = |prefix: &str, method: &str, version: &str| {
+            let frame = format!(
+                r#"{{{prefix}"method":"textDocument/{method}","params":{{"textDocument":{{"uri":"file:///A","version":{version}}}}}}}"#
+            );
+            classify_incoming_for_active_check(frame.as_bytes(), "file:///A", 3)
+        };
+        for method in ["didChange", "didClose"] {
+            for bad in [
+                "",
+                r#""jsonrpc":"1.0","#,
+                r#""jsonrpc":null,"#,
+                r#""jsonrpc":"2.0","json\u0072pc":"2.0","#,
+                r#""jsonrpc":"2.0","id":7,"#,
+            ] {
+                assert_eq!(classify(bad, method, "4"), Barrier, "{bad} {method}");
+            }
+            assert_eq!(classify(r#""jsonrpc":"2.0","#, method, "4"), Supersedes);
+        }
+        let valid = r#""jsonrpc":"2.0","#;
+        assert_eq!(classify(valid, "didChange", "3"), NonBarrier);
+        // A dispatchable change with a bad document version invalidates text.
+        assert_eq!(classify(valid, "didChange", "null"), Supersedes);
     }
 
     #[test]

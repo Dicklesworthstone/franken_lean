@@ -25,12 +25,18 @@ fn session() -> Vec<u8> {
 }
 
 fn run(outcome: &str) -> (ServerOutcome, Vec<String>) {
+    run_batch(&[outcome])
+}
+
+fn run_batch(messages: &[&str]) -> (ServerOutcome, Vec<String>) {
     let input = session();
     let mut reader = BufReader::new(input.as_slice());
     let mut output = Vec::new();
-    let outcome_message = outcome.to_string();
     let result = serve(&mut reader, &mut output, &mut |_, _| {
-        vec![outcome_message.clone()]
+        messages
+            .iter()
+            .map(|message| (*message).to_owned())
+            .collect()
     })
     .expect("serve framed protocol session");
 
@@ -49,7 +55,11 @@ fn canonical_complete(count: &str) -> String {
 }
 
 fn assert_failed_accounting(message: &str) {
-    let (outcome, frames) = run(message);
+    assert_failed_batch(&[message]);
+}
+
+fn assert_failed_batch(messages: &[&str]) {
+    let (outcome, frames) = run_batch(messages);
     assert!(outcome.clean);
     assert!(
         frames.iter().any(|frame| {
@@ -66,9 +76,103 @@ fn assert_failed_accounting(message: &str) {
             && frame.contains("\"diagnostics\":[]")
     }));
     assert!(
-        !frames.iter().any(|frame| frame == message),
+        !frames
+            .iter()
+            .any(|frame| messages.contains(&frame.as_str())),
         "invalid callback outcome must not be forwarded"
     );
+}
+
+fn publish(fields: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"file:///Accounting.lean",{fields}}}}}"#
+    )
+}
+
+#[test]
+fn stale_future_or_ambiguous_publications_cannot_release_a_wait() {
+    for fields in [
+        r#""version":0,"diagnostics":[]"#,
+        r#""version":2,"diagnostics":[]"#,
+        r#""version":"1","diagnostics":[]"#,
+        r#""version":null,"versi\u006fn":1,"diagnostics":[]"#,
+    ] {
+        assert_failed_accounting(&publish(fields));
+    }
+}
+
+#[test]
+fn publication_requires_one_diagnostics_array() {
+    for fields in [
+        r#""version":1"#,
+        r#""diagnostics":{}"#,
+        r#""diagnostics":null"#,
+        r#""diagnostics":[],"diagn\u006fstics":[]"#,
+    ] {
+        assert_failed_accounting(&publish(fields));
+    }
+}
+
+#[test]
+fn diagnostic_outcome_cannot_override_the_checked_document_or_version() {
+    for fields in [
+        r#""uri":"file:///Other.lean""#,
+        r#""uri":"file:///Accounting.lean","version":0"#,
+        r#""version":1,"v\u0065rsion":1"#,
+    ] {
+        let message = canonical_complete(&format!("0,{fields}"));
+        assert_failed_accounting(&message);
+    }
+}
+
+#[test]
+fn malformed_late_diagnostic_withholds_the_entire_publication() {
+    for bad in [
+        "null",
+        r#"{"message":false}"#,
+        r#"{"message":"one","mess\u0061ge":"two"}"#,
+        r#"{"message":"invalid position","range":{}}"#,
+        r#"{"message":"invalid severity","severity":8}"#,
+    ] {
+        let fields = format!(r#""diagnostics":[{{"message":"first"}},{bad}]"#);
+        assert_failed_accounting(&publish(&fields));
+    }
+}
+
+#[test]
+fn zero_count_and_nonempty_diagnostics_conflict_in_either_order() {
+    let complete = canonical_complete("0");
+    let message = publish(
+        r#""version":1,"diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"broken"}]"#,
+    );
+    assert_failed_batch(&[&message, &complete]);
+    assert_failed_batch(&[&complete, &message]);
+    let (_, frames) = run(&message);
+    assert!(frames.contains(&message));
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.contains(r#""id":"wait","result":{}"#))
+    );
+}
+
+#[test]
+fn current_and_unversioned_empty_publications_still_complete() {
+    for fields in [
+        r#""version":1,"diagnostics":[]"#,
+        r#""version":null,"diagnostics":[ ]"#,
+        r#""diagnostics":[]"#,
+    ] {
+        let message = publish(fields);
+        let (outcome, frames) = run_batch(&[&message, &canonical_complete("0")]);
+        assert!(outcome.clean);
+        assert!(frames.contains(&message));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.contains(r#""id":"wait","result":{}"#))
+        );
+    }
 }
 
 #[test]

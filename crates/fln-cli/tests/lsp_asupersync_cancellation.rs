@@ -228,6 +228,53 @@ impl LiveLsp {
 }
 
 #[test]
+fn rejected_change_cannot_cancel_the_only_check_of_the_open_version() {
+    let dir = scratch_dir("lsp-rejected-change");
+    let uri = file_uri(&dir.join("StillOpen.lean"));
+    let source = large_real_proof_with_trailing_error(80);
+    for door in [ServerDoor::FlnServeLsp, ServerDoor::LeanServer] {
+        let mut lsp = LiveLsp::start(door, dir.join(format!("{}.ndjson", door.label())));
+        lsp.send(&open_msg(&uri, 1, &source));
+        lsp.wait_for(|m| m.contains("$/lean/fileProgress") && m.contains("\"kind\":1"));
+        lsp.send(&format!(
+            r#"{{"jsonrpc":"1.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":2}},"contentChanges":[{{"text":"def x := 2"}}]}}}}"#,
+            q(&uri)
+        ));
+        lsp.send(&wait_msg("still-open", &uri, 1));
+        // Shutdown drains any stranded wait with an error, so a lost check
+        // fails immediately instead of hanging until the transport times out.
+        let (messages, logs) = lsp.finish();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("unsupported JSON-RPC version"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("\"id\":\"still-open\"") && m.contains("\"result\":{}")),
+            "{} lost the original diagnostic wait: {messages:#?}",
+            door.label()
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("publishDiagnostics") && m.contains("\"diagnostics\":[{"))
+        );
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("\"event\":\"region_completed\"")
+                    && line.contains("\"version\":1"))
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|line| line.contains("region_cancelled_and_drained"))
+        );
+    }
+}
+
+#[test]
 fn real_installed_lsp_active_cancellation_goal_and_recovery() {
     let dir = scratch_dir("lsp-active-cancel");
     let uri = file_uri(&dir.join("ActiveCancel.lean"));
