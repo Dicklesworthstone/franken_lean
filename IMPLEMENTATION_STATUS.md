@@ -25,7 +25,7 @@ The evidence matrix and Beads tracker remain authoritative where they carry stro
 
 ## Reality check, 2026-12-14
 
-**The closest product to shipping is a standalone auditor for compiled Lean modules. Keep the toolchain at research status.** The strongest evidence covers the contents of an installed v4.36.0 corpus. Native builds now check the original Prelude and Coe sources. Pinned Lean can import the resulting Prelude but fails to compile Coe against it. A user can already build, check and share a small proof across native, upstream and browser readers.
+**The closest product to shipping is a standalone auditor for compiled Lean modules. Keep the toolchain at research status.** The strongest evidence covers the contents of an installed v4.36.0 corpus. Native Lake can build logical objects for the original Prelude, Coe and four direct consumers. Pinned Lean can check proofs over those objects but fails to compile Coe against the native Prelude. A user can already build, check and share a small proof across native, upstream and browser readers.
 
 This assessment is for the maintainers deciding whether to publish a checker preview and where to spend the next engineering cycle. A source regression, a mismatch between ledger and fixture epochs, and a misleading command inventory all change that decision. Supersede this section when the pin changes or a reproducible release candidate replaces these measurements. Earlier reports below describe their original builds.
 
@@ -66,20 +66,43 @@ Only the short diagnostic input used qualified names. Commit `9b76daa9b` lets [d
 
 All 117 theorem names occur among the pin's 164. Of the retained build's 110 theorems, 109 remain theorems. The new build and the pin classify `Char.ofNatAux._private_1` as a definition. Eight additional generated theorems include `Nat.le.brecOn` and seven brecOn equations. The original 110-count acceptance criterion remains open.
 
-**The [T2 comparison](crates/fln-conformance/src/t2_differential.rs) found 119 fewer differing declarations in Prelude.** Both sides below use the same reader on local artifacts. The earlier build includes the private matcher revision in `5aad1e491` and the inherited cache checks in `251fe2ee4`. The new build carries five inline kinds through source admission, cached replay and export. It recovers 110 ordinary inline, seven always-inline and two no-inline tags. The explicit `private_decl%` helper also matches the pin's binder and kind. One owner accounted for multiple differences. The public residuals are nine theorem versus axiom projections, three extra noncomputable tags and the domain of `String.decEq.match_1`.
+**One shared public declaration in Prelude still differs at [T2](crates/fln-conformance/src/t2_differential.rs).** The first measurement includes `5aad1e491` and `251fe2ee4`. The middle measurement restores 110 ordinary inline, seven always-inline and two no-inline tags, plus the binder and kind of the explicit `private_decl%` helper. The last measurement includes the changes through `13c22c414`. All three use the same V1 comparison. Each differing declaration counts once even if several attributes differ.
 
-| Compared declarations | Native | Pin | Shared | Shared with T2 differences, earlier → new | Shared with T3 differences, both builds |
+| Compared declarations | Native | Pin | Shared | Shared with T2 differences, successive builds | Shared with T3 differences, successive builds |
 |---|---:|---:|---:|---:|---:|
-| Prelude public | 2,147 | 2,239 | 2,146 | 132 → 13 | 239 |
-| Prelude including companions | 2,203 | 2,352 | 2,202 | 136 → 17 | 371 |
-| Coe public | 158 | 158 | 158 | 2 → 0 | 12 |
-| Coe including companions | 158 | 158 | 158 | 2 → 0 | 15 |
+| Prelude public | 2,147 | 2,239 | 2,146 | 132 → 13 → 1 | 239 → 239 → 151 |
+| Prelude including companions | 2,203 | 2,352 | 2,202 | 136 → 17 → 4 | 371 → 371 → 283 |
+| Coe public | 158 | 158 | 158 | 2 → 0 → 0 | 12 → 12 → 0 |
+| Coe including companions | 158 | 158 | 158 | 2 → 0 → 0 | 15 → 15 → 3 |
+
+Nine generated theorems now export headers while retaining their checked proofs privately. Explicitly exposed simp proofs and realized equations remain available. Three smart-unfolding helpers shed inherited noncomputable tags. Private matchers preserve the default reducibility without exporting it. Five structural recursion helpers now derive binder styles from the value's lambdas. This matters for two functions with identical declared types. Equation columns introduce explicit binders, while a match over implicit header arguments retains the implicits. The [paired test](crates/fln/tests/source_course_of_values.rs) checks the owners, both helpers and their computed results.
+
+The remaining public mismatch is `String.decEq.match_1`. Lean gives that name to the inner equality match. The native helper matches the outer strings. The three additional private differences concern `Lean.extractImported.match_1`, `Lean.Syntax.getTailPos?.loop` and its `_unsafe_rec` companion. All four are auxiliaries. The counts exclude names present on just one side.
+
+**One constructor change resolved 102 body differences across six modules.** The [flat constructor generator](crates/fln-elab/src/source/record/flat.rs) now infers implicit parameters on the type and preserves the original parameters on the lambda. Against the preceding `32560cdfa` build, 88 named Prelude bodies, 12 Coe bodies and the flat constructors of `NatCast` and `OfScientific` moved to matching. No body moved to differing. Public Coe matches at T2 and T3. Its complete view still differs on the bodies of `coeNotation`, `coeFunNotation` and `coeSortNotation`. The public and complete rows overlap.
+
+Native `check-source` at jobs 1, 8 and 32 returned byte-identical receipts for the original Prelude. Each reported 781 commands, 117 theorems, 11 axioms, zero sorry declarations and root `805fc58b1b06c699f9b79e57b563dae0b46a688e62712fa32b469f81d6ea5f82`. A cold `+Init.Coe:olean` build elaborated both modules and K1 and the independent checker rechecked 2,361 declarations. Local `prior-*`, `latest-*`, `single-*` and `flat-*` logs are under `/data/tmp/fln-bridge-1214.yNBMenVI`. The debug `fln` SHA-256 was `0baea6da54d9ebe0f60728701eac310844d38936f5f4dea5d034fe5d6aef6f7b`. This build included concurrent work.
 
 **A native source client can import Coe.** The [parser](crates/fln-parse/src/extensions/modules.rs) now lets a checked source module supply an inactive census registration once, with the same owner and description. Previously the CLI refused the three coercion declarations as duplicates when the sources were in the package. Changing just the precedence of `coeSortNotation` still produces that refusal. With the untouched inputs, `#check` on `Lean.Internal.coeM`, `Lean.Internal.liftCoeM` and `Coe` produced identical output in five runs. FrankenLean read the sources and each tool's objects. Pinned Lean read each tool's objects. The follow-up debug build (fln SHA-256 `41c929215c49b8350876be5ccbcb20f48914896f313a78db8c7a5ca99227aaac`) reproduced all three source receipts and all six artifact hashes. See `source/` under the reproduction directory below.
 
 The complete Prelude has 150 auxiliary names only in the pin and one only in the native output. They are outside the shared counts. The former reader took constants from all three regions but skipped private attributes, reporting 146 → 27. Reading private attributes in `987a33ba6` clears 20 false missing-reducibility reports and exposes six extra semireducible tags on each build. Fifteen names move to matching and five to differing. The [private-only regression](crates/fln-conformance/tests/t2_differential_unit.rs) changes an inline hint while keeping the public interface and bodies identical. The old reader missed it. The normalizer and ledger are unchanged.
 
-**The next consumer fails during compilation.** Native Lake built Prelude and Coe, reused both on repeat with all six hashes unchanged and the two checkers rechecked 2,361 declarations. Pinned Lean resolved `Or.inl`, `Or.inr` and `List.hasDecEq` from the result. It still reports unknown `coeNotation` at line 289 and a missing LCNF signature for `Lean.Name.mkStr1` at line 296 when compiling the same Coe source against native `+Init.Prelude:olean`. With its own three Prelude parts it succeeds both with and without a separate `.ir` file. The pin's public `Lean.Compiler.LCNF.impureSigExt` contains 889 entries. The native logical facet has none.
+**Syntax preflight gets further in Init.Notation.** The [grammar](crates/fln/src/source_check/grammar.rs) now retains earlier macro clauses in syntax-only passes and refuses to publish them as checked definitions. On unmodified v4.36.0 source, the failure moves from command 26 at byte 4878 to command 48 at byte 11594, a mixfix export. Running just the first 117 lines reaches an earlier elaboration refusal at `meta structure Parser.Category`, byte 354. Preflight progress does not measure how many commands elaborate.
+
+**Both compilers checked proofs over six native modules.** The build through `13c22c414` compiled four source modules against the native Prelude and Coe artifacts. The 43 downstream declarations match at T2 and T3 in both public and complete views, with no missing or extra names. Each of the four import closures passed both checkers. The counts below overlap because each closure includes its dependencies.
+
+| Module | Own declarations | Declarations rechecked with imports | Complete T3 differences, before → after |
+|---|---:|---:|---:|
+| Init.Data.Cast | 15 | 2,376 | 1 → 0 |
+| Init.Data.Option.Coe | 1 | 2,362 | 0 → 0 |
+| Init.Data.OfScientific.Basic | 11 | 2,214 | 1 → 0 |
+| Init.MethodSpecsSimp | 16 | 2,219 | 0 → 0 |
+
+The verified route used two packages. The first built `+Init.Coe:olean` at jobs 1. The second owned just the four roots above and built their `:olean` targets at jobs 8 with the first output on `LEAN_PATH`. A cold build through one import-only module named `Init.Bundle` timed out at 1,100 seconds without publishing any objects. No comparison between that route and the two packages is available. On the preceding `32560cdfa` build, repeating both Lake invocations at jobs 1 reused all six modules, elaborated zero and preserved all 18 file hashes.
+
+Putting all six modules under one `LEAN_PATH` root mattered. With the two directories listed separately, pinned Lean looked for `Init.Coe` under the first `Init` directory and failed. With the complete layout, both compilers printed identical signatures for six imported names. Both accepted proofs for a natural number cast, an option coercion and the addition projection. Both refused the false equality of a cast and its successor. The native printer rendered `Eq ↑n n` where the pin printed `Eq (↑n) n`.
+
+**Compiling Coe with the upstream compiler remains a separate test.** Against the native Prelude from `13c22c414`, pinned Lean reported unknown `coeNotation` at line 289 and a missing LCNF signature for `Lean.Name.mkStr1` at line 296. The same source succeeded against the pin's own Prelude. In the earlier control the pin's public `Lean.Compiler.LCNF.impureSigExt` contained 889 entries. The native logical facet had none.
 
 **The executable facet has a specific blocker.** In a fresh package `lake --json build --jobs 8 +Init.Prelude:ir` returned unsupported (exit 5, authority false) on `Lean.Name`. It published no files. The compiler refuses a module defining its own computed fields until it can lower cached constructors and replacements with the correct ABI. Keep the [logical round trip and refusal controls](crates/fln/tests/source_computed_fields.rs) while implementing that path. Test a small cached family first, then the original Prelude and the same downstream Coe compilation.
 
@@ -177,6 +200,8 @@ For the P2, `1e7da370f` separates nine parser-accepted example invocations from 
 **Engineering order.** Run G1 comparison and packaging alongside downstream compilation. Keep the ledger correction ahead of higher parity claims. Require an imported macro, unchanged user tactic, Init/Std fixed point and finally Mathlib T2 and mixed builds. Start declaration-level speed work with those observations in hand.
 
 ### Verification scope on December 14
+
+The later shared build through `13c22c414` passed the all-target compilation check, scoped `fln` library Clippy and 189 tests in 13 record-related targets. All 24 edited Rust files passed targeted formatting. Workspace formatting flagged 15 other files, and workspace Clippy flagged seven issues across four files already under edit. The 660-second workspace test attempt reached 1,858 passes and two ignored cases in the first library target. Two integration failures reproduced before and after this work, in `named_equation_discriminants_and_theorem_matchers_match_pin` and `class_inductive_output_parameters_and_universes_survive_serialization`. The full gate remains open.
 
 The checkout started on `2246799acea308bec222ee5a7b6fd7b775560a84` with existing uncommitted edits. Six of 3,432 sampled inputs moved during the build. Main advanced through `4897cc0ff` to `f0e9adf7629393a67976c09ad6a4dac286f0b741` during the review. Neither binary is clean-commit evidence. The Reference was `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Mathlib `fc4f59e577feb1a4956671bc04ac18aaaf8cd842` and Rust `nightly-2026-12-12` on x86-64 Linux. Local evidence is under `/data/tmp/fln-reality.VIbF4BWI`, including `binaries.sha`, `probe.py`, `src/controls.log`, `judge/`, `proof/`, `offline.log` and `population.log`. These local reproduction aids carry no release authority.
 
