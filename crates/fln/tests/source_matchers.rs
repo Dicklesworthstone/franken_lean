@@ -1012,7 +1012,25 @@ theorem gridVal_eq {A : Type} (n m : Nat) (v : A) :
 theorem pipeline_eval :
     first 0 (rest 1 (rest 2 (Vec.cons 2 5 (Vec.cons 1 7 (Vec.cons 0 42 Vec.nil))))) = 42 := rfl
 theorem selected_eval : selected (Choice.yes 2) = 2 := rfl
+inductive DepPair (P : Flag -> Type) : Type where
+  | mk (f : Flag) (v : P f) : DepPair P
+
+inductive DepIndexed (P : Flag -> Type) : DepPair P -> Type where
+  | one (v : P Flag.yes) : DepIndexed P (DepPair.mk Flag.yes v)
+
+def depIndexedVal (P : Flag -> Type) (v : P Flag.yes)
+    (d : DepIndexed P (DepPair.mk Flag.yes v)) : P Flag.yes :=
+  match d with
+  | .one w => w
+
+def idNat (n : Nat) : Nat := n
+
+def firstId {A : Type} (n : Nat) (xs : Vec A (Nat.succ (idNat n))) : A :=
+  match xs with
+  | .cons k x tail => x
+
 theorem gridVal_eval : gridVal 0 0 (Grid.mk 0 0 99) = 99 := rfl
+theorem firstId_eval : firstId 0 (Vec.cons 0 77 Vec.nil) = 77 := rfl
 "#,
     );
     let env = after.environment();
@@ -1064,6 +1082,16 @@ theorem gridVal_eval : gridVal 0 0 (Grid.mk 0 0 99) = 99 := rfl
         ),
         (1, 3, vec![3])
     );
+
+    // `firstId.match_1` unfolds `idNat n` via whnf during both FVar collection and index solving,
+    // while `depIndexedVal` (dependent Sigma-like constructor index `DepPair.mk`) falls back cleanly
+    // without generating an ill-typed non-dependent `casesOn` projection.
+    assert!(
+        fln_elab::source::matcher::journal::find(env, &name("firstId.match_1"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(env.find(&name("depIndexedVal")).is_some());
 
     // Negative controls: false statements must fail cleanly and leave logical_root unchanged.
     let root = after.logical_root(&KVMap::new());
@@ -1124,6 +1152,25 @@ theorem flag_self : forall f : Flag, f = f
     have h : Flag.on = Flag.on := rfl
     exact h
   | Flag.off => rfl
+
+inductive Vec (A : Type) : Nat -> Type where
+  | nil : Vec A Nat.zero
+  | cons (n : Nat) (head : A) (tail : Vec A n) : Vec A (Nat.succ n)
+
+def vecEq (n : Nat) (xs : Vec Nat n) : Nat :=
+  match h : xs with
+  | Vec.nil => 0
+  | Vec.cons _ x _ => x
+
+theorem vecEq_nil : vecEq 0 Vec.nil = 0 := rfl
+theorem vecEq_cons : vecEq 1 (Vec.cons 0 42 Vec.nil) = 42 := rfl
+
+def shadowEq (n : Nat) : Nat :=
+  match h : n with
+  | Nat.zero => 0
+  | Nat.succ h => 1
+
+theorem shadowEq_eval : shadowEq 3 = 1 := rfl
 
 def applyFlag (g : Flag -> Nat) (f : Flag) : Nat := g f
 theorem header_match : applyFlag (fun | Flag.on => 1 | Flag.off => 2) Flag.on = 1 := rfl
@@ -1200,6 +1247,17 @@ theorem header_match : applyFlag (fun | Flag.on => 1 | Flag.off => 2) Flag.on = 
 
     assert!(env.find(&name("header_match.match_1")).is_some());
     assert!(env.find(&name("header_match.match_1_1")).is_none());
+
+    // Dependent indexed `match h : xs with` (where `xs : Vec Nat n` depends on index `n`)
+    // falls back cleanly without emitting an ill-typed homogeneous `Eq` matcher.
+    assert!(env.find(&name("vecEq.match_1")).is_none());
+    // `shadowEq` (`match h : n with | Nat.zero => 0 | Nat.succ h => 1`) shares `predecessor.match_1`
+    // because Lean permits `h : n = h✝.succ` to shadow the pattern variable `h : Nat`.
+    assert!(env.find(&name("shadowEq.match_1")).is_none());
+    let Some(ConstantInfo::Defn(shadow_def)) = env.find(&name("shadowEq")) else {
+        panic!("shadowEq missing");
+    };
+    assert!(mentions(&shadow_def.value, &name("predecessor.match_1")));
 
     // Negative controls: wrong values and mismatched equality types must fail cleanly.
     let root = after.logical_root(&KVMap::new());

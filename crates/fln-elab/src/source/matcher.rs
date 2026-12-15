@@ -674,11 +674,13 @@ impl Context {
                     }
                     let pos = discr.parameter.unwrap();
                     let discr_fvar = &parameters[pos];
-                    if discriminants
-                        .iter()
-                        .enumerate()
-                        .any(|(k, other)| k != j && mentions(&other.type_, discr_fvar))
-                    {
+                    if discriminants.iter().enumerate().any(|(k, other)| {
+                        k != j
+                            && (mentions(&other.type_, discr_fvar)
+                                || other.parameter.is_some_and(|other_pos| {
+                                    mentions(&discr.type_, &parameters[other_pos])
+                                }))
+                    }) {
                         return Ok(None);
                     }
                     if !arms.iter().all(|arm| {
@@ -947,7 +949,13 @@ impl Context {
                 .enumerate()
             {
                 if let Some(h_name) = &discr.h_name {
-                    let Some(u_j) = self.sort_level_of_type(type_)? else {
+                    let domain = self
+                        .txn
+                        .lctx
+                        .find(&matcher_discriminants[j])
+                        .map(|d| d.type_.clone())
+                        .unwrap_or_else(|| type_.clone());
+                    let Some(u_j) = self.sort_level_of_type(&domain)? else {
                         self.txn.lctx.truncate(eq_checkpoint);
                         return Ok(None);
                     };
@@ -955,14 +963,14 @@ impl Context {
                     self.txn.lctx.add_param(
                         split_id.clone(),
                         binder.clone(),
-                        type_.clone(),
+                        domain.clone(),
                         BinderInfo::Default,
                     );
                     let h_eq_id = FVarId(self.fresh_name()?);
                     let eq_ty = app(
                         constant("Eq", vec![u_j.clone()]),
                         [
-                            type_.clone(),
+                            domain.clone(),
                             Expr::fvar(matcher_discriminants[j].clone()),
                             Expr::fvar(split_id.clone()),
                         ],
@@ -974,7 +982,7 @@ impl Context {
                         BinderInfo::Default,
                     );
                     compile_vars.push(Expr::fvar(split_id.clone()));
-                    eq_splits.push((j, split_id, h_eq_id, type_.clone(), u_j));
+                    eq_splits.push((j, split_id, h_eq_id, domain, u_j));
                 } else {
                     compile_vars.push(Expr::fvar(matcher_discriminants[j].clone()));
                 }
@@ -2741,13 +2749,22 @@ impl Context {
                 solved.push((id.clone(), rhs, proof));
                 continue;
             }
-            if lhs == rhs {
+            if lhs == rhs && !index_param_ids.iter().any(|p| mentions(&lhs, p)) {
                 continue;
             }
             let c1 = match non_indexed_ctor_app(&self.txn.env, &lhs) {
                 Some(app) => app,
                 None => {
                     let reduced = self.whnf(&lhs)?;
+                    if let ExprNode::FVar { id } = reduced.node()
+                        && index_param_ids.contains(id)
+                    {
+                        if solved.iter().any(|(existing, _, _)| existing == id) {
+                            return Ok(None);
+                        }
+                        solved.push((id.clone(), rhs, proof));
+                        continue;
+                    }
                     let Some(app) = non_indexed_ctor_app(&self.txn.env, &reduced) else {
                         return Ok(None);
                     };
@@ -2851,7 +2868,8 @@ impl Context {
                 c1_ty = self.substitute(body, arg)?;
             }
             let mut field_types: Vec<Expr> = Vec::with_capacity(c1.fields.len());
-            for lhs_f in &c1.fields {
+            let mut dummy_fields: Vec<FVarId> = Vec::with_capacity(c1.fields.len());
+            for _ in 0..c1.fields.len() {
                 if !matches!(c1_ty.node(), ExprNode::ForallE { .. }) {
                     c1_ty = self.whnf(&c1_ty)?;
                 }
@@ -2861,11 +2879,15 @@ impl Context {
                 else {
                     return Ok(None);
                 };
-                if binder_type.has_loose_bvars() {
+                if binder_type.has_loose_bvars()
+                    || dummy_fields.iter().any(|d| mentions(binder_type, d))
+                {
                     return Ok(None);
                 }
                 field_types.push(binder_type.clone());
-                c1_ty = self.substitute(body, lhs_f)?;
+                let dummy = FVarId(self.fresh_name()?);
+                c1_ty = self.substitute(body, &Expr::fvar(dummy.clone()))?;
+                dummy_fields.push(dummy);
             }
             for (f_idx, ((lhs_f, rhs_f), field_ty)) in c1
                 .fields

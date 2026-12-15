@@ -216,7 +216,9 @@ impl Context {
         self.txn.budget.heartbeats_consumed = cx.txn.budget.heartbeats_consumed;
         let result = super::macro_replay::capture_result(result)?;
         work?;
-        let captured = result.flatten();
+        let captured = result
+            .flatten()
+            .filter(|c| c.record.is_some() || c.matcher.is_some());
         if captured.is_some()
             && (cx.auxiliary_declarations.len() > prior_aux_len || cx.matcher_state.is_some())
         {
@@ -682,6 +684,9 @@ impl Context {
             result: &result,
             arms: &elaborated,
         })?;
+        if has_named_eq && matcher.is_none() {
+            return Ok(None);
+        }
         Ok(Some(Captured {
             record: (!has_named_eq).then_some(Record {
                 declaration: definition.base.name.clone(),
@@ -1434,16 +1439,6 @@ impl Context {
                 app
             }
         };
-        for param in &ctor_app.params {
-            if written_positions
-                .iter()
-                .chain(prepended_indices.iter())
-                .chain(out.iter())
-                .any(|&p| mentions(param, &parameters[p]))
-            {
-                return Ok(false);
-            }
-        }
         for field in &ctor_app.fields {
             if !self.collect_index_pattern_fvars(
                 field,
@@ -1452,6 +1447,16 @@ impl Context {
                 prepended_indices,
                 out,
             )? {
+                return Ok(false);
+            }
+        }
+        for param in &ctor_app.params {
+            if written_positions
+                .iter()
+                .chain(prepended_indices.iter())
+                .chain(out.iter())
+                .any(|&p| mentions(param, &parameters[p]))
+            {
                 return Ok(false);
             }
         }
