@@ -298,26 +298,20 @@ fn install(mut engine: Engine, names: &[&str]) -> Engine {
 
 #[test]
 fn generated_course_of_values_proves_a_recursive_user_function() {
-    let mut seed = Engine::with_source_seed(limits())
+    let seed = Engine::with_source_seed(limits())
         .unwrap()
         .into_complete()
         .unwrap();
-    // The source seed's PProd primitive omits its named projections. Real
-    // Prelude already has these; admit the retained projection through both
-    // seats to make the explicit recursive-history observation available.
-    let ConstantInfo::Defn(projection) = &retained_prelude()[&name("PProd.fst")] else {
+    // The seed already admits the projection used by history.1. Compare it
+    // with the retained Prelude before exercising it in the recursive proof.
+    let fst = name("PProd.fst");
+    let ConstantInfo::Defn(projection) = &retained_prelude()[&fst] else {
         panic!("retained PProd projection is a definition")
     };
-    seed = seed
-        .admit_declaration(
-            Declaration::Defn(projection.clone()),
-            &KVMap::new(),
-            limits(),
-        )
-        .unwrap()
-        .into_complete()
-        .unwrap()
-        .engine;
+    let Some(ConstantInfo::Defn(seeded)) = seed.environment().find(&fst) else {
+        panic!("missing PProd.fst in source seed")
+    };
+    compare(seeded, projection).unwrap();
     let base = checked(
         &seed,
         "inductive Chain where | nil | cons (head : Nat) (tail : Chain)",
