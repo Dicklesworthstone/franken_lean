@@ -110,6 +110,7 @@ fn make_path(frame: &Frame) -> [Frame; 1] {
         target: c("Root"),
         expected: c("Root"),
         key: c("Root"),
+        input_mvars: vec![],
         binders: vec![],
         base: frame.base.clone(),
         candidates: vec![],

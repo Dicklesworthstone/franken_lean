@@ -466,6 +466,7 @@ mod tests {
             target: constant(name),
             expected: constant(name),
             key: constant(name),
+            input_mvars: vec![],
             binders: vec![],
             base: context(),
             candidates: vec![],

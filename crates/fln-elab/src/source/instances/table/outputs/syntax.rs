@@ -338,6 +338,7 @@ mod tests {
             target: Expr::app(constant("C"), Expr::mvar(id)),
             expected: Expr::app(constant("C"), pattern),
             key: Expr::app(constant("C"), Expr::bvar(0).unwrap()),
+            input_mvars: Vec::new(),
             binders: Vec::new(),
             base,
             candidates: Vec::new(),

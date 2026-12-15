@@ -127,6 +127,7 @@ fn path(ctx: &Context) -> [Frame; 1] {
         target: constant("Root"),
         expected: constant("Root"),
         key: constant("Root"),
+        input_mvars: vec![],
         binders: vec![],
         base: ctx.clone(),
         candidates: vec![],
