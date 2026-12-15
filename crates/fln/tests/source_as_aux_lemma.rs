@@ -366,6 +366,11 @@ structure PolyBox.{u} (A : Type u) where
 def polyNested.{u} (A : Type u) (f : A -> A) (x : A) : PolyBox A :=
   PolyBox.mk (f x) (Eq.refl (f x))
 
+-- Two-universe test: `u` appears only in captured local `A : Type u` while `v` appears in
+-- the open proof type/value (`B : Type v`), matching `Closure.mkValueTypeClosure` (`u_1` = v, `u_2` = u).
+def twoUnivOrder.{u, v} (A : Type u) (B : Type v) (f : A -> B) (a : A) : PolyBox B :=
+  PolyBox.mk (f a) (Eq.refl (f a))
+
 theorem theoremWithNestedProof (q : Quot (fun (a b : Nat) => True)) :
     arrowFromQuot q = arrowFromQuot q :=
   Eq.refl (Quot.lift (fun (n : Nat) => Nat -> Nat)
@@ -422,6 +427,47 @@ theorem firstVec_eval : firstVec 0 (Vec.cons 0 42 Vec.nil) = 42 := Eq.refl 42
         poly_aux[0].base.level_params,
         [Name::from_components(["u_1"])]
     );
+    // `twoUnivOrder._proof_1` must order open-body universe `v -> u_1` before captured-local
+    // universe `u -> u_2` (`∀ (A : Type u_2) (B : Type u_1) ...`), matching `Closure.mkValueTypeClosure`.
+    let two_univ = auxiliaries(&after, "twoUnivOrder");
+    assert_eq!(two_univ.len(), 1);
+    assert_eq!(
+        two_univ[0].base.level_params,
+        [
+            Name::from_components(["u_1"]),
+            Name::from_components(["u_2"])
+        ]
+    );
+    {
+        use fln_core::expr::ExprNode;
+        use fln_core::level::Level;
+        let ExprNode::ForallE {
+            binder_type: a_ty,
+            body: rest,
+            ..
+        } = two_univ[0].base.type_.node()
+        else {
+            panic!("expected ForallE for A");
+        };
+        let ExprNode::ForallE {
+            binder_type: b_ty, ..
+        } = rest.node()
+        else {
+            panic!("expected ForallE for B");
+        };
+        assert_eq!(
+            *a_ty,
+            fln_core::expr::Expr::sort(
+                Level::succ(Level::param(Name::from_components(["u_2"]))).unwrap()
+            )
+        );
+        assert_eq!(
+            *b_ty,
+            fln_core::expr::Expr::sort(
+                Level::succ(Level::param(Name::from_components(["u_1"]))).unwrap()
+            )
+        );
+    }
     // Identical proofs in the same definition reuse one cached `_proof_1`.
     assert_eq!(auxiliaries(&after, "duplicateProofs").len(), 1);
     for owner in [

@@ -1029,8 +1029,28 @@ def firstId {A : Type} (n : Nat) (xs : Vec A (Nat.succ (idNat n))) : A :=
   match xs with
   | .cons k x tail => x
 
+def second (xs : Vec Nat 2) : Nat := match xs with
+  | .cons _ x (.cons _ y rest) => y
+
+def secondNil (xs : Vec Nat (Nat.succ (Nat.succ Nat.zero))) : Nat := match xs with
+  | .cons _ x (.cons _ y .nil) => y
+
+inductive PolyVec.{u} (A : Type u) : Nat -> Type u where
+  | nil : PolyVec A 0
+  | cons (n : Nat) (head : A) (tail : PolyVec A n) : PolyVec A (Nat.succ n)
+
+def secondPoly.{u} {A : Type u} (xs : PolyVec A 2) : A := match xs with
+  | .cons _ x (.cons _ y rest) => y
+
+def gridGround (g : Grid Nat 2 1) : Nat := match g with
+  | .mk _ _ v => v
+
 theorem gridVal_eval : gridVal 0 0 (Grid.mk 0 0 99) = 99 := rfl
 theorem firstId_eval : firstId 0 (Vec.cons 0 77 Vec.nil) = 77 := rfl
+theorem second_eval : second (Vec.cons 1 7 (Vec.cons 0 9 Vec.nil)) = 9 := rfl
+theorem secondNil_eval : secondNil (Vec.cons 1 7 (Vec.cons 0 11 Vec.nil)) = 11 := rfl
+theorem secondPoly_eval : secondPoly (PolyVec.cons 1 7 (PolyVec.cons 0 13 PolyVec.nil)) = 13 := rfl
+theorem gridGround_eval : gridGround (Grid.mk 1 0 55) = 55 := rfl
 "#,
     );
     let env = after.environment();
@@ -1093,12 +1113,63 @@ theorem firstId_eval : firstId 0 (Vec.cons 0 77 Vec.nil) = 77 := rfl
     );
     assert!(env.find(&name("depIndexedVal")).is_some());
 
+    // Nested & simultaneous concrete-index patterns solve constructor length fields via `Eq.ndrec`.
+    let second_row = fln_elab::source::matcher::journal::find(env, &name("second.match_1"))
+        .unwrap()
+        .expect("second.match_1 must be declared for Vec Nat 2 nested .cons");
+    assert_eq!(
+        (
+            second_row.num_params,
+            second_row.num_discrs,
+            second_row.alt_fields
+        ),
+        (0, 1, vec![3])
+    );
+    let second_nil_row = fln_elab::source::matcher::journal::find(env, &name("secondNil.match_1"))
+        .unwrap()
+        .expect("secondNil.match_1 must be declared for Nat.succ-formed index + literal pattern");
+    assert_eq!(
+        (
+            second_nil_row.num_params,
+            second_nil_row.num_discrs,
+            second_nil_row.alt_fields
+        ),
+        (0, 1, vec![2])
+    );
+    let second_poly_row =
+        fln_elab::source::matcher::journal::find(env, &name("secondPoly.match_1"))
+            .unwrap()
+            .expect("secondPoly.match_1 must be declared for polymorphic PolyVec A 2");
+    assert_eq!(
+        (
+            second_poly_row.num_params,
+            second_poly_row.num_discrs,
+            second_poly_row.alt_fields
+        ),
+        (1, 1, vec![3])
+    );
+    let grid_ground_row =
+        fln_elab::source::matcher::journal::find(env, &name("gridGround.match_1"))
+            .unwrap()
+            .expect("gridGround.match_1 must be declared for Grid Nat 2 1");
+    assert_eq!(
+        (
+            grid_ground_row.num_params,
+            grid_ground_row.num_discrs,
+            grid_ground_row.alt_fields
+        ),
+        (0, 1, vec![1])
+    );
+
     // Negative controls: false statements must fail cleanly and leave logical_root unchanged.
     let root = after.logical_root(&KVMap::new());
     for bad in [
         "theorem bad_first : first 0 (Vec.cons 0 42 Vec.nil) = 7 := rfl",
         "theorem bad_selected : selected (Choice.yes 2) = 3 := rfl",
         "theorem bad_grid : gridVal 0 0 (Grid.mk 0 0 99) = 1 := rfl",
+        "theorem bad_second : second (Vec.cons 1 7 (Vec.cons 0 9 Vec.nil)) = 7 := rfl",
+        "theorem bad_second_nil : secondNil (Vec.cons 1 7 (Vec.cons 0 11 Vec.nil)) = 7 := rfl",
+        "theorem bad_grid_ground : gridGround (Grid.mk 1 0 55) = 54 := rfl",
     ] {
         assert!(
             after
@@ -1344,6 +1415,17 @@ theorem treeTag_empty_c : treeTag Tree.empty Tri.c = 2 := rfl
 theorem treeTag_split (t : Tree) (y : Tri) : Eq (treeTag t y) (treeTag t y) := by
   unfold treeTag
   split <;> rfl
+
+-- 2-field matched constructor (`Tree.branch l r`) in `_sparseCasesOn_1` + `split` (tests head_beta).
+def treeBranchTag (t : Tree) (y : Tri) : Nat := match t, y with
+  | Tree.branch l r, _ => 7
+  | _, Tri.b => 1
+  | _, _ => 2
+
+theorem treeBranchTag_branch : treeBranchTag (Tree.branch Tree.empty Tree.empty) Tri.c = 7 := rfl
+theorem treeBranchTag_split (t : Tree) (y : Tri) : Eq (treeBranchTag t y) (treeBranchTag t y) := by
+  unfold treeBranchTag
+  split <;> rfl
 "#,
     );
     let env = after.environment();
@@ -1353,6 +1435,13 @@ theorem treeTag_split (t : Tree) (y : Tri) : Eq (treeTag t y) (treeTag t y) := b
             Some(ConstantInfo::Defn(_))
         ),
         "treeTag._sparseCasesOn_1 must be declared for recursive Tree"
+    );
+    assert!(
+        matches!(
+            env.find(&name("treeBranchTag._sparseCasesOn_1")),
+            Some(ConstantInfo::Defn(_))
+        ),
+        "treeBranchTag._sparseCasesOn_1 must be declared for 2-field Tree.branch"
     );
     let sparse_name = name("priority._sparseCasesOn_1");
     assert!(
@@ -1376,6 +1465,36 @@ theorem treeTag_split (t : Tree) (y : Tri) : Eq (treeTag t y) (treeTag t y) := b
         panic!("priority.match_1 missing");
     };
     assert!(mentions(&priority_match.value, &sparse_name));
+    // Early-leaf selection: `priority.match_1` must invoke `priority._sparseCasesOn_1`
+    // exactly twice (once for `x`, once in the else branch for `y`) — never inside `x = Tri.b`.
+    let count_const = |expr: &fln_core::expr::Expr, target: &Name| -> usize {
+        use fln_core::expr::ExprNode;
+        let mut count = 0usize;
+        let mut stack = vec![expr];
+        while let Some(e) = stack.pop() {
+            match e.node() {
+                ExprNode::Const { name, .. } if name == target => count += 1,
+                ExprNode::App { f, a } => stack.extend([f, a]),
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => stack.extend([binder_type, body]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => stack.extend([type_, value, body]),
+                _ => {}
+            }
+        }
+        count
+    };
+    assert_eq!(
+        count_const(&priority_match.value, &sparse_name),
+        2,
+        "priority.match_1 must not redundantly split y inside shadowed x = Tri.b arm"
+    );
     // Reused both inside `priority.match_1` (no `_sparseCasesOn_2`) and across `secondSparse.match_1`.
     assert!(env.find(&name("priority._sparseCasesOn_2")).is_none());
     assert!(env.find(&name("secondSparse._sparseCasesOn_1")).is_none());

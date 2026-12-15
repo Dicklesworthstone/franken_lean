@@ -1100,6 +1100,9 @@ impl Context {
             if let Some(constructor) = self.pattern_constructor(val, expected)? {
                 return self.constructor_pattern(builder, &constructor, &[], expected);
             }
+            if let Some(value) = self.nested_indexed_ctor_pattern(builder, syntax, &[], expected)? {
+                return Ok(Some(value));
+            }
             if self.is_non_variable_pattern_ident(syntax, val)? {
                 return Ok(None);
             }
@@ -1148,6 +1151,7 @@ impl Context {
             let Some(arguments) = null_args(arguments) else {
                 return Ok(None);
             };
+            let arguments: Vec<&Syntax> = arguments.iter().collect();
             let constructor = match head {
                 Syntax::Ident { val, .. } => self.pattern_constructor(val, expected)?,
                 _ if is_kind(head, &parser_kind(&["Term", "dotIdent"])) => {
@@ -1155,17 +1159,16 @@ impl Context {
                 }
                 _ => None,
             };
-            let Some(constructor) = constructor else {
-                return Ok(None);
-            };
-            let arguments: Vec<&Syntax> = arguments.iter().collect();
-            return self.constructor_pattern(builder, &constructor, &arguments, expected);
+            if let Some(constructor) = constructor {
+                return self.constructor_pattern(builder, &constructor, &arguments, expected);
+            }
+            return self.nested_indexed_ctor_pattern(builder, head, &arguments, expected);
         }
         if is_kind(syntax, &parser_kind(&["Term", "dotIdent"])) {
-            let Some(constructor) = self.dotted_constructor(syntax, expected)? else {
-                return Ok(None);
-            };
-            return self.constructor_pattern(builder, &constructor, &[], expected);
+            if let Some(constructor) = self.dotted_constructor(syntax, expected)? {
+                return self.constructor_pattern(builder, &constructor, &[], expected);
+            }
+            return self.nested_indexed_ctor_pattern(builder, syntax, &[], expected);
         }
         if let Some([open, items, close]) =
             node_args(syntax, &parser_kind(&["Term", "anonymousCtor"]))
@@ -1775,6 +1778,226 @@ impl Context {
         Ok(None)
     }
 
+    fn nested_indexed_ctor_pattern(
+        &mut self,
+        builder: &mut PatternBuilder,
+        head: &Syntax,
+        arguments: &[&Syntax],
+        expected: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let Some((inductive, _, _, expected_indices)) =
+            self.indexed_inductive_instance(expected)?
+        else {
+            return Ok(None);
+        };
+        if inductive.num_indices == 0 || expected_indices.iter().any(Expr::has_fvar) {
+            return Ok(None);
+        }
+        let constructor = match head {
+            Syntax::Ident { val, .. } => self.indexed_pattern_constructor(val, expected)?,
+            _ if is_kind(head, &parser_kind(&["Term", "dotIdent"])) => {
+                self.indexed_dotted_constructor(head, expected)?
+            }
+            _ => None,
+        };
+        let Some(constructor) = constructor else {
+            return Ok(None);
+        };
+        let Some((value, ctor_indices)) =
+            self.indexed_constructor_pattern(builder, &constructor, arguments, expected)?
+        else {
+            return Ok(None);
+        };
+        if self
+            .unify_indexed_ctor_indices(&expected_indices, &ctor_indices, &[], &[], &[])?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(value))
+    }
+
+    fn ground_indices_equal(&mut self, a: &Expr, b: &Expr) -> Result<bool, NatDefinitionElabError> {
+        self.tick()?;
+        if a == b {
+            return Ok(true);
+        }
+        let c1 = match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, a) {
+            Some(app) => Some(app),
+            None => {
+                let reduced = self.whnf(a)?;
+                if reduced != *a {
+                    crate::source::matcher::non_indexed_ctor_app(&self.txn.env, &reduced)
+                } else {
+                    None
+                }
+            }
+        };
+        let c2 = match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, b) {
+            Some(app) => Some(app),
+            None => {
+                let reduced = self.whnf(b)?;
+                if reduced != *b {
+                    crate::source::matcher::non_indexed_ctor_app(&self.txn.env, &reduced)
+                } else {
+                    None
+                }
+            }
+        };
+        let (Some(c1), Some(c2)) = (c1, c2) else {
+            return Ok(false);
+        };
+        if c1.ctor.base.name != c2.ctor.base.name || c1.fields.len() != c2.fields.len() {
+            return Ok(false);
+        }
+        for (f1, f2) in c1.fields.iter().zip(&c2.fields) {
+            if !self.ground_indices_equal(f1, f2)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn unify_ground_index_fields(
+        &mut self,
+        expected_idx: &Expr,
+        ctor_idx: &Expr,
+        temp_fields: &[FVarId],
+        solved: &mut [Option<Expr>],
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.tick()?;
+        if let ExprNode::FVar { id } = ctor_idx.node()
+            && let Some(pos) = temp_fields.iter().position(|f| f == id)
+        {
+            if expected_idx.has_fvar() {
+                return Ok(true);
+            }
+            if let Some(existing) = solved[pos].clone() {
+                return self.ground_indices_equal(&existing, expected_idx);
+            }
+            solved[pos] = Some(expected_idx.clone());
+            return Ok(true);
+        }
+        let exp_ctor =
+            match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, expected_idx) {
+                Some(app) => Some(app),
+                None => {
+                    let reduced = self.whnf(expected_idx)?;
+                    if reduced != *expected_idx {
+                        crate::source::matcher::non_indexed_ctor_app(&self.txn.env, &reduced)
+                    } else {
+                        None
+                    }
+                }
+            };
+        let ctor_app = match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, ctor_idx) {
+            Some(app) => Some(app),
+            None => {
+                let reduced = self.whnf(ctor_idx)?;
+                if reduced != *ctor_idx {
+                    if let ExprNode::FVar { id } = reduced.node()
+                        && let Some(pos) = temp_fields.iter().position(|f| f == id)
+                    {
+                        if expected_idx.has_fvar() {
+                            return Ok(true);
+                        }
+                        if let Some(existing) = solved[pos].clone() {
+                            return self.ground_indices_equal(&existing, expected_idx);
+                        }
+                        solved[pos] = Some(expected_idx.clone());
+                        return Ok(true);
+                    }
+                    crate::source::matcher::non_indexed_ctor_app(&self.txn.env, &reduced)
+                } else {
+                    None
+                }
+            }
+        };
+        if let (Some(c1), Some(c2)) = (exp_ctor, ctor_app) {
+            if c1.ctor.base.name != c2.ctor.base.name || c1.fields.len() != c2.fields.len() {
+                return Ok(false);
+            }
+            for (f1, f2) in c1.fields.iter().zip(&c2.fields) {
+                if !self.unify_ground_index_fields(f1, f2, temp_fields, solved)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(true)
+    }
+
+    fn pre_solve_ctor_fields_from_indices(
+        &mut self,
+        constructor: &fln_env::constants::ConstructorVal,
+        levels: &[Level],
+        params: &[Expr],
+        expected_indices: &[Expr],
+    ) -> Result<Vec<Option<Expr>>, NatDefinitionElabError> {
+        let num_fields = constructor.num_fields as usize;
+        let empty = vec![None; num_fields];
+        if expected_indices.is_empty() || expected_indices.iter().any(Expr::has_fvar) {
+            return Ok(empty);
+        }
+        let checkpoint = self.txn.lctx.len();
+        let result = (|| -> Result<Vec<Option<Expr>>, NatDefinitionElabError> {
+            let mut type_ = self.instantiate_params(
+                &constructor.base.type_,
+                &constructor.base.level_params,
+                levels,
+            )?;
+            for param in params {
+                if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                    type_ = self.whnf(&type_)?;
+                }
+                let ExprNode::ForallE { body, .. } = type_.node() else {
+                    return Ok(vec![None; num_fields]);
+                };
+                type_ = self.substitute(body, param)?;
+            }
+            let mut temp_fields = Vec::with_capacity(num_fields);
+            for _ in 0..num_fields {
+                if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                    type_ = self.whnf(&type_)?;
+                }
+                let ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } = type_.node()
+                else {
+                    return Ok(vec![None; num_fields]);
+                };
+                let (bname, bty, body, binfo) = (
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    body.clone(),
+                    *binder_info,
+                );
+                let id = FVarId(self.fresh_name()?);
+                self.txn.lctx.add_param(id.clone(), bname, bty, binfo);
+                type_ = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                temp_fields.push(id);
+            }
+            let Some((_, _, _, ctor_indices)) = self.indexed_inductive_instance(&type_)? else {
+                return Ok(vec![None; num_fields]);
+            };
+            if ctor_indices.len() != expected_indices.len() {
+                return Ok(vec![None; num_fields]);
+            }
+            let mut solved = vec![None; num_fields];
+            for (exp_i, ctor_i) in expected_indices.iter().zip(&ctor_indices) {
+                if !self.unify_ground_index_fields(exp_i, ctor_i, &temp_fields, &mut solved)? {
+                    return Ok(vec![None; num_fields]);
+                }
+            }
+            Ok(solved)
+        })();
+        self.txn.lctx.truncate(checkpoint);
+        result
+    }
+
     fn indexed_constructor_pattern(
         &mut self,
         builder: &mut PatternBuilder,
@@ -1782,13 +2005,20 @@ impl Context {
         arguments: &[&Syntax],
         expected: &Expr,
     ) -> Result<Option<(Expr, Vec<Expr>)>, NatDefinitionElabError> {
-        let Some((inductive, levels, params, _)) = self.indexed_inductive_instance(expected)?
+        let Some((inductive, levels, params, expected_indices)) =
+            self.indexed_inductive_instance(expected)?
         else {
             return Ok(None);
         };
         if constructor.induct != inductive.base.name {
             return Ok(None);
         }
+        let pre_solved = self.pre_solve_ctor_fields_from_indices(
+            constructor,
+            &levels,
+            &params,
+            &expected_indices,
+        )?;
         let mut type_ = self.instantiate_params(
             &constructor.base.type_,
             &constructor.base.level_params,
@@ -1806,7 +2036,7 @@ impl Context {
             value = Expr::app(value, param.clone());
         }
         let mut remaining = arguments.iter();
-        for _ in 0..constructor.num_fields {
+        for pre_val_opt in &pre_solved {
             self.tick()?;
             if !matches!(type_.node(), ExprNode::ForallE { .. }) {
                 type_ = self.whnf(&type_)?;
@@ -1826,10 +2056,18 @@ impl Context {
                 let Some(argument) = remaining.next() else {
                     return Ok(None);
                 };
-                match self.pattern(builder, argument, &binder_type, &binder_name)? {
-                    Some(field) => field,
-                    None => return Ok(None),
+                if is_kind(argument, &hole_kind())
+                    && let Some(pre_val) = pre_val_opt
+                {
+                    pre_val.clone()
+                } else {
+                    match self.pattern(builder, argument, &binder_type, &binder_name)? {
+                        Some(field) => field,
+                        None => return Ok(None),
+                    }
                 }
+            } else if let Some(pre_val) = pre_val_opt {
+                pre_val.clone()
             } else {
                 builder.variable(self, binder_name, binder_type, true)?
             };

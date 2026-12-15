@@ -1386,13 +1386,32 @@ impl Context {
             }
             roots.push((left.clone(), right.clone()));
             // Two distinct nonzero numerals share the head `Nat.succ`, so the pin refutes
-            // them only by `decide`, which an `HEq` never reaches. Zero against a
-            // successor is a head clash and is handled below for either kind.
-            if !heterogeneous
-                && let Some(result) =
+            // them only by `decide` (`of_decide_eq_false` + `absurd`), which an `HEq` never
+            // reaches. Zero against a successor is a head clash and is handled below for
+            // either kind. Fall back to `unequal_nat_literals` in seed dialects without
+            // `of_decide_eq_false` / `absurd`.
+            if !heterogeneous {
+                if let (
+                    ExprNode::Lit {
+                        literal: Literal::Nat(a),
+                    },
+                    ExprNode::Lit {
+                        literal: Literal::Nat(b),
+                    },
+                ) = (left.node(), right.node())
+                    && a != b
+                    && !a.limbs_le().is_empty()
+                    && !b.limbs_le().is_empty()
+                    && alpha == Expr::const_(Name::from_components(["Nat"]), Vec::new())
+                    && let Some(result) = self.decided_false_evidence(&evidence, &goal.target)?
+                {
+                    return self.close_proof_goal(goal, result);
+                }
+                if let Some(result) =
                     self.unequal_nat_literals(&evidence, &alpha, &left, &right, &goal.target)?
-            {
-                return self.close_proof_goal(goal, result);
+                {
+                    return self.close_proof_goal(goal, result);
+                }
             }
             let Some(family) = self.reasoning_family(&alpha, true)? else {
                 continue;

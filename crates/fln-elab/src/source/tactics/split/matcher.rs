@@ -2114,11 +2114,7 @@ impl Context {
                     return Ok(None);
                 };
                 let mut minor_body = self.substitute(else_body, else_minor)?;
-                if let ExprNode::App { f, a } = minor_body.node()
-                    && let ExprNode::Lam { body: inner, .. } = f.node()
-                {
-                    minor_body = self.substitute(inner, a)?;
-                }
+                minor_body = self.head_beta(minor_body)?;
                 if let ExprNode::FVar { id: major_id } = major.node() {
                     let mut ctor_val = Expr::const_(ctor_name.clone(), family_levels.clone());
                     for param in params {

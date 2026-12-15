@@ -1254,10 +1254,23 @@ impl Context {
             return Ok(expr.clone());
         }
         match expr.node() {
-            ExprNode::LetE { value, body, .. } => {
-                let reduced_val = self.beta_zeta_reduce_expr(value, depth + 1)?;
-                let inst = self.substitute(body, &reduced_val)?;
-                self.beta_zeta_reduce_expr(&inst, depth + 1)
+            ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                non_dep,
+            } => {
+                if *non_dep {
+                    let ty = self.beta_zeta_reduce_expr(type_, depth + 1)?;
+                    let val = self.beta_zeta_reduce_expr(value, depth + 1)?;
+                    let b = self.beta_zeta_reduce_expr(body, depth + 1)?;
+                    Ok(Expr::let_e(decl_name.clone(), ty, val, b, true))
+                } else {
+                    let reduced_val = self.beta_zeta_reduce_expr(value, depth + 1)?;
+                    let inst = self.substitute(body, &reduced_val)?;
+                    self.beta_zeta_reduce_expr(&inst, depth + 1)
+                }
             }
             ExprNode::App { .. } => {
                 let mut args = Vec::new();
@@ -1421,6 +1434,20 @@ impl Context {
                 return Ok(None);
             }
         }
+        // Match `Closure.mkValueTypeClosure` (`finish_auxiliary_proof`): collect universe
+        // parameters from the open type and value first, then from captured local types in
+        // reverse local order (which `param_captures` already is).
+        let mut parameters = Vec::new();
+        for root in [&closed_type, &closed_value]
+            .into_iter()
+            .chain(param_captures.iter().map(|local| &local.type_))
+        {
+            for parameter in decision::level_params_in_order(root, || self.tick())? {
+                if !parameters.contains(&parameter) {
+                    parameters.push(parameter);
+                }
+            }
+        }
         let arguments: Vec<Expr> = param_captures
             .iter()
             .rev()
@@ -1469,14 +1496,6 @@ impl Context {
         {
             rollback_nested(self, state);
             return Ok(None);
-        }
-        let mut parameters = Vec::new();
-        for root in [&closed_type, &closed_value] {
-            for parameter in decision::level_params_in_order(root, || self.tick())? {
-                if !parameters.contains(&parameter) {
-                    parameters.push(parameter);
-                }
-            }
         }
         let levels: Vec<Name> = parameters
             .iter()
@@ -1747,6 +1766,7 @@ pub(in crate::source) fn abstract_nested_proofs_in_elaborated(
         return Ok(());
     }
     let mut context = Context::scoped(base_env, kernel, scope)?;
+    context.level_params = defn.base.level_params.clone();
     context.generated_name_environment = generated_name_env.cloned();
     context.private_auxiliary_declarations = private_auxiliaries;
     context.allow_auxiliary_declarations = true;
@@ -1863,6 +1883,14 @@ pub(in crate::source) fn abstract_nested_proofs_in_elaborated(
         elaborated
             .auxiliary_declarations
             .extend(context.auxiliary_declarations);
+        elaborated
+            .auxiliary_visibility
+            .private_only
+            .extend(context.auxiliary_visibility.private_only);
+        elaborated
+            .auxiliary_visibility
+            .private_bridge
+            .extend(context.auxiliary_visibility.private_bridge);
     }
     Ok(())
 }
