@@ -284,6 +284,20 @@ for input_path in "${INPUT_PATHS[@]}"; do
   GOVERNED_ARGS+=(--governed-path "$input_path")
 done
 
+read_meta_field() {
+  "${PYTHON[@]}" - "$1" "$2" <<'PY'
+import json, pathlib, sys
+value = json.loads(pathlib.Path(sys.argv[1]).read_text())
+field = value[sys.argv[2]]
+if isinstance(field, bool):
+    print("true" if field else "false")
+elif field is None:
+    print("null")
+else:
+    print(field)
+PY
+}
+
 UBS_SCOPE="${FLN_UBS_SCOPE:-changed}"
 [ "${CI:-}" = true ] && UBS_SCOPE="${FLN_UBS_SCOPE:-all-tracked}"
 UBS_INVENTORY="$ART_DIR/ubs-inventory.json"
@@ -970,6 +984,7 @@ if [ "$FINALIZER_PROBE" -eq 1 ]; then
   BUNDLE_CONTEXT_ARGS=()
   UBS_INVENTORY_BINDING=not_applicable_finalizer_self_test
   VENDOR_BINDING_BINDING=not_applicable_finalizer_self_test
+  CHECK_EPOCH=not_applicable_finalizer_self_test
   if [ "$EARLY_FAULT_PROBE" -eq 1 ]; then
     # Deliberate early faults run the REAL commands against planted-real
     # obstructions (an output path occupied by a directory), so the failure
@@ -1002,6 +1017,10 @@ else
   "${PYTHON[@]}" "$EVIDENCE" vendor-binding --root "$REPO" --vendor-path "$VENDOR_PATH" \
     --output "$VENDOR_BINDING" --artifact-root "$ART_DIR" \
     || early_fault early_vendor_binding_failure "cannot verify the pinned Reference tree"
+  # The run record and the live verifier must use the same verified release.
+  REFERENCE_TAG="$(read_meta_field "$VENDOR_BINDING" tag)" \
+    || early_fault early_vendor_binding_failure "cannot read the verified Reference tag"
+  CHECK_EPOCH="lean-$REFERENCE_TAG"
 fi
 EARLY_STEP=initial_hash
 EARLY_HASH_ARGS=()
@@ -1061,7 +1080,7 @@ emit_event \
   --append-string gate_ids W1 \
   --append-string gate_ids G0-10 \
   --string parity_ledger_row not_applicable_structural_governance \
-  --string epoch lean-v4.32.0 \
+  --string epoch "$CHECK_EPOCH" \
   --string mode sound \
   --string profile "$PROFILE" \
   --string platform "$(uname -srm)" \
@@ -1105,20 +1124,6 @@ if [ "$FINALIZER_PROBE" -eq 1 ]; then
   set_final pass finalizer_probe_complete 0
   exit 0
 fi
-
-read_meta_field() {
-  "${PYTHON[@]}" - "$1" "$2" <<'PY'
-import json, pathlib, sys
-value = json.loads(pathlib.Path(sys.argv[1]).read_text())
-field = value[sys.argv[2]]
-if isinstance(field, bool):
-    print("true" if field else "false")
-elif field is None:
-    print("null")
-else:
-    print(field)
-PY
-}
 
 emit_not_run_after() {
   local failed_stage="$1" causal_reason="$2" stage seen=0
@@ -1753,7 +1758,7 @@ run_stage epoch-lab-test cargo test --locked \
 # is a typed absent-epoch non-answer and intentionally remains non-semantic here,
 # so the enclosing gate cannot misreport an inconclusive oracle as rejection.
 run_stage epoch-lab-live-verify cargo run --locked \
-  --manifest-path tribunal/epoch-lab/Cargo.toml -- verify v4.36.0
+  --manifest-path tribunal/epoch-lab/Cargo.toml -- verify "$REFERENCE_TAG"
 if [ "$CENSUS_AVAILABILITY" = available ]; then
   # --bin: the package has three binaries, and a bare `cargo run -p` refuses to choose.
   run_stage structure-guard cargo run -q --locked -p structure-guard \
