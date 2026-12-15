@@ -883,7 +883,9 @@ fn mutual_structural(
                         patterns: context.equation_patterns,
                         macros: context.equation_macros,
                         sections: captures.len(),
-                        scope: parts.scopes[index].clone(),
+                        // enter_declaration puts a qualified member's body in
+                        // its own namespace. Replay short peer names there too.
+                        scope: *context.source_scope,
                     });
                 }
                 wrapper.safety = DefinitionSafety::Safe;
