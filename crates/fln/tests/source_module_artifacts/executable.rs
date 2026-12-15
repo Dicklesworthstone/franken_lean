@@ -5,6 +5,145 @@ use super::*;
 use fln_elab::externs::{ExternEntry, ExternTable};
 use fln_elab::implemented_by::ImplementedByTable;
 
+const META_MARKERS: &str = "module\nprelude\npublic section
+/-- Category tokens. -/
+meta structure Token
+namespace Token
+/-- One category. -/
+meta def first : Token := {}
+meta def second : Token := Token.mk
+end Token
+";
+
+#[test]
+fn meta_markers_tag_the_generated_index_without_compiling_it() {
+    // PUnit enables casesOn generation, then Nat enables the index.
+    let base = "module\nprelude\npublic section
+axiom lcAny : Type
+axiom lcErased : Type
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit.{u} : Sort u where | unit : PUnit
+set_option genCtorIdx false in
+inductive Nat where | zero | succ (n : Nat)";
+    let main = "module\nprelude\npublic import Base\npublic section\nmeta structure Badge\nmeta def token : Badge := Badge.mk";
+    let mut built = compiled(&[("Base", base), ("Main", main)]);
+    let artifact = &mut built.artifacts[1];
+    let ir = artifact
+        .compile_ir(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let tags = metadata(&artifact.bytes).meta;
+    assert!(tags.contains(&name("Badge.ctorIdx")), "{tags:?}");
+    let module = decode_executable_ir(&ir.bytes);
+    assert_eq!(module.decls.len(), 1);
+    assert_eq!(module.decls[0].name(), &name("token"));
+}
+
+#[test]
+fn meta_markers_restrict_runtime_uses_without_reexporting_imports() {
+    use fln::source_check::modules::SourceModuleIrError;
+
+    for value in ["Token.first", "Token.mk"] {
+        let client = format!(
+            "module\nprelude\npublic import Base\npublic section\ndef leak : Token := {value}"
+        );
+        let mut built = compiled(&[("Base", META_MARKERS), ("Main", &client)]);
+        let main = &mut built.artifacts[1];
+        assert!(metadata(&main.bytes).meta.is_empty());
+        let error = main.compile_ir(executable_ir_limits()).unwrap_err();
+        assert!(
+            matches!(&error, SourceModuleIrError::Compile { declaration, error, .. }
+            if declaration == &name("leak") && matches!(error.as_ref(),
+                fln::ir::DefinitionCompileError::Ir(fln::ir::CompileError::Unsupported {
+                    what: "runtime definition depends on compile-time parser data",
+                })
+            )),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn meta_markers_require_checked_nullary_constructor_values() {
+    for unsupported in [
+        "meta structure Box where\n  value : Type",
+        "meta structure Box (A : Type)",
+        "structure Box\naxiom other : Box\nmeta def value : Box := other",
+        "structure Box\nmeta def identity (x : Box) : Box := x",
+    ] {
+        let source = format!("module\nprelude\npublic section\n{unsupported}");
+        let error = build(
+            &Engine::builder().build_empty(),
+            &[("Main", &source)],
+            OleanWriteBudget::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, SourceModuleBuildError::Check(_)),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn meta_markers_export_phase_tags_and_only_the_checked_values_as_code() {
+    use std::collections::BTreeSet;
+    let mut built = compiled(&[("Main", META_MARKERS)]);
+    let artifact = &mut built.artifacts[0];
+    let ir = artifact
+        .compile_ir(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let values = BTreeSet::from([name("Token.first"), name("Token.second")]);
+    let mut tags = values.clone();
+    tags.extend([name("Token"), name("Token.mk")]);
+    let parts = artifact.companions.as_ref().unwrap();
+    let regions = [
+        artifact.bytes.as_slice(),
+        parts.server.as_slice(),
+        parts.private.as_slice(),
+    ];
+    for (index, region) in regions.iter().enumerate() {
+        let view = fln_olean::region::OleanView::parse_with_dependencies(region, &regions[..index])
+            .unwrap();
+        let blocks = view
+            .extension_payloads(Default::default(), 4 << 20)
+            .unwrap();
+        let rows = source_extensions::decode(&blocks, Default::default()).unwrap();
+        assert_eq!(rows.meta.len(), tags.len());
+        assert_eq!(rows.meta.into_iter().collect::<BTreeSet<_>>(), tags);
+        if index == 2 {
+            assert_eq!(rows.decl_meta.into_iter().collect::<BTreeSet<_>>(), values);
+        } else {
+            assert!(rows.decl_meta.is_empty());
+        }
+    }
+    for bytes in [&artifact.bytes, &ir.bytes] {
+        let module = decode_executable_ir(bytes);
+        assert_eq!(module.decls.len(), 2);
+        use fln_olean::ir::{IrDecl, IrExpr, IrStmt, IrType};
+        for decl in &module.decls {
+            assert!(
+                matches!(decl, IrDecl::Function { params, result: IrType::Tagged, body, .. }
+                if params.is_empty() && matches!(body.stmts.as_slice(),
+                    [IrStmt::VDecl { ty: IrType::Tagged, expr: IrExpr::Ctor { info, args }, .. }]
+                    if info.name == name("Token.mk") && args.is_empty()
+                ))
+            );
+        }
+        assert_eq!(
+            module
+                .decls
+                .iter()
+                .map(|d| d.name().clone())
+                .collect::<BTreeSet<_>>(),
+            values
+        );
+    }
+}
+
 const BASE: &str = r##"prelude
 import Init.Prelude
 def right.{v} (A : Sort v) (x y : A) : A := y

@@ -130,28 +130,7 @@ pub(super) fn definition(
     }
     let type_name = name("Lean.Parser.Category");
     let constructor = name("Lean.Parser.Category.mk");
-    // The real pin declares an empty, monomorphic structure in Init.Notation.
-    // A same-spelled axiom or a changed constructor cannot stand in for it.
-    let valid_type = matches!(environment.find(&type_name), Some(ConstantInfo::Induct(value))
-        if value.base.level_params.is_empty()
-            && value.base.type_ == Expr::sort(Level::one())
-            && value.num_params == 0
-            && value.num_indices == 0
-            && value.all == [type_name.clone()]
-            && value.ctors == [constructor.clone()]
-            && value.num_nested == 0
-            && !value.is_unsafe
-            && !value.is_rec);
-    let type_ = Expr::const_(type_name.clone(), Vec::new());
-    let valid_constructor = matches!(environment.find(&constructor), Some(ConstantInfo::Ctor(value))
-        if value.base.level_params.is_empty()
-            && value.base.type_ == type_
-            && value.induct == type_name
-            && value.cidx == 0
-            && value.num_params == 0
-            && value.num_fields == 0
-            && !value.is_unsafe);
-    if !valid_type || !valid_constructor {
+    if !is_marker_type(environment, &type_name, &constructor) {
         return Err(unsupported(
             "source syntax categories require the checked Lean.Parser.Category structure",
         ));
@@ -160,13 +139,42 @@ pub(super) fn definition(
         base: ConstantVal {
             name: owner.clone(),
             level_params: Vec::new(),
-            type_,
+            type_: Expr::const_(type_name, Vec::new()),
         },
         value: Expr::const_(constructor, Vec::new()),
         hints: ReducibilityHints::Regular(1),
         safety: DefinitionSafety::Safe,
         all: vec![owner],
     })
+}
+
+pub(in crate::source_check) fn is_marker_type(
+    environment: &Environment,
+    type_name: &Name,
+    constructor: &Name,
+) -> bool {
+    // The real pin declares an empty, monomorphic structure in Init.Notation.
+    // A same-spelled axiom or a changed constructor cannot stand in for it.
+    let valid_type = matches!(environment.find(type_name), Some(ConstantInfo::Induct(value))
+        if value.base.level_params.is_empty()
+            && value.base.type_ == Expr::sort(Level::one())
+            && value.num_params == 0
+            && value.num_indices == 0
+            && value.all.as_slice() == std::slice::from_ref(type_name)
+            && value.ctors.as_slice() == std::slice::from_ref(constructor)
+            && value.num_nested == 0
+            && !value.is_unsafe
+            && !value.is_rec);
+    let type_ = Expr::const_(type_name.clone(), Vec::new());
+    let valid_constructor = matches!(environment.find(constructor), Some(ConstantInfo::Ctor(value))
+        if value.base.level_params.is_empty()
+            && value.base.type_ == type_
+            && &value.induct == type_name
+            && value.cidx == 0
+            && value.num_params == 0
+            && value.num_fields == 0
+            && !value.is_unsafe);
+    valid_type && valid_constructor
 }
 
 pub(super) fn validate_admitted(

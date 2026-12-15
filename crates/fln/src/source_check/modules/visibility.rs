@@ -701,6 +701,7 @@ impl<'a> PublicWorld<'a> {
                 (public_scope, private_scope),
             );
         }
+        let (parsed, marker) = phase::prepare_marker(parsed)?;
         let mut staged = match equations.private.admit_public_scoped_command_syntax(
             &equations.public,
             source,
@@ -714,6 +715,42 @@ impl<'a> PublicWorld<'a> {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        if let Some(marker) = marker {
+            let names = phase::marker_names(
+                marker,
+                staged
+                    .private_implementation
+                    .as_ref()
+                    .unwrap_or(&staged.public),
+            )?;
+            // Ordinary hidden bodies receive the public suffix through replay.
+            // Independently complete successors need their own checked entry.
+            let mut register = |batch: &mut DeclarationBatchAdmission| {
+                let registered = phase::register_checked(
+                    batch.engine.environment(),
+                    &self.module,
+                    &names,
+                    self.meter.limits.max_work.saturating_sub(self.meter.work),
+                    self.meter
+                        .limits
+                        .max_extension_bytes
+                        .saturating_sub(self.meter.bytes),
+                )?;
+                self.meter.work(registered.work).map_err(execution_error)?;
+                self.meter
+                    .bytes(registered.bytes)
+                    .map_err(execution_error)?;
+                batch.engine.environment = registered.environment;
+                batch.result_logical_root = batch.engine.logical_root(options);
+                Ok::<_, EngineExecutionError>(())
+            };
+            register(&mut staged.public)?;
+            if staged.metadata_complete
+                && let Some(checked) = &mut staged.private_implementation
+            {
+                register(checked)?;
+            }
+        }
         let mut declarations = equations.declarations;
         declarations.extend(
             staged

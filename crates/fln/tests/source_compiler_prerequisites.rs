@@ -65,6 +65,36 @@ fn missing(source: &str, marker: &str) {
 }
 
 #[test]
+fn lean_module_checks_marker_references_before_any_evaluation() {
+    let base =
+        "module\nprelude\npublic section\nmeta structure Badge\nmeta def tag : Badge := {}\n";
+    accepted(&format!(
+        "{base}noncomputable def logical : Badge := tag\ndef identity (x : Badge) : Badge := x"
+    ));
+    let section = format!(
+        "{base}noncomputable section\ndef alias : Badge := tag\ndef keep (x : Badge) := x\nend\n"
+    );
+    let checked = run(&section, limits()).unwrap().into_complete().unwrap();
+    let tags =
+        fln_elab::noncomputable::read(checked.modules[0].commands.batch.engine.environment())
+            .unwrap();
+    assert!(tags.contains(&name("alias")));
+    assert!(!tags.contains(&name("keep")));
+    for visibility in ["private", "public"] {
+        for dependency in ["Badge.mk", "tag"] {
+            let source = format!("{base}{visibility} def leak : Badge := {dependency}");
+            let error = run(&source, limits()).expect_err("a runtime use of meta data must fail");
+            assert!(
+                error.to_string().contains(&format!(
+                    "Invalid definition `leak`, may not access declaration `{dependency}` marked as `meta`"
+                )),
+                "{source}\n{error:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn executable_polymorphism_requires_each_actual_marker() {
     missing(&format!("prelude\n{POLY}"), "lcAny");
     missing(&format!("prelude\naxiom lcAny : Type\n{POLY}"), "lcErased");

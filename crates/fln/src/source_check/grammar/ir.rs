@@ -228,10 +228,14 @@ fn category_marker(
         depth += 1;
     }
     meter.work()?;
-    // The checked empty Category structure is represented by its nullary
-    // constructor, scalar zero. The pin's CompilerData result is Tagged: an
-    // Object or UInt8 signature would give importers the wrong calling ABI.
-    Ok(IrDecl::Function {
+    Ok(marker_ir(owner, name("Lean.Parser.Category.mk")))
+}
+
+/// Only for a validated, empty monomorphic type and its unique constructor.
+pub(in crate::source_check) fn marker_ir(owner: Name, constructor: Name) -> IrDecl {
+    // Preserve the constructor identity in IR even though its runtime
+    // representation is scalar zero. The pin's CompilerData result is Tagged.
+    IrDecl::Function {
         name: owner,
         params: Vec::new(),
         result: IrType::Tagged,
@@ -239,12 +243,21 @@ fn category_marker(
             stmts: vec![IrStmt::VDecl {
                 x: 1,
                 ty: IrType::Tagged,
-                expr: IrExpr::Lit(IrLit::Num(IrNat::Small(0))),
+                expr: IrExpr::Ctor {
+                    info: IrCtorInfo {
+                        name: constructor,
+                        cidx: 0,
+                        size: 0,
+                        usize: 0,
+                        ssize: 0,
+                    },
+                    args: Vec::new(),
+                },
             }],
             terminal: Box::new(IrTerminal::Ret(IrArg::Var(1))),
         },
         sorry_dep: None,
-    })
+    }
 }
 
 struct Meter {

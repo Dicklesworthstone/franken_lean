@@ -51,18 +51,21 @@ pub(crate) struct PreludeDiagnostic {
 /// Check post-admission `ctorIdx`/`ctorElim` and `Nat` LCNF lowering
 /// prerequisites in partial `prelude` worlds (`fln-prelude-world-missing-pieces-tx8x`).
 ///
-/// Ordinary imported `Init.Prelude` worlds define `PUnit`, `Nat`, `cond`,
-/// `Nat.decEq`, `Nat.add`, and `getObjTagNat` and return in O(1).
+/// Module files additionally check computational uses of meta declarations.
+/// Legacy files have no phase separation. Neither check executes a body.
 pub(crate) fn check_prelude_constructions(
     environment: &Environment,
     admission: &DeclarationBatchAdmission,
     limits: IngressLimits,
-    noncomputable_section: bool,
+    scope: &fln_elab::source::scope::SourceScope,
     gen_ctor_idx: bool,
 ) -> Result<(Vec<usize>, Vec<PreludeDiagnostic>), EngineExecutionError> {
+    let noncomputable_section = scope.noncomputable_section;
+    let (mut noncomputable, mut diagnostics) =
+        super::phases::source::check(environment, admission, limits, scope)?;
     let nat_name = name("Nat");
     if !environment.contains(&nat_name) {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((noncomputable, diagnostics));
     }
     let has_cond = environment.contains(&name("cond"));
     let has_nat_dec_eq = environment.contains(&name("Nat.decEq"));
@@ -70,11 +73,9 @@ pub(crate) fn check_prelude_constructions(
     let has_get_obj_tag_nat = environment.contains(&name("getObjTagNat"));
     let has_punit = environment.contains(&name("PUnit"));
     if has_cond && has_nat_dec_eq && has_nat_add && has_get_obj_tag_nat && has_punit {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((noncomputable, diagnostics));
     }
 
-    let mut noncomputable = Vec::new();
-    let mut diagnostics = Vec::new();
     let mut preparation = Preparation::new(environment, limits);
     preparation.compiler_signature_type_aliases = true;
     let auxiliaries = preparation
@@ -671,7 +672,7 @@ impl Preparation<'_> {
         Ok((helpers, preparation.visited))
     }
 
-    fn uncompiled_structure_helpers<'b>(
+    pub(super) fn uncompiled_structure_helpers<'b>(
         &mut self,
         families: impl Iterator<Item = &'b fln_env::constants::InductiveVal>,
     ) -> Result<BTreeSet<Name>, IngressError> {
@@ -962,7 +963,7 @@ impl Preparation<'_> {
         Ok(Some(Marker::Any))
     }
 
-    fn compiler_aux_recursors(
+    pub(super) fn compiler_aux_recursors(
         &mut self,
     ) -> Result<fln_elab::aux_recursors::AuxRecursors, IngressError> {
         self.compiler_metadata_work(&fln_elab::aux_recursors::journal_name())?;

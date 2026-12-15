@@ -1667,8 +1667,9 @@ impl PendingArtifact {
         // world, which `meter` does not charge; `replay::Export::capture` already charged
         // the module's own declarations and journal entries.
         let mut imports = Meter::for_imports(meter.limits);
-        let imported_meta = super::phase::read_metered(
+        let phases = super::phase::read_with_local(
             checked.environment(),
+            Some((name, base)),
             imports.limits.max_work.saturating_sub(imports.work),
             imports
                 .limits
@@ -1679,14 +1680,15 @@ impl PendingArtifact {
             module: name.clone(),
             error: Box::new(error),
         })?;
-        imports.work(imported_meta.work)?;
-        imports.bytes(imported_meta.bytes)?;
+        imports.work(phases.work)?;
+        imports.bytes(phases.bytes)?;
         let parser_data = parsers::capture(
             name,
             base,
             checked,
             public.map(|(_, checked)| checked),
             imported_parsers,
+            &phases.local,
             meter,
         )?;
         let public_environment = public
@@ -1738,7 +1740,7 @@ impl PendingArtifact {
         let private = private.map(Arc::new);
         let implementation = private.as_ref().unwrap_or(&public);
         let mut meta_names = parser_data.all_meta_names;
-        meta_names.extend(imported_meta.names);
+        meta_names.extend(phases.names);
         let compiler = Arc::new(ir::CompilerInput {
             engine: checked.clone(),
             public_environment,

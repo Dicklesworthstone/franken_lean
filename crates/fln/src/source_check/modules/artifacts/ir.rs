@@ -23,7 +23,7 @@ pub(super) struct CompilerInput {
     pub owned_computed_family: Option<Name>,
     /// Compile-time-only names from checked native parser journals and standard
     /// metaExt import receipts. Types, spellings and caller artifact reports grant
-    /// no phase authority. Only owned parser producers are scheduled specially.
+    /// no phase authority. Only checked local producers are scheduled specially.
     pub meta_names: BTreeSet<Name>,
     pub imports: Vec<OleanModuleImport>,
     pub constants: Vec<ConstantInfo>,
@@ -872,6 +872,17 @@ impl SourceModuleArtifact {
                 continue;
             }
             if input.meta_names.contains(constant.name()) {
+                // Local phase-only entries are validated at marker capture.
+                // This excludes inherited names and preserves their collision refusal.
+                if input
+                    .public
+                    .metadata
+                    .meta
+                    .binary_search_by(|n| n.quick_cmp(constant.name()))
+                    .is_ok()
+                {
+                    continue;
+                }
                 return Err(refuse(
                     constant.name(),
                     "source declaration collides with an imported compile-time declaration",

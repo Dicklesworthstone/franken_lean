@@ -80,7 +80,7 @@ impl Replay<'_> {
                     "meta annotation count changed during replay",
                 ))?;
                 owners.validate(&next, &report.module, &declaration)?;
-                let window = phase::register_imported(
+                let window = phase::register_checked(
                     after,
                     &report.module,
                     std::slice::from_ref(&declaration),
@@ -91,7 +91,7 @@ impl Replay<'_> {
                 work_left -= window.work;
                 bytes_left -= window.bytes;
                 *after = window.environment;
-                let union = phase::register_imported(
+                let union = phase::register_checked(
                     &next,
                     &report.module,
                     std::slice::from_ref(&declaration),

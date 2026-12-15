@@ -20,6 +20,7 @@ pub(super) struct ParserArtifacts {
     attributes: Vec<ParserAttributeEntry>,
     macros: Vec<MacroEntry>,
     meta: Vec<Name>,
+    phase_only: Vec<Name>,
     signatures: Vec<CompilerSignature>,
     declarations: Vec<IrDecl>,
     pub all_meta_names: BTreeSet<Name>,
@@ -33,6 +34,10 @@ impl ParserArtifacts {
             .extend(self.attributes.iter().cloned());
         metadata.macros.extend(self.macros.iter().cloned());
         metadata.meta.extend(self.meta.iter().cloned());
+        if !self.phase_only.is_empty() {
+            metadata.meta.extend(self.phase_only.iter().cloned());
+            metadata.meta.sort_by(Name::quick_cmp);
+        }
         if private {
             metadata.decl_meta.extend(self.meta.iter().cloned());
         }
@@ -63,6 +68,7 @@ pub(super) fn capture(
     checked: &Engine,
     public: Option<&Environment>,
     physical_imports: Option<&crate::imported_parsers::SourceParserProjection>,
+    local_meta: &[Name],
     meter: &mut Meter,
 ) -> Result<ParserArtifacts, SourceModuleCheckError> {
     let private = checked.environment();
@@ -100,6 +106,45 @@ pub(super) fn capture(
     for definition in &data.own_macros {
         meter.work(1)?;
         producers.insert(definition.declaration.clone());
+    }
+    // Only definitions with the exact checked nullary constructor body have
+    // executable data. The family, constructor and any generated index
+    // carry phase tags alone.
+    let mut phase_only = Vec::new();
+    let mut marker_types = BTreeSet::new();
+    let mut marker_values = Vec::new();
+    for owner in local_meta {
+        meter.work(1)?;
+        if !public.is_some_and(|env| env.contains(owner)) || !producers.insert(owner.clone()) {
+            return Err(unsupported(
+                name,
+                "source meta marker without a unique public owner",
+            ));
+        }
+        match private.find(owner) {
+            Some(ConstantInfo::Induct(ty)) if matches!(ty.ctors.as_slice(), [ctor] if grammar::is_marker_type(private, owner, ctor)) =>
+            {
+                marker_types.insert(owner.clone());
+                phase_only.push(owner.clone());
+            }
+            Some(ConstantInfo::Ctor(ctor)) if marker_types.contains(&ctor.induct) => {
+                phase_only.push(owner.clone());
+            }
+            Some(ConstantInfo::Defn(value))
+                if marker_types.contains(&owner.parent())
+                    && phase::is_marker_index(value, &owner.parent()) =>
+            {
+                phase_only.push(owner.clone());
+            }
+            Some(ConstantInfo::Defn(value)) => {
+                let ctor = phase::marker_constructor(private, value).ok_or_else(|| {
+                    unsupported(name, "source meta marker is not a constructor value")
+                })?;
+                producers.insert(ctor.clone());
+                marker_values.push((owner.clone(), ctor));
+            }
+            _ => return Err(unsupported(name, "unsupported checked source meta marker")),
+        }
     }
     reject_executable_overrides(
         name,
@@ -181,6 +226,11 @@ pub(super) fn capture(
             scope: definition.scope.clone(),
         });
     }
+    declarations.extend(
+        marker_values
+            .iter()
+            .map(|(owner, ctor)| grammar::marker_ir(owner.clone(), ctor.clone())),
+    );
     let mut meta: Vec<_> = data
         .own
         .declarations
@@ -196,6 +246,7 @@ pub(super) fn capture(
                 .iter()
                 .map(|definition| definition.declaration.clone()),
         )
+        .chain(marker_values.into_iter().map(|(owner, _)| owner))
         .collect();
     meta.sort_by(Name::quick_cmp);
     let signatures = declarations
@@ -207,6 +258,7 @@ pub(super) fn capture(
         attributes,
         macros,
         meta,
+        phase_only,
         signatures,
         declarations,
         all_meta_names: data.all_meta_names,

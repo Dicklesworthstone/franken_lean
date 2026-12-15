@@ -6,6 +6,8 @@
 //! rewriting computational heads or publishing code.
 use super::*;
 
+pub(super) mod source;
+
 enum Frame {
     Visit(Expr, Option<Expr>),
     LetBody(Expr, Expr),
@@ -34,6 +36,45 @@ impl Preparation<'_> {
         limits: IngressLimits,
     ) -> Result<(BTreeSet<Name>, usize), IngressError> {
         let mut preparation = Preparation::new(environment, limits);
+        let dependencies = preparation.phase_body_dependencies(value, type_)?;
+        Ok((dependencies, preparation.visited))
+    }
+
+    fn meta_dependency(
+        &mut self,
+        base: &fln_env::constants::ConstantVal,
+        value: &Expr,
+        meta: &BTreeSet<Name>,
+    ) -> Result<Option<Name>, IngressError> {
+        self.tick()?;
+        if meta.contains(&base.name)
+            || self.is_noncomputable_name(&base.name)?
+            || self.has_extern_attribute(&base.name)?
+        {
+            return Ok(None);
+        }
+        if let Some(target) = self.implementations()?.get(&base.name) {
+            return Ok(meta.get(target).cloned());
+        }
+        for dep in self.phase_body_dependencies(value, &base.type_)? {
+            if meta.contains(&dep) {
+                return Ok(Some(dep));
+            }
+            let (owner, _) = self.runtime_phase_reference(&dep)?;
+            if meta.contains(&owner) {
+                return Ok(Some(owner));
+            }
+        }
+        Ok(None)
+    }
+
+    fn phase_body_dependencies(
+        &mut self,
+        value: &Expr,
+        type_: &Expr,
+    ) -> Result<BTreeSet<Name>, IngressError> {
+        let limits = self.limits;
+        let preparation = self;
         let mut dependencies = BTreeSet::new();
         let mut context = Vec::new();
         let mut pending = vec![Frame::Visit(value.clone(), Some(type_.clone()))];
@@ -156,7 +197,7 @@ impl Preparation<'_> {
                 }
             }
         }
-        Ok((dependencies, preparation.visited))
+        Ok(dependencies)
     }
 
     fn phase_irrelevant(&mut self, type_: &Expr, context: &[Expr]) -> Result<bool, IngressError> {

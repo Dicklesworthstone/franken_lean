@@ -23,7 +23,7 @@ fn environment(names: &[Name]) -> Environment {
 }
 
 fn append(env: &Environment, owner: &Name, names: &[Name]) -> Environment {
-    register_imported(env, owner, names, 1_000_000, MAX_BYTES)
+    register_checked(env, owner, names, 1_000_000, MAX_BYTES)
         .unwrap()
         .environment
 }
@@ -45,6 +45,37 @@ fn phase_receipts_preserve_structural_names_without_promoting_type_matches() {
             .names
             .is_empty()
     );
+}
+
+#[test]
+fn source_meta_exports_require_a_fresh_owned_suffix() {
+    let owner = name("Main");
+    let imported = name("Base.other");
+    let local = name("Main.here");
+    let before = append(
+        &environment(std::slice::from_ref(&imported)),
+        &name("Base"),
+        std::slice::from_ref(&imported),
+    );
+    let after = append(
+        &environment(&[imported.clone(), local.clone()]),
+        &name("Base"),
+        std::slice::from_ref(&imported),
+    );
+    let checked = append(&after, &owner, std::slice::from_ref(&local));
+    let read = read_with_local(&checked, Some((&owner, &before)), 1_000_000, MAX_BYTES).unwrap();
+    assert_eq!(read.local, [local.clone()]);
+    assert_eq!(read.names, BTreeSet::from([local, imported]));
+    assert!(
+        read_with_local(
+            &checked,
+            Some((&name("Other"), &before)),
+            1_000_000,
+            MAX_BYTES
+        )
+        .is_err()
+    );
+    assert!(read_with_local(&checked, Some((&owner, &after)), 1_000_000, MAX_BYTES).is_err());
 }
 
 #[test]
@@ -103,7 +134,7 @@ fn corrupt_duplicate_and_exhausted_phase_receipts_do_not_become_empty() {
         Err(EngineExecutionError::SourceScopeLimit { .. })
     ));
     assert!(matches!(
-        register_imported(
+        register_checked(
             &env,
             &name("Library"),
             &[name("Missing")],

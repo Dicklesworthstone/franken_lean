@@ -1,4 +1,4 @@
-//! Checked physical `meta` annotations retained across source import projection.
+//! Checked `meta` annotations retained across source and physical import projection.
 //!
 //! These are restrictions on runtime compilation, never declaration authority.
 //! The importer validates every tag against its exact owning checked module,
@@ -6,11 +6,15 @@
 //! append-only receipt is replayed with that module's other native metadata.
 //! Compiled declMeta closure is deliberately excluded: it also contains ordinary
 //! runtime dependencies made available to the interpreter.
+use crate::source_records::ScopedCommandSyntax;
 use crate::{EngineExecutionError, Environment};
+use fln_core::expr::ExprNode;
 use fln_core::name::{LeafView, Name};
+use fln_env::constants::{DefinitionSafety, DefinitionVal};
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
+use fln_syntax::tree::Syntax;
 use std::collections::BTreeSet;
 
 const MAGIC: &[u8] = b"FLNIMPORTEDMETA\x01";
@@ -179,13 +183,14 @@ pub(super) struct Registered {
 
 pub(super) struct Read {
     pub names: BTreeSet<Name>,
+    pub local: Vec<Name>,
     pub work: usize,
     pub bytes: usize,
 }
 
-/// Called only after the importer has checked each name's precise module owner.
+/// Called only after source admission or the importer has checked each name's owner.
 /// Existing receipts are validated once by read_metered after the whole batch.
-pub(super) fn register_imported(
+pub(super) fn register_checked(
     environment: &Environment,
     owner: &Name,
     declarations: &[Name],
@@ -236,12 +241,28 @@ pub(super) fn read_metered(
     max_work: usize,
     max_bytes: usize,
 ) -> Result<Read, EngineExecutionError> {
+    read_with_local(environment, None, max_work, max_bytes)
+}
+
+/// A module may export only its own newly checked tags. An inherited tag
+/// still restricts runtime compilation, even for a hidden imported declaration.
+pub(super) fn read_with_local(
+    environment: &Environment,
+    source: Option<(&Name, &Environment)>,
+    max_work: usize,
+    max_bytes: usize,
+) -> Result<Read, EngineExecutionError> {
     let mut meter = Meter::new(max_work, max_bytes);
     meter.work(1)?;
     let mut names = BTreeSet::new();
+    let mut local = Vec::new();
+    let inherited = source
+        .and_then(|(_, base)| base.extension(&journal_name()))
+        .map_or(0, |state| state.len());
     let Some(state) = environment.extension(&journal_name()) else {
         return Ok(Read {
             names,
+            local,
             work: meter.work,
             bytes: meter.bytes,
         });
@@ -253,7 +274,10 @@ pub(super) fn read_metered(
         return Err(limit("imported meta annotation entries", MAX_ROWS));
     }
     meter.work(state.len())?;
-    for (entry, validation) in environment.metadata_validation_entries(&journal_name()) {
+    for (index, (entry, validation)) in environment
+        .metadata_validation_entries(&journal_name())
+        .enumerate()
+    {
         if entry.payload.len() > MAX_ROW_BYTES {
             return Err(limit("imported meta annotation row bytes", MAX_ROW_BYTES));
         }
@@ -262,8 +286,16 @@ pub(super) fn read_metered(
         let mut reader = Reader {
             bytes: entry.payload.strip_prefix(MAGIC).ok_or_else(malformed)?,
         };
-        let _owner = reader.name(&mut meter)?;
+        let owner = reader.name(&mut meter)?;
         let declaration = reader.name(&mut meter)?;
+        if let Some((module, base)) = source
+            && index >= inherited
+        {
+            if owner != *module || base.contains(&declaration) {
+                return Err(malformed());
+            }
+            local.push(declaration.clone());
+        }
         if !reader.bytes.is_empty()
             || !validation.contains(&declaration)
             || !names.insert(declaration)
@@ -273,9 +305,164 @@ pub(super) fn read_metered(
     }
     Ok(Read {
         names,
+        local,
         work: meter.work,
         bytes: meter.bytes,
     })
+}
+
+pub(super) enum Marker {
+    Structure,
+    Value,
+}
+
+fn marker_kind(syntax: &Syntax) -> Option<Marker> {
+    fn children<'a>(syntax: &'a Syntax, expected: &Name) -> Option<&'a [Syntax]> {
+        match syntax {
+            Syntax::Node { kind, args, .. } if kind == expected => Some(args),
+            _ => None,
+        }
+    }
+    let command = |leaf| Name::from_components(["Lean", "Parser", "Command", leaf]);
+    let null = Name::from_components(["null"]);
+    let empty = |s| matches!(children(s, &null), Some([]));
+    let [modifiers, body] = children(syntax, &command("declaration"))? else {
+        return None;
+    };
+    let [_, attrs, _, protected, phase, unsafe_, partial] =
+        children(modifiers, &command("declModifiers"))?
+    else {
+        return None;
+    };
+    let [meta] = children(phase, &null)? else {
+        return None;
+    };
+    if !matches!(children(meta, &command("meta"))?, [Syntax::Atom { val, .. }] if val == "meta")
+        || ![attrs, protected, unsafe_, partial].into_iter().all(empty)
+    {
+        return None;
+    }
+    if body.kind() == Some(&command("definition")) {
+        return Some(Marker::Value);
+    }
+    let [keyword, _, _, extends, fields, deriving] = children(body, &command("structure"))? else {
+        return None;
+    };
+    let [derives] = children(deriving, &command("optDeriving"))? else {
+        return None;
+    };
+    (keyword.kind() == Some(&command("structureTk"))
+        && [extends, fields, derives].into_iter().all(empty))
+    .then_some(Marker::Structure)
+}
+
+/// Only public module commands reach this path. Consume the exact modifier in
+/// the parsed tree so doc comments and original spans survive ordinary checking.
+/// The result cannot be published until its checked shape is validated.
+pub(super) fn prepare_marker(
+    command: ScopedCommandSyntax,
+) -> Result<(ScopedCommandSyntax, Option<Marker>), EngineExecutionError> {
+    let ScopedCommandSyntax::Definition(parsed) = command else {
+        return Ok((command, None));
+    };
+    let Some(marker) = marker_kind(parsed.syntax()) else {
+        return Ok((ScopedCommandSyntax::Definition(parsed), None));
+    };
+    let mut syntax = parsed.syntax().clone();
+    let Syntax::Node { args, .. } = &mut syntax else {
+        return Err(malformed());
+    };
+    let Syntax::Node { args, .. } = &mut args[0] else {
+        return Err(malformed());
+    };
+    args[4] = Syntax::node(Name::from_components(["null"]), vec![]);
+    let parsed = parsed.with_expanded_syntax(syntax).ok_or_else(malformed)?;
+    Ok((ScopedCommandSyntax::Definition(parsed), Some(marker)))
+}
+
+pub(super) fn marker_constructor(env: &Environment, value: &DefinitionVal) -> Option<Name> {
+    let ExprNode::Const { name, levels } = value.base.type_.node() else {
+        return None;
+    };
+    let ExprNode::Const {
+        name: ctor,
+        levels: params,
+    } = value.value.node()
+    else {
+        return None;
+    };
+    (value.base.level_params.is_empty()
+        && value.safety == DefinitionSafety::Safe
+        && value.all.as_slice() == std::slice::from_ref(&value.base.name)
+        && levels.is_empty()
+        && params.is_empty()
+        && super::grammar::is_marker_type(env, name, ctor))
+    .then(|| ctor.clone())
+}
+
+/// The single-constructor index is generated only when Nat and casesOn
+/// are available. It is a macro-inline helper, with no standalone IR entry.
+pub(super) fn is_marker_index(value: &DefinitionVal, family: &Name) -> bool {
+    use fln_core::expr::{BinderInfo, Expr, Literal, NatLit};
+    let input = Expr::const_(family.clone(), vec![]);
+    let x = Name::from_components(["x"]);
+    value.base.name == Name::str(family.clone(), "ctorIdx")
+        && value.base.level_params.is_empty()
+        && value.safety == DefinitionSafety::Safe
+        && value.base.type_
+            == Expr::forall_e(
+                x.clone(),
+                input.clone(),
+                Expr::const_(Name::from_components(["Nat"]), vec![]),
+                BinderInfo::Default,
+            )
+        && value.value
+            == Expr::lam(
+                x,
+                input,
+                Expr::lit(Literal::Nat(NatLit::from_u64(0))),
+                BinderInfo::Default,
+            )
+}
+
+pub(super) fn marker_names(
+    marker: Marker,
+    checked: &crate::DeclarationBatchAdmission,
+) -> Result<Vec<Name>, EngineExecutionError> {
+    use fln_kernel::Declaration;
+    let environment = checked.engine.environment();
+    let unsupported = || EngineExecutionError::NotImplemented {
+        feature: "public meta declarations other than empty structures and their constructor values",
+    };
+    let Some(first) = checked.admissions.first() else {
+        return Err(unsupported());
+    };
+    match (marker, &first.declaration) {
+        (Marker::Structure, Declaration::Inductive(block)) => {
+            let ([ty], [ctor]) = (block.types.as_slice(), block.ctors.as_slice()) else {
+                return Err(unsupported());
+            };
+            if !super::grammar::is_marker_type(environment, &ty.base.name, &ctor.base.name) {
+                return Err(unsupported());
+            }
+            let mut names = vec![ty.base.name.clone(), ctor.base.name.clone()];
+            for row in &checked.admissions[1..] {
+                if let Declaration::Defn(value) = &row.declaration
+                    && is_marker_index(value, &ty.base.name)
+                {
+                    names.push(value.base.name.clone());
+                }
+            }
+            Ok(names)
+        }
+        (Marker::Value, Declaration::Defn(value))
+            if checked.admissions.len() == 1
+                && marker_constructor(environment, value).is_some() =>
+        {
+            Ok(vec![value.base.name.clone()])
+        }
+        _ => Err(unsupported()),
+    }
 }
 
 #[cfg(test)]

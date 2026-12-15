@@ -38,6 +38,10 @@ pub(crate) struct ImportedMetaAnnotations {
     pub bytes: usize,
 }
 
+pub(crate) fn has_meta_annotations(environment: &Environment) -> bool {
+    environment.extension(&phase::journal_name()).is_some()
+}
+
 pub(crate) fn imported_meta_annotations(
     environment: &Environment,
     max_work: usize,

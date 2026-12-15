@@ -3390,7 +3390,7 @@ impl Engine {
                     environment,
                     admission,
                     limits.ingress,
-                    scope.noncomputable_section,
+                    scope,
                     gen_ctor_idx,
                 )
                 .map_err(|error| EngineExecutionError::BatchCommand {

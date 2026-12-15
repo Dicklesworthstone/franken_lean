@@ -79,7 +79,10 @@ pub(crate) use macros::{
 };
 #[cfg(test)]
 mod macro_primitives;
-pub(in crate::source_check) use ir::{Limits as ParserIrLimits, compile_module_parser_ir};
+pub(in crate::source_check) use categories::is_marker_type;
+pub(in crate::source_check) use ir::{
+    Limits as ParserIrLimits, compile_module_parser_ir, marker_ir,
+};
 pub(in crate::source_check) use journal::artifacts::{
     ArtifactCategory, artifact_export, supports_artifact_journal,
 };
