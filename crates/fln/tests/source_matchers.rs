@@ -612,4 +612,56 @@ theorem use_dep_ok : useDep 2 rfl = rfl := rfl
             .is_err()
     );
     assert_eq!(after.logical_root(&KVMap::new()), root);
+
+    // Audit edge cases:
+    // 1. Pattern variable shadowing a generalized dependent parameter (`| .succ h => h`).
+    // 2. Single-arm nullary constructor pattern (`| Unit.unit => 42`) with dependent `h`.
+    // 3. Out-of-order dependent discriminants (`match h, n with | h', .succ k => k`)
+    //    realizing well-scoped equations.
+    let edges = check(
+        &with_unit(),
+        r#"
+inductive One where
+  | mk
+
+def shadowDep (n : Nat) (h : n = n) : Nat := match n with
+  | .zero => 0
+  | .succ h => h
+
+def onlyOne (u : One) (h : u = u) : Nat := match u with
+  | One.mk => 42
+
+def outOfOrderDep (n : Nat) (h : n = n) : Nat := match h, n with
+  | _, .zero => 0
+  | _, .succ k => k
+
+theorem shadow_ok : shadowDep 4 rfl = 3 := rfl
+theorem shadow_eq_2 (h_n : Nat) (h_eq : Nat.succ h_n = Nat.succ h_n) :
+    shadowDep (Nat.succ h_n) h_eq = h_n := shadowDep.eq_2 h_n h_eq
+theorem only_one_ok : onlyOne One.mk rfl = 42 := rfl
+theorem out_of_order_eq_2 (k : Nat) (h : Nat.succ k = Nat.succ k) :
+    outOfOrderDep (Nat.succ k) h = k := outOfOrderDep.eq_2 k h
+"#,
+    );
+    let edges_env = edges.environment();
+    let shadow_row =
+        fln_elab::source::matcher::journal::find(edges_env, &name("shadowDep.match_1"))
+            .unwrap()
+            .expect("shadowDep.match_1 must be declared despite pattern variable shadowing h");
+    assert_eq!(shadow_row.num_discrs, 2);
+    let one_row = fln_elab::source::matcher::journal::find(edges_env, &name("onlyOne.match_1"))
+        .unwrap()
+        .expect("onlyOne.match_1 must generalize h on single-arm nullary constructor match");
+    assert_eq!(one_row.num_discrs, 2);
+    let edges_root = edges.logical_root(&KVMap::new());
+    assert!(
+        edges
+            .check_source_files(
+                &[b"theorem bad_shadow : shadowDep 4 rfl = 4 := rfl"],
+                &KVMap::new(),
+                limits(),
+            )
+            .is_err()
+    );
+    assert_eq!(edges.logical_root(&KVMap::new()), edges_root);
 }

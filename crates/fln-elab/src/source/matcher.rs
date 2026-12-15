@@ -184,17 +184,27 @@ fn decrement_nat_literal_expr(expr: &Expr, pred: &NatLit) -> Expr {
     ) = (head.node(), args.as_slice())
         && *head_name == name("OfNat.ofNat")
         && *type_ == nat_type()
-        && let ExprNode::App { f: inst_head, a } = inst.node()
-        && literal(a).is_some()
     {
-        return app(
-            head.clone(),
-            [
-                nat_type(),
-                pred_lit.clone(),
-                Expr::app(inst_head.clone(), pred_lit),
-            ],
-        );
+        let mut unwrapped_inst = inst;
+        while let ExprNode::MData { expr: inner, .. } = unwrapped_inst.node() {
+            unwrapped_inst = inner;
+        }
+        if let ExprNode::App { f: inst_head, a } = unwrapped_inst.node()
+            && matches!(
+                inst_head.node(),
+                ExprNode::Const { name: inst_name, .. } if *inst_name == name("instOfNatNat")
+            )
+            && literal(a).is_some()
+        {
+            return app(
+                head.clone(),
+                [
+                    nat_type(),
+                    pred_lit.clone(),
+                    Expr::app(inst_head.clone(), pred_lit),
+                ],
+            );
+        }
     }
     pred_lit
 }
@@ -1630,7 +1640,7 @@ mod tests {
             [
                 nat_type(),
                 raw_two.clone(),
-                Expr::app(constant("instOfNatNat", Vec::new()), raw_two),
+                Expr::app(constant("instOfNatNat", Vec::new()), raw_two.clone()),
             ],
         );
         let expected_one = app(
@@ -1645,5 +1655,20 @@ mod tests {
             ],
         );
         assert_eq!(decrement_nat_literal_expr(&of_nat_two, &one), expected_one);
+
+        // A non-`instOfNatNat` instance must fall back to a raw `Nat` literal
+        // rather than blindly substituting its argument into an arbitrary instance.
+        let custom_of_nat = app(
+            constant("OfNat.ofNat", Vec::new()),
+            [
+                nat_type(),
+                raw_two.clone(),
+                Expr::app(constant("customOfNatTwo", Vec::new()), raw_two),
+            ],
+        );
+        assert_eq!(
+            decrement_nat_literal_expr(&custom_of_nat, &one),
+            Expr::lit(Literal::Nat(one))
+        );
     }
 }

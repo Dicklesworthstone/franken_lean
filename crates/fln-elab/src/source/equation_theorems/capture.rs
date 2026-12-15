@@ -301,14 +301,26 @@ impl Context {
             // `Lean/Elab/Match.lean` (`generalize := true` default): parameters
             // whose types transitively mention a written discriminant are appended
             // as extra dependent discriminants, except for 1-discriminant 1-arm
-            // simple identifier matches (`expandSimpleMatch`).
-            let skip_simple_single = written_discr_count == 1
+            // simple identifier variable matches (`expandSimpleMatch`). A nullary
+            // constructor like `Unit.unit` or `true` is also `Syntax::Ident`, so
+            // exclude constructors and `@[match_pattern]` identifiers.
+            let skip_simple_single = if written_discr_count == 1
                 && alternatives.len() == 1
-                && matches!(
-                    alternatives[0].0.as_slice(),
-                    [Syntax::Ident { val, .. }]
-                        if !val.is_anonymous() && !val.has_macro_scopes()
-                );
+                && let [ident @ Syntax::Ident { val, .. }] = alternatives[0].0.as_slice()
+                && !val.is_anonymous()
+                && !val.has_macro_scopes()
+                && !self.is_non_variable_pattern_ident(ident, val)?
+            {
+                let discr_type = self
+                    .txn
+                    .lctx
+                    .find(&parameters[positions[0]])
+                    .map(|local| local.type_.clone())
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                self.pattern_constructor(val, &discr_type)?.is_none()
+            } else {
+                false
+            };
             if !skip_simple_single {
                 let mut active = positions.clone();
                 let mut dependent_positions = Vec::new();
@@ -597,12 +609,16 @@ impl Context {
             }
             let id = FVarId(self.fresh_name()?);
             let field_name = orig_local.user_name.clone();
-            self.txn.lctx.add_param(
-                id.clone(),
-                field_name.clone(),
-                expected,
-                orig_local.binder_info,
-            );
+            let shadowed_by_pattern = builder.fields.iter().any(|(_, name)| name == &field_name)
+                || builder.named.iter().any(|(name, _)| name == &field_name);
+            let lctx_name = if shadowed_by_pattern {
+                self.fresh_inaccessible(&field_name)?
+            } else {
+                field_name.clone()
+            };
+            self.txn
+                .lctx
+                .add_param(id.clone(), lctx_name, expected, orig_local.binder_info);
             builder.fields.push((id.clone(), field_name));
             elaborated.push(Expr::fvar(id));
         }
@@ -1485,7 +1501,10 @@ fn implicit_lambda_binder(syntax: &Syntax) -> bool {
             return false;
         };
         let named = null_args(names).is_some_and(|names| {
-            !names.is_empty() && names.iter().all(|name| matches!(name, Syntax::Ident { .. }))
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|name| matches!(name, Syntax::Ident { .. }))
         });
         let annotated = match null_args(annotation) {
             Some([]) => true,

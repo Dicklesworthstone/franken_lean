@@ -466,11 +466,11 @@ impl Context {
         for name in &record.motive_names {
             unused_name(&mut used, name);
         }
-        let base = self.txn.lctx.len();
+        let base_lctx = self.txn.lctx.clone();
         let mut declarations = Vec::new();
         for (index, alternative) in record.alternatives.iter().enumerate() {
             self.tick()?;
-            self.txn.lctx.truncate(base);
+            self.txn.lctx = base_lctx.clone();
             let mut used = used.clone();
             // Earlier alternatives' patterns over their own fresh fields, for the hypotheses.
             let (fields, patterns, rhs) =
@@ -635,7 +635,7 @@ impl Context {
                     }
                 }
             }
-            let mut order: Vec<FVarId> = self
+            let mut remaining: Vec<FVarId> = self
                 .txn
                 .lctx
                 .decls()
@@ -643,7 +643,32 @@ impl Context {
                 .filter(|local| selected.contains(&local.id))
                 .map(|local| local.id.clone())
                 .collect();
-            order.dedup();
+            remaining.dedup();
+            // Ensure the final local telescope is topologically valid after
+            // substitution/retyping (e.g. out-of-order dependent discriminants
+            // `match h, n with | h', .succ k => ...` retype `h` to depend on `k`,
+            // so `k` must precede `h`). Preserves original lctx order whenever
+            // dependencies allow.
+            let mut order: Vec<FVarId> = Vec::with_capacity(remaining.len());
+            while !remaining.is_empty() {
+                self.tick()?;
+                let mut picked = None;
+                for (idx, id) in remaining.iter().enumerate() {
+                    let local = self.txn.lctx.find(id).ok_or_else(scope_error)?;
+                    let blocked = remaining
+                        .iter()
+                        .any(|other| other != id && mentions(&local.type_, other));
+                    if !blocked {
+                        picked = Some(idx);
+                        break;
+                    }
+                }
+                let Some(idx) = picked else {
+                    self.txn.lctx = saved;
+                    return Err(refuse(Unsupported::CompiledMatch));
+                };
+                order.push(remaining.remove(idx));
+            }
             // The proof, in a context of exactly these locals.
             let context = self.txn.lctx.clone();
             let mut lctx = LocalContext::new();
