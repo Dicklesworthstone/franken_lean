@@ -100,6 +100,7 @@ fn sweep1(
     let mut worst_input = lo;
     let mut within_1 = 0u64;
     let mut hard = 0u64;
+    let mut samples = 0u64;
     let point = |i: u64| -> f64 {
         let t = (i as f64) / (n as f64);
         match grid {
@@ -118,6 +119,7 @@ fn sweep1(
         if !r.is_finite() {
             continue; // reference outside the function's finite domain
         }
+        samples += 1;
         let d = ulp_distance(ours(x), r);
         if d == u64::MAX {
             hard += 1;
@@ -133,7 +135,7 @@ fn sweep1(
     }
     Report {
         name,
-        samples: n + 1,
+        samples,
         max_ulp,
         worst_input,
         within_1,
@@ -187,6 +189,26 @@ fn ulp_error_table_single_argument() {
         sweep1("tan", m::tan, |x| x.tan(), -1.5, 1.5, Linear, 200_000),
         sweep1("asin", m::asin, |x| x.asin(), -1.0, 1.0, Linear, 200_000),
         sweep1("acos", m::acos, |x| x.acos(), -1.0, 1.0, Linear, 200_000),
+        // A linear sweep steps directly from zero to 1e-5. Cover both
+        // signs down to the smallest subnormal, where 1/|x| overflows.
+        sweep1(
+            "acos_pos",
+            m::acos,
+            |x| x.acos(),
+            f64::from_bits(1),
+            1.0,
+            Geometric,
+            200_000,
+        ),
+        sweep1(
+            "acos_neg",
+            m::acos,
+            |x| x.acos(),
+            -f64::from_bits(1),
+            -1.0,
+            Geometric,
+            200_000,
+        ),
         sweep1("atan", m::atan, |x| x.atan(), -50.0, 50.0, Linear, 200_000),
         sweep1("exp", m::exp, |x| x.exp(), -700.0, 700.0, Linear, 200_000),
         sweep1(
@@ -455,7 +477,7 @@ fn ulp_error_table_two_argument() {
                     continue;
                 }
                 let d = ulp_distance(ours(x, y), r);
-                if d != u64::MAX && d > max_ulp {
+                if d > max_ulp {
                     max_ulp = d;
                     wa = x;
                     wb = y;

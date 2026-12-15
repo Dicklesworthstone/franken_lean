@@ -120,6 +120,68 @@ fn ieee_special_values_have_valid_json_and_pinned_human_rendering() {
 }
 
 #[test]
+fn tiny_inverse_trig_results_survive_source_execution_and_bytecode_replay() {
+    let dir = directory();
+    let source = dir.join("Angles.lean");
+    // Observe bits, since the six-decimal rendering cannot distinguish
+    // adjacent subnormals. The two denominators straddle 2/5.
+    for (name, expression, expected) in [
+        (
+            "acos",
+            "UInt64.toNat (Float.toBits (Float.acos tiny))",
+            0x3ff9_21fb_5444_2d18_u64,
+        ),
+        (
+            "below",
+            "UInt64.toNat (Float.toBits (Float.atan2 tiny (Float.ofBits (UInt64.ofNat 4600877379321698713))))",
+            3,
+        ),
+        (
+            "above",
+            "UInt64.toNat (Float.toBits (Float.atan2 tiny (Float.ofBits (UInt64.ofNat 4600877379321698714))))",
+            2,
+        ),
+        (
+            "midpoint32",
+            "UInt32.toNat (Float32.toBits (Float32.atan2 (Float32.ofBits (UInt32.ofNat 3)) 2.0))",
+            1,
+        ),
+    ] {
+        let artifact = dir.join(format!("{name}.flbc"));
+        let program = format!(
+            "def tiny : Float := Float.ofBits (UInt64.ofNat 1)\n\
+             #eval {expression}\n"
+        );
+        std::fs::write(&source, program).unwrap();
+        let direct = Command::new(env!("CARGO_BIN_EXE_fln"))
+            .args(["run", "--json", "--emit-flbc"])
+            .arg(&artifact)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(direct.status.success(), "{name}: {direct:?}");
+        assert!(direct.stderr.is_empty(), "{name}: {direct:?}");
+        let json = String::from_utf8(direct.stdout).unwrap();
+        assert!(
+            json.contains(&format!("\"finalValue\":{expected},")),
+            "{name}: {json}"
+        );
+        let replay = Command::new(env!("CARGO_BIN_EXE_fln"))
+            .args(["flbc", "run", "--json"])
+            .arg(&artifact)
+            .output()
+            .unwrap();
+        assert!(replay.status.success(), "{name}: {replay:?}");
+        assert!(replay.stderr.is_empty(), "{name}: {replay:?}");
+        let json = String::from_utf8(replay.stdout).unwrap();
+        assert!(
+            json.contains(&format!("\"returnValue\":{expected},")),
+            "{name}: {json}"
+        );
+    }
+}
+
+#[test]
 fn float_bytecode_replays_and_late_type_errors_preserve_existing_artifacts() {
     let dir = directory();
     let source = dir.join("Main.lean");

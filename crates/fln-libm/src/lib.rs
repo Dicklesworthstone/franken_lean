@@ -304,7 +304,6 @@ pub fn cos(x: f64) -> f64 {
     }
 }
 
-/// Tangent with the same reduction as [`sin`] and [`cos`].
 /// Tangent with the same reduction as [`sin`] and [`cos`], evaluated in
 /// double-double precision before the final division.
 pub fn tan(x: f64) -> f64 {
@@ -377,9 +376,10 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     let (mx, ex) = frexp(ax);
     let delta = ey - ex;
     if delta < -60 {
-        // |y/x| < 2^-59: atan(|y/x|) == |y/x| to > 110 bits; compute scaled ratio
-        // without underflowing subnormal `ay`.
-        let mag = if x < 0.0 { PI } else { scalbn(my / mx, delta) };
+        // At |y/x| < 2^-59 the cubic correction is negligible. Divide
+        // directly so a subnormal quotient rounds only once. Rounding the
+        // normalized ratio first can put it on the wrong side of a tie.
+        let mag = if x < 0.0 { PI } else { ay / ax };
         return copysign(mag, y);
     }
     let angle = if delta > 60 {
@@ -431,14 +431,21 @@ pub fn acos(x: f64) -> f64 {
     if x == 0.0 {
         return HALF_PI;
     }
-    let rad = Dd::two_sum(1.0, -x).mul(Dd::two_sum(1.0, x));
+    let a = abs(x);
+    let rad = Dd::two_sum(1.0, -a).mul(Dd::two_sum(1.0, a));
     let root = rad.sqrt();
-    if x > 0.0 {
-        dd::atan_pos(root.div(Dd::from_f64(x))).to_f64()
+    // Divide the smaller magnitude by the larger. Near zero, root / a
+    // can overflow even the split used to refine a finite quotient.
+    // Near one, keep the small angle directly to avoid cancellation.
+    let angle = if a < root.hi {
+        dd::HALF_PI.sub(dd::atan_pos(Dd::from_f64(a).div(root)))
     } else {
-        dd::PI
-            .sub(dd::atan_pos(root.div(Dd::from_f64(-x))))
-            .to_f64()
+        dd::atan_pos(root.div(Dd::from_f64(a)))
+    };
+    if x < 0.0 {
+        dd::PI.sub(angle).to_f64()
+    } else {
+        angle.to_f64()
     }
 }
 
@@ -893,7 +900,21 @@ pub mod f32 {
         f32::from_bits(super::scale_binary_bits(u64::from(x.to_bits()), exponent, 23, 8) as u32)
     }
     pub fn atan2(y: f32, x: f32) -> f32 {
-        super::atan2(y as f64, x as f64) as f32
+        let angle = super::atan2(y as f64, x as f64) as f32;
+        let magnitude = abs(angle);
+        if x > 0.0 && magnitude > 0.0 && magnitude <= f32::MIN_POSITIVE {
+            // For a subnormal ratio exactly halfway between two binary32
+            // values, atan(r) is just below r in magnitude. Binary64 loses
+            // that cubic correction. The midpoint times x is exact here
+            // (at most 24 + 24 significant bits), so distinguish a true
+            // midpoint from a nearby ratio before undoing an upward tie.
+            let lower = magnitude.next_down();
+            let midpoint = (f64::from(lower) + f64::from(magnitude)) * 0.5;
+            if midpoint * f64::from(x) == f64::from(abs(y)) {
+                return copysign(lower, y);
+            }
+        }
+        angle
     }
     pub fn pow(x: f32, y: f32) -> f32 {
         super::pow(x as f64, y as f64) as f32
@@ -1460,6 +1481,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn acos_stays_finite_across_small_exponents_and_rounds_near_half_pi() {
+        // The nearest rounding boundary to pi/2 is more than 2^-55 away.
+        for exponent in -1074..=-55 {
+            let x = scalbn(1.0, exponent);
+            same_bits(acos(x), HALF_PI);
+            same_bits(acos(-x), HALF_PI);
+        }
+        // Check that the low bits of pi/2 still participate in rounding.
+        let x = f64::from_bits(0x3c90_0000_0000_0000); // 2^-54
+        same_bits(acos(x), HALF_PI);
+        same_bits(acos(-x), f64::from_bits(0x3ff9_21fb_5444_2d19));
+        same_bits(acos(1.0), 0.0);
+        same_bits(acos(-1.0), PI);
+        assert_eq!(acos(1.0_f64.next_up()).to_bits(), CANONICAL_NAN_BITS);
+    }
+
+    #[test]
+    fn atan2_rounds_tiny_ratios_once_in_the_subnormal_range() {
+        // Adjacent denominators straddle 2/5. The angles straddle 2.5
+        // times the least subnormal even though both normalized quotients
+        // round to the midpoint before scaling.
+        let tiny = f64::from_bits(1);
+        for (denominator, expected) in [(0.4_f64.next_down(), 3), (0.4, 2)] {
+            let angle = f64::from_bits(expected);
+            same_bits(atan2(tiny, denominator), angle);
+            same_bits(atan2(-tiny, denominator), -angle);
+            same_bits(atan2(tiny, -denominator), PI);
+            same_bits(atan2(-tiny, -denominator), -PI);
+        }
+        same_bits(atan2(-tiny, f64::MAX), -0.0);
+    }
+
+    #[test]
+    fn binary32_atan2_rounds_a_subnormal_midpoint_toward_zero() {
+        let y = f32::from_bits(3);
+        for (x, bits) in [(2.0_f32.next_down(), 2), (2.0, 1), (2.0_f32.next_up(), 1)] {
+            assert_eq!(f32::atan2(y, x).to_bits(), bits);
+            assert_eq!(f32::atan2(-y, x).to_bits(), bits | (1 << 31));
+        }
+        // The upper neighbor of the last subnormal is normal.
+        let edge = f32::from_bits(0x00ff_ffff);
+        assert_eq!(f32::atan2(edge, 2.0).to_bits(), 0x007f_ffff);
+        assert_eq!(f32::atan2(-f32::from_bits(1), 2.0).to_bits(), 1 << 31);
     }
 
     #[test]
