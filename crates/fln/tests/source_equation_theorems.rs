@@ -591,7 +591,9 @@ def anonymousChoice : {α : Type} → [EquationValue α] → Nat → α :=
         ] {
             check(
                 &base,
-                &format!("theorem result {{α : Type}} [inst : EquationValue α] (k : Nat) : {function} (α := α) (k + 1) = EquationValue.value := {proof}"),
+                &format!(
+                    "theorem result {{α : Type}} [inst : EquationValue α] (k : Nat) : {function} (α := α) (k + 1) = EquationValue.value := {proof}"
+                ),
             );
         }
     }

@@ -52,17 +52,19 @@ fn family(
             let result = (0..parameters).fold(c(label), |result, parameter| {
                 Expr::app(result, var(count + parameters - parameter - 1))
             });
-            let fields = fields.into_iter().enumerate().rev().fold(
-                result,
-                |body, (index, domain)| {
-                    Expr::forall_e(
-                        Name::num(n("field"), index as u64),
-                        domain,
-                        body,
-                        BinderInfo::Default,
-                    )
-                },
-            );
+            let fields =
+                fields
+                    .into_iter()
+                    .enumerate()
+                    .rev()
+                    .fold(result, |body, (index, domain)| {
+                        Expr::forall_e(
+                            Name::num(n("field"), index as u64),
+                            domain,
+                            body,
+                            BinderInfo::Default,
+                        )
+                    });
             let type_ = (0..parameters).rev().fold(fields, |body, parameter| {
                 Expr::forall_e(
                     Name::num(n("parameter"), u64::from(parameter)),
@@ -104,7 +106,10 @@ fn family(
         num_params: parameters,
         num_indices: 0,
         all: vec![name],
-        ctors: constructors.iter().map(|ctor| ctor.name().clone()).collect(),
+        ctors: constructors
+            .iter()
+            .map(|ctor| ctor.name().clone())
+            .collect(),
         num_nested: 0,
         is_rec: recursive,
         is_unsafe: false,
@@ -123,12 +128,7 @@ fn fixtures() -> Vec<ConstantInfo> {
         true,
         vec![vec![], vec![var(0), app("AppliedList", [var(1)])]],
     ));
-    constants.extend(family(
-        "AppliedPair",
-        2,
-        false,
-        vec![vec![var(1), var(1)]],
-    ));
+    constants.extend(family("AppliedPair", 2, false, vec![vec![var(1), var(1)]]));
     constants.extend(family(
         "AppliedSum",
         2,
@@ -204,7 +204,11 @@ fn mono_types(bytes: &[u8], keep: &BTreeSet<Name>) -> BTreeMap<Name, Expr> {
     for bytes in &block.entries {
         let entry = fln_rt::region::materialize(bytes, 0).unwrap();
         assert_eq!(entry.obj_tag(), 0);
-        assert_eq!(entry.header().other, 2, "MapDeclarationExtension stores pairs");
+        assert_eq!(
+            entry.header().other,
+            2,
+            "MapDeclarationExtension stores pairs"
+        );
         let name = conversion.project_name(&entry.ctor_child(0)).unwrap();
         if let Some(previous) = &previous {
             assert!(previous.quick_cmp(&name).is_lt());
@@ -214,7 +218,11 @@ fn mono_types(bytes: &[u8], keep: &BTreeSet<Name>) -> BTreeMap<Name, Expr> {
             let handle = conversion
                 .project_expr(&mut heap, &entry.ctor_child(1))
                 .unwrap();
-            assert!(result.insert(name, heap.get(handle).unwrap().clone()).is_none());
+            assert!(
+                result
+                    .insert(name, heap.get(handle).unwrap().clone())
+                    .is_none()
+            );
         }
     }
     result
@@ -265,12 +273,7 @@ fn applied_fields_and_callbacks_preserve_nested_mono_arguments() {
             ),
         ]],
     ));
-    constants.extend(family(
-        "AppliedCallback",
-        0,
-        false,
-        vec![vec![callback]],
-    ));
+    constants.extend(family("AppliedCallback", 0, false, vec![vec![callback]]));
     let labels = [
         "AppliedRecord",
         "AppliedSingle",
@@ -588,7 +591,10 @@ inductive AppliedNestedRecursive where
         String::from_utf8_lossy(&reference.stdout),
         String::from_utf8_lossy(&reference.stderr),
     );
-    assert_eq!(String::from_utf8_lossy(&reference.stdout).trim(), "30\n13\n37");
+    assert_eq!(
+        String::from_utf8_lossy(&reference.stdout).trim(),
+        "30\n13\n37"
+    );
     std::fs::write(directory.join("AppliedData.olean"), native).unwrap();
     let actual = run();
     assert!(

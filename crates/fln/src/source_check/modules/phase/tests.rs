@@ -64,7 +64,7 @@ fn source_meta_exports_require_a_fresh_owned_suffix() {
     );
     let checked = append(&after, &owner, std::slice::from_ref(&local));
     let read = read_with_local(&checked, Some((&owner, &before)), 1_000_000, MAX_BYTES).unwrap();
-    assert_eq!(read.local, [local.clone()]);
+    assert_eq!(read.local, std::slice::from_ref(&local));
     assert_eq!(read.names, BTreeSet::from([local, imported]));
     assert!(
         read_with_local(

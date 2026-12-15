@@ -1040,10 +1040,7 @@ mod tests {
                 "theorem t : True := by constructor <;> conv' => skip; rfl;",
                 0,
             ),
-            (
-                "theorem t : True := by conv => tactic' => conv' => skip",
-                0,
-            ),
+            ("theorem t : True := by conv => tactic' => conv' => skip", 0),
         ] {
             let parsed = parse_source_command(source.as_bytes()).unwrap();
             assert_eq!(parsed.reconstruct_original(), source.as_bytes());
@@ -1091,11 +1088,13 @@ mod tests {
             while let Some(syntax) = pending.pop() {
                 if let Syntax::Node { kind, args, .. } = syntax {
                     if kind == &ordinary_kind || kind == &conversion_kind {
-                        let [Syntax::Node {
-                            kind: list_kind,
-                            args: items,
-                            ..
-                        }] = args.as_slice()
+                        let [
+                            Syntax::Node {
+                                kind: list_kind,
+                                args: items,
+                                ..
+                            },
+                        ] = args.as_slice()
                         else {
                             panic!("sequence does not contain one list: {source}");
                         };

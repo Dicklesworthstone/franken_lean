@@ -366,20 +366,21 @@ fn applied_data_mono<'a, E>(
         }
         signature = body;
     }
-    let Some(data) =
-        CompilerData::project(family, find, charge, DataProfile::Metadata, visited)?
+    let Some(data) = CompilerData::project(family, find, charge, DataProfile::Metadata, visited)?
     else {
         return Ok(None);
     };
     if data.trivial.is_some()
-        || !matches!(data.carrier, IrType::Object | IrType::TObject | IrType::UInt8)
+        || !matches!(
+            data.carrier,
+            IrType::Object | IrType::TObject | IrType::UInt8
+        )
     {
         return Ok(None);
     }
     let mut mono = Expr::const_(name.clone(), vec![]);
     for argument in arguments.into_iter().rev() {
-        let Some(argument) = method_mono(argument, scope, depth + 1, find, charge, visited)?
-        else {
+        let Some(argument) = method_mono(argument, scope, depth + 1, find, charge, visited)? else {
             return Ok(None);
         };
         mono = Expr::app(mono, argument);
@@ -442,9 +443,9 @@ fn method_mono<'a, E>(
         {
             Ok(Some(Expr::const_(Name::from_components(["lcAny"]), vec![])))
         }
-        ExprNode::App { .. } => Ok(
-            applied_data_mono(ty, scope, depth, find, charge, visited)?.map(|(_, mono)| mono),
-        ),
+        ExprNode::App { .. } => {
+            Ok(applied_data_mono(ty, scope, depth, find, charge, visited)?.map(|(_, mono)| mono))
+        }
         ExprNode::Const { name, levels } if levels.is_empty() => {
             // These builtin carriers survive mono-type conversion unchanged.
             // A scalar returned by a callback is not stored inline in the
