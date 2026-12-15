@@ -1,10 +1,10 @@
 //! Explicit delta/zeta unfolding at proof-state locations.
 //!
-//! The selected reducer is shared with `simp only [name]`, but `unfold` changes
-//! the goal/local types by definitional equality instead of manufacturing an
-//! equality theorem. The final proof is still checked against the original
-//! declaration telescope by both ordinary admission checkers. `delta` unfolds the
-//! same way, by the definitions' values rather than their equations.
+//! The selected reducer is shared with `simp only [name]`. A structural branch
+//! can reduce in the original matcher while the compiled recursor stays stuck.
+//! Such a goal change requires the unfolding equation. Both admission
+//! checkers check the final proof against the original declaration telescope.
+//! `delta` expands the definitions' values directly.
 use super::*;
 
 /// A step of [`Context::delta_expand`]'s heap walk.
@@ -77,6 +77,42 @@ impl Context {
         if target {
             let (next, did_change) = self.unfold_tactic_expression(names, &goal.target)?;
             if did_change {
+                // A first-column test can return zero while recursion
+                // is on an unknown vector in another column.
+                // Keep the goal open just like `rewrite`, without `rw`'s
+                // automatic reflexivity step.
+                if let [Syntax::Ident { val, .. }] = names
+                    && self.txn.lctx.find_by_user_name(val).is_none()
+                    && let Some(name) = self.resolve_source_name(val)?
+                    && scope::structurally_recursive(&self.txn.env, &name)
+                    && matches!(
+                        self.kernel_conversion(goal.target.clone(), next.clone(), true)?,
+                        coercions::Conversion::Refuted(_)
+                    )
+                {
+                    let Some(rule) = self.structural_unfold_rule(&name)? else {
+                        return Err(error(TacticError::UnfoldStuckMatch(name)));
+                    };
+                    self.rewrite_proof_term(
+                        proof,
+                        goal,
+                        rule,
+                        false,
+                        &RewriteOccs::All,
+                        Default::default(),
+                        false,
+                    )?;
+                    // One rewrite replaces equal occurrences. Do not
+                    // silently leave a distinct second application folded.
+                    let Some(Work::Rewrite(child, _, _)) = proof.work.last_mut() else {
+                        return Err(failure(SourceInferenceError::Scope));
+                    };
+                    if !self.coercion_kernel_eq(child.target.clone(), next.clone())? {
+                        return Err(error(TacticError::UnfoldStuckMatch(name)));
+                    }
+                    child.target = next;
+                    return Ok(());
+                }
                 goal.target = next;
                 changed = true;
             }

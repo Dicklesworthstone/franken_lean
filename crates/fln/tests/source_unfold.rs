@@ -37,6 +37,36 @@ fn reject(base: &Engine, source: &str) {
 }
 
 #[test]
+fn unfold_transports_a_branch_that_is_not_a_kernel_reduction() {
+    let prelude = check(
+        &engine(),
+        "abbrev Unit : Type := PUnit\nabbrev Unit.unit : Unit := PUnit.unit",
+    );
+    let base = check(
+        &prelude,
+        "def down : Nat → Nat → Nat
+  | 0, y => y
+  | _+1, 0 => 0
+  | n+1, y+1 => down (n+1) y",
+    );
+    reject(&base, "theorem bad (y : Nat) : down 0 y = y := rfl");
+    reject(
+        &base,
+        "theorem bad (y : Nat) : down 0 y = 1 := by unfold down; rfl",
+    );
+    let admitted = check(
+        &base,
+        "theorem direct (y : Nat) : down 0 y = y := by rw [down.eq_def]",
+    );
+    for start in [&base, &admitted] {
+        check(
+            start,
+            "theorem zero (y : Nat) : down 0 y = y := by unfold down; rfl",
+        );
+    }
+}
+
+#[test]
 fn unfold_expands_selected_safe_definitions_below_applications_and_binders() {
     let base = check(
         &engine(),

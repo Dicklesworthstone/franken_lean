@@ -31,6 +31,7 @@ def countIf : Bool → Steps n → Nat
 #print sig countIf.eq_3
 theorem zero (xs : Steps n) : countIf false xs = 0 := countIf.eq_1 xs
 theorem zero2 (xs : Steps n) : countIf false xs = 0 := by rw [countIf]
+theorem zero3 (xs : Steps n) : countIf false xs = 0 := by unfold countIf; rfl
 ",
         "theorem countIf.eq_1 : ∀ {n : Nat} (x : Steps n), countIf false x = 0
 @[backward_defeq] theorem countIf.eq_2 : countIf true Steps.nil = 0

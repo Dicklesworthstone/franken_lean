@@ -187,6 +187,41 @@ fn raw_nat(value: u64) -> Expr {
 }
 
 impl Context {
+    /// The pointwise unfolding equation as a rewrite rule. Use an admitted
+    /// theorem only after checking its statement against the recorded matcher.
+    /// Otherwise inline the proof so the enclosing declaration checks it.
+    pub(in crate::source) fn structural_unfold_rule(
+        &mut self,
+        name: &Name,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let env = self.txn.env.clone();
+        let Some(definition) = super::safe_definition(&env, name) else {
+            return Ok(None);
+        };
+        let Some(companion) = super::structural_matcher(&env, definition)? else {
+            return Ok(None);
+        };
+        let saved = std::mem::take(&mut self.txn.lctx);
+        let result = self.structural_unfold(definition, companion, super::Suffix::Def);
+        self.txn.lctx = saved;
+        let declarations = result?;
+        match declarations.as_slice() {
+            [] => self.constant(&Name::str(name.clone(), "eq_def")).map(Some),
+            [Declaration::Thm(theorem)] => {
+                let params = &theorem.base.level_params;
+                let levels = params
+                    .iter()
+                    .map(|_| self.level())
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Some(Typed {
+                    value: self.instantiate_params(&theorem.value, params, &levels)?,
+                    type_: self.instantiate_params(&theorem.base.type_, params, &levels)?,
+                }))
+            }
+            _ => Err(scope_error()),
+        }
+    }
+
     fn head(&self, expr: &Expr) -> Head {
         if let Some(value) = nat_literal(expr) {
             return Head::Nat(value);
