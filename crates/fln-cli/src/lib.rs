@@ -11805,13 +11805,13 @@ fn doctor_not_implemented() -> Vec<(&'static str, &'static str)> {
     planned
 }
 
-fn render_doctor(json: bool) -> MultiplexerOutput {
+fn render_doctor(json: bool, probe: &[u8]) -> MultiplexerOutput {
     let reference_tag = env!("FLN_IDENTITY_REFERENCE_TAG");
     let reference_commit = env!("FLN_IDENTITY_REFERENCE_COMMIT");
     let corpus_commit = env!("FLN_IDENTITY_CORPUS_COMMIT");
     let rust_channel = env!("FLN_IDENTITY_RUST_CHANNEL");
 
-    let mut checks = vec![doctor_pipeline_smoke()];
+    let mut checks = vec![doctor_pipeline_smoke(probe)];
     let checkout_root = std::env::current_dir()
         .ok()
         .and_then(|dir| doctor_checkout_root(&dir));
@@ -11932,7 +11932,7 @@ fn render_doctor(json: bool) -> MultiplexerOutput {
 
 /// Runs one definition through the real source pipeline: parser, elaborator,
 /// K1, the independent checker, compiler, canonical FLBC, and Golem.
-fn doctor_pipeline_smoke() -> DoctorCheck {
+fn doctor_pipeline_smoke(probe: &[u8]) -> DoctorCheck {
     let name = "source_pipeline_smoke";
     let budget = fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES);
     let failed = |detail: String| DoctorCheck {
@@ -11946,9 +11946,8 @@ fn doctor_pipeline_smoke() -> DoctorCheck {
         Ok(other) => return failed(format!("source seed did not complete: {other:?}")),
         Err(error) => return failed(format!("source seed refused: {error}")),
     };
-    let sources: [&[u8]; 1] = [b"def doctorProbe : Nat := 6 * 7"];
     let completed = match engine.execute_source_definitions(
-        &sources,
+        &[probe],
         &fln::KVMap::new(),
         fln::EngineExecutionLimits::new(budget),
     ) {
@@ -12302,7 +12301,7 @@ fn doctor_path_tool(tool: &'static str, role: &str) -> DoctorCheck {
 
 fn render_capability_notice(command: &str, json: bool) -> MultiplexerOutput {
     if command == "doctor" {
-        return render_doctor(json);
+        return render_doctor(json, b"def doctorProbe : Nat := 6 * 7");
     }
     // Plain `doctor` returns above; only `doctor --sql` and `build` without `explain` reach this
     // notice. Every other verb has its own parser and implementation.
@@ -19540,6 +19539,40 @@ mod tests {
         include_bytes!("../../../tribunal/fixtures/c3/Init.SizeOfLemmas.olean");
     const PINNED_ILEAN_HEX: &str = include_str!("../../fln-olean/tests/corpus/ilean_probe.hex");
     const OLD_STRING_FLBC: &[u8] = b"FLNFLBC\0\x08\0\x0d\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\x02\0\0\0\x01\0\0\x02\0\0\0hi\x0d\0\0";
+
+    #[test]
+    fn doctor_fails_when_the_admitted_probe_returns_the_wrong_value() {
+        // Change only the source fed to the real pipeline. The command registry
+        // stays available even when a required health check fails.
+        let probe = b"def doctorProbe : Nat := 6 * 8";
+        for json in [true, false] {
+            let output = super::render_doctor(json, probe);
+            let report = output.stdout;
+            assert_eq!(output.exit_code, 1, "{report}");
+            assert!(report.contains("Scalar(48)"), "{report}");
+            assert!(report.contains("admitted: true"), "{report}");
+            assert!(report.contains("expected Nat 42"), "{report}");
+            assert!(report.contains("fln serve-mcp"), "{report}");
+            if json {
+                assert!(
+                    report.contains(r#""schema":"fln.doctor/2","status":"failed""#),
+                    "{report}"
+                );
+                assert!(
+                    report.contains(
+                        r#""name":"source_pipeline_smoke","required":true,"status":"failed""#
+                    ),
+                    "{report}"
+                );
+            } else {
+                assert!(
+                    report.contains("[failed] source_pipeline_smoke (required)"),
+                    "{report}"
+                );
+                assert!(report.contains("a required check failed"), "{report}");
+            }
+        }
+    }
 
     fn repository_path(relative: &str) -> PathBuf {
         let invoked_from = std::env::current_dir().expect("the test has an invocation directory");
