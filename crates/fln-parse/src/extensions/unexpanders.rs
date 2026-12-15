@@ -109,6 +109,18 @@ impl FileGrammar {
         }
         found
     }
+
+    /// The app unexpander derived for `decl_name`, if the newest notation clause for
+    /// `decl_name` produces one (`mkUnexpander`, `Lean/Elab/Notation.lean:103-128`).
+    pub fn unexpander_for(&self, decl_name: &Name) -> Option<Unexpander> {
+        let rules = self.active_rules(&self.top().trail);
+        let decl = self.declared.iter().rev().find(|d| d.decl == *decl_name)?;
+        let rule = rules.get(decl_name)?;
+        let case = rule
+            .cases()
+            .find(|case| case.prechecked && case.pattern.is_none() && case.source.is_some())?;
+        derive(decl, case)
+    }
 }
 
 /// `mkUnexpander` for one notation clause, `None` where the pin derives none.

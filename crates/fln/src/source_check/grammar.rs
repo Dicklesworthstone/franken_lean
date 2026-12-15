@@ -177,6 +177,8 @@ pub(crate) struct SourceGrammar {
     declared_category: Option<Name>,
     /// The current exported macro command, before its ordinary admission.
     pending_macros: Vec<SourceMacroDefinition>,
+    /// Derived app unexpanders for non-module public notations, before admission.
+    pending_unexpanders: Vec<(Name, Name, fln_parse::extensions::Unexpander)>,
     /// Syntax-only passes have no declaration world. Keep their earlier
     /// registrations for exact rule-chain checks, separate from producers.
     preflight_macros: Vec<SourceMacroDefinition>,
@@ -229,6 +231,7 @@ impl SourceGrammar {
             declared_parser: None,
             declared_category: None,
             pending_macros: Vec::new(),
+            pending_unexpanders: Vec::new(),
             preflight_macros: Vec::new(),
             pending_coercions: Vec::new(),
             pending_kind_literals: Vec::new(),
@@ -493,6 +496,7 @@ impl SourceGrammar {
             declared_parser: None,
             declared_category: None,
             pending_macros: Vec::new(),
+            pending_unexpanders: Vec::new(),
             preflight_macros: Vec::new(),
             pending_coercions: Vec::new(),
             pending_kind_literals: Vec::new(),
@@ -1108,6 +1112,7 @@ impl SourceGrammar {
         self.declared_parser = None;
         self.declared_category = None;
         self.pending_macros.clear();
+        self.pending_unexpanders.clear();
         self.pending_coercions.clear();
         self.pending_kind_literals.clear();
         self.pending_raw_results.clear();
@@ -1161,6 +1166,7 @@ impl SourceGrammar {
         self.declared_parser = None;
         self.declared_category = None;
         self.pending_macros.clear();
+        self.pending_unexpanders.clear();
         self.pending_coercions.clear();
         self.pending_kind_literals.clear();
         self.pending_raw_results.clear();
@@ -1420,6 +1426,17 @@ impl SourceGrammar {
                 }
                 Err(error) => return Err(error),
             }
+            if !self.module_system
+                && notation.is_some()
+                && let Some(module) = self.file.module_name()
+                && !module.is_anonymous()
+                && let Some(parser) = &self.declared_parser
+                && let Some(unexpander) = self.file.unexpander_for(&parser.decl)
+                && unexpander.items.is_some()
+            {
+                self.pending_unexpanders
+                    .push((module.clone(), parser.decl.clone(), unexpander));
+            }
         }
         self.declared_command = Some(parsed);
         if self.module_system {
@@ -1619,7 +1636,10 @@ impl SourceGrammar {
         if let Some(category) = self.declared_category.clone() {
             return self.admit_category(&category, engine, options, limits, scope);
         }
-        if self.declared_parser.is_none() && self.pending_macros.is_empty() {
+        if self.declared_parser.is_none()
+            && self.pending_macros.is_empty()
+            && self.pending_unexpanders.is_empty()
+        {
             return Ok(Outcome::Complete(None));
         }
         let mut candidates = Vec::new();
@@ -1758,8 +1778,55 @@ impl SourceGrammar {
                 }
             }
         }
+        if !self.module_system
+            && !self.pending_unexpanders.is_empty()
+            && engine.environment().contains(&Name::from_components([
+                "Lean",
+                "PrettyPrinter",
+                "Unexpander",
+            ]))
+        {
+            let mut generated: BTreeSet<Name> = proposed_macros
+                .iter()
+                .map(|def| def.declaration.clone())
+                .collect();
+            for (module, syntax_kind, unexpander) in &self.pending_unexpanders {
+                let unexpander_name = macros::unexpander_declaration_name(
+                    module,
+                    &unexpander.head,
+                    &scope.namespace,
+                    |name| {
+                        let private =
+                            Name::num(Name::from_components(["_private"]).append_core(module), 0)
+                                .append_core(name);
+                        engine.environment().contains(name)
+                            || generated.contains(name)
+                            || engine.environment().contains(&private)
+                            || self
+                                .declared_parser
+                                .as_ref()
+                                .is_some_and(|parser| *name == parser.decl)
+                    },
+                )?;
+                match macros::generate_unexpander(
+                    &unexpander_name,
+                    syntax_kind,
+                    unexpander,
+                    engine.environment(),
+                    MacroDeclarationLimits::default(),
+                ) {
+                    Ok(decl) => {
+                        generated.insert(unexpander_name);
+                        candidates.push(decl);
+                    }
+                    Err(EngineExecutionError::NotImplemented { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         if candidates.is_empty() {
             self.pending_macros.clear();
+            self.pending_unexpanders.clear();
             return Ok(Outcome::Complete(None));
         }
         match engine.admit_declarations(&candidates, options, limits)? {
@@ -1769,6 +1836,7 @@ impl SourceGrammar {
                     self.pending_macros = proposed_macros;
                 } else {
                     self.pending_macros.clear();
+                    self.pending_unexpanders.clear();
                 }
                 Ok(Outcome::Complete(Some(admitted)))
             }

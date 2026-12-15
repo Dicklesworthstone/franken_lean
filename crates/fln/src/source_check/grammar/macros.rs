@@ -914,12 +914,32 @@ pub(super) fn declaration_name(
     module: &Name,
     key: &Name,
     namespace: &Name,
+    occupied: impl FnMut(&Name) -> bool,
+) -> Result<Name, EngineExecutionError> {
+    declaration_name_with_tag(module, "macroRules", key, namespace, occupied)
+}
+
+/// Generated `app_unexpander` auxiliary name (`_aux_<module>___unexpand_<head>_<n>`).
+pub(super) fn unexpander_declaration_name(
+    module: &Name,
+    head: &Name,
+    namespace: &Name,
+    occupied: impl FnMut(&Name) -> bool,
+) -> Result<Name, EngineExecutionError> {
+    declaration_name_with_tag(module, "unexpand", head, namespace, occupied)
+}
+
+fn declaration_name_with_tag(
+    module: &Name,
+    tag: &str,
+    key: &Name,
+    namespace: &Name,
     mut occupied: impl FnMut(&Name) -> bool,
 ) -> Result<Name, EngineExecutionError> {
     let suggestion = name("_aux")
         .append_core(module)
         .append_core(&name("_"))
-        .append_core(&name("macroRules"))
+        .append_core(&name(tag))
         .append_core(&key.erase_macro_scopes());
     let mut components = Vec::new();
     let mut current = suggestion;
@@ -946,6 +966,226 @@ pub(super) fn declaration_name(
         }
     }
     Err(limit("source macro declaration name search", 4096))
+}
+
+/// Build the kernel-checked `Lean.PrettyPrinter.Unexpander` definition derived
+/// from a `notation` command (`mkUnexpander`, `Lean/Elab/Notation.lean:103-128`).
+pub(super) fn generate_unexpander(
+    declaration: &Name,
+    syntax_kind: &Name,
+    unexpander: &fln_parse::extensions::Unexpander,
+    environment: &Environment,
+    limits: Limits,
+) -> Result<Declaration, EngineExecutionError> {
+    use fln_parse::extensions::UnexpanderItem;
+
+    if environment.contains(declaration) {
+        return Err(unsupported(
+            "an unexpander declaration name is already occupied",
+        ));
+    }
+    let Some(items) = &unexpander.items else {
+        return Err(unsupported(
+            "a notation unexpander outside the simple item template compiler",
+        ));
+    };
+    let required = [
+        "Lean.PrettyPrinter.Unexpander",
+        "Lean.Syntax",
+        "Unit",
+        "Unit.unit",
+        "EStateM.Result",
+        "EStateM.Result.ok",
+        "EStateM.Result.error",
+        "Bool",
+        "Bool.false",
+        "Bool.rec",
+        "Lean.SourceInfo.fromRef",
+        "Lean.Syntax.isOfKind",
+        "Lean.Syntax.node",
+        "Lean.Syntax.atom",
+        "Lean.Name.anonymous",
+        "Lean.Name.str",
+        "Lean.Name.num",
+        "List.nil",
+        "List.cons",
+        "Array.mk",
+    ];
+    if required
+        .iter()
+        .any(|spelling| !environment.contains(&name(spelling)))
+    {
+        return Err(unsupported(
+            "unexpander declaration prerequisites are absent from the environment",
+        ));
+    }
+    if unexpander.arity > 0
+        && (!environment.contains(&name("Lean.Syntax.getArg"))
+            || !environment.contains(&name("Lean.Syntax.matchesNull")))
+    {
+        return Err(unsupported(
+            "unexpander application-matching prerequisites are absent from the environment",
+        ));
+    }
+    if !unexpander.fixed_idents.is_empty()
+        && !environment.contains(&name("Lean.Syntax.matchesIdent"))
+    {
+        return Err(unsupported(
+            "unexpander fixed-ident matching prerequisite is absent from the environment",
+        ));
+    }
+
+    let mut builder = Builder {
+        environment,
+        limits,
+        usage: Usage { work: 0, bytes: 0 },
+        max_height: 0,
+    };
+    let syntax_type = builder.constant("Lean.Syntax", &[])?;
+    let unit_type = builder.constant("Unit", &[])?;
+    let unit_val = builder.constant("Unit.unit", &[])?;
+    let input = Expr::bvar(2).expect("fixed binder index");
+    let state = Expr::bvar(0).expect("fixed binder index");
+    let no = builder.constant("Bool.false", &[])?;
+    let result_type = builder.app(
+        "EStateM.Result",
+        &[Level::zero()],
+        [unit_type.clone(), unit_type.clone(), syntax_type.clone()],
+    )?;
+    let failure = builder.app(
+        "EStateM.Result.error",
+        &[Level::zero()],
+        [
+            unit_type.clone(),
+            unit_type.clone(),
+            syntax_type.clone(),
+            unit_val,
+            state.clone(),
+        ],
+    )?;
+    let boolean = builder.constant("Bool", &[])?;
+    let result_motive = Expr::lam(
+        Name::anonymous(),
+        boolean.clone(),
+        result_type,
+        BinderInfo::Default,
+    );
+    let bool_motive = Expr::lam(
+        Name::anonymous(),
+        boolean.clone(),
+        boolean,
+        BinderInfo::Default,
+    );
+    let ident_kind = builder.quoted_name(&name("ident"))?;
+
+    let (info, guard, args_node) = if unexpander.arity == 0 {
+        let info = builder.app("Lean.SourceInfo.fromRef", &[], [input.clone(), no])?;
+        let guard = builder.app("Lean.Syntax.isOfKind", &[], [input, ident_kind])?;
+        (info, guard, None)
+    } else {
+        let app_kind = builder.quoted_name(&name("Lean.Parser.Term.app"))?;
+        let zero = builder.natural(0)?;
+        let one = builder.natural(1)?;
+        let fn_arg = builder.app("Lean.Syntax.getArg", &[], [input.clone(), zero])?;
+        let args_node = builder.app("Lean.Syntax.getArg", &[], [input.clone(), one])?;
+        let info = builder.app("Lean.SourceInfo.fromRef", &[], [fn_arg.clone(), no.clone()])?;
+        let g0 = builder.app("Lean.Syntax.isOfKind", &[], [input, app_kind])?;
+        let g1 = builder.app("Lean.Syntax.isOfKind", &[], [fn_arg, ident_kind])?;
+        let arity = builder.natural(unexpander.arity)?;
+        let g2 = builder.app("Lean.Syntax.matchesNull", &[], [args_node.clone(), arity])?;
+        let mut guard = builder.app(
+            "Bool.rec",
+            &[Level::one()],
+            [bool_motive.clone(), no.clone(), g1, g0],
+        )?;
+        guard = builder.app(
+            "Bool.rec",
+            &[Level::one()],
+            [bool_motive.clone(), no.clone(), g2, guard],
+        )?;
+        for (pos, fixed_name) in &unexpander.fixed_idents {
+            if *pos >= unexpander.arity {
+                return Err(unsupported(
+                    "unexpander fixed identifier position exceeds arity",
+                ));
+            }
+            let pos_lit = builder.natural(*pos)?;
+            let arg_i = builder.app("Lean.Syntax.getArg", &[], [args_node.clone(), pos_lit])?;
+            let quoted = builder.quoted_name(fixed_name)?;
+            let g_i = builder.app("Lean.Syntax.matchesIdent", &[], [arg_i, quoted])?;
+            guard = builder.app(
+                "Bool.rec",
+                &[Level::one()],
+                [bool_motive.clone(), no.clone(), g_i, guard],
+            )?;
+        }
+        (info, guard, Some(args_node))
+    };
+
+    let mut children = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            UnexpanderItem::Atom(text) => {
+                let text = builder.string(text)?;
+                children.push(builder.app("Lean.Syntax.atom", &[], [info.clone(), text])?);
+            }
+            UnexpanderItem::Argument { position, .. } => {
+                let Some(args_node) = &args_node else {
+                    return Err(unsupported(
+                        "zero-arity notation unexpander references an argument",
+                    ));
+                };
+                if *position >= unexpander.arity {
+                    return Err(unsupported("unexpander argument position exceeds arity"));
+                }
+                let pos = builder.natural(*position)?;
+                children.push(builder.app("Lean.Syntax.getArg", &[], [args_node.clone(), pos])?);
+            }
+        }
+    }
+    let list = builder.list(syntax_type.clone(), children)?;
+    let array = builder.app("Array.mk", &[Level::zero()], [syntax_type.clone(), list])?;
+    let kind = builder.quoted_name(syntax_kind)?;
+    let output = builder.app("Lean.Syntax.node", &[], [info, kind, array])?;
+    let success = builder.app(
+        "EStateM.Result.ok",
+        &[Level::zero()],
+        [
+            unit_type.clone(),
+            unit_type.clone(),
+            syntax_type.clone(),
+            output,
+            state,
+        ],
+    )?;
+    let body = builder.app(
+        "Bool.rec",
+        &[Level::one()],
+        [result_motive, failure, success, guard],
+    )?;
+    let value = Expr::lam(
+        name("stx"),
+        syntax_type.clone(),
+        Expr::lam(
+            name("ref"),
+            syntax_type,
+            Expr::lam(name("state"), unit_type, body, BinderInfo::Default),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let type_ = builder.constant("Lean.PrettyPrinter.Unexpander", &[])?;
+    Ok(Declaration::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: declaration.clone(),
+            level_params: Vec::new(),
+            type_,
+        },
+        value,
+        hints: ReducibilityHints::Regular(builder.max_height.saturating_add(1)),
+        safety: DefinitionSafety::Safe,
+        all: vec![declaration.clone()],
+    }))
 }
 
 pub(crate) fn generate(

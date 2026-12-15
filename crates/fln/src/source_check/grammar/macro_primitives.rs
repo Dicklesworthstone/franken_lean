@@ -279,4 +279,63 @@ fn non_module_public_macros_collect_pending_definitions_and_fallback_cleanly() {
         .unwrap()
     );
     assert!(anon.pending_macros.is_empty());
+    assert!(anon.pending_unexpanders.is_empty());
+
+    // Public notations whose head resolves to a unique global collect a pending
+    // app unexpander; macros, macro_rules, local notations, and duplicate-variable
+    // notations do not.
+    let mut unexp = SourceGrammar::for_header(Some(&module), false, false, &[]);
+    let resolve_double = |ident: &Name| {
+        if *ident == Name::from_components(["double"]) {
+            Resolution::Global(Name::from_components(["Foo", "double"]))
+        } else {
+            Resolution::Nothing
+        }
+    };
+    assert!(
+        unexp
+            .declare(
+                r#"notation "⟪" n "⟫" => double n"#.as_bytes(),
+                resolve_double,
+                |_| false,
+            )
+            .unwrap()
+    );
+    assert_eq!(unexp.pending_unexpanders.len(), 1);
+    assert_eq!(
+        unexp.pending_unexpanders[0].2.head,
+        Name::from_components(["Foo", "double"])
+    );
+    assert_eq!(unexp.pending_unexpanders[0].2.arity, 1);
+    let generated_name = macros::unexpander_declaration_name(
+        &module,
+        &unexp.pending_unexpanders[0].2.head,
+        &Name::anonymous(),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(
+        generated_name,
+        Name::from_components(["_aux_UserMacro___unexpand_Foo_double_1"])
+    );
+    assert!(
+        unexp
+            .declare(
+                r#"notation "dup" n => double n n"#.as_bytes(),
+                resolve_double,
+                |_| false,
+            )
+            .unwrap()
+    );
+    assert!(unexp.pending_unexpanders.is_empty());
+    assert!(
+        unexp
+            .declare(
+                r#"local notation "loc⟪" n "⟫" => double n"#.as_bytes(),
+                resolve_double,
+                |_| false,
+            )
+            .unwrap()
+    );
+    assert!(unexp.pending_unexpanders.is_empty());
 }
