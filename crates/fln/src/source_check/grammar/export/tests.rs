@@ -1,6 +1,8 @@
 //! Registration data never substitutes for either checked logical world.
 use super::*;
 use crate::{Budget, Engine, EngineAdmissionLimits, Expr, KVMap};
+use fln_core::expr::{BinderInfo, Literal, NatLit};
+use fln_core::level::Level;
 use fln_env::constants::{AxiomVal, ConstantVal};
 use fln_kernel::Declaration;
 use fln_parse::extensions::SyntaxDecl;
@@ -81,6 +83,179 @@ fn capability(error: EngineExecutionError) {
     assert!(
         matches!(error, EngineExecutionError::NotImplemented { .. }),
         "{error:?}"
+    );
+}
+
+fn app(symbol: &str, args: impl IntoIterator<Item = Expr>) -> Expr {
+    args.into_iter()
+        .fold(Expr::const_(name(symbol), vec![]), Expr::app)
+}
+
+fn text(s: &str) -> Expr {
+    Expr::lit(Literal::Str(s.to_owned()))
+}
+
+fn raw(n: u64) -> Expr {
+    Expr::lit(Literal::Nat(NatLit::from_u64(n)))
+}
+
+fn numeral(n: u64) -> Expr {
+    [app("Nat", []), raw(n), app("instOfNatNat", [raw(n)])]
+        .into_iter()
+        .fold(
+            Expr::const_(name("OfNat.ofNat"), vec![Level::zero()]),
+            Expr::app,
+        )
+}
+
+fn numeric_declarations() -> impl Iterator<Item = Declaration> {
+    fln_elab::instances::numeric::declarations()
+        .unwrap()
+        .declarations
+        .into_iter()
+        .take(3)
+}
+
+#[test]
+fn generated_parser_literals_match_the_pin_and_rebind_to_the_admitted_body() {
+    let mut engine = base().clone();
+    for candidate in numeric_declarations().chain((1..=8).map(|arity| {
+        crate::imported_parsers::string_function(&format!("Lean.Name.mkStr{arity}"), arity, false)
+    })) {
+        engine = admit(&engine, candidate);
+    }
+    let parts = ["a.b", "β", "c", "d", "e", "f", "g", "h", "i"];
+    let mut cases = vec![(Name::anonymous(), app("Lean.Name.anonymous", []))];
+    let mut chain = app("Lean.Name.anonymous", []);
+    for (i, part) in parts.iter().enumerate() {
+        let arity = i + 1;
+        chain = app("Lean.Name.str", [chain, text(part)]);
+        let value = if arity <= 8 {
+            app(
+                &format!("Lean.Name.mkStr{arity}"),
+                parts[..arity].iter().map(|s| text(s)),
+            )
+        } else {
+            chain.clone()
+        };
+        cases.push((Name::from_components(parts[..arity].iter().copied()), value));
+    }
+    cases.push((
+        Name::num(name("root"), u64::MAX),
+        app(
+            "Lean.Name.num",
+            [
+                app(
+                    "Lean.Name.str",
+                    [app("Lean.Name.anonymous", []), text("root")],
+                ),
+                numeral(u64::MAX),
+            ],
+        ),
+    ));
+    for (category, expected) in cases {
+        let decl = parser("P", "P.atom", Descr::Cat(category, 1024));
+        let generated =
+            declarations::generate(&decl, engine.environment(), declarations::Limits::default())
+                .unwrap();
+        let Declaration::Defn(def) = &generated else {
+            panic!("expected a definition")
+        };
+        assert_eq!(
+            def.value,
+            app(
+                "Lean.ParserDescr.node",
+                [
+                    app("Lean.Name.mkStr2", [text("P"), text("atom")]),
+                    numeral(37),
+                    app("Lean.ParserDescr.cat", [expected, numeral(1024)]),
+                ]
+            )
+        );
+        let private = admit(&engine, generated);
+        declarations::validate_admitted(
+            &decl,
+            private.environment(),
+            declarations::Limits::default(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    }
+    let decl = parser("P", "P.atom", Descr::Cat(name("term"), 1024));
+    for (resource, limits) in [
+        (
+            "source parser declaration nodes",
+            declarations::Limits {
+                max_nodes: 10,
+                ..declarations::Limits::default()
+            },
+        ),
+        (
+            "source parser declaration bytes",
+            declarations::Limits {
+                max_bytes: "Lean.Name.mkStr2".len(),
+                ..declarations::Limits::default()
+            },
+        ),
+        (
+            "source parser declaration depth",
+            declarations::Limits {
+                max_depth: 1,
+                ..declarations::Limits::default()
+            },
+        ),
+    ] {
+        assert!(matches!(
+            declarations::generate(&decl, engine.environment(), limits),
+            Err(EngineExecutionError::SourceScopeLimit { resource: actual, .. })
+                if actual == resource
+        ));
+    }
+}
+
+#[test]
+fn parser_literals_cannot_change_meaning_through_same_named_helpers() {
+    let decl = parser("P", "P.atom", Descr::Symbol("atom%".into()));
+    let generate = |engine: &Engine| {
+        declarations::generate(&decl, engine.environment(), declarations::Limits::default())
+    };
+    let reversed = admit(
+        base(),
+        crate::imported_parsers::string_function("Lean.Name.mkStr2", 2, true),
+    );
+    capability(generate(&reversed).unwrap_err());
+
+    let mut changed = base().clone();
+    for mut candidate in numeric_declarations() {
+        if let Declaration::Defn(def) = &mut candidate
+            && def.base.name == name("instOfNatNat")
+        {
+            let zero = [app("Nat", []), Expr::bvar(0).unwrap(), raw(0)]
+                .into_iter()
+                .fold(
+                    Expr::const_(name("OfNat.mk"), vec![Level::zero()]),
+                    Expr::app,
+                );
+            def.value = Expr::lam(name("n"), app("Nat", []), zero, BinderInfo::Default);
+        }
+        changed = admit(&changed, candidate);
+    }
+    capability(generate(&changed).unwrap_err());
+
+    let Declaration::Defn(bootstrap) = generate(base()).unwrap() else {
+        panic!("expected a definition")
+    };
+    let prefix = app("Lean.Name.str", [app("Lean.Name.anonymous", []), text("P")]);
+    assert_eq!(
+        bootstrap.value,
+        app(
+            "Lean.ParserDescr.node",
+            [
+                app("Lean.Name.str", [prefix, text("atom")]),
+                raw(37),
+                app("Lean.ParserDescr.symbol", [text("atom%")]),
+            ]
+        )
     );
 }
 

@@ -153,7 +153,7 @@ fn limits() -> DataLimits {
     }
 }
 
-fn string_function(symbol: &str, arity: u32, reversed: bool) -> Declaration {
+pub(crate) fn string_function(symbol: &str, arity: u32, reversed: bool) -> Declaration {
     let mut value = c("Lean.Name.anonymous");
     for index in 0..arity {
         let variable = if reversed { index } else { arity - 1 - index };

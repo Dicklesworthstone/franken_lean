@@ -742,7 +742,7 @@ impl<'a> Reader<'a> {
         Ok(text.clone())
     }
 
-    fn nat_u64(&mut self, mut value: Value) -> Result<u64, DataError> {
+    pub(super) fn nat_u64(&mut self, mut value: Value) -> Result<u64, DataError> {
         self.validate_family(&name("Nat"), PARSER_NAT_CONSTRUCTOR_FIELDS)?;
         let mut successors = 0_u64;
         loop {

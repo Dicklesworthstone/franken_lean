@@ -42,7 +42,7 @@ mod tests;
 pub(crate) mod test_wire;
 
 #[cfg(test)]
-pub(crate) use data::tests::fixture_declarations;
+pub(crate) use data::tests::{fixture_declarations, string_function};
 
 /// Complete selected journals, in dependency-first artifact replay order.
 pub struct ParserRegistrationModule<'a> {
@@ -171,6 +171,94 @@ impl std::error::Error for ParserRegistrationError {}
 
 fn name(label: &str) -> Name {
     Name::from_components(label.split('.'))
+}
+
+/// Check generated literals with the same closed-data evaluator used on import.
+/// A local prelude can define e.g. mkStr2 with its arguments reversed. Kernel
+/// admission alone would still accept the resulting, different parser kind.
+pub(crate) struct ParserLiterals<'a>(data::Reader<'a>);
+
+impl<'a> ParserLiterals<'a> {
+    pub(crate) fn new(environment: &'a Environment) -> Self {
+        static ALLOWED: std::sync::OnceLock<BTreeSet<Name>> = std::sync::OnceLock::new();
+        let allowed = ALLOWED.get_or_init(|| {
+            let mut names = BTreeSet::from([
+                name("Lean.Name"),
+                name("String"),
+                name("Nat"),
+                name("OfNat"),
+                name("OfNat.mk"),
+                name(parsers::PARSER_NAT_LITERAL_PROJECTION),
+                name(parsers::PARSER_NAT_LITERAL_INSTANCE),
+            ]);
+            names.extend(
+                parsers::PARSER_NAME_LITERAL_FORMS
+                    .iter()
+                    .map(|(s, _)| name(s)),
+            );
+            names.extend(
+                parsers::PARSER_NAT_CONSTRUCTOR_FIELDS
+                    .iter()
+                    .map(|(s, _)| name(s)),
+            );
+            names
+        });
+        // All helpers in one declaration share a single reduction budget.
+        let limits = ParserRegistryLimits::default();
+        Self(data::Reader::new(
+            environment,
+            allowed,
+            data::DataLimits {
+                max_steps: limits.max_steps,
+                max_depth: limits.max_depth,
+                max_bytes: limits.max_bytes,
+            },
+        ))
+    }
+
+    fn check(result: Result<bool, data::DataError>) -> Result<(), crate::EngineExecutionError> {
+        match result {
+            Ok(true) => Ok(()),
+            Err(data::DataError::Resource(resource)) => {
+                let limits = ParserRegistryLimits::default();
+                Err(crate::EngineExecutionError::SourceScopeLimit {
+                    resource,
+                    limit: match resource {
+                        "parser-description data depth" => limits.max_depth,
+                        "parser-description data bytes" => limits.max_bytes,
+                        _ => limits.max_steps,
+                    },
+                })
+            }
+            _ => Err(crate::EngineExecutionError::NotImplemented {
+                feature: "a parser literal helper that does not reduce to the requested value",
+            }),
+        }
+    }
+
+    pub(crate) fn name(
+        &mut self,
+        expr: &Expr,
+        expected: &Name,
+    ) -> Result<(), crate::EngineExecutionError> {
+        Self::check(
+            self.0
+                .name(data::Value::closed(expr.clone()))
+                .map(|n| n == *expected),
+        )
+    }
+
+    pub(crate) fn natural(
+        &mut self,
+        expr: &Expr,
+        expected: u64,
+    ) -> Result<(), crate::EngineExecutionError> {
+        Self::check(
+            self.0
+                .nat_u64(data::Value::closed(expr.clone()))
+                .map(|n| n == expected),
+        )
+    }
 }
 
 fn owner_error(module: &Name, declaration: &Name, reason: &'static str) -> ParserRegistrationError {

@@ -12,13 +12,15 @@
 
 use crate::{EngineExecutionError, Environment};
 use fln_core::expr::{Expr, ExprNode, Literal, NatLit};
+use fln_core::level::Level;
 use fln_core::name::{LeafView, Name};
 use fln_env::constants::{
     ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
 };
 use fln_kernel::Declaration;
 use fln_olean::source_extensions::parsers::{
-    PARSER_DESCR_CONSTRUCTORS, PARSER_DESCR_TYPE, TRAILING_PARSER_DESCR_TYPE,
+    PARSER_DESCR_CONSTRUCTORS, PARSER_DESCR_TYPE, PARSER_NAME_LITERAL_FORMS,
+    PARSER_NAT_LITERAL_INSTANCE, PARSER_NAT_LITERAL_PROJECTION, TRAILING_PARSER_DESCR_TYPE,
 };
 use fln_parse::extensions::{Descr, SyntaxDecl};
 use std::collections::BTreeSet;
@@ -176,6 +178,7 @@ fn definition(
 
 struct Builder<'a> {
     environment: &'a Environment,
+    literals: crate::imported_parsers::ParserLiterals<'a>,
     limits: Limits,
     nodes: usize,
     bytes: usize,
@@ -192,6 +195,7 @@ impl<'a> Builder<'a> {
         limits.max_depth = limits.max_depth.min(MAX_DEPTH);
         Self {
             environment,
+            literals: crate::imported_parsers::ParserLiterals::new(environment),
             limits,
             nodes: 0,
             bytes: 0,
@@ -229,13 +233,26 @@ impl<'a> Builder<'a> {
     }
 
     fn constant(&mut self, spelling: &str) -> Result<Expr, EngineExecutionError> {
+        self.constant_at(spelling, Vec::new())
+    }
+
+    fn constant_at(
+        &mut self,
+        spelling: &str,
+        levels: Vec<Level>,
+    ) -> Result<Expr, EngineExecutionError> {
         self.work()?;
         self.bytes(spelling.len())?;
         let symbol = name(spelling);
         if let Some(ConstantInfo::Defn(definition)) = self.environment.find(&symbol) {
             self.max_height = self.max_height.max(definition.hints.height());
         }
-        Ok(Expr::const_(symbol, Vec::new()))
+        Ok(Expr::const_(symbol, levels))
+    }
+
+    fn has_helper(&self, spelling: &str) -> bool {
+        matches!(self.environment.find(&name(spelling)), Some(ConstantInfo::Defn(def))
+            if def.safety == DefinitionSafety::Safe)
     }
 
     fn app<const N: usize>(
@@ -280,7 +297,22 @@ impl<'a> Builder<'a> {
 
     fn natural(&mut self, value: u64) -> Result<Expr, EngineExecutionError> {
         self.work()?;
-        Ok(Expr::lit(Literal::Nat(NatLit::from_u64(value))))
+        let raw = Expr::lit(Literal::Nat(NatLit::from_u64(value)));
+        // Lean.ToExpr uses mkNatLit, including inside Name.num. A minimal
+        // bootstrap environment can have Nat without the OfNat class yet.
+        if !self.has_helper(PARSER_NAT_LITERAL_PROJECTION)
+            || !self.has_helper(PARSER_NAT_LITERAL_INSTANCE)
+        {
+            return Ok(raw);
+        }
+        let instance = self.app(PARSER_NAT_LITERAL_INSTANCE, [raw.clone()])?;
+        let mut result = self.constant_at(PARSER_NAT_LITERAL_PROJECTION, vec![Level::zero()])?;
+        for arg in [self.constant("Nat")?, raw, instance] {
+            self.work()?;
+            result = Expr::app(result, arg);
+        }
+        self.literals.natural(&result, value)?;
+        Ok(result)
     }
 
     fn boolean(&mut self, value: bool) -> Result<Expr, EngineExecutionError> {
@@ -308,6 +340,32 @@ impl<'a> Builder<'a> {
                 })?;
             components.push(current.clone());
             current = current.parent();
+        }
+        // Lean.Name.toExprAux uses a single mkStrN only for an entirely
+        // textual name. A numeric component forces the whole constructor
+        // chain, including the prefix. Use the extracted set of arities.
+        if !components.is_empty()
+            && components
+                .iter()
+                .all(|part| matches!(part.leaf_view(), LeafView::Str(_)))
+            && let Some(&(helper, _)) = PARSER_NAME_LITERAL_FORMS.iter().find(|(symbol, arity)| {
+                *arity == components.len()
+                    && symbol
+                        .strip_prefix("Lean.Name.mkStr")
+                        .is_some_and(|suffix| !suffix.is_empty())
+            })
+            && self.has_helper(helper)
+        {
+            let mut result = self.constant(helper)?;
+            for component in components.iter().rev() {
+                let LeafView::Str(text) = component.leaf_view() else {
+                    unreachable!("all components are textual")
+                };
+                self.work()?;
+                result = Expr::app(result, self.string(text)?);
+            }
+            self.literals.name(&result, value)?;
+            return Ok(result);
         }
         let mut result = self.constant("Lean.Name.anonymous")?;
         for component in components.into_iter().rev() {

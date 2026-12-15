@@ -313,6 +313,9 @@ scoped syntax:40 (name := scopedParser) "scopedAtom%" : term
 syntax wordSyntax := "sourceWord%"
 syntax:50 (name := wrappedParser) "wrapped% " wordSyntax : term
 def saved : Lean.ParserDescr := atomParser
+def written : Lean.ParserDescr :=
+  Lean.ParserDescr.node (Lean.Name.mkStr2 "SourceParsers" "atomParser")
+    37 (Lean.ParserDescr.symbol "sourceAtom%")
 
 theorem atom_shape : atomParser =
     Lean.ParserDescr.node
@@ -347,6 +350,18 @@ end SourceParsers
             assert!(matches!(definition.hints, ReducibilityHints::Regular(height) if height > 0));
             assert!(!base.environment().contains(&constant));
         }
+        // The rfl proofs also hold for expanded constructors and raw
+        // numerals. Compare the actual terms before any reduction.
+        let body = |symbol: &str| {
+            let Some(ConstantInfo::Defn(def)) = result.environment().find(&name(symbol)) else {
+                panic!("missing parser body {symbol}");
+            };
+            def.value.clone()
+        };
+        assert_eq!(
+            body("SourceParsers.atomParser"),
+            body("SourceParsers.written")
+        );
         for theorem in ["atom_shape", "abbreviation_shape"] {
             assert!(matches!(
                 result
