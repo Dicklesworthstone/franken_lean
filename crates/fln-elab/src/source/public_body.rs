@@ -27,7 +27,7 @@ pub fn elaborate_public_definition(
     let local_functions = context.lift_local_functions(&declaration)?;
     let local_function_reducibilities = context.take_local_function_reducibilities();
     let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
-    Ok(ElaboratedDeclaration {
+    let mut elaborated = ElaboratedDeclaration {
         declaration,
         auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
         auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
@@ -39,7 +39,32 @@ pub fn elaborate_public_definition(
         local_function_reducibilities,
         irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
-    })
+    };
+    let hidden = context.private_auxiliary_declarations;
+    let base_env = if hidden {
+        worlds.private
+    } else {
+        worlds.public
+    };
+    let generated_name_env = Some(if hidden {
+        worlds.public
+    } else {
+        worlds.private
+    });
+    let active_scope = if hidden {
+        worlds.private_scope.clone()
+    } else {
+        worlds.public_scope.for_declaration(syntax)?
+    };
+    tactics::auxiliary::abstract_nested_proofs_in_elaborated(
+        &mut elaborated,
+        base_env,
+        generated_name_env,
+        hidden,
+        kernel,
+        &active_scope,
+    )?;
+    Ok(elaborated)
 }
 
 /// Classify the body context of a complete public definition header without

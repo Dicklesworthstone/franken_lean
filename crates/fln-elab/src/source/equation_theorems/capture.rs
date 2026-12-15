@@ -137,13 +137,17 @@ impl Context {
     /// capture. Nested owned macro trees cannot populate this observation.
     pub(in crate::source) fn watch_equation_patterns(&mut self, body: &Syntax) {
         let body = under_lambdas(body);
-        self.equation_pattern_source = (self.source_scope.tactic_macros.is_some()
-            && body.kind() == Some(&parser_kind(&["Term", "match"])))
-        .then_some(std::ptr::from_ref(body).addr());
+        let parsed = (body.kind() == Some(&parser_kind(&["Term", "match"])))
+            .then(|| match_parts_with_eqs(body))
+            .flatten();
+        self.equation_pattern_source = parsed.as_ref().map(|_| std::ptr::from_ref(body).addr());
         self.equation_patterns = None;
         self.equation_macros = self
-            .equation_pattern_source
-            .and_then(|_| match_parts_with_eqs(body))
+            .source_scope
+            .tactic_macros
+            .is_some()
+            .then_some(parsed)
+            .flatten()
             .map(|(_, alternatives)| super::macro_replay::Rows::new(&alternatives));
         self.equation_macro_work = self
             .equation_macros
@@ -216,9 +220,24 @@ impl Context {
         self.txn.budget.heartbeats_consumed = cx.txn.budget.heartbeats_consumed;
         let result = super::macro_replay::capture_result(result)?;
         work?;
-        let captured = result
+        let mut captured = result
             .flatten()
             .filter(|c| c.record.is_some() || c.matcher.is_some());
+        if let Some(ref mut cap) = captured
+            && !cap.recursive
+            && self.allow_auxiliary_declarations
+            && self.local_function_lifting.roots().next().is_none()
+            && self.aux_names.as_ref().is_some_and(|aux| {
+                !aux.has_parents() && *aux.prefix() != Name::from_components(["_example"])
+            })
+            && let Some(ref mut built) = cap.matcher
+        {
+            cx.abstract_nested_proofs_in_matcher_value(
+                &mut built.value,
+                &definition.base.type_,
+                &built.matcher,
+            )?;
+        }
         if captured.is_some()
             && (cx.auxiliary_declarations.len() > prior_aux_len || cx.matcher_state.is_some())
         {
@@ -1262,6 +1281,7 @@ impl Context {
     }
 
     /// The inductive type `expected` is, with its levels, parameters, and indices.
+    #[allow(clippy::type_complexity)]
     fn indexed_inductive_instance(
         &mut self,
         expected: &Expr,
@@ -2495,23 +2515,21 @@ pub(in crate::source) fn match_parts_with_eqs(
         };
         let h_name = match null_args(binder)? {
             [] => None,
-            [name_stx, colon] if matches!(colon, Syntax::Atom { val, .. } if val == ":") => {
-                match name_stx {
-                    Syntax::Ident { val, .. } => {
-                        let erased = val.erase_macro_scopes();
-                        if erased.is_anonymous() || !erased.parent().is_anonymous() {
-                            return None;
-                        }
-                        Some(val.clone())
+            [name_stx, Syntax::Atom { val, .. }] if val == ":" => match name_stx {
+                Syntax::Ident { val, .. } => {
+                    let erased = val.erase_macro_scopes();
+                    if erased.is_anonymous() || !erased.parent().is_anonymous() {
+                        return None;
                     }
-                    _ if is_kind(name_stx, &hole_kind())
-                        || matches!(name_stx, Syntax::Atom { val, .. } if val == "_") =>
-                    {
-                        Some(Name::anonymous())
-                    }
-                    _ => return None,
+                    Some(val.clone())
                 }
-            }
+                _ if is_kind(name_stx, &hole_kind())
+                    || matches!(name_stx, Syntax::Atom { val, .. } if val == "_") =>
+                {
+                    Some(Name::anonymous())
+                }
+                _ => return None,
+            },
             _ => return None,
         };
         terms.push(WrittenDiscriminant { h_name, term });

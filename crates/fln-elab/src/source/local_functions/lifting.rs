@@ -266,46 +266,101 @@ impl Context {
                     {
                         let mut admitted = true;
                         if let Some(decl) = &built.matcher.declaration {
-                            let base_env = self.txn.env.clone();
-                            match self.admit_auxiliary_into_env(
-                                &base_env,
-                                Declaration::Defn(decl.clone()),
-                            ) {
-                                Ok(next) => {
-                                    let status = if decl
-                                        .base
-                                        .name
-                                        .to_display_string()
-                                        .starts_with("_private")
-                                    {
-                                        crate::reducibility::Reducibility::Semireducible
-                                    } else {
-                                        crate::reducibility::Reducibility::InstanceReducible
-                                    };
-                                    let next = crate::reducibility::register(
-                                        &next,
-                                        &decl.base.name,
-                                        status,
-                                    )
-                                    .map_err(|e| {
-                                        NatDefinitionElabError::Inference(
-                                            SourceInferenceError::Unification(Box::new(
-                                                crate::constraint::unify::UnificationError::Reducibility(
-                                                    e,
-                                                ),
-                                            )),
+                            let mut base_env = self.txn.env.clone();
+                            let mut sparse_ok = true;
+                            for sparse in &built.matcher.sparse_cases {
+                                match self.admit_auxiliary_into_env(
+                                    &base_env,
+                                    Declaration::Defn(sparse.clone()),
+                                ) {
+                                    Ok(next) => {
+                                        let next = crate::reducibility::register(
+                                            &next,
+                                            &sparse.base.name,
+                                            crate::reducibility::Reducibility::Reducible,
                                         )
-                                    })?;
-                                    let next = matcher::journal::push(&next, &built.matcher.info)?;
-                                    self.txn.env = next;
+                                        .map_err(|e| {
+                                            NatDefinitionElabError::Inference(
+                                                SourceInferenceError::Unification(Box::new(
+                                                    crate::constraint::unify::UnificationError::Reducibility(
+                                                        e,
+                                                    ),
+                                                )),
+                                            )
+                                        })?;
+                                        base_env = crate::eliminator_tags::register_module(
+                                            &next,
+                                            crate::eliminator_tags::TagKind::SparseCasesOn,
+                                            std::slice::from_ref(&sparse.base.name),
+                                        )
+                                        .map_err(|e| {
+                                            NatDefinitionElabError::Inference(match e {
+                                                crate::eliminator_tags::EliminatorTagError::Limit => {
+                                                    SourceInferenceError::ResourceLimit
+                                                }
+                                                other => SourceInferenceError::EliminatorTags(other),
+                                            })
+                                        })?;
+                                    }
+                                    Err(err)
+                                        if equation_theorems::macro_replay::capture_stopped(
+                                            &err,
+                                        ) =>
+                                    {
+                                        return Err(err);
+                                    }
+                                    Err(_) => {
+                                        sparse_ok = false;
+                                        break;
+                                    }
                                 }
-                                Err(err)
-                                    if equation_theorems::macro_replay::capture_stopped(&err) =>
-                                {
-                                    return Err(err);
-                                }
-                                Err(_) => {
-                                    admitted = false;
+                            }
+                            if !sparse_ok {
+                                admitted = false;
+                            } else {
+                                match self.admit_auxiliary_into_env(
+                                    &base_env,
+                                    Declaration::Defn(decl.clone()),
+                                ) {
+                                    Ok(next) => {
+                                        let status = if decl
+                                            .base
+                                            .name
+                                            .to_display_string()
+                                            .starts_with("_private")
+                                        {
+                                            crate::reducibility::Reducibility::Semireducible
+                                        } else {
+                                            crate::reducibility::Reducibility::InstanceReducible
+                                        };
+                                        let next = crate::reducibility::register(
+                                            &next,
+                                            &decl.base.name,
+                                            status,
+                                        )
+                                        .map_err(|e| {
+                                            NatDefinitionElabError::Inference(
+                                                SourceInferenceError::Unification(Box::new(
+                                                    crate::constraint::unify::UnificationError::Reducibility(
+                                                        e,
+                                                    ),
+                                                )),
+                                            )
+                                        })?;
+                                        let next =
+                                            matcher::journal::push(&next, &built.matcher.info)?;
+                                        self.txn.env = next;
+                                    }
+                                    Err(err)
+                                        if equation_theorems::macro_replay::capture_stopped(
+                                            &err,
+                                        ) =>
+                                    {
+                                        return Err(err);
+                                    }
+                                    Err(_) => {
+                                        admitted = false;
+                                    }
                                 }
                             }
                         }

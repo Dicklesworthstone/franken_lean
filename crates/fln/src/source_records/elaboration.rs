@@ -212,10 +212,15 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
-        let declarations: Vec<Declaration> = matchers
-            .iter()
-            .filter_map(|matcher| matcher.declaration.clone().map(Declaration::Defn))
-            .collect();
+        let mut declarations = Vec::new();
+        for matcher in matchers {
+            for sparse in &matcher.sparse_cases {
+                declarations.push(Declaration::Defn(sparse.clone()));
+            }
+            if let Some(declaration) = &matcher.declaration {
+                declarations.push(Declaration::Defn(declaration.clone()));
+            }
+        }
         if declarations.is_empty() {
             return Ok(Outcome::Complete(None));
         }
@@ -230,6 +235,33 @@ impl Engine {
         let elaborate =
             |error| EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error));
         for matcher in matchers {
+            for sparse in &matcher.sparse_cases {
+                if !matches!(batch.engine.environment().find(&sparse.base.name),
+                    Some(ConstantInfo::Defn(checked)) if checked == sparse)
+                {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "sparse casesOn information requires the exact admitted definition",
+                    });
+                }
+                batch.engine.environment = set_reducibility(
+                    &batch.engine,
+                    &sparse.base.name,
+                    fln_elab::reducibility::Reducibility::Reducible,
+                )?;
+                batch.engine.environment = fln_elab::eliminator_tags::register_module(
+                    batch.engine.environment(),
+                    fln_elab::eliminator_tags::TagKind::SparseCasesOn,
+                    std::slice::from_ref(&sparse.base.name),
+                )
+                .map_err(|error| {
+                    elaborate(fln_elab::NatDefinitionElabError::Inference(match error {
+                        fln_elab::eliminator_tags::EliminatorTagError::Limit => {
+                            fln_elab::source::SourceInferenceError::ResourceLimit
+                        }
+                        other => fln_elab::source::SourceInferenceError::EliminatorTags(other),
+                    }))
+                })?;
+            }
             let Some(declaration) = &matcher.declaration else {
                 continue;
             };

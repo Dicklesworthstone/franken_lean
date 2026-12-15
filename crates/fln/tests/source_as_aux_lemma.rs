@@ -17,6 +17,36 @@ fn engine() -> Engine {
         .unwrap()
 }
 
+fn with_unit() -> Engine {
+    engine()
+        .check_source_files(
+            &[br#"
+abbrev Unit : Type := PUnit
+abbrev Unit.unit : Unit := PUnit.unit
+
+def id.{u} {alpha : Sort u} (a : alpha) : alpha := a
+
+abbrev Eq.ndrec.{u1, u2} {alpha : Sort u2} {a : alpha} {motive : alpha -> Sort u1}
+    (m : motive a) {b : alpha} (h : a = b) : motive b :=
+  Eq.rec (motive := fun x _ => motive x) m h
+
+def Eq.ndrec_symm.{u1, u2} {alpha : Sort u2} {a : alpha} {motive : alpha -> Sort u1}
+    (m : motive a) {b : alpha} (h : b = a) : motive b :=
+  Eq.rec (motive := fun x _ => motive x -> motive b) (fun y => y) h m
+
+theorem congrArg.{u, v} {alpha : Sort u} {beta : Sort v} {a1 a2 : alpha}
+    (f : alpha -> beta) (h : a1 = a2) : f a1 = f a2 :=
+  Eq.rec (motive := fun x _ => f a1 = f x) rfl h
+"#],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine
+}
+
 fn reference(label: &str, source: &str, accepted: bool) {
     let reference = std::env::var_os("FLN_REFERENCE_LEAN")
         .or_else(|| std::env::var_os("FLN_REFERENCE_BIN"))
@@ -305,4 +335,124 @@ fn checked_auxiliaries_survive_native_module_import_and_resume() {
         .into_complete()
         .unwrap();
     assert_eq!(auxiliaries(&after.engine, "resumed").len(), 1);
+}
+
+#[test]
+fn abstract_nested_proofs_hoists_nontrivial_proofs_in_defs_and_skips_trivial_and_theorems() {
+    let source = r#"
+structure ProofBox where
+  value : Nat
+  witness : value = value
+
+def readQuot (q : Quot (fun (a b : Nat) => a = b)) : Nat :=
+  Quot.lift (fun (n : Nat) => n) (fun (a b : Nat) (h : a = b) => h) q
+
+def arrowFromQuot (q : Quot (fun (a b : Nat) => True)) : Type :=
+  Quot.lift (fun (n : Nat) => Nat -> Nat)
+    (fun (a b : Nat) (h : True) => Eq.refl (Nat -> Nat)) q
+
+def withLetProof (n : Nat) : ProofBox :=
+  let m := Nat.succ n
+  ProofBox.mk (Nat.succ m) (Eq.refl (Nat.succ m))
+
+def duplicateProofs (n : Nat) : ProofBox :=
+  let first := ProofBox.mk (Nat.succ n) (Eq.refl (Nat.succ n))
+  ProofBox.mk (Nat.succ n) (Eq.refl (Nat.succ n))
+
+structure PolyBox.{u} (A : Type u) where
+  val : A
+  witness : val = val
+
+def polyNested.{u} (A : Type u) (f : A -> A) (x : A) : PolyBox A :=
+  PolyBox.mk (f x) (Eq.refl (f x))
+
+theorem theoremWithNestedProof (q : Quot (fun (a b : Nat) => True)) :
+    arrowFromQuot q = arrowFromQuot q :=
+  Eq.refl (Quot.lift (fun (n : Nat) => Nat -> Nat)
+    (fun (a b : Nat) (h : True) => Eq.refl (Nat -> Nat)) q)
+
+def propDef : (Nat -> Nat) = (Nat -> Nat) := Eq.refl (Nat -> Nat)
+
+def trivialProofFn (n : Nat) : ProofBox :=
+  ProofBox.mk n (Eq.refl n)
+
+theorem arrowFromQuot_eval :
+    arrowFromQuot (Quot.mk (fun (a b : Nat) => True) 0) = (Nat -> Nat) :=
+  Eq.refl (Nat -> Nat)
+
+theorem withLetProof_eval : (withLetProof 4).value = 6 := Eq.refl 6
+
+inductive Vec (A : Type) : Nat -> Type where
+  | nil : Vec A 0
+  | cons (n : Nat) (head : A) (tail : Vec A n) : Vec A (Nat.succ n)
+
+-- Matcher-backed indexed def without proof terms must NOT leak pre-matcher `_proof_k` auxiliaries.
+def firstVec {A : Type} (n : Nat) (xs : Vec A (Nat.succ n)) : A := match xs with
+  | Vec.cons _ x _ => x
+
+-- Matcher-backed indexed def whose branch has one non-trivial proof emits ONLY `_proof_1`.
+def firstGuarded {A : Type} (n : Nat) (xs : Vec A n) (h : n = 0 -> False) : A := match xs, h with
+  | Vec.nil, h => False.elim (h (Eq.refl (Nat.add 0 0)))
+  | Vec.cons _ x _, _ => x
+
+theorem firstVec_eval : firstVec 0 (Vec.cons 0 42 Vec.nil) = 42 := Eq.refl 42
+"#;
+    let after = checked(&with_unit(), "abstract_nested_proofs", source);
+
+    // Non-trivial proofs in non-Prop defs are hoisted to kernel-checked `_proof_1` theorems.
+    assert_eq!(auxiliaries(&after, "arrowFromQuot").len(), 1);
+    assert_eq!(auxiliaries(&after, "withLetProof").len(), 1);
+    assert!(
+        after
+            .environment()
+            .find(&Name::from_components(["firstVec", "match_1"]))
+            .is_some()
+    );
+    assert!(
+        after
+            .environment()
+            .find(&Name::from_components(["firstGuarded", "match_1"]))
+            .is_some()
+    );
+    assert!(auxiliaries(&after, "firstVec").is_empty());
+    assert_eq!(auxiliaries(&after, "firstGuarded").len(), 1);
+    let poly_aux = auxiliaries(&after, "polyNested");
+    assert_eq!(poly_aux.len(), 1);
+    assert_eq!(
+        poly_aux[0].base.level_params,
+        [Name::from_components(["u_1"])]
+    );
+    // Identical proofs in the same definition reuse one cached `_proof_1`.
+    assert_eq!(auxiliaries(&after, "duplicateProofs").len(), 1);
+    for owner in [
+        "arrowFromQuot",
+        "withLetProof",
+        "duplicateProofs",
+        "polyNested",
+    ] {
+        let thm = auxiliaries(&after, owner)[0];
+        assert!(!thm.value.has_fvar(), "{owner}");
+        assert!(!thm.base.type_.has_fvar(), "{owner}");
+        assert!(!thm.value.has_loose_bvars(), "{owner}");
+        assert!(!thm.base.type_.has_loose_bvars(), "{owner}");
+    }
+
+    // Trivial proofs, theorems, and Prop-valued defs are NOT abstracted.
+    assert!(auxiliaries(&after, "readQuot").is_empty());
+    assert!(auxiliaries(&after, "trivialProofFn").is_empty());
+    assert!(auxiliaries(&after, "theoremWithNestedProof").is_empty());
+    assert!(auxiliaries(&after, "propDef").is_empty());
+
+    // Negative control: mismatched definitional equality is refused cleanly.
+    let root = after.logical_root(&KVMap::new());
+    assert!(
+        after
+            .check_source_files(
+                &[b"theorem bad : (withLetProof 4).value = 5 := Eq.refl 6"],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .is_err()
+    );
+    assert_eq!(after.logical_root(&KVMap::new()), root);
 }

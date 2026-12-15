@@ -79,6 +79,8 @@ pub(in crate::source) struct Site<'a> {
 /// A definition's matcher.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Matcher {
+    /// Auxiliary `_sparseCasesOn_*` combinators this matcher applies, admitted before it.
+    pub sparse_cases: Vec<DefinitionVal>,
     /// Its declaration; absent when an earlier matcher of the same shape is shared.
     pub declaration: Option<DefinitionVal>,
     pub info: journal::Row,
@@ -113,11 +115,19 @@ struct Row {
     assigned: Vec<(FVarId, Expr)>,
 }
 
+#[derive(Default)]
+struct SparseCasesState {
+    declarations: Vec<DefinitionVal>,
+    local_cache: Vec<((Name, Vec<Name>), Name)>,
+}
+
 struct Plan<'a> {
+    owner_name: &'a Name,
     arms: &'a [Arm],
     alternatives: Vec<FVarId>,
     /// The universe the motive eliminates into, a parameter of the matcher being built.
     motive_level: Level,
+    sparse: std::cell::RefCell<SparseCasesState>,
 }
 
 fn name(text: &str) -> Name {
@@ -924,9 +934,11 @@ impl Context {
                 Expr::app(head, Expr::fvar(id.clone()))
             });
         let plan = Plan {
+            owner_name,
             arms,
             alternatives: alternatives.clone(),
             motive_level: motive_level.clone(),
+            sparse: std::cell::RefCell::new(SparseCasesState::default()),
         };
         let body = if !has_named_eq {
             let vars: Vec<Expr> = matcher_discriminants
@@ -1211,7 +1223,19 @@ impl Context {
             };
             application = Expr::app(application, alternative);
         }
-        Ok(Some((Matcher { declaration, info }, application)))
+        let sparse_cases = if declaration.is_some() {
+            plan.sparse.into_inner().declarations
+        } else {
+            Vec::new()
+        };
+        Ok(Some((
+            Matcher {
+                sparse_cases,
+                declaration,
+                info,
+            },
+            application,
+        )))
     }
 
     fn instantiate_level(&mut self, level: &Level) -> Result<Level, NatDefinitionElabError> {
@@ -1855,6 +1879,32 @@ impl Context {
                 BinderInfo::Default,
             );
         }
+        let kept_cols: Vec<usize> = (0..vars.len())
+            .filter(|c| *c != col && !index_cols.contains(c))
+            .collect();
+        if num_indices == 0
+            && let Some(sparse_app) = self.try_compile_sparse_constructors(
+                plan,
+                col,
+                variable,
+                family,
+                family_levels,
+                &inductive,
+                &cases,
+                &cases_levels,
+                params,
+                &motive,
+                &dep_decls,
+                &dep_ids,
+                &kept_cols,
+                &vars,
+                &rows,
+                &goal,
+                depth,
+            )?
+        {
+            return Ok(Some(sparse_app));
+        }
         let mut application = Expr::const_(cases_on, cases_levels);
         for arg in params {
             application = Expr::app(application, arg.clone());
@@ -1864,9 +1914,6 @@ impl Context {
             application = Expr::app(application, Expr::fvar(idx_id.clone()));
         }
         application = Expr::app(application, Expr::fvar(variable.clone()));
-        let kept_cols: Vec<usize> = (0..vars.len())
-            .filter(|c| *c != col && !index_cols.contains(c))
-            .collect();
         for constructor_name in &inductive.ctors {
             let Some(ConstantInfo::Ctor(constructor)) =
                 self.txn.env.find(constructor_name).cloned()
@@ -2022,6 +2069,792 @@ impl Context {
             application = Expr::app(application, Expr::fvar(dep_id.clone()));
         }
         Ok(Some(application))
+    }
+
+    /// Mirror Lean 4's `Match.lean:559-568` + `Cases.lean:258-267` + `SparseCasesOn.lean`:
+    /// when a non-indexed constructor column matches a strict non-empty subset of constructors
+    /// alongside at least one fallback variable/wildcard row, and `Nat.hasNotBit`,
+    /// `Nat.ne_of_beq_eq_false`, and `<I>.ctorIdx` exist in scope, synthesize (or reuse) a
+    /// `@[reducible]` `<owner>._sparseCasesOn_<k>` combinator and compile only the interesting
+    /// constructors plus one `else` branch.
+    #[allow(clippy::too_many_arguments)]
+    fn try_compile_sparse_constructors(
+        &mut self,
+        plan: &Plan<'_>,
+        col: usize,
+        variable: &FVarId,
+        family: &Name,
+        family_levels: &[Level],
+        inductive: &fln_env::constants::InductiveVal,
+        cases: &DefinitionVal,
+        cases_levels: &[Level],
+        params: &[Expr],
+        motive: &Expr,
+        dep_decls: &[LocalDecl],
+        dep_ids: &[FVarId],
+        kept_cols: &[usize],
+        vars: &[Expr],
+        rows: &[Row],
+        goal: &Expr,
+        depth: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if !self
+            .txn
+            .options
+            .get_bool(&name("backward.match.sparseCases"), true)
+        {
+            return Ok(None);
+        }
+        let has_fallback = rows
+            .iter()
+            .any(|row| matches!(row.patterns[col], Pattern::Variable(_)));
+        if !has_fallback {
+            return Ok(None);
+        }
+        let mut interesting_ctors: Vec<Name> = Vec::new();
+        for row in rows {
+            if let Pattern::Constructor {
+                name: ctor_name, ..
+            } = &row.patterns[col]
+                && !interesting_ctors.contains(ctor_name)
+            {
+                interesting_ctors.push(ctor_name.clone());
+            }
+        }
+        if interesting_ctors.is_empty()
+            || interesting_ctors.len() >= inductive.ctors.len()
+            || inductive.ctors.len() > 63
+        {
+            return Ok(None);
+        }
+        let ctor_idx_name = Name::str(family.clone(), "ctorIdx");
+        if !self.txn.env.contains(&name("Nat.hasNotBit"))
+            || !self.txn.env.contains(&name("Nat.ne_of_beq_eq_false"))
+            || !self.txn.env.contains(&ctor_idx_name)
+        {
+            return Ok(None);
+        }
+        if cases.base.level_params.len() != inductive.base.level_params.len() + 1 {
+            return Ok(None);
+        }
+        let mut mask: u64 = 0;
+        for ctor_name in &interesting_ctors {
+            let Some(cidx) = inductive.ctors.iter().position(|c| c == ctor_name) else {
+                return Ok(None);
+            };
+            mask |= 1u64 << cidx;
+        }
+        let saved_sparse_decls = plan.sparse.borrow().declarations.len();
+        let saved_sparse_cache = plan.sparse.borrow().local_cache.len();
+        let Some(sparse_name) = self.get_or_make_sparse_cases_on(
+            plan,
+            family,
+            inductive,
+            cases,
+            &interesting_ctors,
+            mask,
+        )?
+        else {
+            return Ok(None);
+        };
+        let rollback_sparse = |plan: &Plan<'_>| {
+            let mut st = plan.sparse.borrow_mut();
+            st.declarations.truncate(saved_sparse_decls);
+            st.local_cache.truncate(saved_sparse_cache);
+        };
+        let mut application = Expr::const_(sparse_name, cases_levels.to_vec());
+        for arg in params {
+            application = Expr::app(application, arg.clone());
+        }
+        application = Expr::app(application, motive.clone());
+        application = Expr::app(application, Expr::fvar(variable.clone()));
+        for constructor_name in &interesting_ctors {
+            let Some(ConstantInfo::Ctor(constructor)) =
+                self.txn.env.find(constructor_name).cloned()
+            else {
+                rollback_sparse(plan);
+                return Ok(None);
+            };
+            let checkpoint = self.txn.lctx.len();
+            let mut type_ = self.instantiate_params(
+                &constructor.base.type_,
+                &constructor.base.level_params,
+                family_levels,
+            )?;
+            for arg in params {
+                let ExprNode::ForallE { body, .. } = type_.node() else {
+                    self.txn.lctx.truncate(checkpoint);
+                    rollback_sparse(plan);
+                    return Ok(None);
+                };
+                type_ = self.substitute(body, arg)?;
+            }
+            let mut fields = Vec::new();
+            for _ in 0..constructor.num_fields {
+                let ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    ..
+                } = type_.node()
+                else {
+                    self.txn.lctx.truncate(checkpoint);
+                    rollback_sparse(plan);
+                    return Ok(None);
+                };
+                let (binder_name, binder_type, body) =
+                    (binder_name.clone(), binder_type.clone(), body.clone());
+                let id = FVarId(self.fresh_name()?);
+                self.txn
+                    .lctx
+                    .add_param(id.clone(), binder_name, binder_type, BinderInfo::Default);
+                type_ = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                fields.push(id);
+            }
+            let mut value = Expr::const_(constructor_name.clone(), family_levels.to_vec());
+            for arg in params {
+                value = Expr::app(value, arg.clone());
+            }
+            for field in &fields {
+                value = Expr::app(value, Expr::fvar(field.clone()));
+            }
+            let branch_subs = vec![(variable.clone(), value.clone())];
+            let fresh_deps = self.reintroduce_dependent_locals_multi(dep_decls, &branch_subs)?;
+            let mut selected = Vec::new();
+            for row in rows {
+                let mut patterns = match &row.patterns[col] {
+                    Pattern::Constructor { name, fields } if name == constructor_name => {
+                        fields.clone()
+                    }
+                    Pattern::Constructor { .. } => continue,
+                    Pattern::Variable(_) => {
+                        vec![Pattern::Variable(None); constructor.num_fields as usize]
+                    }
+                    Pattern::Value { .. } | Pattern::Inaccessible(_) => {
+                        self.txn.lctx.truncate(checkpoint);
+                        rollback_sparse(plan);
+                        return Ok(None);
+                    }
+                };
+                for &kept in kept_cols {
+                    patterns.push(row.patterns[kept].clone());
+                }
+                let mut assigned = Vec::new();
+                for (id, assignment) in &row.assigned {
+                    assigned.push((
+                        id.clone(),
+                        substitute_branch_expr_multi(
+                            assignment,
+                            &branch_subs,
+                            dep_decls,
+                            &fresh_deps,
+                        )?,
+                    ));
+                }
+                if let Pattern::Variable(Some(id)) = &row.patterns[col]
+                    && !assigned.iter().any(|(existing, _)| existing == id)
+                {
+                    assigned.push((id.clone(), value.clone()));
+                }
+                selected.push(Row {
+                    arm: row.arm,
+                    patterns,
+                    assigned,
+                });
+            }
+            let mut next_vars: Vec<Expr> = fields.iter().cloned().map(Expr::fvar).collect();
+            for &kept in kept_cols {
+                next_vars.push(substitute_branch_expr_multi(
+                    &vars[kept],
+                    &branch_subs,
+                    dep_decls,
+                    &fresh_deps,
+                )?);
+            }
+            let branch_goal =
+                substitute_branch_expr_multi(goal, &branch_subs, dep_decls, &fresh_deps)?;
+            let body = match self.compile_match(plan, next_vars, selected, branch_goal, depth) {
+                Ok(Some(body)) => body,
+                Ok(None) => {
+                    self.txn.lctx.truncate(checkpoint);
+                    rollback_sparse(plan);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.txn.lctx.truncate(checkpoint);
+                    rollback_sparse(plan);
+                    return Err(err);
+                }
+            };
+            let minor_body = self.close_over(&fresh_deps, body, Binder::Lam)?;
+            let minor = self.close_over(&fields, minor_body, Binder::Lam)?;
+            self.txn.lctx.truncate(checkpoint);
+            application = Expr::app(application, minor);
+        }
+        // Else branch: `fun (h : Nat.hasNotBit mask (I.ctorIdx params... variable)) => ...`
+        let checkpoint = self.txn.lctx.len();
+        let mut ctor_idx_app = Expr::const_(ctor_idx_name, family_levels.to_vec());
+        for arg in params {
+            ctor_idx_app = Expr::app(ctor_idx_app, arg.clone());
+        }
+        ctor_idx_app = Expr::app(ctor_idx_app, Expr::fvar(variable.clone()));
+        let hyp_ty = app(
+            constant("Nat.hasNotBit", Vec::new()),
+            [
+                Expr::lit(Literal::Nat(NatLit::from_u64(mask))),
+                ctor_idx_app,
+            ],
+        );
+        let h_id = FVarId(self.fresh_name()?);
+        self.txn.lctx.add_param(
+            h_id.clone(),
+            Name::str(Name::anonymous(), "h"),
+            hyp_ty.clone(),
+            BinderInfo::Default,
+        );
+        let fresh_deps = self.reintroduce_dependent_locals_multi(dep_decls, &[])?;
+        let mut else_rows = Vec::new();
+        for row in rows {
+            let Pattern::Variable(var_opt) = &row.patterns[col] else {
+                continue;
+            };
+            let mut patterns = Vec::with_capacity(kept_cols.len());
+            for &kept in kept_cols {
+                patterns.push(row.patterns[kept].clone());
+            }
+            let mut assigned = Vec::new();
+            for (id, assignment) in &row.assigned {
+                assigned.push((
+                    id.clone(),
+                    substitute_branch_expr_multi(assignment, &[], dep_decls, &fresh_deps)?,
+                ));
+            }
+            if let Some(id) = var_opt
+                && !assigned.iter().any(|(existing, _)| existing == id)
+            {
+                assigned.push((id.clone(), Expr::fvar(variable.clone())));
+            }
+            else_rows.push(Row {
+                arm: row.arm,
+                patterns,
+                assigned,
+            });
+        }
+        let mut next_vars = Vec::with_capacity(kept_cols.len());
+        for &kept in kept_cols {
+            next_vars.push(substitute_branch_expr_multi(
+                &vars[kept],
+                &[],
+                dep_decls,
+                &fresh_deps,
+            )?);
+        }
+        let else_goal = substitute_branch_expr_multi(goal, &[], dep_decls, &fresh_deps)?;
+        let else_body = match self.compile_match(plan, next_vars, else_rows, else_goal, depth) {
+            Ok(Some(body)) => body,
+            Ok(None) => {
+                self.txn.lctx.truncate(checkpoint);
+                rollback_sparse(plan);
+                return Ok(None);
+            }
+            Err(err) => {
+                self.txn.lctx.truncate(checkpoint);
+                rollback_sparse(plan);
+                return Err(err);
+            }
+        };
+        let else_body = self.close_over(&fresh_deps, else_body, Binder::Lam)?;
+        let else_minor = Expr::lam(
+            Name::str(Name::anonymous(), "h"),
+            hyp_ty,
+            else_body
+                .abstract_fvar(&h_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+            BinderInfo::Default,
+        );
+        self.txn.lctx.truncate(checkpoint);
+        application = Expr::app(application, else_minor);
+        for dep_id in dep_ids {
+            application = Expr::app(application, Expr::fvar(dep_id.clone()));
+        }
+        Ok(Some(application))
+    }
+
+    fn mk_has_not_bit_proof(
+        &mut self,
+        mask: u64,
+        cidx: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if cidx >= 63 || (mask & (1u64 << cidx)) != 0 {
+            return Ok(None);
+        }
+        let Some(ConstantInfo::Defn(has_not_bit)) =
+            self.txn.env.find(&name("Nat.hasNotBit")).cloned()
+        else {
+            return Ok(None);
+        };
+        let ExprNode::Lam { body: body1, .. } = has_not_bit.value.node() else {
+            return Ok(None);
+        };
+        let after_m = self.substitute(body1, &Expr::lit(Literal::Nat(NatLit::from_u64(mask))))?;
+        let ExprNode::Lam { body: body2, .. } = after_m.node() else {
+            return Ok(None);
+        };
+        let unfolded = self.substitute(
+            body2,
+            &Expr::lit(Literal::Nat(NatLit::from_u64(cidx as u64))),
+        )?;
+        let (head, args) = spine(&unfolded);
+        let (lhs, rhs) = match (head.node(), args.as_slice()) {
+            (
+                ExprNode::Const {
+                    name: head_name, ..
+                },
+                [_, lhs, rhs],
+            ) if *head_name == name("Ne") => (lhs.clone(), rhs.clone()),
+            (
+                ExprNode::Const {
+                    name: head_name, ..
+                },
+                [inner],
+            ) if *head_name == name("Not") => {
+                let (eq_head, eq_args) = spine(inner);
+                match (eq_head.node(), eq_args.as_slice()) {
+                    (ExprNode::Const { name: eq_name, .. }, [_, lhs, rhs])
+                        if *eq_name == name("Eq") =>
+                    {
+                        (lhs.clone(), rhs.clone())
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let level_one =
+            Level::succ(Level::zero()).map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+        let proof = app(
+            constant("Nat.ne_of_beq_eq_false", Vec::new()),
+            [
+                lhs,
+                rhs,
+                app(
+                    constant("Eq.refl", vec![level_one]),
+                    [
+                        constant("Bool", Vec::new()),
+                        constant("Bool.false", Vec::new()),
+                    ],
+                ),
+            ],
+        );
+        Ok(Some(proof))
+    }
+
+    fn get_or_make_sparse_cases_on(
+        &mut self,
+        plan: &Plan<'_>,
+        family: &Name,
+        inductive: &fln_env::constants::InductiveVal,
+        cases: &DefinitionVal,
+        interesting_ctors: &[Name],
+        mask: u64,
+    ) -> Result<Option<Name>, NatDefinitionElabError> {
+        if let Some((_, existing)) = plan
+            .sparse
+            .borrow()
+            .local_cache
+            .iter()
+            .find(|((f, c), _)| f == family && c.as_slice() == interesting_ctors)
+        {
+            return Ok(Some(existing.clone()));
+        }
+        let num_params = inductive.num_params as usize;
+        let expected_xs = num_params + 1 + 1 + inductive.ctors.len();
+        let level_params = cases.base.level_params.clone();
+        let us: Vec<Level> = level_params[1..]
+            .iter()
+            .cloned()
+            .map(Level::param)
+            .collect();
+        let checkpoint = self.txn.lctx.len();
+        let built = (|| -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+            let mut cur_ty = cases.base.type_.clone();
+            let mut xs: Vec<(FVarId, Name, Expr, BinderInfo)> = Vec::with_capacity(expected_xs);
+            for _ in 0..expected_xs {
+                let ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } = cur_ty.node()
+                else {
+                    return Ok(None);
+                };
+                let (bname, bty, body, binfo) = (
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    body.clone(),
+                    *binder_info,
+                );
+                let id = FVarId(self.fresh_name()?);
+                self.txn
+                    .lctx
+                    .add_param(id.clone(), bname.clone(), bty.clone(), binfo);
+                cur_ty = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                xs.push((id, bname, bty, binfo));
+            }
+            let params_xs = &xs[..num_params];
+            let motive_x = &xs[num_params];
+            let major_x = &xs[num_params + 1];
+            let minors_xs = &xs[num_params + 2..];
+            let mut selected_minors = Vec::with_capacity(interesting_ctors.len());
+            for ctor in interesting_ctors {
+                let Some(cidx) = inductive.ctors.iter().position(|c| c == ctor) else {
+                    return Ok(None);
+                };
+                selected_minors.push(minors_xs[cidx].clone());
+            }
+            let ctor_idx_name = Name::str(family.clone(), "ctorIdx");
+            let mut ctor_idx_app = Expr::const_(ctor_idx_name, us);
+            for (id, _, _, _) in params_xs {
+                ctor_idx_app = Expr::app(ctor_idx_app, Expr::fvar(id.clone()));
+            }
+            ctor_idx_app = Expr::app(ctor_idx_app, Expr::fvar(major_x.0.clone()));
+            let hyp_ty = app(
+                constant("Nat.hasNotBit", Vec::new()),
+                [
+                    Expr::lit(Literal::Nat(NatLit::from_u64(mask))),
+                    ctor_idx_app,
+                ],
+            );
+            let motive_app = Expr::app(
+                Expr::fvar(motive_x.0.clone()),
+                Expr::fvar(major_x.0.clone()),
+            );
+            let catch_all_type = Expr::forall_e(
+                Name::str(Name::anonymous(), "h"),
+                hyp_ty,
+                motive_app.clone(),
+                BinderInfo::Default,
+            );
+            let else_pi = Expr::forall_e(
+                Name::str(Name::anonymous(), "else"),
+                catch_all_type,
+                motive_app,
+                BinderInfo::Default,
+            );
+            let motive_prime = Expr::lam(
+                major_x.1.clone(),
+                major_x.2.clone(),
+                else_pi
+                    .abstract_fvar(&major_x.0, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+            let mut e = cases.value.clone();
+            let mut cases_ty = cases.base.type_.clone();
+            let apply_step = |context: &mut Context,
+                              e: Expr,
+                              cases_ty: Expr,
+                              arg: &Expr|
+             -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+                let ExprNode::ForallE { body: ty_body, .. } = cases_ty.node() else {
+                    return Ok(None);
+                };
+                let next_ty = context.substitute(ty_body, arg)?;
+                let next_e = match e.node() {
+                    ExprNode::Lam { body, .. } => context.substitute(body, arg)?,
+                    _ => Expr::app(e, arg.clone()),
+                };
+                Ok(Some((next_e, next_ty)))
+            };
+            for (id, _, _, _) in params_xs {
+                let arg = Expr::fvar(id.clone());
+                let Some((ne, nt)) = apply_step(self, e, cases_ty, &arg)? else {
+                    return Ok(None);
+                };
+                e = ne;
+                cases_ty = nt;
+            }
+            let Some((ne, nt)) = apply_step(self, e, cases_ty, &motive_prime)? else {
+                return Ok(None);
+            };
+            e = ne;
+            cases_ty = nt;
+            let major_arg = Expr::fvar(major_x.0.clone());
+            let Some((ne, nt)) = apply_step(self, e, cases_ty, &major_arg)? else {
+                return Ok(None);
+            };
+            e = ne;
+            cases_ty = nt;
+            for (cidx, ctor_name) in inductive.ctors.iter().enumerate() {
+                let Some(ConstantInfo::Ctor(constructor)) = self.txn.env.find(ctor_name).cloned()
+                else {
+                    return Ok(None);
+                };
+                let ExprNode::ForallE {
+                    binder_type: raw_alt_ty,
+                    body: rest_cases_ty,
+                    ..
+                } = cases_ty.node()
+                else {
+                    return Ok(None);
+                };
+                let mut alt_ty = raw_alt_ty.clone();
+                let rest_cases_ty = rest_cases_ty.clone();
+                let alt_checkpoint = self.txn.lctx.len();
+                let mut field_binders = Vec::with_capacity(constructor.num_fields as usize);
+                for _ in 0..constructor.num_fields {
+                    let ExprNode::ForallE {
+                        binder_name,
+                        binder_type,
+                        body,
+                        binder_info,
+                    } = alt_ty.node()
+                    else {
+                        self.txn.lctx.truncate(alt_checkpoint);
+                        return Ok(None);
+                    };
+                    let (bname, bty, body, binfo) = (
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        body.clone(),
+                        *binder_info,
+                    );
+                    let id = FVarId(self.fresh_name()?);
+                    self.txn
+                        .lctx
+                        .add_param(id.clone(), bname.clone(), bty.clone(), binfo);
+                    alt_ty = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                    field_binders.push((id, bname, bty, binfo));
+                }
+                alt_ty = self.head_beta(alt_ty)?;
+                let ExprNode::ForallE {
+                    binder_name: else_bname,
+                    binder_type: else_bty,
+                    binder_info: else_binfo,
+                    ..
+                } = alt_ty.node()
+                else {
+                    self.txn.lctx.truncate(alt_checkpoint);
+                    return Ok(None);
+                };
+                let (else_bname, else_bty, else_binfo) =
+                    (else_bname.clone(), else_bty.clone(), *else_binfo);
+                let else_id = FVarId(self.fresh_name()?);
+                self.txn.lctx.add_param(
+                    else_id.clone(),
+                    else_bname.clone(),
+                    else_bty.clone(),
+                    else_binfo,
+                );
+                let mut ctor_body =
+                    if let Some(sel_pos) = interesting_ctors.iter().position(|c| c == ctor_name) {
+                        field_binders.iter().fold(
+                            Expr::fvar(selected_minors[sel_pos].0.clone()),
+                            |head, (fid, _, _, _)| Expr::app(head, Expr::fvar(fid.clone())),
+                        )
+                    } else {
+                        let Some(proof) = self.mk_has_not_bit_proof(mask, cidx)? else {
+                            self.txn.lctx.truncate(alt_checkpoint);
+                            return Ok(None);
+                        };
+                        Expr::app(Expr::fvar(else_id.clone()), proof)
+                    };
+                ctor_body = Expr::lam(
+                    else_bname,
+                    else_bty,
+                    ctor_body
+                        .abstract_fvar(&else_id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    else_binfo,
+                );
+                for (fid, bname, bty, binfo) in field_binders.into_iter().rev() {
+                    ctor_body = Expr::lam(
+                        bname,
+                        bty,
+                        ctor_body
+                            .abstract_fvar(&fid, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        binfo,
+                    );
+                }
+                self.txn.lctx.truncate(alt_checkpoint);
+                e = match e.node() {
+                    ExprNode::Lam { body, .. } => self.substitute(body, &ctor_body)?,
+                    _ => Expr::app(e, ctor_body.clone()),
+                };
+                cases_ty = self.substitute(&rest_cases_ty, &ctor_body)?;
+            }
+            // Unfold the `casesOn` beta-redexes to `rec`, matching `SparseCasesOn.lean:126`,
+            // then wrap `e` and `else_pi` in outer `(params..., motive, major, selected_minors...)`.
+            let mut sparse_value = self.beta_zeta_reduce_expr(&e, 0)?;
+            let mut sparse_type = else_pi;
+            let outer_binders = params_xs
+                .iter()
+                .chain(std::iter::once(motive_x))
+                .chain(std::iter::once(major_x))
+                .chain(selected_minors.iter());
+            let outer: Vec<_> = outer_binders.cloned().collect();
+            for (id, bname, bty, binfo) in outer.into_iter().rev() {
+                sparse_value = Expr::lam(
+                    bname.clone(),
+                    bty.clone(),
+                    sparse_value
+                        .abstract_fvar(&id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    binfo,
+                );
+                sparse_type = Expr::forall_e(
+                    bname,
+                    bty,
+                    sparse_type
+                        .abstract_fvar(&id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    binfo,
+                );
+            }
+            if sparse_value.has_fvar()
+                || sparse_type.has_fvar()
+                || sparse_value.has_loose_bvars()
+                || sparse_type.has_loose_bvars()
+                || sparse_value.has_expr_mvar()
+                || sparse_type.has_expr_mvar()
+                || sparse_value.has_level_mvar()
+                || sparse_type.has_level_mvar()
+            {
+                return Ok(None);
+            }
+            Ok(Some((sparse_type, sparse_value)))
+        })();
+        self.txn.lctx.truncate(checkpoint);
+        let Some((sparse_type, sparse_value)) = built? else {
+            return Ok(None);
+        };
+        let sparse_key = erase_names(&sparse_value, &level_params);
+        let is_private_def = plan.owner_name.to_display_string().starts_with("_private");
+        // Mirror Lean 4's `sparseCasesOnCacheExt` (`SparseCasesOn.lean:26-28`: `-- mere cache,
+        // keep it local`): reuse only `_sparseCasesOn_*` combinators created in the current file
+        // (referenced by local `matcher::journal` rows whose key != `imported_key()`), never
+        // `.olean`-imported combinators from `Init` or upstream dependencies.
+        let imported_sentinel = journal::imported_key();
+        let mut local_sparse_candidates: Vec<Name> = Vec::new();
+        for row in journal::read(&self.txn.env)? {
+            if row.key == imported_sentinel {
+                continue;
+            }
+            let mut stack = vec![&row.key];
+            while let Some(node) = stack.pop() {
+                match node.node() {
+                    ExprNode::Const { name, .. }
+                        if matches!(
+                            name.leaf_view(),
+                            LeafView::Str(s) if s.starts_with("_sparseCasesOn_")
+                        ) && !local_sparse_candidates.contains(name) =>
+                    {
+                        local_sparse_candidates.push(name.clone());
+                    }
+                    ExprNode::App { f, a } => stack.extend([f, a]),
+                    ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => stack.extend([binder_type, body]),
+                    ExprNode::LetE {
+                        type_, value, body, ..
+                    } => stack.extend([type_, value, body]),
+                    ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
+                    _ => {}
+                }
+            }
+        }
+        let sparse_tags = crate::eliminator_tags::read(
+            &self.txn.env,
+            crate::eliminator_tags::TagKind::SparseCasesOn,
+        )
+        .unwrap_or_default();
+        for existing_name in local_sparse_candidates {
+            if !sparse_tags.contains(&existing_name) {
+                continue;
+            }
+            if self.source_scope.private_module.is_some()
+                && !is_private_def
+                && existing_name.to_display_string().starts_with("_private")
+            {
+                continue;
+            }
+            if let Some(ConstantInfo::Defn(existing_def)) = self.txn.env.find(&existing_name)
+                && existing_def.base.level_params.len() == level_params.len()
+                && erase_names(&existing_def.value, &existing_def.base.level_params) == sparse_key
+            {
+                plan.sparse.borrow_mut().local_cache.push((
+                    (family.clone(), interesting_ctors.to_vec()),
+                    existing_name.clone(),
+                ));
+                return Ok(Some(existing_name));
+            }
+        }
+        let sparse_base = Name::str(plan.owner_name.clone(), "_sparseCasesOn");
+        let child_aux = self
+            .aux_names
+            .as_ref()
+            .filter(|aux| aux.prefix() == plan.owner_name && aux.has_parents());
+        let mut index = 1usize;
+        let sparse_name = loop {
+            let candidate = match child_aux {
+                Some(aux) => aux.indexed_name(&sparse_base, index),
+                None => Name::str(plan.owner_name.clone(), format!("_sparseCasesOn_{index}")),
+            };
+            let used_locally = plan
+                .sparse
+                .borrow()
+                .declarations
+                .iter()
+                .any(|d| d.base.name == candidate);
+            if !used_locally
+                && !self.txn.env.contains(&candidate)
+                && !self
+                    .generated_name_environment
+                    .as_ref()
+                    .is_some_and(|env| env.contains(&candidate))
+            {
+                break candidate;
+            }
+            index += 1;
+        };
+        let defn = DefinitionVal {
+            base: ConstantVal {
+                name: sparse_name.clone(),
+                level_params,
+                type_: sparse_type,
+            },
+            value: sparse_value,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![sparse_name.clone()],
+        };
+        // Kernel-check the synthesized sparse combinator before committing to it.
+        let env_snapshot = self.txn.env.clone();
+        match self.admit_auxiliary_into_env(&env_snapshot, Declaration::Defn(defn.clone())) {
+            Ok(_) => {}
+            Err(NatDefinitionElabError::Inference(SourceInferenceError::TypeObligation(
+                outcome,
+            ))) if matches!(
+                outcome.as_ref(),
+                Outcome::Complete(Verdict::Rejected { .. })
+            ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+        let mut st = plan.sparse.borrow_mut();
+        st.declarations.push(defn);
+        st.local_cache.push((
+            (family.clone(), interesting_ctors.to_vec()),
+            sparse_name.clone(),
+        ));
+        Ok(Some(sparse_name))
     }
 
     /// Compile `I.casesOn` when at least one index argument of `variable : I params idx...`

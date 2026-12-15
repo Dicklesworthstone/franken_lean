@@ -1782,9 +1782,30 @@ impl Context {
             return Ok(leaf);
         }
         // Branch: `dite`, `Eq.ndrec_symm`, or `T.casesOn`.
-        let ExprNode::Const { name, .. } = head.node() else {
+        let ExprNode::Const { name, levels } = head.node() else {
             return Err(unsupported());
         };
+        if matches!(name.leaf_view(), LeafView::Str(s) if s.starts_with("_sparseCasesOn_"))
+            && crate::eliminator_tags::read(
+                &self.txn.env,
+                crate::eliminator_tags::TagKind::SparseCasesOn,
+            )
+            .is_ok_and(|set| set.contains(name))
+        {
+            if let Some(expanded) = self.expand_sparse_cases_on_for_splitter(name, levels, &args)? {
+                return self.instantiate_splitter_tree(
+                    &expanded,
+                    plan,
+                    alt_markers,
+                    opened,
+                    branch_terms,
+                    neg_hyps,
+                    level_params,
+                    depth + 1,
+                );
+            }
+            return Err(unsupported());
+        }
         if *name == super::name(&["dite"]) && args.len() == 5 {
             let new_then = self.transform_dite_then(
                 &args[3],
@@ -1939,6 +1960,198 @@ impl Context {
             new_args.push(transformed?);
         }
         Ok(new_args.into_iter().fold(head, Expr::app))
+    }
+
+    fn expand_sparse_cases_on_for_splitter(
+        &mut self,
+        sparse_name: &Name,
+        levels: &[Level],
+        args: &[Expr],
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let Some(ConstantInfo::Defn(sparse_def)) = self.txn.env.find(sparse_name).cloned() else {
+            return Ok(None);
+        };
+        if sparse_def.base.level_params.len() != levels.len() || args.len() < 3 {
+            return Ok(None);
+        }
+        let mut body =
+            self.instantiate_params(&sparse_def.value, &sparse_def.base.level_params, levels)?;
+        let mut lam_count = 0usize;
+        while let ExprNode::Lam { body: inner, .. } = body.node() {
+            if lam_count >= args.len() - 1 {
+                return Ok(None);
+            }
+            body = self.substitute(inner, &args[lam_count])?;
+            lam_count += 1;
+        }
+        if args.len() != lam_count + 1 {
+            return Ok(None);
+        }
+        let else_minor = &args[lam_count];
+        let (rec_head, rec_args) = spine(&body);
+        let ExprNode::Const { name: rec_name, .. } = rec_head.node() else {
+            return Ok(None);
+        };
+        if !matches!(rec_name.leaf_view(), LeafView::Str("rec")) {
+            return Ok(None);
+        }
+        let family_name = rec_name.parent();
+        let Some(ConstantInfo::Induct(inductive)) = self.txn.env.find(&family_name).cloned() else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Rec(recursor)) = self.txn.env.find(rec_name).cloned() else {
+            return Ok(None);
+        };
+        if inductive.num_indices != 0 {
+            return Ok(None);
+        }
+        let num_params = inductive.num_params as usize;
+        if rec_args.len() != num_params + 1 + inductive.ctors.len() + 1
+            || args.len() < num_params + 2
+        {
+            return Ok(None);
+        }
+        let params = &args[..num_params];
+        let motive = &args[num_params];
+        let major = &args[num_params + 1];
+        let rec_arms = &rec_args[num_params + 1..num_params + 1 + inductive.ctors.len()];
+        let cases_on = Name::str(family_name, "casesOn");
+        let Some(ConstantInfo::Defn(cases_def)) = self.txn.env.find(&cases_on) else {
+            return Ok(None);
+        };
+        if cases_def.base.level_params.len() != levels.len()
+            || levels.len() < inductive.base.level_params.len()
+        {
+            return Ok(None);
+        }
+        let family_levels: Vec<Level> =
+            levels[levels.len() - inductive.base.level_params.len()..].to_vec();
+        // Count the total binder arity of each minor premise of `I.rec` so we peel
+        // any trailing induction-hypothesis binders (for recursive constructors like
+        // `List.cons` / `Tree.node`) before substituting `else_minor`.
+        let mut minor_total_binders = Vec::with_capacity(inductive.ctors.len());
+        let mut rec_ty_cursor = &recursor.base.type_;
+        for _ in 0..(num_params + 1) {
+            let ExprNode::ForallE { body, .. } = rec_ty_cursor.node() else {
+                return Ok(None);
+            };
+            rec_ty_cursor = body;
+        }
+        for _ in 0..inductive.ctors.len() {
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = rec_ty_cursor.node()
+            else {
+                return Ok(None);
+            };
+            let mut arity = 0usize;
+            let mut m = binder_type;
+            while let ExprNode::ForallE { body: inner, .. } = m.node() {
+                arity += 1;
+                m = inner;
+            }
+            minor_total_binders.push(arity);
+            rec_ty_cursor = body;
+        }
+        let mut cases_args: Vec<Expr> = Vec::with_capacity(num_params + 2 + inductive.ctors.len());
+        cases_args.extend(params.iter().cloned());
+        cases_args.push(motive.clone());
+        cases_args.push(major.clone());
+        for ((ctor_name, rec_arm), total_binders) in inductive
+            .ctors
+            .iter()
+            .zip(rec_arms)
+            .zip(minor_total_binders)
+        {
+            let Some(ConstantInfo::Ctor(constructor)) = self.txn.env.find(ctor_name).cloned()
+            else {
+                return Ok(None);
+            };
+            let Some(num_ihs) = total_binders.checked_sub(constructor.num_fields as usize) else {
+                return Ok(None);
+            };
+            let checkpoint = self.txn.lctx.len();
+            let built_minor = (|| -> Result<Option<Expr>, NatDefinitionElabError> {
+                let mut cursor = rec_arm.clone();
+                let mut binders = Vec::with_capacity(constructor.num_fields as usize);
+                for _ in 0..constructor.num_fields {
+                    let ExprNode::Lam {
+                        binder_name,
+                        binder_type,
+                        body,
+                        binder_info,
+                    } = cursor.node()
+                    else {
+                        return Ok(None);
+                    };
+                    let (bname, bty, body, binfo) = (
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        body.clone(),
+                        *binder_info,
+                    );
+                    let id = FVarId(self.fresh_name()?);
+                    self.txn
+                        .lctx
+                        .add_param(id.clone(), bname.clone(), bty.clone(), binfo);
+                    binders.push((id.clone(), bname, bty, binfo));
+                    cursor = self.substitute(&body, &Expr::fvar(id))?;
+                }
+                for _ in 0..num_ihs {
+                    let ExprNode::Lam { body: ih_body, .. } = cursor.node() else {
+                        return Ok(None);
+                    };
+                    if ih_body.has_loose_bvar(0) {
+                        return Ok(None);
+                    }
+                    let ih_body = ih_body.clone();
+                    cursor = self.substitute(&ih_body, &Expr::sort(Level::zero()))?;
+                }
+                let ExprNode::Lam {
+                    body: else_body, ..
+                } = cursor.node()
+                else {
+                    return Ok(None);
+                };
+                let mut minor_body = self.substitute(else_body, else_minor)?;
+                if let ExprNode::App { f, a } = minor_body.node()
+                    && let ExprNode::Lam { body: inner, .. } = f.node()
+                {
+                    minor_body = self.substitute(inner, a)?;
+                }
+                if let ExprNode::FVar { id: major_id } = major.node() {
+                    let mut ctor_val = Expr::const_(ctor_name.clone(), family_levels.clone());
+                    for param in params {
+                        ctor_val = Expr::app(ctor_val, param.clone());
+                    }
+                    for (fid, _, _, _) in &binders {
+                        ctor_val = Expr::app(ctor_val, Expr::fvar(fid.clone()));
+                    }
+                    minor_body = replace_fvar(&minor_body, major_id, &ctor_val)?;
+                }
+                for (fid, bname, bty, binfo) in binders.into_iter().rev() {
+                    minor_body = Expr::lam(
+                        bname,
+                        bty,
+                        minor_body
+                            .abstract_fvar(&fid, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        binfo,
+                    );
+                }
+                Ok(Some(minor_body))
+            })();
+            self.txn.lctx.truncate(checkpoint);
+            let Some(minor) = built_minor? else {
+                return Ok(None);
+            };
+            cases_args.push(minor);
+        }
+        Ok(Some(
+            cases_args
+                .into_iter()
+                .fold(Expr::const_(cases_on, levels.to_vec()), Expr::app),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]

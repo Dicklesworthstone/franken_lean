@@ -935,7 +935,13 @@ impl Context {
             if definition.base.level_params.len() != levels.len() {
                 return Ok(None);
             }
-            let is_matcher = super::super::matcher::journal::find(&self.txn.env, name)?.is_some();
+            let is_matcher = super::super::matcher::journal::find(&self.txn.env, name)?.is_some()
+                || (matches!(name.leaf_view(), LeafView::Str(s) if s.starts_with("_sparseCasesOn_"))
+                    && crate::eliminator_tags::read(
+                        &self.txn.env,
+                        crate::eliminator_tags::TagKind::SparseCasesOn,
+                    )
+                    .is_ok_and(|set| set.contains(name)));
             if step > 0 && !is_matcher {
                 return Ok(None);
             }

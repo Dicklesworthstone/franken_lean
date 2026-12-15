@@ -1275,3 +1275,180 @@ theorem header_match : applyFlag (fun | Flag.on => 1 | Flag.off => 2) Flag.on = 
     }
     assert_eq!(after.logical_root(&KVMap::new()), root);
 }
+
+#[test]
+fn sparse_cases_on_combinators_declare_reuse_and_split_cleanly() {
+    let after = check(
+        &with_unit(),
+        r#"
+inductive Tri : Type where
+  | a
+  | b
+  | c
+
+def bitCheck : Nat -> Nat -> Nat
+  | 0, _ => 0
+  | Nat.succ _, 0 => 1
+  | Nat.succ m, Nat.succ k => bitCheck m k
+
+def Nat.hasNotBit (m n : Nat) : Prop :=
+  Ne (bitCheck m n) 99
+
+axiom Nat.ne_of_beq_eq_false {n m : Nat} (h : Eq (Nat.beq n m) Bool.false) : Ne n m
+
+def priority (x y : Tri) : Nat := match x, y with
+  | Tri.b, _ => 1
+  | _, Tri.b => 2
+  | _, _ => 3
+
+theorem priority_first : priority Tri.b Tri.a = 1 := rfl
+theorem priority_second : priority Tri.a Tri.b = 2 := rfl
+theorem priority_fallback : priority Tri.c Tri.a = 3 := rfl
+
+-- A second definition splitting `Tri` on `[Tri.b]` reuses `priority._sparseCasesOn_1`.
+def secondSparse (x : Tri) (n : Nat) : Nat := match x, n with
+  | Tri.b, _ => 10
+  | _, Nat.zero => 20
+  | _, _ => 30
+
+theorem secondSparse_b : secondSparse Tri.b 7 = 10 := rfl
+theorem secondSparse_zero : secondSparse Tri.c 0 = 20 := rfl
+theorem secondSparse_other : secondSparse Tri.a 5 = 30 := rfl
+
+-- Exhaustive match over all constructors must NOT emit a sparse casesOn.
+def exhaustive (x : Tri) : Nat := match x with
+  | Tri.a => 1
+  | Tri.b => 2
+  | Tri.c => 3
+
+-- `split` tactic works cleanly over a `_sparseCasesOn_1`-backed matcher.
+theorem priority_ge_one (x y : Tri) : Eq (priority x y) (priority x y) := by
+  unfold priority
+  split <;> rfl
+
+-- Recursive inductive with 3 constructors (`Tree.rec` has IH binders): `_sparseCasesOn_1` + `split`.
+inductive Tree : Type where
+  | empty
+  | leaf (n : Nat)
+  | branch (l r : Tree)
+
+def treeTag (t : Tree) (y : Tri) : Nat := match t, y with
+  | Tree.leaf n, _ => n
+  | _, Tri.b => 1
+  | _, _ => 2
+
+theorem treeTag_leaf : treeTag (Tree.leaf 9) Tri.a = 9 := rfl
+theorem treeTag_branch_b : treeTag (Tree.branch Tree.empty Tree.empty) Tri.b = 1 := rfl
+theorem treeTag_empty_c : treeTag Tree.empty Tri.c = 2 := rfl
+
+theorem treeTag_split (t : Tree) (y : Tri) : Eq (treeTag t y) (treeTag t y) := by
+  unfold treeTag
+  split <;> rfl
+"#,
+    );
+    let env = after.environment();
+    assert!(
+        matches!(
+            env.find(&name("treeTag._sparseCasesOn_1")),
+            Some(ConstantInfo::Defn(_))
+        ),
+        "treeTag._sparseCasesOn_1 must be declared for recursive Tree"
+    );
+    let sparse_name = name("priority._sparseCasesOn_1");
+    assert!(
+        matches!(env.find(&sparse_name), Some(ConstantInfo::Defn(_))),
+        "priority._sparseCasesOn_1 must be declared"
+    );
+    assert!(
+        fln_elab::eliminator_tags::read(env, fln_elab::eliminator_tags::TagKind::SparseCasesOn)
+            .unwrap()
+            .contains(&sparse_name),
+        "priority._sparseCasesOn_1 must be tagged SparseCasesOn"
+    );
+    assert_eq!(
+        fln_elab::reducibility::table(env)
+            .unwrap()
+            .get(&sparse_name),
+        Some(fln_elab::reducibility::Reducibility::Reducible),
+        "priority._sparseCasesOn_1 must be @[reducible]"
+    );
+    let Some(ConstantInfo::Defn(priority_match)) = env.find(&name("priority.match_1")) else {
+        panic!("priority.match_1 missing");
+    };
+    assert!(mentions(&priority_match.value, &sparse_name));
+    // Reused both inside `priority.match_1` (no `_sparseCasesOn_2`) and across `secondSparse.match_1`.
+    assert!(env.find(&name("priority._sparseCasesOn_2")).is_none());
+    assert!(env.find(&name("secondSparse._sparseCasesOn_1")).is_none());
+    let Some(ConstantInfo::Defn(second_match)) = env.find(&name("secondSparse.match_1")) else {
+        panic!("secondSparse.match_1 missing");
+    };
+    assert!(mentions(&second_match.value, &sparse_name));
+    assert!(env.find(&name("exhaustive._sparseCasesOn_1")).is_none());
+
+    // Negative control: wrong values must be refused without altering state.
+    let root = after.logical_root(&KVMap::new());
+    assert!(
+        after
+            .check_source_files(
+                &[b"theorem bad_priority : priority Tri.a Tri.b = 3 := rfl"],
+                &KVMap::new(),
+                limits(),
+            )
+            .is_err()
+    );
+    assert_eq!(after.logical_root(&KVMap::new()), root);
+}
+
+#[test]
+fn dependent_pattern_lambda_declares_inline_matcher_and_guards_external_deps() {
+    let after = check(
+        &with_unit(),
+        r#"
+def identity : forall A : Type, A -> A := fun | A, value => value
+
+theorem kept : identity Nat 11 = 11 := rfl
+
+-- Duplicate discriminant `x, x` must not over-promote `x` into a single parameter.
+def dupDiscr (x : Nat) : Nat :=
+  let r := match x, x with
+    | Nat.zero, _ => 0
+    | Nat.succ n, _ => n
+  r
+
+theorem dupDiscr_eval : dupDiscr 3 = 2 := rfl
+
+-- External local depending on `A` must prevent unsound generalization of `A`.
+def withExternalDep (A : Type) (x : A) (extra : A) : A :=
+  let r : A := match A, x with
+    | _, _ => extra
+  r
+
+theorem withExternalDep_eval : withExternalDep Nat 1 9 = 9 := rfl
+"#,
+    );
+    let env = after.environment();
+    let row = fln_elab::source::matcher::journal::find(env, &name("identity.match_1"))
+        .unwrap()
+        .expect("identity.match_1 must be declared for dependent pattern lambda");
+    assert_eq!(
+        (row.num_params, row.num_discrs, row.alt_fields),
+        (0, 2, vec![2])
+    );
+    let Some(ConstantInfo::Defn(id_def)) = env.find(&name("identity")) else {
+        panic!("identity missing");
+    };
+    assert!(mentions(&id_def.value, &name("identity.match_1")));
+
+    // Negative control: wrong result must fail cleanly.
+    let root = after.logical_root(&KVMap::new());
+    assert!(
+        after
+            .check_source_files(
+                &[b"theorem bad_kept : identity Nat 11 = 12 := rfl"],
+                &KVMap::new(),
+                limits(),
+            )
+            .is_err()
+    );
+    assert_eq!(after.logical_root(&KVMap::new()), root);
+}

@@ -946,6 +946,925 @@ impl Context {
             type_: orig_type,
         })
     }
+
+    /// Mirror Lean 4's `Meta.abstractNestedProofs` (`Lean/Meta/AbstractNestedProofs.lean`):
+    /// traverse a non-proof expression `expr` and hoist every non-trivial nested proof
+    /// subterm (without `sorryAx` and not `Lean.Grind.nestedProof`) into a K1-checked
+    /// auxiliary theorem `<owner>._proof_k` before admitting the owner definition.
+    fn visit_nested_proofs(
+        &mut self,
+        expr: &Expr,
+        state: &mut NestedProofState,
+        depth: usize,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.tick()?;
+        if is_atomic_expr(expr) || depth >= MAX_NESTED_PROOF_DEPTH {
+            return Ok(expr.clone());
+        }
+        if let Some(cached) = state.visit_cache.get(expr) {
+            return Ok(cached.clone());
+        }
+        let result =
+            if self.is_non_trivial_nested_proof(expr, &state.orig_env)? && !expr_has_sorry(expr) {
+                match self.abstract_nested_proof_subterm(expr, state, depth + 1)? {
+                    Some(replacement) => replacement,
+                    None => self.visit_nested_proof_children(expr, state, depth + 1)?,
+                }
+            } else {
+                self.visit_nested_proof_children(expr, state, depth + 1)?
+            };
+        if state.visit_cache.len() < MAX_NESTED_PROOF_CACHE && depth + 1 < MAX_NESTED_PROOF_DEPTH {
+            state.visit_cache.insert(expr.clone(), result.clone());
+        }
+        Ok(result)
+    }
+
+    fn visit_nested_proof_children(
+        &mut self,
+        expr: &Expr,
+        state: &mut NestedProofState,
+        depth: usize,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        match expr.node() {
+            ExprNode::Lam { .. } | ExprNode::LetE { .. } => {
+                enum OpenedBinder {
+                    Lam {
+                        id: FVarId,
+                        name: Name,
+                        type_: Expr,
+                        info: BinderInfo,
+                    },
+                    Let {
+                        id: FVarId,
+                        name: Name,
+                        type_: Expr,
+                        value: Expr,
+                        non_dep: bool,
+                    },
+                }
+                let checkpoint = self.txn.lctx.len();
+                let mut binders = Vec::new();
+                let mut cur = expr.clone();
+                let result = (|| -> Result<Expr, NatDefinitionElabError> {
+                    loop {
+                        self.tick()?;
+                        match cur.node() {
+                            ExprNode::Lam {
+                                binder_name,
+                                binder_type,
+                                body,
+                                binder_info,
+                            } => {
+                                let name = binder_name.clone();
+                                let info = *binder_info;
+                                let raw_ty = binder_type.clone();
+                                let body = body.clone();
+                                let visited_ty = self.visit_nested_proofs(&raw_ty, state, depth)?;
+                                let id = FVarId(self.fresh_name()?);
+                                self.txn.lctx.add_param(
+                                    id.clone(),
+                                    name.clone(),
+                                    visited_ty.clone(),
+                                    info,
+                                );
+                                cur = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                                binders.push(OpenedBinder::Lam {
+                                    id,
+                                    name,
+                                    type_: visited_ty,
+                                    info,
+                                });
+                            }
+                            ExprNode::LetE {
+                                decl_name,
+                                type_,
+                                value,
+                                body,
+                                non_dep,
+                            } => {
+                                let name = decl_name.clone();
+                                let raw_ty = type_.clone();
+                                let raw_val = value.clone();
+                                let body = body.clone();
+                                let non_dep = *non_dep;
+                                let synthetic_internal =
+                                    name.to_display_string().starts_with("_fln");
+                                let (visited_ty, visited_val) = if synthetic_internal {
+                                    (raw_ty, raw_val)
+                                } else {
+                                    (
+                                        self.visit_nested_proofs(&raw_ty, state, depth)?,
+                                        self.visit_nested_proofs(&raw_val, state, depth)?,
+                                    )
+                                };
+                                let id = FVarId(self.fresh_name()?);
+                                self.txn.lctx.add_let(
+                                    id.clone(),
+                                    name.clone(),
+                                    visited_ty.clone(),
+                                    visited_val.clone(),
+                                );
+                                cur = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                                binders.push(OpenedBinder::Let {
+                                    id,
+                                    name,
+                                    type_: visited_ty,
+                                    value: visited_val,
+                                    non_dep,
+                                });
+                            }
+                            _ => break,
+                        }
+                    }
+                    let mut out = self.visit_nested_proofs(&cur, state, depth)?;
+                    for binder in binders.into_iter().rev() {
+                        self.tick()?;
+                        out = match binder {
+                            OpenedBinder::Lam {
+                                id,
+                                name,
+                                type_,
+                                info,
+                            } => Expr::lam(
+                                name,
+                                type_,
+                                out.abstract_fvar(&id, 0)
+                                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                                info,
+                            ),
+                            OpenedBinder::Let {
+                                id,
+                                name,
+                                type_,
+                                value,
+                                non_dep,
+                            } => Expr::let_e(
+                                name,
+                                type_,
+                                value,
+                                out.abstract_fvar(&id, 0)
+                                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                                non_dep,
+                            ),
+                        };
+                    }
+                    Ok(out)
+                })();
+                self.txn.lctx.truncate(checkpoint);
+                result
+            }
+            ExprNode::ForallE { .. } => {
+                let checkpoint = self.txn.lctx.len();
+                let mut binders = Vec::new();
+                let mut cur = expr.clone();
+                let result = (|| -> Result<Expr, NatDefinitionElabError> {
+                    while let ExprNode::ForallE {
+                        binder_name,
+                        binder_type,
+                        body,
+                        binder_info,
+                    } = cur.node()
+                    {
+                        self.tick()?;
+                        let name = binder_name.clone();
+                        let info = *binder_info;
+                        let raw_ty = binder_type.clone();
+                        let body = body.clone();
+                        let visited_ty = self.visit_nested_proofs(&raw_ty, state, depth)?;
+                        let id = FVarId(self.fresh_name()?);
+                        self.txn
+                            .lctx
+                            .add_param(id.clone(), name.clone(), visited_ty.clone(), info);
+                        cur = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                        binders.push((id, name, visited_ty, info));
+                    }
+                    let mut out = self.visit_nested_proofs(&cur, state, depth)?;
+                    for (id, name, type_, info) in binders.into_iter().rev() {
+                        self.tick()?;
+                        out = Expr::forall_e(
+                            name,
+                            type_,
+                            out.abstract_fvar(&id, 0)
+                                .map_err(|_| failure(SourceInferenceError::Scope))?,
+                            info,
+                        );
+                    }
+                    Ok(out)
+                })();
+                self.txn.lctx.truncate(checkpoint);
+                result
+            }
+            ExprNode::MData { data, expr } => {
+                let inner = self.visit_nested_proofs(expr, state, depth)?;
+                Ok(Expr::mdata(data.clone(), inner))
+            }
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr,
+            } => {
+                let inner = self.visit_nested_proofs(expr, state, depth)?;
+                Ok(Expr::proj(struct_name.clone(), *idx, inner))
+            }
+            ExprNode::App { .. } => {
+                let mut args = Vec::new();
+                let mut head = expr;
+                while let ExprNode::App { f, a } = head.node() {
+                    args.push(a.clone());
+                    head = f;
+                }
+                args.reverse();
+                let mut out = self.visit_nested_proofs(head, state, depth)?;
+                for arg in &args {
+                    let visited = self.visit_nested_proofs(arg, state, depth)?;
+                    out = Expr::app(out, visited);
+                }
+                Ok(out)
+            }
+            _ => Ok(expr.clone()),
+        }
+    }
+
+    fn is_proof_expr(&mut self, expr: &Expr) -> Result<bool, NatDefinitionElabError> {
+        let Some(ty) = self.known_type(expr)? else {
+            return Ok(false);
+        };
+        let Some(sort) = self.known_type(&ty)? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.whnf(&sort)?.node(),
+            ExprNode::Sort { level } if level.normalize().is_zero()
+        ))
+    }
+
+    fn is_non_trivial_nested_proof(
+        &mut self,
+        expr: &Expr,
+        orig_env: &Environment,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !self.is_proof_expr(expr)? {
+            return Ok(false);
+        }
+        // `Lean.Grind.nestedProof` is a grind gadget; never re-abstract it.
+        let mut outer_head = expr;
+        while let ExprNode::App { f, .. } = outer_head.node() {
+            outer_head = f;
+        }
+        if matches!(
+            outer_head.node(),
+            ExprNode::Const { name, .. }
+                if *name == Name::from_components(["Lean", "Grind", "nestedProof"])
+        ) {
+            return Ok(false);
+        }
+        // Proofs such as `fun x => f x a` (atomic head + atomic args) are trivial.
+        let mut body = expr;
+        while let ExprNode::Lam { body: inner, .. } = body.node() {
+            body = inner;
+        }
+        let mut head = body;
+        let mut has_non_atomic_arg = false;
+        while let ExprNode::App { f, a } = head.node() {
+            if !is_atomic_expr(a) {
+                has_non_atomic_arg = true;
+                break;
+            }
+            head = f;
+        }
+        if !is_atomic_expr(head) || has_non_atomic_arg {
+            return Ok(true);
+        }
+        if let ExprNode::Const { name, .. } = head.node()
+            && !orig_env.contains(name)
+            && !self.txn.env.contains(name)
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(in crate::source) fn beta_zeta_reduce_expr(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.tick()?;
+        if is_atomic_expr(expr) || depth >= MAX_NESTED_PROOF_DEPTH {
+            return Ok(expr.clone());
+        }
+        match expr.node() {
+            ExprNode::LetE { value, body, .. } => {
+                let reduced_val = self.beta_zeta_reduce_expr(value, depth + 1)?;
+                let inst = self.substitute(body, &reduced_val)?;
+                self.beta_zeta_reduce_expr(&inst, depth + 1)
+            }
+            ExprNode::App { .. } => {
+                let mut args = Vec::new();
+                let mut head = expr;
+                while let ExprNode::App { f, a } = head.node() {
+                    args.push(a.clone());
+                    head = f;
+                }
+                args.reverse();
+                let mut reduced_head = self.beta_zeta_reduce_expr(head, depth + 1)?;
+                let mut reduced_args = Vec::with_capacity(args.len());
+                for arg in &args {
+                    reduced_args.push(self.beta_zeta_reduce_expr(arg, depth + 1)?);
+                }
+                let mut idx = 0;
+                while idx < reduced_args.len() {
+                    if let ExprNode::Lam { body, .. } = reduced_head.node() {
+                        let inst = self.substitute(body, &reduced_args[idx])?;
+                        reduced_head = self.beta_zeta_reduce_expr(&inst, depth + 1)?;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                for arg in reduced_args.into_iter().skip(idx) {
+                    reduced_head = Expr::app(reduced_head, arg);
+                }
+                Ok(reduced_head)
+            }
+            ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let ty = self.beta_zeta_reduce_expr(binder_type, depth + 1)?;
+                let b = self.beta_zeta_reduce_expr(body, depth + 1)?;
+                Ok(Expr::lam(binder_name.clone(), ty, b, *binder_info))
+            }
+            ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let ty = self.beta_zeta_reduce_expr(binder_type, depth + 1)?;
+                let b = self.beta_zeta_reduce_expr(body, depth + 1)?;
+                Ok(Expr::forall_e(binder_name.clone(), ty, b, *binder_info))
+            }
+            ExprNode::MData { data, expr } => {
+                let inner = self.beta_zeta_reduce_expr(expr, depth + 1)?;
+                Ok(Expr::mdata(data.clone(), inner))
+            }
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr,
+            } => {
+                let inner = self.beta_zeta_reduce_expr(expr, depth + 1)?;
+                Ok(Expr::proj(struct_name.clone(), *idx, inner))
+            }
+            _ => Ok(expr.clone()),
+        }
+    }
+
+    fn abstract_nested_proof_subterm(
+        &mut self,
+        proof: &Expr,
+        state: &mut NestedProofState,
+        depth: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if proof.has_expr_mvar()
+            || proof.has_level_mvar()
+            || proof.has_loose_bvars()
+            || self.aux_lemma_cache.0.len() >= MAX_AUXILIARY_LEMMAS
+        {
+            return Ok(None);
+        }
+        let Some(raw_type) = self.known_type(proof)? else {
+            return Ok(None);
+        };
+        let raw_type = self.instantiate(&raw_type)?;
+        if raw_type.has_expr_mvar() || raw_type.has_level_mvar() || raw_type.has_loose_bvars() {
+            return Ok(None);
+        }
+        let reduced_type = self.beta_zeta_reduce_expr(&raw_type, depth)?;
+        if (!state.forbidden_consts.is_empty()
+            && (expr_contains_const(&reduced_type, |n| state.forbidden_consts.contains(n))
+                || expr_contains_const(proof, |n| state.forbidden_consts.contains(n))))
+            || expr_contains_const(&reduced_type, |n| !self.txn.env.contains(n))
+            || expr_contains_const(proof, |n| !self.txn.env.contains(n))
+        {
+            return Ok(None);
+        }
+        let saved_env = self.txn.env.clone();
+        let saved_aux_len = self.auxiliary_declarations.len();
+        let saved_cache_len = self.aux_lemma_cache.0.len();
+        let saved_aux_names_outer = self.aux_names.clone();
+        let rollback_nested = |ctx: &mut Context, state: &mut NestedProofState| {
+            ctx.txn.env = saved_env;
+            ctx.auxiliary_declarations.truncate(saved_aux_len);
+            ctx.aux_lemma_cache.0.truncate(saved_cache_len);
+            ctx.aux_names = saved_aux_names_outer;
+            state.visit_cache.clear();
+        };
+        // Abstract proofs nested inside the proof's own type first so they
+        // precede this auxiliary theorem in dependency order.
+        let visited_type = self.visit_nested_proofs(&reduced_type, state, depth)?;
+        let mut closed_type = visited_type;
+        let mut closed_value = proof.clone();
+        let mut reads = self.elimination_reads(&closed_type)?;
+        reads.extend(self.elimination_reads(&closed_value)?);
+        let lctx_decls = self.txn.lctx.decls().to_vec();
+        let mut param_captures: Vec<LocalDecl> = Vec::new();
+        let mut expanded_let = false;
+        for local in lctx_decls.iter().rev() {
+            self.tick()?;
+            if !reads.remove(&local.id) {
+                continue;
+            }
+            if let Some(raw_val) = &local.value {
+                let val = self.instantiate(raw_val)?;
+                expanded_let = true;
+                let abs_ty = closed_type
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                if abs_ty.has_loose_bvar(0) {
+                    closed_type = self.substitute(&abs_ty, &val)?;
+                }
+                let abs_val = closed_value
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                if abs_val.has_loose_bvar(0) {
+                    closed_value = self.substitute(&abs_val, &val)?;
+                }
+                for captured in &mut param_captures {
+                    let abs_cap = captured
+                        .type_
+                        .abstract_fvar(&local.id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?;
+                    if abs_cap.has_loose_bvar(0) {
+                        captured.type_ = self.substitute(&abs_cap, &val)?;
+                    }
+                }
+                reads.extend(self.elimination_reads(&val)?);
+            } else {
+                let mut local = local.clone();
+                local.type_ = self.instantiate(&local.type_)?;
+                reads.extend(self.elimination_reads(&local.type_)?);
+                param_captures.push(local);
+            }
+        }
+        if !reads.is_empty() {
+            rollback_nested(self, state);
+            return Ok(None);
+        }
+        if expanded_let {
+            closed_type = self.beta_zeta_reduce_expr(&closed_type, depth)?;
+            if expr_has_sorry(&closed_value) || expr_has_sorry(&closed_type) {
+                rollback_nested(self, state);
+                return Ok(None);
+            }
+        }
+        let arguments: Vec<Expr> = param_captures
+            .iter()
+            .rev()
+            .map(|local| Expr::fvar(local.id.clone()))
+            .collect();
+        for local in param_captures {
+            self.tick()?;
+            closed_value = Expr::lam(
+                local.user_name.clone(),
+                local.type_.clone(),
+                closed_value
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                local.binder_info,
+            );
+            closed_type = Expr::forall_e(
+                local.user_name,
+                local.type_,
+                closed_type
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                local.binder_info,
+            );
+        }
+        if closed_value.has_fvar()
+            || closed_type.has_fvar()
+            || closed_value.has_loose_bvars()
+            || closed_type.has_loose_bvars()
+            || closed_value.has_expr_mvar()
+            || closed_type.has_expr_mvar()
+            || closed_value.has_level_mvar()
+            || closed_type.has_level_mvar()
+        {
+            rollback_nested(self, state);
+            return Ok(None);
+        }
+        if !state.forbidden_consts.is_empty()
+            && (expr_contains_const(&closed_type, |n| state.forbidden_consts.contains(n))
+                || expr_contains_const(&closed_value, |n| state.forbidden_consts.contains(n)))
+        {
+            rollback_nested(self, state);
+            return Ok(None);
+        }
+        if expr_contains_const(&closed_type, |n| !self.txn.env.contains(n))
+            || expr_contains_const(&closed_value, |n| !self.txn.env.contains(n))
+        {
+            rollback_nested(self, state);
+            return Ok(None);
+        }
+        let mut parameters = Vec::new();
+        for root in [&closed_type, &closed_value] {
+            for parameter in decision::level_params_in_order(root, || self.tick())? {
+                if !parameters.contains(&parameter) {
+                    parameters.push(parameter);
+                }
+            }
+        }
+        let levels: Vec<Name> = parameters
+            .iter()
+            .enumerate()
+            .map(|(index, _)| Name::str(Name::anonymous(), format!("u_{}", index + 1)))
+            .collect();
+        if !parameters.is_empty() {
+            let renamed: Vec<Level> = levels.iter().cloned().map(Level::param).collect();
+            closed_type = self.instantiate_params(&closed_type, &parameters, &renamed)?;
+            closed_value = self.instantiate_params(&closed_value, &parameters, &renamed)?;
+        }
+        let saved_lctx = std::mem::take(&mut self.txn.lctx);
+        let is_prop = (|| -> Result<bool, NatDefinitionElabError> {
+            let Some(sort) = self.known_type(&closed_type)? else {
+                return Ok(false);
+            };
+            Ok(matches!(
+                self.whnf(&sort)?.node(),
+                ExprNode::Sort { level } if level.normalize().is_zero()
+            ))
+        })();
+        self.txn.lctx = saved_lctx;
+        if !is_prop? {
+            rollback_nested(self, state);
+            return Ok(None);
+        }
+        let private = self.auxiliary_declarations_are_private();
+        let mut aux_name = None;
+        for index in 0..self.aux_lemma_cache.0.len() {
+            self.tick()?;
+            let entry = &self.aux_lemma_cache.0[index];
+            if (!entry.private || private) && entry.type_ == closed_type && entry.levels == levels {
+                aux_name = Some(entry.name.clone());
+                break;
+            }
+        }
+        let aux_name = match aux_name {
+            Some(name) => name,
+            None => {
+                let name = self.aux_decl_name(&Name::from_components(["_proof"]))?;
+                let theorem = Declaration::Thm(TheoremVal {
+                    base: ConstantVal {
+                        name: name.clone(),
+                        level_params: levels.clone(),
+                        type_: closed_type.clone(),
+                    },
+                    value: closed_value,
+                    all: vec![name.clone()],
+                });
+                match self.expose_auxiliary_declaration(theorem) {
+                    Ok(()) => {
+                        self.aux_lemma_cache.0.push(CachedLemma {
+                            type_: closed_type,
+                            levels,
+                            name: name.clone(),
+                            private,
+                        });
+                        name
+                    }
+                    Err(NatDefinitionElabError::Inference(
+                        SourceInferenceError::TypeObligation(outcome),
+                    )) if matches!(
+                        outcome.as_ref(),
+                        Outcome::Complete(Verdict::Rejected { .. })
+                    ) =>
+                    {
+                        rollback_nested(self, state);
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        let call_levels: Vec<Level> = parameters.into_iter().map(Level::param).collect();
+        let replacement = arguments
+            .into_iter()
+            .fold(Expr::const_(aux_name, call_levels), Expr::app);
+        Ok(Some(replacement))
+    }
+
+    /// Run `Meta.abstractNestedProofs` directly inside an active declaration `Context`
+    /// on a safe non-proof definition value (whose `type_` is the expected type in
+    /// `self.txn.lctx`). Used for non-match definitions at `close_partial_reference`
+    /// so every entry point (`elaborate_definition_with_body_recovery`, `check_source`,
+    /// `elaborate_public_definition`, `trace::elaborate_definition`, `elaborate_public_instance`)
+    /// shares one exact path.
+    pub(in crate::source) fn abstract_nested_proofs_in_context(
+        &mut self,
+        value: &mut Expr,
+        type_: &Expr,
+    ) -> Result<(), NatDefinitionElabError> {
+        if !self.allow_auxiliary_declarations
+            || self
+                .aux_names
+                .as_ref()
+                .is_none_or(|aux| aux.prefix().to_display_string().starts_with("_fln"))
+            || value.has_expr_mvar()
+            || value.has_loose_bvars()
+            || type_.has_expr_mvar()
+            || type_.has_loose_bvars()
+        {
+            return Ok(());
+        }
+        if let Some(sort) = self.known_type(type_)?
+            && matches!(
+                self.whnf(&sort)?.node(),
+                ExprNode::Sort { level } if level.normalize().is_zero()
+            )
+        {
+            return Ok(());
+        }
+        let mut state = NestedProofState {
+            orig_env: self.txn.env.clone(),
+            forbidden_consts: std::collections::HashSet::new(),
+            visit_cache: std::collections::HashMap::new(),
+        };
+        *value = self.visit_nested_proofs(value, &mut state, 0)?;
+        Ok(())
+    }
+
+    /// Run `Meta.abstractNestedProofs` on a newly built matcher-backed definition value
+    /// (`built.value`) inside `capture_equation_info`: temporarily admits `matcher` (and its
+    /// `sparse_cases`) into `self.txn.env` only for type inference, forbids matcher/sparse
+    /// names in hoisted proofs (keeping `without_matchers()` sound), and commits any newly
+    /// hoisted `<owner>._proof_k` theorems back onto the clean pre-matcher `self.txn.env`.
+    pub(in crate::source) fn abstract_nested_proofs_in_matcher_value(
+        &mut self,
+        value: &mut Expr,
+        type_: &Expr,
+        matcher: &matcher::Matcher,
+    ) -> Result<(), NatDefinitionElabError> {
+        if !self.allow_auxiliary_declarations
+            || self
+                .aux_names
+                .as_ref()
+                .is_none_or(|aux| aux.prefix().to_display_string().starts_with("_fln"))
+            || value.has_expr_mvar()
+            || value.has_fvar()
+            || value.has_loose_bvars()
+            || type_.has_expr_mvar()
+            || type_.has_fvar()
+            || type_.has_loose_bvars()
+        {
+            return Ok(());
+        }
+        if let Some(sort) = self.known_type(type_)?
+            && matches!(
+                self.whnf(&sort)?.node(),
+                ExprNode::Sort { level } if level.normalize().is_zero()
+            )
+        {
+            return Ok(());
+        }
+        let clean_env = self.txn.env.clone();
+        let aux_before = self.auxiliary_declarations.len();
+        let mut forbidden_consts = std::collections::HashSet::new();
+        let mut scratch_env = clean_env.clone();
+        for sparse in &matcher.sparse_cases {
+            forbidden_consts.insert(sparse.base.name.clone());
+            if !scratch_env.contains(&sparse.base.name)
+                && let Ok(next) =
+                    self.admit_auxiliary_into_env(&scratch_env, Declaration::Defn(sparse.clone()))
+            {
+                scratch_env = next;
+            }
+        }
+        if let Some(decl) = &matcher.declaration {
+            forbidden_consts.insert(decl.base.name.clone());
+            if !scratch_env.contains(&decl.base.name)
+                && let Ok(next) =
+                    self.admit_auxiliary_into_env(&scratch_env, Declaration::Defn(decl.clone()))
+            {
+                scratch_env = next;
+            }
+        }
+        self.txn.env = scratch_env;
+        let mut state = NestedProofState {
+            orig_env: self.txn.env.clone(),
+            forbidden_consts,
+            visit_cache: std::collections::HashMap::new(),
+        };
+        let visited = self.visit_nested_proofs(value, &mut state, 0);
+        // Restore `self.txn.env` to `clean_env` (without the not-yet-admitted matcher),
+        // then admit every newly hoisted `_proof_k` theorem onto `clean_env`.
+        self.txn.env = clean_env;
+        let visited = visited?;
+        let added: Vec<Declaration> = self.auxiliary_declarations[aux_before..].to_vec();
+        for decl in added {
+            let env = self.txn.env.clone();
+            self.txn.env = self.admit_auxiliary_into_env(&env, decl)?;
+        }
+        *value = visited;
+        Ok(())
+    }
+}
+
+const MAX_NESTED_PROOF_DEPTH: usize = 256;
+const MAX_NESTED_PROOF_CACHE: usize = 4096;
+
+struct NestedProofState {
+    orig_env: Environment,
+    forbidden_consts: std::collections::HashSet<Name>,
+    visit_cache: std::collections::HashMap<Expr, Expr>,
+}
+
+fn is_atomic_expr(expr: &Expr) -> bool {
+    matches!(
+        expr.node(),
+        ExprNode::BVar { .. }
+            | ExprNode::FVar { .. }
+            | ExprNode::MVar { .. }
+            | ExprNode::Sort { .. }
+            | ExprNode::Const { .. }
+            | ExprNode::Lit { .. }
+    )
+}
+
+fn expr_contains_const(expr: &Expr, pred: impl Fn(&Name) -> bool) -> bool {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node.node() {
+            ExprNode::Const { name, .. } if pred(name) => return true,
+            ExprNode::App { f, a } => stack.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => stack.extend([binder_type, body]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => stack.extend([type_, value, body]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_has_sorry(expr: &Expr) -> bool {
+    let sorry_ax = Name::from_components(["sorryAx"]);
+    expr_contains_const(expr, |name| *name == sorry_ax)
+}
+
+/// Mirror Lean 4's `Elab.PreDefinition.abstractNestedProofs` on an elaborated safe
+/// non-proof definition: hoist non-trivial nested proofs into `<owner>._proof_k`
+/// auxiliary theorems in `elaborated.auxiliary_declarations` before final admission.
+pub(in crate::source) fn abstract_nested_proofs_in_elaborated(
+    elaborated: &mut ElaboratedDeclaration,
+    base_env: &Environment,
+    generated_name_env: Option<&Environment>,
+    private_auxiliaries: bool,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<(), NatDefinitionElabError> {
+    let Declaration::Defn(ref mut defn) = elaborated.declaration else {
+        return Ok(());
+    };
+    if defn.safety != DefinitionSafety::Safe
+        || defn.base.name.to_display_string().starts_with("_fln")
+        || defn.value.has_expr_mvar()
+        || defn.value.has_fvar()
+        || defn.value.has_loose_bvars()
+        || defn.base.type_.has_expr_mvar()
+        || defn.base.type_.has_fvar()
+        || defn.base.type_.has_loose_bvars()
+    {
+        return Ok(());
+    }
+    let mut context = Context::scoped(base_env, kernel, scope)?;
+    context.generated_name_environment = generated_name_env.cloned();
+    context.private_auxiliary_declarations = private_auxiliaries;
+    context.allow_auxiliary_declarations = true;
+    context.aux_names = Some(tactics::AuxNames::new(defn.base.name.clone(), false));
+
+    let use_compiled_value = private_auxiliaries && elaborated.compiled_value.is_some();
+    let mut forbidden_consts = std::collections::HashSet::new();
+    if !use_compiled_value {
+        for matcher in &elaborated.matchers {
+            for sparse in &matcher.sparse_cases {
+                if elaborated.compiled_value.is_some() {
+                    forbidden_consts.insert(sparse.base.name.clone());
+                }
+                if !context.txn.env.contains(&sparse.base.name) {
+                    let env = context.txn.env.clone();
+                    if let Ok(next) =
+                        context.admit_auxiliary_into_env(&env, Declaration::Defn(sparse.clone()))
+                    {
+                        context.txn.env = next;
+                    }
+                }
+            }
+            let Some(decl) = &matcher.declaration else {
+                continue;
+            };
+            if elaborated.compiled_value.is_some() {
+                forbidden_consts.insert(decl.base.name.clone());
+            }
+            if !context.txn.env.contains(&decl.base.name) {
+                let env = context.txn.env.clone();
+                if let Ok(next) =
+                    context.admit_auxiliary_into_env(&env, Declaration::Defn(decl.clone()))
+                {
+                    context.txn.env = next;
+                }
+            }
+        }
+    }
+    for aux in &elaborated.auxiliary_declarations {
+        let Some(name) = declaration_name(aux) else {
+            continue;
+        };
+        if !private_auxiliaries && elaborated.auxiliary_visibility.private_only.contains(name) {
+            continue;
+        }
+        let to_admit = if !private_auxiliaries
+            && elaborated
+                .auxiliary_visibility
+                .private_bridge
+                .contains(name)
+        {
+            match aux {
+                Declaration::Thm(thm) => Declaration::Axiom(fln_env::constants::AxiomVal {
+                    base: thm.base.clone(),
+                    is_unsafe: false,
+                }),
+                Declaration::Defn(def) if def.safety == DefinitionSafety::Safe => {
+                    Declaration::Axiom(fln_env::constants::AxiomVal {
+                        base: def.base.clone(),
+                        is_unsafe: false,
+                    })
+                }
+                _ => continue,
+            }
+        } else {
+            aux.clone()
+        };
+        if !context.txn.env.contains(name) {
+            let env = context.txn.env.clone();
+            if let Ok(next) = context.admit_auxiliary_into_env(&env, to_admit) {
+                context.txn.env = next;
+            }
+        }
+        if let Declaration::Thm(thm) = aux
+            && matches!(
+                thm.base.name.leaf_view(),
+                LeafView::Str(part) if part.starts_with("_proof_")
+            )
+            && context.aux_lemma_cache.0.len() < MAX_AUXILIARY_LEMMAS
+        {
+            context.aux_lemma_cache.0.push(CachedLemma {
+                type_: thm.base.type_.clone(),
+                levels: thm.base.level_params.clone(),
+                name: thm.base.name.clone(),
+                private: SourceScope::is_private_name(&thm.base.name),
+            });
+        }
+    }
+
+    // `AbstractNestedProofs.lean:112`: if the definition itself is a proof (`: P` where `P : Prop`),
+    // do not abstract nested proofs inside it.
+    if let Some(sort) = context.known_type(&defn.base.type_)?
+        && matches!(
+            context.whnf(&sort)?.node(),
+            ExprNode::Sort { level } if level.normalize().is_zero()
+        )
+    {
+        return Ok(());
+    }
+
+    let mut state = NestedProofState {
+        orig_env: context.txn.env.clone(),
+        forbidden_consts,
+        visit_cache: std::collections::HashMap::new(),
+    };
+    if use_compiled_value {
+        if let Some(compiled) = elaborated.compiled_value.as_mut() {
+            *compiled = context.visit_nested_proofs(compiled, &mut state, 0)?;
+        }
+    } else {
+        defn.value = context.visit_nested_proofs(&defn.value, &mut state, 0)?;
+    }
+    if !context.auxiliary_declarations.is_empty() {
+        elaborated
+            .auxiliary_declarations
+            .extend(context.auxiliary_declarations);
+    }
+    Ok(())
 }
 
 pub(in crate::source) fn declaration_name(declaration: &Declaration) -> Option<&Name> {

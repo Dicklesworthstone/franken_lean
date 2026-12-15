@@ -120,9 +120,11 @@ impl Context {
             .collect();
         let expected_inst = expected.map(|e| self.instantiate(e)).transpose()?;
 
-        let mut discriminants = Vec::with_capacity(discr_syntaxes.len());
-        let mut motive_names = Vec::with_capacity(discr_syntaxes.len());
-        let mut used_param_positions = Vec::new();
+        // First pass: elaborate every discriminant expression and its type.
+        let mut raw_discrs = Vec::with_capacity(discr_syntaxes.len());
+        let mut candidate_params: Vec<Option<(usize, FVarId)>> =
+            Vec::with_capacity(discr_syntaxes.len());
+        let mut seen_positions = Vec::new();
         for (col, discr) in discr_syntaxes.iter().enumerate() {
             self.tick()?;
             let typed = self.term(discr.term, None)?;
@@ -135,38 +137,77 @@ impl Context {
             if discr_type.has_expr_mvar() {
                 return Ok(None);
             }
-            let mut parameter = None;
-            let mut m_name = Name::from_components(["x"]);
-            if let ExprNode::FVar { id } = discr_value.node()
+            let candidate = if let ExprNode::FVar { id } = discr_value.node()
                 && let Some(pos) = locals.iter().position(|local_id| local_id == id)
-                && !used_param_positions.contains(&pos)
+                && !seen_positions.contains(&pos)
             {
-                let other_dep = self.txn.lctx.decls().iter().any(|decl| {
-                    decl.id != *id
-                        && (mentions(&decl.type_, id)
-                            || decl.value.as_ref().is_some_and(|v| mentions(v, id)))
-                });
-                if other_dep {
-                    if expected_inst.as_ref().is_some_and(|e| mentions(e, id)) {
-                        return Ok(None);
-                    }
-                } else {
-                    used_param_positions.push(pos);
-                    parameter = Some(pos);
-                    if let Some(local) = self.txn.lctx.find(id) {
-                        let erased = local.user_name.erase_macro_scopes();
-                        let text = erased.to_display_string();
-                        if !erased.is_anonymous()
-                            && erased.parent().is_anonymous()
-                            && !matches!(erased.leaf_view(), LeafView::Num(_))
-                            && !text.starts_with("_fln")
-                        {
-                            m_name = erased;
-                        }
-                    }
+                seen_positions.push(pos);
+                Some((pos, id.clone()))
+            } else {
+                None
+            };
+            raw_discrs.push((discr_value, discr_type, discr.h_name.clone()));
+            candidate_params.push(candidate);
+        }
+
+        // Second pass (right-to-left): generalize a local FVar discriminant as a matcher
+        // parameter when every other local mentioning it is a *later* discriminant that is
+        // itself generalized (so the matcher's dependent motive abstracts them in telescope
+        // order, e.g. `fun | A, value => value` where `value : A`).
+        let mut param_positions: Vec<Option<usize>> = vec![None; raw_discrs.len()];
+        let mut promoted_later_ids: Vec<FVarId> = Vec::new();
+        for col in (0..raw_discrs.len()).rev() {
+            let Some((pos, ref id)) = candidate_params[col] else {
+                continue;
+            };
+            let external_dep = self.txn.lctx.decls().iter().any(|decl| {
+                decl.id != *id
+                    && !promoted_later_ids.contains(&decl.id)
+                    && (mentions(&decl.type_, id)
+                        || decl.value.as_ref().is_some_and(|v| mentions(v, id)))
+            });
+            let earlier_discr_mentions = raw_discrs[..col]
+                .iter()
+                .any(|(val, ty, _)| mentions(val, id) || mentions(ty, id));
+            let unpromoted_later_discr_mentions =
+                raw_discrs[col + 1..]
+                    .iter()
+                    .enumerate()
+                    .any(|(offset, (val, ty, _))| {
+                        let later_col = col + 1 + offset;
+                        param_positions[later_col].is_none()
+                            && (mentions(val, id) || mentions(ty, id))
+                    });
+            if external_dep || earlier_discr_mentions || unpromoted_later_discr_mentions {
+                if expected_inst.as_ref().is_some_and(|e| mentions(e, id)) {
+                    return Ok(None);
+                }
+            } else {
+                param_positions[col] = Some(pos);
+                promoted_later_ids.push(id.clone());
+            }
+        }
+
+        let mut discriminants = Vec::with_capacity(raw_discrs.len());
+        let mut motive_names = Vec::with_capacity(raw_discrs.len());
+        for (col, (discr_value, discr_type, h_name)) in raw_discrs.into_iter().enumerate() {
+            let parameter = param_positions[col];
+            let mut m_name = Name::from_components(["x"]);
+            if let Some((_, ref id)) = candidate_params[col]
+                && parameter.is_some()
+                && let Some(local) = self.txn.lctx.find(id)
+            {
+                let erased = local.user_name.erase_macro_scopes();
+                let text = erased.to_display_string();
+                if !erased.is_anonymous()
+                    && erased.parent().is_anonymous()
+                    && !matches!(erased.leaf_view(), LeafView::Num(_))
+                    && !text.starts_with("_fln")
+                {
+                    m_name = erased;
                 }
             }
-            if discr.h_name.is_some() && parameter.is_none() {
+            if h_name.is_some() && parameter.is_none() {
                 return Ok(None);
             }
             discriminants.push(Discriminant {
@@ -175,7 +216,7 @@ impl Context {
                 parameter,
                 binder_info: BinderInfo::Default,
                 is_index: false,
-                h_name: discr.h_name.clone(),
+                h_name,
             });
             motive_names.push(m_name);
         }
@@ -378,22 +419,51 @@ impl Context {
 
     fn expose_inline_matcher(&mut self, matcher: Matcher) -> Result<(), NatDefinitionElabError> {
         if let Some(decl) = &matcher.declaration {
-            let base = self.txn.env.clone();
-            let next = self.admit_auxiliary_into_env(&base, Declaration::Defn(decl.clone()))?;
+            let mut next = self.txn.env.clone();
+            for sparse in &matcher.sparse_cases {
+                next = self.admit_auxiliary_into_env(&next, Declaration::Defn(sparse.clone()))?;
+                next = crate::reducibility::register(
+                    &next,
+                    &sparse.base.name,
+                    crate::reducibility::Reducibility::Reducible,
+                )
+                .map_err(|e| {
+                    NatDefinitionElabError::Inference(SourceInferenceError::Unification(Box::new(
+                        crate::constraint::unify::UnificationError::Reducibility(e),
+                    )))
+                })?;
+                next = crate::eliminator_tags::register_module(
+                    &next,
+                    crate::eliminator_tags::TagKind::SparseCasesOn,
+                    std::slice::from_ref(&sparse.base.name),
+                )
+                .map_err(|e| {
+                    NatDefinitionElabError::Inference(match e {
+                        crate::eliminator_tags::EliminatorTagError::Limit => {
+                            SourceInferenceError::ResourceLimit
+                        }
+                        other => SourceInferenceError::EliminatorTags(other),
+                    })
+                })?;
+            }
+            next = self.admit_auxiliary_into_env(&next, Declaration::Defn(decl.clone()))?;
             let status = if decl.base.name.to_display_string().starts_with("_private") {
                 crate::reducibility::Reducibility::Semireducible
             } else {
                 crate::reducibility::Reducibility::InstanceReducible
             };
-            let next =
-                crate::reducibility::register(&next, &decl.base.name, status).map_err(|e| {
-                    NatDefinitionElabError::Inference(SourceInferenceError::Unification(Box::new(
-                        crate::constraint::unify::UnificationError::Reducibility(e),
-                    )))
-                })?;
-            let next = journal::push(&next, &matcher.info)?;
+            next = crate::reducibility::register(&next, &decl.base.name, status).map_err(|e| {
+                NatDefinitionElabError::Inference(SourceInferenceError::Unification(Box::new(
+                    crate::constraint::unify::UnificationError::Reducibility(e),
+                )))
+            })?;
+            next = journal::push(&next, &matcher.info)?;
             self.txn.env = next;
             if self.inline_matcher_as_auxiliary {
+                for sparse in &matcher.sparse_cases {
+                    self.auxiliary_declarations
+                        .push(Declaration::Defn(sparse.clone()));
+                }
                 self.auxiliary_declarations
                     .push(Declaration::Defn(decl.clone()));
             } else {

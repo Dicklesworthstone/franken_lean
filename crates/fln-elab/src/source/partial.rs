@@ -487,6 +487,16 @@ impl Context {
         parameters: &[LocalDecl],
         captures: &[LocalDecl],
     ) -> Result<(), NatDefinitionElabError> {
+        if self.partial.is_none()
+            && self.equation_pattern_source.is_none()
+            && self.local_function_lifting.roots().next().is_none()
+            && self.allow_auxiliary_declarations
+            && self.aux_names.as_ref().is_some_and(|aux| {
+                !aux.has_parents() && *aux.prefix() != Name::from_components(["_example"])
+            })
+        {
+            self.abstract_nested_proofs_in_context(&mut term.value, &term.type_)?;
+        }
         let Some(reference) = self
             .partial
             .as_ref()

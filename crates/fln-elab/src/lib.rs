@@ -587,8 +587,19 @@ pub fn elaborate_definition_with_effects_in_scope_with_budget(
     budget: Budget,
     scope: &source::scope::SourceScope,
 ) -> Result<source::ElaboratedDeclaration, NatDefinitionElabError> {
-    source::scope::elaborate_definition_with_effects(syntax, environment, budget, scope)
-        .map_err(|error| with_pin_unknown_name_wording(error, environment))
+    let mut elaborated =
+        source::scope::elaborate_definition_with_effects(syntax, environment, budget, scope)
+            .map_err(|error| with_pin_unknown_name_wording(error, environment))?;
+    let decl_scope = scope.for_declaration(syntax)?;
+    source::trace::abstract_nested_proofs_in_elaborated(
+        &mut elaborated,
+        environment,
+        None,
+        false,
+        budget,
+        &decl_scope,
+    )?;
+    Ok(elaborated)
 }
 
 /// A `#check` candidate with names resolved in a source scope, and the positions of the section

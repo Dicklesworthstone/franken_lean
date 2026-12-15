@@ -3,6 +3,24 @@
 //! The pin's Term.SavedState.restore retains raw traces across backtracking.
 //! A command-local shared log mirrors that rule without process-global state.
 use super::*;
+
+pub(crate) fn abstract_nested_proofs_in_elaborated(
+    elaborated: &mut ElaboratedDeclaration,
+    base_env: &Environment,
+    generated_name_env: Option<&Environment>,
+    private_auxiliaries: bool,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<(), NatDefinitionElabError> {
+    super::tactics::auxiliary::abstract_nested_proofs_in_elaborated(
+        elaborated,
+        base_env,
+        generated_name_env,
+        private_auxiliaries,
+        kernel,
+        scope,
+    )
+}
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -162,22 +180,28 @@ pub fn elaborate_definition(
     let local_function_reducibilities = context.take_local_function_reducibilities();
     let traces = context.observations()?;
     let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
-    Ok(ObservedDeclaration {
-        candidate: ElaboratedDeclaration {
-            declaration,
-            auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
-            auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
-            equation_info: context.equation_info.take(),
-            matchers,
-            compiled_value,
-            compiled_sunfold,
-            local_functions,
-            local_function_reducibilities,
-            irreducible: context.well_founded_definition,
-            noncomputable: context.noncomputable_definition,
-        },
-        traces,
-    })
+    let mut candidate = ElaboratedDeclaration {
+        declaration,
+        auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
+        auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
+        equation_info: context.equation_info.take(),
+        matchers,
+        compiled_value,
+        compiled_sunfold,
+        local_functions,
+        local_function_reducibilities,
+        irreducible: context.well_founded_definition,
+        noncomputable: context.noncomputable_definition,
+    };
+    abstract_nested_proofs_in_elaborated(
+        &mut candidate,
+        environment,
+        None,
+        context.private_auxiliary_declarations,
+        kernel,
+        &scope,
+    )?;
+    Ok(ObservedDeclaration { candidate, traces })
 }
 
 /// Examples share definition elaboration but their successor remains scratch-only.
