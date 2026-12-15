@@ -497,9 +497,14 @@ impl PublicWorld<'_> {
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
         };
-        self.engine = staged.public;
-        self.declarations.extend(staged.declarations);
-        Ok(Outcome::Complete((staged.private, batch)))
+        Ok(self
+            .commit_public(
+                staged.public,
+                staged.private.environment(),
+                staged.declarations,
+                options,
+            )?
+            .map_complete(|()| (staged.private, batch)))
     }
 
     fn stage_derived_data(

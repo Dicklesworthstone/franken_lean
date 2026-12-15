@@ -93,6 +93,47 @@ fn private_declarations_resolve_within_their_module_and_keep_user_namespaces() {
 }
 
 #[test]
+fn generated_theorems_export_checked_signatures_to_modern_importers() {
+    use fln::ConstantInfo;
+    use fln_elab::original_const_kinds::{OriginalConstKind, OriginalConstKinds};
+
+    let seed = Engine::with_source_seed(limits().source.admission)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let library = "module\nprelude\n@[expose] public section\n\
+                   structure Prod (A B : Type) where\n  fst : A\n  snd : B\n\
+                   inductive Chain where | nil | cons (head : Nat) (tail : Chain)\n\
+                   axiom genuine : Prop";
+    let equation = n("Chain.brecOn.eq");
+    let legacy = checked(&seed, &[("Lib", library), ("Main", "prelude\nimport Lib")]);
+    let modern = checked(
+        &seed,
+        &[
+            ("Lib", library),
+            ("Main", "module\nprelude\npublic import Lib"),
+        ],
+    );
+    let public = modern.checked.engine.environment();
+    let complete = legacy.checked.engine.environment();
+    let Some(ConstantInfo::Thm(proof)) = complete.find(&equation) else {
+        panic!("the private companion must contain the generated proof");
+    };
+    let Some(ConstantInfo::Axiom(header)) = public.find(&equation) else {
+        panic!("a module import exposed the body of a generated theorem");
+    };
+    assert_eq!(header.base, proof.base);
+    assert!(!header.is_unsafe);
+    assert!(matches!(
+        public.find(&n("Chain.brecOn")),
+        Some(ConstantInfo::Defn(_))
+    ));
+    let kinds = OriginalConstKinds::read(public).unwrap();
+    assert_eq!(kinds.get(&equation), Some(OriginalConstKind::Thm));
+    assert_eq!(kinds.get(&n("genuine")), None);
+}
+
+#[test]
 fn private_sibling_definitions_do_not_collide_or_escape() {
     let initial = Engine::builder().build_empty();
     let result = checked(
@@ -467,7 +508,7 @@ fn public_data_and_exposed_definitions_export_checked_bodies_and_generated_membe
 #[test]
 fn public_signatures_bodies_and_section_variables_cannot_use_private_dependencies() {
     let base = "prelude\ninductive Bit where\n| off\n| on";
-    let secret =
+    let private_module =
         "prelude\nimport Base\ninductive Secret where\n| make\ndef hiddenBit : Bit := Bit.on";
     for declaration in [
         "@[expose] public def stolen : Bit := hiddenBit",
@@ -482,7 +523,7 @@ fn public_signatures_bodies_and_section_variables_cannot_use_private_dependencie
             ("Main", "prelude\nimport Api"),
             ("Api", &api),
             ("Base", base),
-            ("Secret", secret),
+            ("Secret", private_module),
         ]) {
             assert!(
                 matches!(result, Err(SourceModuleCheckError::Source { module, .. }) if module == n("Api")),
@@ -781,15 +822,25 @@ fn import_all_resolves_its_declared_module_before_source_checking() {
 
 #[test]
 fn module_system_artifacts_preserve_private_proofs_and_require_their_companions() {
+    // The polymorphic identity needs the compiler's two carrier markers.
+    // Import a real predecessor so Main still has no public names.
     let initial = Engine::builder().build_empty();
+    let markers = n("Markers");
     let main = n("Main");
-    let input = SourceModuleInput {
-        name: &main,
-        source: PRIVATE_ID.as_bytes(),
-    };
+    let inputs = [
+        SourceModuleInput {
+            name: &markers,
+            source: b"prelude\naxiom lcAny : Type\naxiom lcErased : Type",
+        },
+        SourceModuleInput {
+            name: &main,
+            source:
+                b"module\nprelude\nimport Markers\ndef identity.{u} {A : Sort u} (x : A) : A := x",
+        },
+    ];
     let built = initial
         .compile_source_modules(
-            &[input],
+            &inputs,
             &main,
             &KVMap::new(),
             limits(),
@@ -798,8 +849,16 @@ fn module_system_artifacts_preserve_private_proofs_and_require_their_companions(
         .unwrap()
         .into_complete()
         .unwrap();
-    assert_eq!(built.artifacts.len(), 1);
-    let artifact = &built.artifacts[0];
+    assert_eq!(built.artifacts.len(), 2);
+    assert_eq!(built.artifacts[0].name, markers);
+    let predecessor = || OleanModuleInput {
+        name: &markers,
+        artifact: &built.artifacts[0].bytes,
+        server_artifact: None,
+        private_artifact: None,
+    };
+    let artifact = &built.artifacts[1];
+    assert_eq!(artifact.name, main);
     let parts = artifact.companions.as_ref().unwrap();
     let public = fln_olean::region::OleanView::parse(&artifact.bytes)
         .unwrap()
@@ -815,12 +874,15 @@ fn module_system_artifacts_preserve_private_proofs_and_require_their_companions(
     };
     let missing = initial
         .import_olean_modules_for_source(
-            &[OleanModuleInput {
-                name: &main,
-                artifact: &artifact.bytes,
-                server_artifact: None,
-                private_artifact: None,
-            }],
+            &[
+                predecessor(),
+                OleanModuleInput {
+                    name: &main,
+                    artifact: &artifact.bytes,
+                    server_artifact: None,
+                    private_artifact: None,
+                },
+            ],
             std::slice::from_ref(&main),
             &KVMap::new(),
             import_limits(),
@@ -832,12 +894,15 @@ fn module_system_artifacts_preserve_private_proofs_and_require_their_companions(
     })));
     let imported = initial
         .import_olean_modules_for_source(
-            &[OleanModuleInput {
-                name: &main,
-                artifact: &artifact.bytes,
-                server_artifact: Some(&parts.server),
-                private_artifact: Some(&parts.private),
-            }],
+            &[
+                predecessor(),
+                OleanModuleInput {
+                    name: &main,
+                    artifact: &artifact.bytes,
+                    server_artifact: Some(&parts.server),
+                    private_artifact: Some(&parts.private),
+                },
+            ],
             std::slice::from_ref(&main),
             &KVMap::new(),
             import_limits(),
@@ -990,11 +1055,21 @@ fn exported_equation_proofs_reuse_checked_bodies_without_unhiding_definitions() 
         unreachable!()
     };
     proof.value = fln::Expr::const_(n("True.intro"), Vec::new());
-    assert!(matches!(
-        import(&[public[0].clone(), different_proof], &complete),
-        Err(SourceOleanImportError::Metadata { declaration, .. })
-            if declaration == n("carrierEquation")
-    ));
+    let mismatch = import(&[public[0].clone(), different_proof], &complete).unwrap_err();
+    assert!(
+        matches!(
+            &mismatch,
+            SourceOleanImportError::Check(error) if matches!(error.as_ref(),
+                OleanCheckError::ModuleDecode {
+                    module,
+                    error: fln::OleanDecodeError::CompanionDeclaration {
+                        part: fln::OleanCompanionPart::Private,
+                        error: fln::OleanDeclarationError::CompanionDeclarationMismatch { name },
+                    },
+                } if *module == n("Headers") && *name == n("carrierEquation"))
+        ),
+        "{mismatch:?}"
+    );
     let mut different_implementation = implementation;
     let ConstantInfo::Defn(definition) = &mut different_implementation else {
         unreachable!()

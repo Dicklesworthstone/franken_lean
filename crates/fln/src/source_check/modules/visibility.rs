@@ -566,8 +566,16 @@ impl<'a> PublicWorld<'a> {
             staged.admissions.append(&mut checked.admissions);
             checked.admissions = staged.admissions;
             checked.base_logical_root = private.logical_root(options);
-            self.engine = staged.public;
-            self.declarations.extend(staged.declarations);
+            match self.commit_public(
+                staged.public,
+                checked.engine.environment(),
+                staged.declarations,
+                options,
+            )? {
+                Outcome::Complete(()) => {}
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
         }
         Ok(Outcome::Complete(PrivateSourceAdmission {
             engine: checked.engine.clone(),
@@ -792,9 +800,14 @@ impl<'a> PublicWorld<'a> {
             checked.admissions = equations.admissions;
             checked.base_logical_root = private.logical_root(options);
         }
-        self.engine = staged.public.engine;
-        self.declarations.extend(declarations);
-        Ok(Outcome::Complete((engine, checked)))
+        Ok(self
+            .commit_public(
+                staged.public.engine,
+                engine.environment(),
+                declarations,
+                options,
+            )?
+            .map_complete(|()| (engine, checked)))
     }
 
     fn check_new_names(
@@ -1345,11 +1358,108 @@ impl<'a> PublicWorld<'a> {
                 self.cancellation,
             )
             .map_err(execution_error)?;
-        if matches!(replayed, Outcome::Complete(_)) {
+        let complete = match replayed {
+            Outcome::Complete(engine) => engine,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        Ok(self
+            .commit_public(next, complete.environment(), declarations, options)?
+            .map_complete(|()| complete))
+    }
+
+    /// Generated theorems can arrive alongside exposed definitions or whole
+    /// inductive families. Like ordinary theorems, their proofs belong to the
+    /// implementation even in an expose section (Lean/AddDecl.lean, addDeclCore).
+    /// Recheck only the affected command against the public predecessor so
+    /// later source, cache replay and artifact capture see the same interface.
+    fn commit_public(
+        &mut self,
+        mut next: Engine,
+        complete: &Environment,
+        declarations: Vec<Declaration>,
+        options: &KVMap,
+    ) -> Result<Outcome<()>, EngineExecutionError> {
+        use fln_elab::source::scope::simp;
+
+        if !declarations
+            .iter()
+            .any(|d| matches!(d, Declaration::Thm(_)))
+        {
             self.engine = next;
             self.declarations.extend(declarations);
+            return Ok(Outcome::Complete(()));
         }
-        Ok(replayed)
+        let mut export = replay::Export::capture(
+            &self.module,
+            self.engine.environment(),
+            next.environment(),
+            declarations,
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        let mut exposed = std::collections::BTreeSet::new();
+        for (descriptor, entries) in export.journal_suffixes() {
+            if simp::export::supports(descriptor) || simp::named::supports(descriptor) {
+                for entry in entries {
+                    let proofs =
+                        simp::export::exposed_proofs(descriptor, entry).map_err(|error| {
+                            EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                                fln_elab::NatDefinitionElabError::Inference(
+                                    fln_elab::source::SourceInferenceError::SimpSet(error),
+                                ),
+                            ))
+                        })?;
+                    self.meter.work(proofs.len()).map_err(execution_error)?;
+                    exposed.extend(proofs);
+                }
+            }
+        }
+        let mut projected = false;
+        for declaration in &mut export.declarations {
+            let Declaration::Thm(proof) = declaration else {
+                continue;
+            };
+            if !matches!(complete.find(&proof.base.name), Some(ConstantInfo::Thm(checked)) if checked == proof)
+            {
+                return Err(EngineExecutionError::UnexpectedPublication {
+                    detail: "a projected theorem requires its exact checked implementation",
+                });
+            }
+            // Equations are realized in the public predecessor and can be
+            // requested again by a subsequent simp command. It compares the
+            // checked proof itself, even when the first request was private.
+            if exposed.contains(&proof.base.name)
+                || fln_elab::source::equation_theorems::target(next.environment(), &proof.base.name)
+                    .is_some()
+            {
+                continue;
+            }
+            *declaration = Declaration::Axiom(fln_env::constants::AxiomVal {
+                base: proof.base.clone(),
+                is_unsafe: false,
+            });
+            projected = true;
+        }
+        if projected {
+            next = match export
+                .replay(
+                    self.engine.clone(),
+                    &self.module,
+                    options,
+                    self.meter,
+                    self.cancellation,
+                )
+                .map_err(execution_error)?
+            {
+                Outcome::Complete(engine) => engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        }
+        self.engine = next;
+        self.declarations.extend(export.declarations);
+        Ok(Outcome::Complete(()))
     }
 
     /// Return the environment used for the export, including journals added

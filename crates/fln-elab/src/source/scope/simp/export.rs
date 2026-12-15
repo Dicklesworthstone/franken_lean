@@ -21,6 +21,33 @@ pub fn supports(candidate: &ExtensionDescriptor) -> bool {
     *candidate == descriptor()
 }
 
+/// Checked source simp preprocessing uses forceExpose for its auxiliary
+/// proofs (SimpTheorems.lean, mkSimpTheoremFromConst). Only the fresh
+/// registration can identify them. An ordinary theorem used as a rule has
+/// no separate proof, and imported proof references have no source snapshot.
+pub fn exposed_proofs(
+    journal: &ExtensionDescriptor,
+    payload: &[u8],
+) -> Result<Vec<Name>, SimpSetError> {
+    let payload = if named::supports(journal) {
+        named::inner_payload(payload)?
+    } else if supports(journal) {
+        payload
+    } else {
+        return Err(SimpSetError::Malformed);
+    };
+    match decode_entry(payload, 0)? {
+        JournalEntry::Add {
+            entry,
+            snapshot: Some(_),
+        } => Ok(entry.proof.into_iter().collect()),
+        // Equation sets also require their independently checked theorem
+        // bodies when the source journal is exported.
+        JournalEntry::UnfoldTheorems { theorems, .. } => Ok(theorems),
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// Whether one checked source-journal operation persists across a module
 /// boundary. Decode the complete payload even when an erasure will be omitted.
 /// Imported suppression events use the same local journal but must be replayed;

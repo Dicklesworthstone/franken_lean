@@ -407,9 +407,13 @@ pub fn capture(
     Ok((environment, local))
 }
 
+pub(super) fn inner_payload(payload: &[u8]) -> Result<&[u8], SimpSetError> {
+    Ok(decode(payload)?.payload)
+}
+
 /// Use the same declaration visibility predicate as the default journal.
 pub fn source_entry_visible(env: &Environment, payload: &[u8]) -> Result<bool, SimpSetError> {
-    super::export::source_entry_visible(env, decode(payload)?.payload)
+    super::export::source_entry_visible(env, inner_payload(payload)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -353,8 +353,8 @@ public theorem client_use_hidden_def (p q : Prop) (h : p ∧ (p ∧ q)) : p ∧ 
         "hidden_iff_def._simp_1",
     ] {
         assert!(
-            imported_env.contains(&n(aux)),
-            "imported public world missing generated simp auxiliary {aux}"
+            matches!(imported_env.find(&n(aux)), Some(ConstantInfo::Thm(_))),
+            "simp preprocessing must expose the checked proof of {aux}"
         );
     }
 }
