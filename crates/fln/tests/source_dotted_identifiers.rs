@@ -61,6 +61,72 @@ fn dotted_identifiers_resolve_in_the_expected_types_namespace() {
     }
 }
 
+/// Like Bool.Reflects in the v4.36.0 Prelude's Decidable (Or p q), Pick
+/// selects a result namespace by matching on an ordinary definition's value.
+const FAMILY: &str = "
+inductive Flag where
+  | on
+  | off
+inductive Hot where
+  | heat (f : Flag)
+inductive Cold where
+  | chill (f : Flag)
+def mark (f : Flag) : Flag := f
+def Pick : Flag → Type
+  | Flag.on => Hot
+  | Flag.off => Cold
+";
+
+#[test]
+fn dotted_lookup_reduces_the_discriminant_but_first_tries_the_family_namespace() {
+    let base = check(FAMILY).unwrap().into_complete().unwrap().engine;
+    let options = KVMap::new();
+    let original = base.logical_root(&options);
+    let run = |source: &str, bound| base.check_source_files(&[source.as_bytes()], &options, bound);
+    let normal = SourceCheckLimits::new(limits());
+    for source in [
+        "def left (f : Flag) : Pick (mark f) := .heat .on",
+        "def left : Pick (mark Flag.off) := .heat .on",
+        "@[irreducible] def hiddenFlag : Flag := Flag.on
+         def left : Pick hiddenFlag := .heat .on",
+    ] {
+        let error = run(source, normal).expect_err(source);
+        assert_eq!(error.disposition().0, "elaboration", "{error}");
+        assert!(
+            error.to_string().contains("Unknown constant `Pick.heat`"),
+            "{error}"
+        );
+        assert_eq!(base.logical_root(&options), original);
+    }
+    let dotted = "def left : Pick (mark Flag.on) := .heat .on
+                  def right : Flag → Pick (mark Flag.off) := .chill";
+    let mut low = normal;
+    low.admission.kernel = low.admission.kernel.narrowed(1, 256);
+    match run(dotted, low) {
+        Ok(Outcome::Inconclusive(_)) => {}
+        Err(error) if matches!(error.disposition(), ("resource" | "inconclusive", false, 3)) => {}
+        Err(error) => panic!("expected a resource stop: {error}"),
+        Ok(_) => panic!("the bounded check must stop before admission"),
+    }
+    assert_eq!(base.logical_root(&options), original);
+    let admitted = |source: &str| run(source, normal).unwrap().into_complete().unwrap();
+    let retry = admitted(dotted);
+    let qualified = admitted(
+        "def left : Pick (mark Flag.on) := Hot.heat Flag.on
+         def right : Flag → Pick (mark Flag.off) := Cold.chill",
+    );
+    assert_eq!(retry.commands, 2);
+    assert_eq!(retry.result_logical_root, qualified.result_logical_root);
+
+    // Eagerly reducing Pick itself would select Hot.heat and make rfl fail.
+    let preferred = admitted(
+        "def Pick.heat (_f : Flag) : Pick (mark Flag.on) := Hot.heat Flag.off
+         def preferred : Pick (mark Flag.on) := .heat .on
+         theorem preferred_eq : preferred = Hot.heat Flag.off := rfl",
+    );
+    assert_eq!(preferred.theorems, 1);
+}
+
 /// The pin refuses each of these during elaboration, with this message.
 #[test]
 fn dotted_identifier_refusals_carry_the_pins_message() {

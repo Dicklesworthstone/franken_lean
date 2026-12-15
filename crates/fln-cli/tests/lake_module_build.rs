@@ -2400,6 +2400,42 @@ fn family_bytes(package: &Package, module: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Keep the pin's real bootstrap, including cond's exposed matcher, the
+/// Decidable disjunction's dotted branches and the two-list recursive proof.
+/// None of these declarations can be supplied by an import or a source seed.
+#[test]
+fn prelude_through_list_has_dec_eq_exports_a_recheckable_module_family() {
+    let source = include_str!("../../../vendor/lean4-src/src/Init/Prelude.lean");
+    let (prefix, _) = source
+        .split_once("\ninstance {α : Type u} [DecidableEq α] : DecidableEq (List α)")
+        .expect("declaration immediately following List.hasDecEq in the pinned Prelude");
+    let package = Package::new("name = \"bootstrap\"\n[[lean_lib]]\nname = \"Init\"\n");
+    package.write("Init/Prelude.lean", prefix);
+    let cold = success(&package.build(&["+Init.Prelude:olean"]));
+    assert!(cold.contains("\"module_elaborations\":1"), "{cold}");
+    let parts = family_bytes(&package, "Init.Prelude");
+    assert!(parts.iter().all(|bytes| !bytes.is_empty()));
+    let constants = inspect(&package.artifact("Init.Prelude"));
+    for name in ["cond.match_1", "List.hasDecEq"] {
+        assert!(
+            constants.contains(&format!(" def {name} ")),
+            "missing {name} in the checked Prelude prefix"
+        );
+    }
+    let report = success(
+        &Command::new(env!("CARGO_BIN_EXE_fln"))
+            .args(["check-module", "--json", "Init.Prelude"])
+            .arg(package.0.join(".lake/build/lib/lean"))
+            .output()
+            .unwrap(),
+    );
+    assert!(report.contains("\"authority\":true"), "{report}");
+    assert!(
+        report.contains("\"checkers\":[\"k1\",\"independent\"]"),
+        "{report}"
+    );
+}
+
 #[test]
 fn module_families_build_rebuild_and_reimport_with_public_visibility() {
     let package = module_library();

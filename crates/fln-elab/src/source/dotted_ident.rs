@@ -166,14 +166,17 @@ impl Context {
         &mut self,
         type_: &Expr,
     ) -> Result<Expr, NatDefinitionElabError> {
-        let mut type_ = self.whnf_with_transparency(type_, UnificationTransparency::None, false)?;
+        // Keep the outer definition folded so its own namespace wins. A
+        // matcher's discriminant or a projection receiver can still need
+        // ordinary delta reduction to expose the constructor selecting it.
+        let mut type_ = self.reduce_source_core(type_, UnificationTransparency::Default, false)?;
         while let ExprNode::ForallE { body, .. } = type_.node() {
             self.tick()?;
             let body = body.clone();
             type_ = if body.has_loose_bvars() {
                 body
             } else {
-                self.whnf_with_transparency(&body, UnificationTransparency::None, false)?
+                self.reduce_source_core(&body, UnificationTransparency::Default, false)?
             };
         }
         Ok(type_)

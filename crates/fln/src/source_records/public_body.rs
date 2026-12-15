@@ -302,23 +302,28 @@ impl Engine {
         public_scope: &fln_elab::source::scope::SourceScope,
         private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
-        let private_matchers = if candidate.matchers.is_empty() {
-            None
-        } else {
-            match self.admit_matchers(&candidate.matchers, options, limits)? {
-                Outcome::Complete(matched) => matched,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            }
+        let public_matchers = match public.admit_matchers(&candidate.matchers, options, limits)? {
+            Outcome::Complete(matched) => matched,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let public_matchers = if candidate.matchers.is_empty() {
-            None
-        } else {
-            match public.admit_matchers(&candidate.matchers, options, limits)? {
-                Outcome::Complete(matched) => matched,
+        // Recheck the same matcher declarations in the private predecessor.
+        // PublicWorld replays the command's whole metadata suffix, including
+        // matcher, reducibility and inline entries. Registering them here too
+        // would leave duplicate tags in the module's private export.
+        let private_matchers = if let Some(batch) = &public_matchers {
+            let declarations: Vec<_> = batch
+                .admissions
+                .iter()
+                .map(|row| row.declaration.clone())
+                .collect();
+            match self.admit_declarations(&declarations, options, limits)? {
+                Outcome::Complete(checked) => Some(checked),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
+        } else {
+            None
         };
         let private_after_matchers = private_matchers.as_ref().map_or(self, |b| &b.engine);
         let public_after_matchers = public_matchers.as_ref().map_or(public, |b| &b.engine);

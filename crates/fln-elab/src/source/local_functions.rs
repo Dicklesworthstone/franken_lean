@@ -58,6 +58,8 @@ pub(super) struct Build<'a> {
     outer_recursion: Option<recursion::Recursion>,
     pub marker: Option<FVarId>,
     pub partial: bool,
+    /// Original match columns and their header positions, before matrix lowering.
+    matched_columns: Vec<(usize, usize)>,
     generalized_parameters: HashSet<usize>,
     /// A whole-body below/brecOn candidate, with no selected source match.
     pub course_parameter: Option<usize>,
@@ -187,7 +189,8 @@ impl<'a> Checkpoint<'a> {
             };
         match context.recursion_columns(&build.parameters, body) {
             Ok(columns) => {
-                for (column, decreasing) in columns {
+                build.matched_columns = columns;
+                for &(column, decreasing) in &build.matched_columns {
                     context.tick()?;
                     if let Syntax::Node { kind, args, .. } = prepared
                         && kind == &parser_kind(&["Term", "localRecValue"])
@@ -550,6 +553,7 @@ impl Context {
             outer_recursion: None,
             marker: None,
             partial,
+            matched_columns: Vec::new(),
             generalized_parameters: HashSet::new(),
             course_parameter: None,
             omitted,
@@ -802,12 +806,33 @@ impl Context {
                     recursion::RecursionError::NotDecreasing,
                 )));
             }
-            self.prepare_recursion_parameter(
-                &build.binding.name,
-                &build.parameters,
-                expected,
-                decreasing,
-            )?;
+            // Like a top-level course candidate, retain the other matched
+            // parameters when building the motive. Otherwise a call on two
+            // tails first treats the second list as fixed and replays the
+            // whole source body to generalize it. Keep using the ordinary
+            // decision tree below, not a primitive candidate's column split.
+            if let Some(&(root, _)) = build
+                .matched_columns
+                .iter()
+                .find(|&&(_, position)| position == decreasing)
+            {
+                let matched: Vec<_> = build.matched_columns.iter().map(|&(_, pos)| pos).collect();
+                self.prepare_recursion(
+                    &build.binding.name,
+                    &build.parameters,
+                    body,
+                    Some(expected),
+                    root,
+                    &matched,
+                )?;
+            } else {
+                self.prepare_recursion_parameter(
+                    &build.binding.name,
+                    &build.parameters,
+                    expected,
+                    decreasing,
+                )?;
+            }
             let recursion = self.recursion.as_mut().expect("local course candidate");
             recursion.generalized_parameters = build.generalized_parameters.clone();
             // First check the original body with only its abstract self. The
@@ -815,7 +840,7 @@ impl Context {
             recursion.pending = false;
             recursion.reference.clone()
         } else if let Some(column) = column {
-            let columns = self.recursion_columns(&build.parameters, body)?;
+            let columns = &build.matched_columns;
             if let Some(hint) = &build.binding.termination {
                 let parameter = self.structural_hint_parameter(
                     hint,
@@ -1146,6 +1171,7 @@ mod tests {
             outer_recursion: None,
             marker: None,
             partial: false,
+            matched_columns: Vec::new(),
             generalized_parameters: HashSet::new(),
             course_parameter: None,
             omitted: None,
