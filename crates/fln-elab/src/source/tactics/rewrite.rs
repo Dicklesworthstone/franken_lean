@@ -317,13 +317,9 @@ impl Context {
             }
             let left_nf = self.whnf_with_transparency(&left, transparency, zeta_delta)?;
             let right_nf = self.whnf_with_transparency(&right, transparency, zeta_delta)?;
-            // An `HEq` goal gets the reduced sides, which the arithmetic walk does
-            // not read by shape: the pin's automatic closure leaves closed
-            // arithmetic under `HEq` unsolved (`HEq (2 + 3) 5 := by simp only []`
-            // is "`simp` made no progress", v4.32.0). Only `Eq` goals compute.
-            if !self.proof_types_match_with_budget(&left_nf, &right_nf, budget)?
-                && !self.rewrite_arithmetic_reflexivity(goal, &left_nf, &right_nf)?
-            {
+            // The pin's `simp only` has no `heq_self`. Keep this comparison
+            // separate from the arithmetic completion for ordinary equality.
+            if !self.proof_types_match_with_budget(&left_nf, &right_nf, budget)? {
                 return Ok(None);
             }
             return Ok(Some(app(
@@ -334,24 +330,21 @@ impl Context {
         let Some((level, alpha, left, right)) = equality_target(&target) else {
             return Ok(None);
         };
-        // The arithmetic walk reads class terms by shape, so it gets the sides as
-        // elaborated: abbreviation WHNF leaves `HAdd.hAdd …` as a projection stuck
-        // on an `ImplicitReducible` instance, a shape it cannot read.
+        // Source WHNF can select a generated matcher after `rw [f.eq_unfold]`.
+        // Keep the original terms as well. Normalization can hide the class
+        // operations that the unifier's offset comparison reads by shape.
         let left_nf = self.whnf_with_transparency(&left, transparency, zeta_delta)?;
         let right_nf = self.whnf_with_transparency(&right, transparency, zeta_delta)?;
         let mut budget = UnificationBudget::new(self.kernel);
         budget.zeta_delta = zeta_delta;
-        // The pin compares Nat offsets and literals under any head before reducing either side
-        // (`offsetCnstrs`, true by default, vendored Lean/Meta/Basic.lean:145; `isDefEqOffset`,
-        // Lean/Meta/Offset.lean:116),
-        // so `rw`'s closing `rfl` and simp's `eq_self` both close `g (1 + 1) = g 2` and
-        // `g (x + 1) = g (Nat.succ x)` at reducible transparency. Without it only a top-level
-        // offset was read (`automatic_nat_offset_reflexivity`). The `HEq` branch above is left
-        // as it is: the pin's `simp only` carries no `heq_self`.
         budget.offset_constraints = true;
-        if !self.proof_types_match_with_budget(&left_nf, &right_nf, budget)?
+        let mut equal = self.proof_types_match_with_budget(&left_nf, &right_nf, budget)?;
+        if !equal && (left_nf != left || right_nf != right) {
+            equal = self.proof_types_match_with_budget(&left, &right, budget)?;
+        }
+        if !equal
             && !self.automatic_nat_offset_reflexivity(&alpha, &left, &right, zeta_delta)?
-            && !self.rewrite_arithmetic_reflexivity(goal, &left, &right)?
+            && !self.rewrite_arithmetic_reflexivity(goal, &left, &right, budget)?
         {
             return Ok(None);
         }
@@ -361,28 +354,16 @@ impl Context {
         )))
     }
 
-    /// The source unifier has no literal arithmetic reducer. Reuse K1 only
-    /// for closed arithmetic over the exact seed primitives: unrestricted
-    /// kernel conversion would also unfold ordinary definitions, exceeding
-    /// automatic closure's reducible transparency. Final admission checks both seats.
-    ///
-    /// Numerals and operators are elaborated as their class terms
-    /// (`OfNat.ofNat Nat 2 (instOfNatNat 2)`, `HAdd.hAdd Nat Nat Nat ...`). Those
-    /// are read by shape, as the pin's `evalNat` and its Nat simprocs read them:
-    /// an `OfNat.ofNat Nat` numeral, a Nat-typed heterogeneous operator, or
-    /// `Nat.succ` contributes its operands, and K1 below decides the equation
-    /// through whatever instance the term carries. Unfolding cannot stand in for
-    /// this. The effective reducibility table makes every native instance
-    /// `ImplicitReducible`, which abbreviation transparency leaves folded, and
-    /// instance transparency would also unfold `Nat.add`, whose status at the pin
-    /// is the same. Any other application is unfolded at abbreviation
-    /// transparency and qualifies only if that exposes one of these, so an
-    /// ordinary definition stays opaque, as at the pin.
+    /// K1 also checks closed operations outside the offset evaluator, including
+    /// resource-limited shifts. Expose a reducible head only at an endpoint.
+    /// Inside the operation, read operands by shape, preserving the distinction
+    /// between `double 3` and `two * 3` even when both evaluate to six.
     fn rewrite_arithmetic_reflexivity(
         &mut self,
         goal: &ProofGoal,
         left: &Expr,
         right: &Expr,
+        budget: UnificationBudget,
     ) -> Result<bool, NatDefinitionElabError> {
         let left = self.instantiate(left)?;
         let right = self.instantiate(right)?;
@@ -396,12 +377,13 @@ impl Context {
         }) {
             return Ok(false);
         }
-        let mut work = vec![left.clone(), right.clone()];
+        let mut exposed = [left.clone(), right.clone()];
+        let mut work = vec![(left.clone(), Some(0)), (right.clone(), Some(1))];
         // Every visited term stays alive, so an allocation identity is never reused.
         let mut visited = Vec::new();
         let mut seen = HashSet::new();
-        while let Some(term) = work.pop() {
-            if !seen.insert(term.allocation_identity()) {
+        while let Some((term, endpoint)) = work.pop() {
+            if !seen.insert((term.allocation_identity(), endpoint)) {
                 continue;
             }
             self.tick()?;
@@ -415,41 +397,54 @@ impl Context {
                 ExprNode::Lit {
                     literal: Literal::Nat(_),
                 } if arguments.is_empty() => {}
-                ExprNode::MData { expr, .. } if arguments.is_empty() => work.push(expr.clone()),
+                ExprNode::MData { expr, .. } if arguments.is_empty() => {
+                    work.push((expr.clone(), endpoint));
+                }
                 // A source ascription `(10 : Nat)` is the numeral itself at the pin; this
                 // elaborator keeps it as `let _ : T := e; _`, which zeta-free WHNF leaves.
                 ExprNode::LetE { value, .. }
                     if arguments.is_empty() && matching::is_ascription(&term) =>
                 {
-                    work.push(value.clone());
+                    work.push((value.clone(), endpoint));
                 }
                 ExprNode::Const { name, levels }
                     if levels.is_empty() && self.exact_nat_intrinsic(name) =>
                 {
-                    work.extend(arguments);
+                    work.extend(arguments.into_iter().map(|argument| (argument, None)));
                 }
                 ExprNode::Const { name, .. }
                     if nat_arithmetic_operands(name, &arguments).is_some() =>
                 {
                     let operands = nat_arithmetic_operands(name, &arguments).unwrap_or_default();
-                    work.extend(operands.iter().map(|&index| arguments[index].clone()));
+                    for &index in operands {
+                        work.push((arguments[index].clone(), None));
+                    }
                 }
                 _ => {
-                    let reduced = self.whnf_with_transparency(
-                        &term,
-                        UnificationTransparency::Abbreviations,
-                        false,
-                    )?;
+                    let Some(index) = endpoint else {
+                        return Ok(false);
+                    };
+                    let reduced = self.automatic_arithmetic_head(&term, false)?;
                     if reduced == term {
                         return Ok(false);
                     }
-                    work.push(reduced);
+                    exposed[index] = reduced.clone();
+                    work.push((reduced, None));
                 }
             }
             visited.push(term);
         }
         match fln_kernel::check_def_eq(&self.txn.env, &[], &left, &right, self.kernel) {
-            Outcome::Complete(Verdict::Accepted { .. }) => Ok(true),
+            Outcome::Complete(Verdict::Accepted { .. }) => {
+                // Conversion is necessary but can also compute shifts and
+                // nonstandard dictionaries. The source offset rules still
+                // have to justify closure on the exposed endpoints. The
+                // original pair was already tried before this fallback.
+                if exposed[0] == left && exposed[1] == right {
+                    return Ok(false);
+                }
+                self.proof_types_match_with_budget(&exposed[0], &exposed[1], budget)
+            }
             Outcome::Complete(Verdict::Rejected { .. }) => Ok(false),
             outcome => Err(failure(SourceInferenceError::Unification(Box::new(
                 UnificationError::AssignmentCheck {

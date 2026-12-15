@@ -240,6 +240,10 @@ const BUILTINS_ACCEPTED: &[(&str, &str)] = &[
     ),
     ("literal_sum", "example : 2 + 2 = 4 := by simp only []\n"),
     (
+        "exposed_product",
+        "abbrev double (n : Nat) := n * 2\nexample : double 3 = 6 := by simp only []\n",
+    ),
+    (
         "literal_difference",
         "example : 10 - 3 = 7 := by simp only []\n",
     ),
@@ -354,6 +358,14 @@ const BUILTINS_REJECTED: &[(&str, &str)] = &[
     (
         "literal_mismatch",
         "example : 2 + 2 = 5 := by simp only []\n",
+    ),
+    (
+        "product_with_hidden_operand",
+        "abbrev two : Nat := 2\nexample : two * 3 = 6 := by simp only []\n",
+    ),
+    (
+        "offset_with_hidden_operand",
+        "abbrev two : Nat := 2\nexample : two * 3 + 1 = 7 := by simp only []\n",
     ),
     (
         "offset_mismatch",

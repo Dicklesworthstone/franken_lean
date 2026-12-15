@@ -134,7 +134,7 @@ impl Context {
     /// Only a comparison's exposed head may delta-reduce. Stop BEFORE unfolding
     /// the class operators: source WHNF would otherwise leave a projection on
     /// an implicit-reducible dictionary, hiding Offset.lean's source shape.
-    fn automatic_arithmetic_head(
+    pub(super) fn automatic_arithmetic_head(
         &mut self,
         expression: &Expr,
         zeta_delta: bool,

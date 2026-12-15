@@ -47,6 +47,7 @@ fn reducible_offset_bases_close_in_both_orientations() {
 fn reducible_function_heads_expose_offsets_with_literal_subcomputations() {
     for (declaration, equation) in [
         ("abbrev f (n : Nat) : Nat := n + 1", "f 2 = 3"),
+        ("abbrev double (n : Nat) := n * 2", "double 3 = 6"),
         (
             "@[reducible] def h (a b : Nat) : Nat := a * b + 1",
             "h 3 4 = 13",
@@ -66,6 +67,14 @@ fn multiplication_does_not_unfold_its_reducible_operands() {
         ));
     }
 }
+#[test]
+fn kernel_bit_operations_do_not_become_simp_only_rules() {
+    for equation in ["(1 <<< 3) = 8", "(1 &&& 3) = 1", "(1 ^^^ 3) = 2"] {
+        refused(&format!("theorem t : {equation} := by simp only []"));
+        accepted(&format!("theorem t : {equation} := by rfl"));
+    }
+}
+
 #[test]
 fn ordinary_definitions_stay_closed_below_reducible_heads() {
     for source in [
