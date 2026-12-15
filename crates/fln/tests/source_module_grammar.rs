@@ -671,6 +671,34 @@ fn olean_export_refuses_unrepresentable_grammar_instead_of_losing_it() {
                     .environment()
                     .contains(&name("identity"))
             );
+            // Checking alone needs no compiler. Compiling the same bare
+            // prelude stops at the polymorphic identity before export.
+            let error = base
+                .compile_source_modules(
+                    inputs,
+                    &name("Main"),
+                    &KVMap::new(),
+                    limits(),
+                    OleanWriteBudget::default(),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&error,
+                    SourceModuleBuildError::Check(SourceModuleCheckError::Source {
+                        error: fln::SourceCheckError::Command { error, .. }, ..
+                    }) if matches!(error.as_ref(),
+                        fln::EngineExecutionError::MissingCompilerConstant { name: missing }
+                            if *missing == name("lcAny"))
+                ),
+                "{error:?}"
+            );
+        });
+        let ready = source.replacen(
+            "prelude\n",
+            "prelude\nunsafe axiom lcAny : Type\nunsafe axiom lcErased : Type\n",
+            1,
+        );
+        with_modules(&[("Main", &ready)], |inputs| {
             let error = base
                 .compile_source_modules(
                     inputs,
