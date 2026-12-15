@@ -2,7 +2,7 @@
 //!
 //! The selected reducer is shared with `simp only [name]`. A structural branch
 //! can reduce in the original matcher while the compiled recursor stays stuck.
-//! Such a goal change requires the unfolding equation. Both admission
+//! Changes to goals or hypotheses then require the unfolding equation. Both admission
 //! checkers check the final proof against the original declaration telescope.
 //! `delta` expands the definitions' values directly.
 use super::*;
@@ -38,30 +38,65 @@ impl Context {
 
         self.txn.lctx = goal.lctx.clone();
         let locations = self.rewrite_locations(location)?;
-        let (hypotheses, target) = match locations {
-            None => (Vec::new(), true),
-            Some(locations) => (locations.hypotheses, locations.target),
+        let (hypotheses, target, all) = match locations {
+            None => (Vec::new(), true, false),
+            Some(locations) => (locations.hypotheses, locations.target, locations.all),
         };
 
-        let mut changed = false;
-        if !hypotheses.is_empty() {
-            let original = self.txn.lctx.clone();
+        for syntax in names {
+            // Each declaration must make progress at every named location.
+            // Only the wildcard accepts a subset of the locations.
+            let Syntax::Ident { val, .. } = syntax else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            let failed = || error(TacticError::UnfoldFailed(val.clone()));
+            let mut changed = false;
             let mut updates = std::collections::HashMap::new();
-            for name in hypotheses {
+            for name in &hypotheses {
                 self.tick()?;
-                let local = original
-                    .find_by_user_name(&name)
+                self.txn.lctx = goal.lctx.clone();
+                let local = goal
+                    .lctx
+                    .find_by_user_name(name)
                     .cloned()
                     .ok_or_else(|| error(TacticError::RewriteLocation))?;
-                let (type_, did_change) = self.unfold_tactic_expression(names, &local.type_)?;
-                if did_change {
+                let (type_, did_change, equality) = self.unfold_with_proof(syntax, &local.type_)?;
+                if !did_change && !all {
+                    return Err(failed());
+                }
+                if let Some(equality) = equality {
+                    // Cast the old evidence along the proved equality of its
+                    // types. A later dependent local may still need the old id.
+                    let level = self.sort_level_of(&local.type_)?;
+                    let family = Expr::lam(
+                        Name::anonymous(),
+                        Expr::sort(level.clone()),
+                        Expr::bvar(0).expect("identity binder"),
+                        BinderInfo::Default,
+                    );
+                    let value = self.equality_transport(
+                        &equality,
+                        &family,
+                        Expr::fvar(local.id.clone()),
+                        level,
+                    )?;
+                    let (child, parent, body) = self.replace_rewritten_hypothesis(
+                        goal,
+                        &local,
+                        Typed { value, type_ },
+                        false,
+                    )?;
+                    proof.work.push(Work::Close(parent, body));
+                    goal = child;
+                    changed = true;
+                } else if did_change {
                     updates.insert(local.id.clone(), type_);
                     changed = true;
                 }
             }
             if !updates.is_empty() {
                 let mut context = LocalContext::new();
-                for local in original.decls() {
+                for local in goal.lctx.decls() {
                     self.tick()?;
                     let mut local = local.clone();
                     if let Some(type_) = updates.get(&local.id) {
@@ -69,61 +104,28 @@ impl Context {
                     }
                     eliminate::add_local(&mut context, &local);
                 }
-                self.txn.lctx = context.clone();
                 goal.lctx = context;
             }
-        }
 
-        if target {
-            let (next, did_change) = self.unfold_tactic_expression(names, &goal.target)?;
-            if did_change {
-                // A first-column test can return zero while recursion
-                // is on an unknown vector in another column.
-                // Keep the goal open just like `rewrite`, without `rw`'s
-                // automatic reflexivity step.
-                if let [Syntax::Ident { val, .. }] = names
-                    && self.txn.lctx.find_by_user_name(val).is_none()
-                    && let Some(name) = self.resolve_source_name(val)?
-                    && scope::structurally_recursive(&self.txn.env, &name)
-                    && matches!(
-                        self.kernel_conversion(goal.target.clone(), next.clone(), true)?,
-                        coercions::Conversion::Refuted(_)
-                    )
-                {
-                    let Some(rule) = self.structural_unfold_rule(&name)? else {
-                        return Err(error(TacticError::UnfoldStuckMatch(name)));
-                    };
-                    self.rewrite_proof_term(
-                        proof,
-                        goal,
-                        rule,
-                        false,
-                        &RewriteOccs::All,
-                        Default::default(),
-                        false,
-                    )?;
-                    // One rewrite replaces equal occurrences. Do not
-                    // silently leave a distinct second application folded.
-                    let Some(Work::Rewrite(child, _, _)) = proof.work.last_mut() else {
-                        return Err(failure(SourceInferenceError::Scope));
-                    };
-                    if !self.coercion_kernel_eq(child.target.clone(), next.clone())? {
-                        return Err(error(TacticError::UnfoldStuckMatch(name)));
-                    }
-                    child.target = next;
-                    return Ok(());
+            self.txn.lctx = goal.lctx.clone();
+            if target {
+                let (next, did_change, equality) = self.unfold_with_proof(syntax, &goal.target)?;
+                if !did_change && !all {
+                    return Err(failed());
                 }
-                goal.target = next;
-                changed = true;
+                if let Some(equality) = equality {
+                    let (child, body) =
+                        self.rewrite_transport(&goal, equality, &goal.target, false, true)?;
+                    proof.work.push(Work::Close(goal, body));
+                    goal = child;
+                } else {
+                    goal.target = next;
+                }
+                changed |= did_change;
             }
-        }
-
-        if !changed {
-            let name = match &names[0] {
-                Syntax::Ident { val, .. } => val.clone(),
-                _ => unreachable!("validated unfold name"),
-            };
-            return Err(error(TacticError::UnfoldFailed(name)));
+            if !changed {
+                return Err(failed());
+            }
         }
         proof.work.push(Work::Goal(goal));
         Ok(())

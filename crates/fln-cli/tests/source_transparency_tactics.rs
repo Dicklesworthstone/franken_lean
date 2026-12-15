@@ -87,6 +87,39 @@ fn ours(lib: &Path, root: &Path, name: &str) -> (i32, String, String) {
 /// `(file, program, the pin's stdout)`: programs the pin accepts.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        "StructuralUnfold.lean",
+        r#"prelude
+import Init.Data.List.Basic
+import Init.Conv
+def down : Nat → Nat → Nat
+  | 0, y => y
+  | _+1, 0 => 0
+  | n+1, y+1 => down (n+1) y
+theorem inside (y : Nat) : down 0 (down 0 y) = y := by unfold down; unfold down; rfl
+theorem under : ∀ y : Nat, down 0 y = y := by unfold down; intro y; rfl
+theorem decl (x : Nat) : (fun a : Nat => down 0 a) x = x := by unfold down; rfl
+theorem overlap (y : Nat) : down 0 (down 0 y) = down 0 y := by unfold down; unfold down; rfl
+theorem twoLocal (x y z : Nat) (h : down 0 x = y) (k : down 0 y = z) : x = z := by
+  unfold down at h k
+  exact Eq.trans h k
+theorem distinct (x y : Nat) (h : x = y) : down 0 x = down 0 y := by unfold down; exact h
+theorem localProof (x y : Nat) (h : down 0 x = down 0 y) : x = y := by unfold down at h; exact h
+theorem both (x y : Nat) (h : down 0 x = y) : x = down 0 y := by unfold down at h ⊢; exact h
+theorem every (x y : Nat) (h : down 0 x = y) : x = down 0 y := by unfold down at *; exact h
+theorem later (x y : Nat) (h : down 0 x = y) (_p : h = h) : x = y := by unfold down at h; exact h
+def wrap (x : Nat) := down 0 x
+theorem many (y : Nat) : wrap y = y := by unfold wrap down; rfl
+theorem focused (y : Nat) : down 0 y = y := by conv => lhs; unfold down
+theorem convLocal (x y : Nat) (h : down 0 x = y) : x = y := by
+  conv at h => lhs; unfold down
+  exact h
+theorem convMany (x y : Nat) (h : x = y) : down 0 x = down 0 y := by
+  conv => unfold down
+  exact h
+"#,
+        "",
+    ),
+    (
         r#"OffsetBacktracking.lean"#,
         r#"prelude
 import Init.Core

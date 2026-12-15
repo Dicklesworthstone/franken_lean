@@ -2,6 +2,7 @@
 //! the dependent equality transports inserted by the source match compiler.
 #![forbid(unsafe_code)]
 use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, Name, SourceCheckLimits};
+use fln_env::constants::ConstantInfo;
 
 const SOURCE: &str = include_str!("../../../examples/native_indexed_smart_unfolding.lean");
 
@@ -27,14 +28,27 @@ fn selected_unfolding_keeps_the_child_call_available_to_the_induction_hypothesis
     let base = engine();
     let before = base.logical_root(&KVMap::new());
     let result = checked(&base, SOURCE);
-    for name in ["copy_identity", "copy_step"] {
-        assert!(
-            result
-                .environment()
-                .contains(&Name::from_components([name]))
-        );
-        assert!(!base.environment().contains(&Name::from_components([name])));
-    }
+    // The source receipt counts all admitted theorems. Keep the two
+    // written proofs distinct from the match proofs and simp equations.
+    let added: std::collections::HashSet<_> = result
+        .environment()
+        .constants()
+        .filter(|(name, info)| {
+            matches!(info, ConstantInfo::Thm(_)) && !base.environment().contains(name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert_eq!(
+        added,
+        std::collections::HashSet::from([
+            Name::from_components(["copy_identity"]),
+            Name::from_components(["copy_step"]),
+            Name::from_components(["copyTrace", "_proof_1"]),
+            Name::from_components(["copyTrace", "_proof_2"]),
+            Name::from_components(["copyTrace", "eq_1"]),
+            Name::from_components(["copyTrace", "eq_2"]),
+        ])
+    );
     assert_eq!(base.logical_root(&KVMap::new()), before);
 }
 

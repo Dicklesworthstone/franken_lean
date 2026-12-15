@@ -1685,13 +1685,16 @@ impl Context {
             return Err(error(TacticError::MalformedScript));
         }
         let mut goal = goal;
-        for index in 0..names.len() {
+        for syntax in names {
             self.tick()?;
             let (_, _, lhs, _) = self.conv_sides(&goal)?;
             self.txn.lctx = goal.lctx.clone();
             let lhs = self.instantiate(&lhs)?;
-            let (unfolded, _) = self.unfold_tactic_expression(&names[index..=index], &lhs)?;
-            goal = self.conv_change_lhs(goal, unfolded)?;
+            let (unfolded, _, equality) = self.unfold_with_proof(syntax, &lhs)?;
+            goal = match equality {
+                Some(equality) => self.conv_update_lhs(goal, unfolded, equality.value)?,
+                None => self.conv_change_lhs(goal, unfolded)?,
+            };
         }
         proof.work.push(Work::Goal(goal));
         Ok(())

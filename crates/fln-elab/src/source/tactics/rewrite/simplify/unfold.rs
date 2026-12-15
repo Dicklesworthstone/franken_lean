@@ -554,6 +554,169 @@ impl Context {
         root: &Expr,
         selection: Option<&Selection>,
     ) -> Result<Expr, NatDefinitionElabError> {
+        self.unfold_selected_recording(root, selection, None)
+    }
+
+    /// A structural unfolding need not be a conversion. Keep the original
+    /// applications selected by the walk so that proof reconstruction visits
+    /// neither an inner call nor a recursive call exposed by this step.
+    pub(in crate::source::tactics) fn unfold_with_proof(
+        &mut self,
+        syntax: &Syntax,
+        target: &Expr,
+    ) -> Result<(Expr, bool, Option<Typed>), NatDefinitionElabError> {
+        let Syntax::Ident { val, .. } = syntax else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        let selected = if self.txn.lctx.find_by_user_name(val).is_none()
+            && let Some(name) = self.resolve_source_name(val)?
+            && scope::structurally_recursive(&self.txn.env, &name)
+        {
+            self.simp_unfold_selection_for_term(syntax, false)?
+        } else {
+            None
+        };
+        let Some(Selection::Global(definition)) = &selected else {
+            let (result, changed) =
+                self.unfold_tactic_expression(std::slice::from_ref(syntax), target)?;
+            return Ok((result, changed, None));
+        };
+        let name = &definition.base.name;
+        let mut calls = Vec::new();
+        let saved = std::mem::replace(&mut self.unfold_tactic, true);
+        let result = self.unfold_selected_recording(target, selected.as_ref(), Some(&mut calls));
+        self.unfold_tactic = saved;
+        let result = result?;
+        if self.simp_same_up_to_ascriptions(&result, target)? {
+            return Ok((target.clone(), false, None));
+        }
+        if !matches!(
+            self.kernel_conversion(target.clone(), result.clone(), true)?,
+            coercions::Conversion::Refuted(_)
+        ) {
+            return Ok((result, true, None));
+        }
+
+        let original = self.instantiate(target)?;
+        let alpha = self
+            .known_type(&original)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let alpha = self.instantiate(&alpha)?;
+        let level = self.sort_level_of(&alpha)?;
+        let stuck = || error(TacticError::UnfoldStuckMatch(name.clone()));
+        let mut current = original.clone();
+        let mut proof = None;
+        // Rebuild each motive from the original DAG. Searching the partially
+        // unfolded target for equal terms would also rewrite occurrences
+        // returned by an earlier reduction, e.g. f (f x) = f x.
+        // A nested copy can share its allocation with an independent call.
+        // Keep every selected root opaque until it is that root's turn.
+        let mut slots: HashMap<_, _> = calls
+            .iter()
+            .map(|(call, _)| (call.allocation_identity(), call.clone()))
+            .collect();
+        let (scoped, closed): (Vec<_>, Vec<_>) = calls
+            .into_iter()
+            .partition(|(call, _)| call.has_loose_bvars());
+        for (call, expanded) in closed.into_iter().chain(scoped) {
+            self.tick()?;
+            let (next, step) = if call.has_loose_bvars() {
+                // Binder congruence can cover several calls in one step.
+                if self.coercion_kernel_eq(current.clone(), result.clone())? {
+                    break;
+                }
+                let term = self.structural_unfold_rule(name)?.ok_or_else(stuck)?;
+                self.unfold_binder_step(syntax, &current, term)?
+                    .ok_or_else(stuck)?
+            } else {
+                if slots.len() > 1 && self.coercion_kernel_eq(call.clone(), expanded.clone())? {
+                    continue;
+                }
+                let rule = self.structural_unfold_rule(name)?.ok_or_else(stuck)?;
+                let matched = self
+                    .instantiate_rewrite_rule_occs(
+                        rule,
+                        &call,
+                        false,
+                        false,
+                        &[],
+                        &RewriteOccs::All,
+                    )?
+                    .ok_or_else(stuck)?;
+                if !matched.premises.is_empty() || !self.rewrite_same(&matched.occurrence, &call)? {
+                    return Err(stuck());
+                }
+                let marker = FVarId(self.fresh_name()?);
+                let key = call.allocation_identity();
+                slots.insert(key, Expr::fvar(marker.clone()));
+                let (template, _) = self.transform_subterms(target, |_, term| {
+                    Ok(slots.get(&term.allocation_identity()).cloned())
+                })?;
+                slots.insert(key, expanded);
+                self.conv_congr_arg_step_with_template(
+                    &current,
+                    matched.rule,
+                    &matched.occurrence,
+                    false,
+                    true,
+                    Some((marker, template)),
+                )?
+            };
+            proof = Some(match proof {
+                None => step,
+                Some(previous) => self.conv_eq_trans(
+                    &level,
+                    &alpha,
+                    [&original, &current, &next],
+                    previous,
+                    step,
+                )?,
+            });
+            current = next;
+        }
+        // A partial rewrite cannot justify the requested target.
+        if !self.coercion_kernel_eq(current, result.clone())? {
+            return Err(stuck());
+        }
+        let evidence = Typed {
+            type_: equality::equation(level, alpha, original, result.clone()),
+            value: proof.ok_or_else(stuck)?,
+        };
+        Ok((result, true, Some(evidence)))
+    }
+
+    // Open the binder with fresh locals and lift the pointwise equation
+    // through the simplifier's existing forall_congr and funext proofs.
+    fn unfold_binder_step(
+        &mut self,
+        syntax: &Syntax,
+        current: &Expr,
+        term: Typed,
+    ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+        let rule = SimpRule::Explicit(RewriteRule {
+            syntax,
+            reverse: false,
+            post: true,
+            global: None,
+            occs: RewriteOccs::All,
+            preelaborated: Some(Arc::new(PreelaboratedSimpRule {
+                fvars: collect_expr_fvars(&[&term.value, &term.type_]),
+                keys: [None, None],
+                term,
+            })),
+        });
+        let Some(step) = self.simp_binder_rule(current, &rule, &[])? else {
+            return Ok(None);
+        };
+        Ok(equality_target(&step.type_).map(|(_, _, _, next)| (next, step.value)))
+    }
+
+    fn unfold_selected_recording(
+        &mut self,
+        root: &Expr,
+        selection: Option<&Selection>,
+        mut calls: Option<&mut Vec<(Expr, Expr)>>,
+    ) -> Result<Expr, NatDefinitionElabError> {
         enum UnfoldTask<'a> {
             Visit {
                 term: &'a Expr,
@@ -616,6 +779,20 @@ impl Context {
                         let key = cache_key(term, function_position, scope_id);
                         if done.contains_key(&key) {
                             continue;
+                        }
+                        // Lean.Meta.unfold stops at a successful pre-rewrite.
+                        // Do not enter its arguments even if it returns one.
+                        if !function_position
+                            && let Some(calls) = calls.as_deref_mut()
+                            && let Some(Selection::Global(definition)) = selection
+                        {
+                            let expanded = self.unfold_selected_definition(term, definition)?;
+                            if expanded.allocation_identity() != term.allocation_identity() {
+                                let expanded = self.simp_beta_zeta(&expanded)?;
+                                calls.push((term.clone(), expanded.clone()));
+                                done.insert(key, expanded);
+                                continue;
+                            }
                         }
                         match term.node() {
                             ExprNode::App { f, a } => {
@@ -792,6 +969,7 @@ impl Context {
                         };
                         let rebuilt = match selection {
                             _ if function_position => rebuilt,
+                            _ if calls.is_some() => rebuilt,
                             Some(Selection::Global(definition)) if self.unfold_tactic => {
                                 self.unfold_selected_definition(&rebuilt, definition)?
                             }

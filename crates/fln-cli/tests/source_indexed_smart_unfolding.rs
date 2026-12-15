@@ -44,8 +44,13 @@ fn installed_indexed_smart_unfolding_checks_real_proofs_and_recovers() {
             assert_eq!(output.status.success(), success, "{output:?}");
             if success {
                 let json = String::from_utf8(output.stdout).unwrap();
+                // The engine test checks the exact identities of the two
+                // source theorems, two match proofs and two simp equations.
                 for field in [
-                    "\"theorems\":2",
+                    "\"commands\":4,",
+                    "\"theorems\":6,",
+                    "\"axioms\":0,",
+                    "\"sorryDeclarations\":0,",
                     "\"executed\":false",
                     "\"outcome\":\"complete\"",
                 ] {

@@ -54,6 +54,25 @@ fn unfold_transports_a_branch_that_is_not_a_kernel_reduction() {
         &base,
         "theorem bad (y : Nat) : down 0 y = 1 := by unfold down; rfl",
     );
+    reject(
+        &base,
+        "theorem bad (x y : Nat) (h : down 0 x = y) : x = 1 := by unfold down at h; exact h",
+    );
+    // The pin stops at the outer occurrence even when its result is
+    // another call of the same definition.
+    reject(
+        &base,
+        "theorem bad (y : Nat) : down 0 (down 0 y) = y := by unfold down; rfl",
+    );
+    reject(
+        &base,
+        "theorem missing (x y : Nat) (h : x = y) : down 0 x = y := by unfold down at h ⊢; exact h",
+    );
+    reject(
+        &base,
+        "def other (x : Nat) := x
+theorem missing (x y : Nat) (h : x = y) : down 0 x = y := by unfold down other; exact h",
+    );
     let admitted = check(
         &base,
         "theorem direct (y : Nat) : down 0 y = y := by rw [down.eq_def]",
@@ -61,7 +80,50 @@ fn unfold_transports_a_branch_that_is_not_a_kernel_reduction() {
     for start in [&base, &admitted] {
         check(
             start,
-            "theorem zero (y : Nat) : down 0 y = y := by unfold down; rfl",
+            "theorem under : ∀ y : Nat, down 0 y = y := by unfold down; intro y; rfl
+theorem nestedUnder : ∀ y : Nat, down 0 (down 0 y) = y := by
+  unfold down
+  unfold down
+  intro y
+  rfl
+theorem decl (x : Nat) : (fun a : Nat => down 0 a) x = x := by unfold down; rfl",
+        );
+        check(
+            start,
+            "theorem zero (y : Nat) : down 0 y = y := by unfold down; rfl
+theorem twice (y : Nat) : down 0 (down 0 y) = y := by unfold down; unfold down; rfl
+theorem two (x y : Nat) (h : x = y) : down 0 x = down 0 y := by unfold down; exact h
+theorem localProof (x y : Nat) (h : down 0 x = down 0 y) : x = y := by unfold down at h; exact h
+theorem both (x y : Nat) (h : down 0 x = y) : x = down 0 y := by unfold down at h ⊢; exact h
+theorem every (x y : Nat) (h : down 0 x = y) : x = down 0 y := by unfold down at *; exact h
+theorem later (x y : Nat) (h : down 0 x = y) (p : h = h) : x = y := by
+  unfold down at h
+  exact h
+def wrap (x : Nat) := down 0 x
+theorem many (y : Nat) : wrap y = y := by unfold wrap down; rfl",
+        );
+        check(
+            start,
+            "theorem bothSides (y : Nat) : down 0 (down 0 y) = down 0 y := by
+  unfold down
+  unfold down
+  rfl
+theorem otherSide (y : Nat) : down 0 y = down 0 (down 0 y) := by
+  unfold down
+  unfold down
+  rfl
+theorem app (x y : Nat) (h : x = y) : Nat.succ (down 0 x) = Nat.succ (down 0 y) := by
+  unfold down
+  rw [h]
+theorem back (x y : Nat) (h : x = y) : down 0 x = y := by
+  first | unfold down; rfl | unfold down; exact h
+theorem read (x y : Nat) (h : down 0 x = y) (p : h = h) : h = h := by
+  unfold down at h
+  exact p
+theorem mixed (x : Nat) : down 0 x = down 0 1 → x = 1 := by
+  intro h
+  unfold down at h
+  exact h",
         );
     }
 }
