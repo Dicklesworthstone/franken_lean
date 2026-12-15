@@ -1087,7 +1087,11 @@ fn live_pinned_nat_pow_mod_matches_direct_and_reused_boxed_execution() {
         .as_nanos();
     let dir = root.join(format!("powmod-reference-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let source = r#"import Init.Data.Nat.PowMod
+    // The pin writes a separate NativePowMod.ir only for module-system
+    // sources. Keep both entry points public for the boxed-call check below.
+    let source = r#"module
+public import Init.Data.Nat.PowMod
+public section
 
 @[noinline, nospecialize] def powModUse (f : Nat → Nat) (m : Nat) : Nat :=
   f m + f (m + 1)
