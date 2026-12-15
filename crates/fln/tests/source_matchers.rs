@@ -1045,12 +1045,32 @@ def secondPoly.{u} {A : Type u} (xs : PolyVec A 2) : A := match xs with
 def gridGround (g : Grid Nat 2 1) : Nat := match g with
   | .mk _ _ v => v
 
+def sumHeads (n : Nat) (xs ys : Vec Nat n) : Nat := match xs, ys with
+  | .nil, .nil => 0
+  | .cons _ x xt, .cons _ y yt => Nat.add x y
+
+def sumHeadsWild (n : Nat) (xs ys : Vec Nat n) : Nat := match xs, ys with
+  | .nil, .nil => 0
+  | .cons _ x xt, _ => x
+
+def sumHeadsPoly.{u} {A : Type u} (n : Nat) (xs ys : PolyVec A n) (fallback : A) : A :=
+  match xs, ys with
+  | .nil, .nil => fallback
+  | .cons _ x xt, .cons _ y yt => y
+
 theorem gridVal_eval : gridVal 0 0 (Grid.mk 0 0 99) = 99 := rfl
 theorem firstId_eval : firstId 0 (Vec.cons 0 77 Vec.nil) = 77 := rfl
 theorem second_eval : second (Vec.cons 1 7 (Vec.cons 0 9 Vec.nil)) = 9 := rfl
 theorem secondNil_eval : secondNil (Vec.cons 1 7 (Vec.cons 0 11 Vec.nil)) = 11 := rfl
 theorem secondPoly_eval : secondPoly (PolyVec.cons 1 7 (PolyVec.cons 0 13 PolyVec.nil)) = 13 := rfl
 theorem gridGround_eval : gridGround (Grid.mk 1 0 55) = 55 := rfl
+theorem sumHeads_nil_eval : sumHeads 0 Vec.nil Vec.nil = 0 := rfl
+theorem sumHeads_cons_eval :
+    sumHeads 1 (Vec.cons 0 3 Vec.nil) (Vec.cons 0 7 Vec.nil) = 10 := rfl
+theorem sumHeadsWild_eval :
+    sumHeadsWild 1 (Vec.cons 0 19 Vec.nil) (Vec.cons 0 4 Vec.nil) = 19 := rfl
+theorem sumHeadsPoly_eval :
+    sumHeadsPoly 1 (PolyVec.cons 0 3 PolyVec.nil) (PolyVec.cons 0 29 PolyVec.nil) 0 = 29 := rfl
 "#,
     );
     let env = after.environment();
@@ -1161,6 +1181,49 @@ theorem gridGround_eval : gridGround (Grid.mk 1 0 55) = 55 := rfl
         (0, 1, vec![1])
     );
 
+    // Shared-index multi-discriminant indexed matchers (`sumHeads`, `sumHeadsWild`, `sumHeadsPoly`).
+    let sum_heads_row = fln_elab::source::matcher::journal::find(env, &name("sumHeads.match_1"))
+        .unwrap()
+        .expect("sumHeads.match_1 must be declared for shared-index Vec Nat n discriminants");
+    assert_eq!(
+        (
+            sum_heads_row.num_params,
+            sum_heads_row.num_discrs,
+            sum_heads_row.alt_fields
+        ),
+        (0, 3, vec![0, 5])
+    );
+    let sum_heads_wild_row =
+        fln_elab::source::matcher::journal::find(env, &name("sumHeadsWild.match_1"))
+            .unwrap()
+            .expect(
+                "sumHeadsWild.match_1 must be declared for shared-index with wildcard second discr",
+            );
+    assert_eq!(
+        (
+            sum_heads_wild_row.num_params,
+            sum_heads_wild_row.num_discrs,
+            sum_heads_wild_row.alt_fields
+        ),
+        (0, 3, vec![0, 4])
+    );
+    let sum_heads_poly_row = fln_elab::source::matcher::journal::find(
+        env,
+        &name("sumHeadsPoly.match_1"),
+    )
+    .unwrap()
+    .expect(
+        "sumHeadsPoly.match_1 must be declared for universe-polymorphic shared-index PolyVec A n",
+    );
+    assert_eq!(
+        (
+            sum_heads_poly_row.num_params,
+            sum_heads_poly_row.num_discrs,
+            sum_heads_poly_row.alt_fields
+        ),
+        (1, 3, vec![0, 5])
+    );
+
     // Negative controls: false statements must fail cleanly and leave logical_root unchanged.
     let root = after.logical_root(&KVMap::new());
     for bad in [
@@ -1170,6 +1233,8 @@ theorem gridGround_eval : gridGround (Grid.mk 1 0 55) = 55 := rfl
         "theorem bad_second : second (Vec.cons 1 7 (Vec.cons 0 9 Vec.nil)) = 7 := rfl",
         "theorem bad_second_nil : secondNil (Vec.cons 1 7 (Vec.cons 0 11 Vec.nil)) = 7 := rfl",
         "theorem bad_grid_ground : gridGround (Grid.mk 1 0 55) = 54 := rfl",
+        "theorem bad_sum_heads : sumHeads 1 (Vec.cons 0 3 Vec.nil) (Vec.cons 0 7 Vec.nil) = 9 := rfl",
+        "theorem bad_sum_heads_poly : sumHeadsPoly 1 (PolyVec.cons 0 3 PolyVec.nil) (PolyVec.cons 0 29 PolyVec.nil) 0 = 3 := rfl",
     ] {
         assert!(
             after

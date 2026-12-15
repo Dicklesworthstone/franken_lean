@@ -3570,10 +3570,16 @@ impl Context {
             if id == variable || ids.contains(id) {
                 return Ok(false);
             }
+            if self.txn.lctx.find(id).is_none() {
+                return Ok(false);
+            }
             let Some(idx_col) = vars.iter().enumerate().position(|(c, v)| {
                 c != owner_col && matches!(v.node(), ExprNode::FVar { id: v_id } if v_id == id)
             }) else {
-                return Ok(false);
+                // An already-bound ambient local (e.g. a field introduced by splitting an
+                // earlier shared-index discriminant) acts as a fixed index value that can
+                // solve constructor fields via `Eq.ndrec`.
+                return Ok(true);
             };
             if !rows.iter().all(|row| {
                 matches!(
@@ -3581,9 +3587,6 @@ impl Context {
                     Pattern::Inaccessible(_) | Pattern::Variable(_)
                 )
             }) {
-                return Ok(false);
-            }
-            if self.txn.lctx.find(id).is_none() {
                 return Ok(false);
             }
             ids.push(id.clone());
@@ -4431,9 +4434,12 @@ fn match_ground_pattern(
     match pat {
         Pattern::Variable(None) => true,
         Pattern::Variable(Some(id)) => {
-            if !assigned.iter().any(|(existing, _)| existing == id) {
-                assigned.push((id.clone(), expr.clone()));
+            if let Some((_, existing_val)) = assigned.iter().find(|(existing, _)| existing == id) {
+                return existing_val == expr
+                    || nat_expr_value(existing_val)
+                        .is_some_and(|v| nat_expr_value(expr).as_ref() == Some(&v));
             }
+            assigned.push((id.clone(), expr.clone()));
             true
         }
         Pattern::Inaccessible(e) => {

@@ -1430,10 +1430,11 @@ impl Context {
         if let ExprNode::FVar { id } = expr.node() {
             if let Some(idx_pos) = parameters.iter().position(|p| p == id)
                 && !written_positions.contains(&idx_pos)
-                && !prepended_indices.contains(&idx_pos)
                 && !out.contains(&idx_pos)
             {
-                out.push(idx_pos);
+                if !prepended_indices.contains(&idx_pos) {
+                    out.push(idx_pos);
+                }
                 return Ok(true);
             }
             return Ok(false);
@@ -1647,14 +1648,24 @@ impl Context {
         idx_cols: &[usize],
     ) -> Result<Option<(Expr, Vec<Expr>)>, NatDefinitionElabError> {
         self.tick()?;
+        let unbound_index_params: Vec<FVarId> = idx_cols
+            .iter()
+            .filter_map(|&idx_col| discriminants[idx_col].parameter)
+            .map(|pos| parameters[pos].clone())
+            .collect();
         // Wildcard or variable pattern on an indexed inductive: bind fresh index variables
         // first, then bind the value at the refined indexed type.
         let wildcard_or_var = if is_kind(syntax, &hole_kind()) {
             Some((name.clone(), true))
         } else if let Syntax::Ident { val, .. } = syntax {
             if let Some(constructor) = self.indexed_pattern_constructor(val, expected)? {
-                let Some((value, ctor_indices)) =
-                    self.indexed_constructor_pattern(builder, &constructor, &[], expected)?
+                let Some((value, ctor_indices)) = self.indexed_constructor_pattern(
+                    builder,
+                    &constructor,
+                    &[],
+                    expected,
+                    &unbound_index_params,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -1737,8 +1748,13 @@ impl Context {
                 return Ok(None);
             };
             let arguments: Vec<&Syntax> = arguments.iter().collect();
-            let Some((value, ctor_indices)) =
-                self.indexed_constructor_pattern(builder, &constructor, &arguments, expected)?
+            let Some((value, ctor_indices)) = self.indexed_constructor_pattern(
+                builder,
+                &constructor,
+                &arguments,
+                expected,
+                &unbound_index_params,
+            )?
             else {
                 return Ok(None);
             };
@@ -1758,8 +1774,13 @@ impl Context {
             let Some(constructor) = self.indexed_dotted_constructor(syntax, expected)? else {
                 return Ok(None);
             };
-            let Some((value, ctor_indices)) =
-                self.indexed_constructor_pattern(builder, &constructor, &[], expected)?
+            let Some((value, ctor_indices)) = self.indexed_constructor_pattern(
+                builder,
+                &constructor,
+                &[],
+                expected,
+                &unbound_index_params,
+            )?
             else {
                 return Ok(None);
             };
@@ -1804,7 +1825,7 @@ impl Context {
             return Ok(None);
         };
         let Some((value, ctor_indices)) =
-            self.indexed_constructor_pattern(builder, &constructor, arguments, expected)?
+            self.indexed_constructor_pattern(builder, &constructor, arguments, expected, &[])?
         else {
             return Ok(None);
         };
@@ -1863,13 +1884,17 @@ impl Context {
         expected_idx: &Expr,
         ctor_idx: &Expr,
         temp_fields: &[FVarId],
+        unbound_index_params: &[FVarId],
         solved: &mut [Option<Expr>],
     ) -> Result<bool, NatDefinitionElabError> {
         self.tick()?;
         if let ExprNode::FVar { id } = ctor_idx.node()
             && let Some(pos) = temp_fields.iter().position(|f| f == id)
         {
-            if expected_idx.has_fvar() {
+            if unbound_index_params
+                .iter()
+                .any(|param| mentions(expected_idx, param))
+            {
                 return Ok(true);
             }
             if let Some(existing) = solved[pos].clone() {
@@ -1898,7 +1923,10 @@ impl Context {
                     if let ExprNode::FVar { id } = reduced.node()
                         && let Some(pos) = temp_fields.iter().position(|f| f == id)
                     {
-                        if expected_idx.has_fvar() {
+                        if unbound_index_params
+                            .iter()
+                            .any(|param| mentions(expected_idx, param))
+                        {
                             return Ok(true);
                         }
                         if let Some(existing) = solved[pos].clone() {
@@ -1918,7 +1946,13 @@ impl Context {
                 return Ok(false);
             }
             for (f1, f2) in c1.fields.iter().zip(&c2.fields) {
-                if !self.unify_ground_index_fields(f1, f2, temp_fields, solved)? {
+                if !self.unify_ground_index_fields(
+                    f1,
+                    f2,
+                    temp_fields,
+                    unbound_index_params,
+                    solved,
+                )? {
                     return Ok(false);
                 }
             }
@@ -1933,10 +1967,11 @@ impl Context {
         levels: &[Level],
         params: &[Expr],
         expected_indices: &[Expr],
+        unbound_index_params: &[FVarId],
     ) -> Result<Vec<Option<Expr>>, NatDefinitionElabError> {
         let num_fields = constructor.num_fields as usize;
         let empty = vec![None; num_fields];
-        if expected_indices.is_empty() || expected_indices.iter().any(Expr::has_fvar) {
+        if expected_indices.is_empty() {
             return Ok(empty);
         }
         let checkpoint = self.txn.lctx.len();
@@ -1988,7 +2023,13 @@ impl Context {
             }
             let mut solved = vec![None; num_fields];
             for (exp_i, ctor_i) in expected_indices.iter().zip(&ctor_indices) {
-                if !self.unify_ground_index_fields(exp_i, ctor_i, &temp_fields, &mut solved)? {
+                if !self.unify_ground_index_fields(
+                    exp_i,
+                    ctor_i,
+                    &temp_fields,
+                    unbound_index_params,
+                    &mut solved,
+                )? {
                     return Ok(vec![None; num_fields]);
                 }
             }
@@ -2004,6 +2045,7 @@ impl Context {
         constructor: &fln_env::constants::ConstructorVal,
         arguments: &[&Syntax],
         expected: &Expr,
+        unbound_index_params: &[FVarId],
     ) -> Result<Option<(Expr, Vec<Expr>)>, NatDefinitionElabError> {
         let Some((inductive, levels, params, expected_indices)) =
             self.indexed_inductive_instance(expected)?
@@ -2018,6 +2060,7 @@ impl Context {
             &levels,
             &params,
             &expected_indices,
+            unbound_index_params,
         )?;
         let mut type_ = self.instantiate_params(
             &constructor.base.type_,

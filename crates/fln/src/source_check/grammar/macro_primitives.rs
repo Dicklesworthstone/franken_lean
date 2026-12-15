@@ -222,3 +222,61 @@ fn checked_macro_registration_revalidates_a_cached_primitive_capability() {
             .unwrap()
     );
 }
+
+#[test]
+fn non_module_public_macros_collect_pending_definitions_and_fallback_cleanly() {
+    let module = Name::from_components(["UserMacro"]);
+    let mut grammar = SourceGrammar::for_header(Some(&module), false, false, &[]);
+    let engine = Engine::builder().build_empty();
+    let scope = SourceScope::default();
+    let admission = EngineAdmissionLimits::new(crate::Budget::for_stack_bytes(2 * 1024 * 1024));
+
+    // Public `macro`, `notation`, and `macro_rules` on a named non-module file
+    // populate `pending_macros` with the module identity; seed environments without
+    // `Lean.Macro` skip cleanly without mutating `own_macros`.
+    for (command, expect_pending) in [
+        (r#"notation "⟪" n "⟫" => double n"#, true),
+        (r#"macro "dbl " x:term:max : term => `(double $x)"#, true),
+        (r#"syntax "trip " term:max : term"#, false),
+        (r#"macro_rules | `(trip $x) => `(double $x + $x)"#, true),
+        (r#"local notation "loc" x => double x"#, false),
+    ] {
+        assert!(
+            grammar
+                .declare(command.as_bytes(), |_| Resolution::Unchecked, |_| false)
+                .unwrap(),
+            "{command}"
+        );
+        assert_eq!(
+            !grammar.pending_macros.is_empty(),
+            expect_pending,
+            "{command}"
+        );
+        if expect_pending {
+            assert_eq!(grammar.pending_macros[0].module, module);
+        }
+        assert!(grammar.parser_scope(&scope).is_ok(), "{command}");
+        assert!(
+            matches!(
+                grammar
+                    .admit_parser(&engine, &KVMap::new(), admission, &scope)
+                    .unwrap(),
+                Outcome::Complete(None)
+            ),
+            "empty seed env without Lean.Macro must skip cleanly: {command}"
+        );
+        assert!(grammar.own_macros.is_empty());
+    }
+
+    // Anonymous non-module files skip macro auxiliary collection cleanly.
+    let mut anon = SourceGrammar::implicit_init();
+    assert!(
+        anon.declare(
+            r#"notation "⟪" n "⟫" => double n"#.as_bytes(),
+            |_| Resolution::Unchecked,
+            |_| false,
+        )
+        .unwrap()
+    );
+    assert!(anon.pending_macros.is_empty());
+}

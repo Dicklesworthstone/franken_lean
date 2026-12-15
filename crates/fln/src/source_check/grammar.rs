@@ -92,6 +92,9 @@ pub(in crate::source_check) use journal::publish_module;
 mod quotation_scope;
 use quotation_scope::preresolve;
 
+/// Candidates for admission and the macro definitions retained on success.
+type PreparedMacros = (Vec<crate::Declaration>, Vec<SourceMacroDefinition>);
+
 /// Tactic kinds that bind names (the pin's binder reads the identifier as written, never its
 /// pre-resolution): a tactic template holding one is not prechecked here.
 const TACTIC_BINDING: [&str; 16] = [
@@ -1400,109 +1403,22 @@ impl SourceGrammar {
                 self.meta_parsers.insert(declaration.decl.clone());
             }
         }
-        if self.module_system && public_macro {
-            let (coercions, mut registrations) =
-                fln_parse::extensions::macro_command_requirements(syntax, &|symbol| {
-                    let resolved = match resolve(symbol) {
-                        Resolution::Global(resolved) => resolved,
-                        Resolution::Unchecked => {
-                            if ["pure", "Pure.pure", "_root_.Pure.pure"]
-                                .into_iter()
-                                .any(|label| *symbol == Name::from_components(label.split('.')))
-                            {
-                                return Some(MacroBuiltin::Pure);
-                            }
-                            return [
-                                "throwUnsupported",
-                                "Macro.throwUnsupported",
-                                "Lean.Macro.throwUnsupported",
-                                "_root_.Lean.Macro.throwUnsupported",
-                            ]
-                            .into_iter()
-                            .any(|label| *symbol == Name::from_components(label.split('.')))
-                            .then_some(MacroBuiltin::ThrowUnsupported);
-                        }
-                        _ => return None,
-                    };
-                    if resolved == Name::from_components(["Pure", "pure"]) {
-                        Some(MacroBuiltin::Pure)
-                    } else if resolved
-                        == Name::from_components(["Lean", "Macro", "throwUnsupported"])
-                        && matches!(self.has_macro_throw_unsupported, Ok(true))
-                    {
-                        Some(MacroBuiltin::ThrowUnsupported)
-                    } else {
-                        None
-                    }
-                })
-                .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
-            self.pending_coercions = coercions.conversions;
-            self.pending_kind_literals = coercions.kind_literals;
-            self.pending_raw_results = coercions.raw_results;
-            if !macro_rules && let Some((key, 1)) = fresh_macro_cases.first_key_value() {
-                registrations.push(fln_parse::extensions::MacroRuleRegistration {
-                    key: key.clone(),
-                    clauses: 1,
-                    uses_scalar_coercions: !self.pending_coercions.is_empty(),
-                    uses_raw_coercions: !self.pending_raw_results.is_empty(),
-                });
-            }
-            if registrations.is_empty() || registrations.len() != fresh_macro_cases.len() {
-                return Err(Self::module_phase_refusal());
-            }
-            let exported = self
-                .file
-                .export_native_for_replay()
-                .map_err(Self::parser_data_error)?;
-            let parsers: BTreeMap<_, _> = self
-                .file
-                .macro_key_declarations()
-                .filter(|parser| macros::registration_key(parser))
-                .map(|parser| (&parser.decl, parser))
-                .collect();
-            let module = self
-                .file
-                .module_name()
-                .ok_or_else(Self::module_phase_refusal)?;
-            for registration in registrations {
-                let key = &registration.key;
-                if fresh_macro_cases.get(key) != Some(&registration.clauses) {
-                    return Err(Self::module_phase_refusal());
+        if public_macro
+            && (self.module_system
+                || self
+                    .file
+                    .module_name()
+                    .is_some_and(|module| !module.is_anonymous()))
+        {
+            match self.collect_pending_macros(syntax, macro_rules, &fresh_macro_cases, &resolve) {
+                Ok(()) => {}
+                Err(EngineExecutionError::NotImplemented { .. }) if !self.module_system => {
+                    self.pending_macros.clear();
+                    self.pending_coercions.clear();
+                    self.pending_kind_literals.clear();
+                    self.pending_raw_results.clear();
                 }
-                let parser = parsers.get(key)
-                .ok_or(EngineExecutionError::NotImplemented {
-                    feature: "an exported macro_rules registration requires a registered native parser",
-                })?;
-                let rule = exported
-                    .rules
-                    .get(key)
-                    .ok_or(EngineExecutionError::NotImplemented {
-                        feature: "an exported macro body outside the scalar quotation compiler",
-                    })?;
-                let rule = macros::scalar_registration(key, rule.cases())?;
-                if rule.cases().count() != registration.clauses {
-                    return Err(Self::module_phase_refusal());
-                }
-                let rule_scope = exported
-                    .rule_scopes
-                    .get(key)
-                    .and_then(|scopes| scopes.first())
-                    .cloned()
-                    .flatten();
-                // The owner is chosen against the exact admitted predecessor in
-                // admit_parser; this placeholder grants no publication authority.
-                let proposed = SourceMacroDefinition {
-                    module: module.clone(),
-                    key_module: parser.module.clone(),
-                    declaration: parser.decl.clone(),
-                    key: key.clone(),
-                    scope: rule_scope,
-                    uses_scalar_coercions: registration.uses_scalar_coercions,
-                    uses_raw_coercions: registration.uses_raw_coercions,
-                    rule: Arc::clone(&rule),
-                };
-                macros::validate_shape(&proposed, MacroDeclarationLimits::default())?;
-                self.pending_macros.push(proposed);
+                Err(error) => return Err(error),
             }
         }
         self.declared_command = Some(parsed);
@@ -1510,6 +1426,117 @@ impl SourceGrammar {
             self.export_native()?;
         }
         Ok(true)
+    }
+
+    fn collect_pending_macros(
+        &mut self,
+        syntax: &Syntax,
+        macro_rules: bool,
+        fresh_macro_cases: &BTreeMap<Name, usize>,
+        resolve: &impl Fn(&Name) -> Resolution,
+    ) -> Result<(), EngineExecutionError> {
+        let (coercions, mut registrations) =
+            fln_parse::extensions::macro_command_requirements(syntax, &|symbol| {
+                let resolved = match resolve(symbol) {
+                    Resolution::Global(resolved) => resolved,
+                    Resolution::Unchecked => {
+                        if ["pure", "Pure.pure", "_root_.Pure.pure"]
+                            .into_iter()
+                            .any(|label| *symbol == Name::from_components(label.split('.')))
+                        {
+                            return Some(MacroBuiltin::Pure);
+                        }
+                        return [
+                            "throwUnsupported",
+                            "Macro.throwUnsupported",
+                            "Lean.Macro.throwUnsupported",
+                            "_root_.Lean.Macro.throwUnsupported",
+                        ]
+                        .into_iter()
+                        .any(|label| *symbol == Name::from_components(label.split('.')))
+                        .then_some(MacroBuiltin::ThrowUnsupported);
+                    }
+                    _ => return None,
+                };
+                if resolved == Name::from_components(["Pure", "pure"]) {
+                    Some(MacroBuiltin::Pure)
+                } else if resolved == Name::from_components(["Lean", "Macro", "throwUnsupported"])
+                    && matches!(self.has_macro_throw_unsupported, Ok(true))
+                {
+                    Some(MacroBuiltin::ThrowUnsupported)
+                } else {
+                    None
+                }
+            })
+            .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
+        self.pending_coercions = coercions.conversions;
+        self.pending_kind_literals = coercions.kind_literals;
+        self.pending_raw_results = coercions.raw_results;
+        if !macro_rules && let Some((key, 1)) = fresh_macro_cases.first_key_value() {
+            registrations.push(fln_parse::extensions::MacroRuleRegistration {
+                key: key.clone(),
+                clauses: 1,
+                uses_scalar_coercions: !self.pending_coercions.is_empty(),
+                uses_raw_coercions: !self.pending_raw_results.is_empty(),
+            });
+        }
+        if registrations.is_empty() || registrations.len() != fresh_macro_cases.len() {
+            return Err(Self::module_phase_refusal());
+        }
+        let exported = self
+            .file
+            .export_native_for_replay()
+            .map_err(Self::parser_data_error)?;
+        let parsers: BTreeMap<_, _> = self
+            .file
+            .macro_key_declarations()
+            .filter(|parser| macros::registration_key(parser))
+            .map(|parser| (&parser.decl, parser))
+            .collect();
+        let module = self
+            .file
+            .module_name()
+            .ok_or_else(Self::module_phase_refusal)?;
+        for registration in registrations {
+            let key = &registration.key;
+            if fresh_macro_cases.get(key) != Some(&registration.clauses) {
+                return Err(Self::module_phase_refusal());
+            }
+            let parser = parsers.get(key).ok_or(EngineExecutionError::NotImplemented {
+                feature: "an exported macro_rules registration requires a registered native parser",
+            })?;
+            let rule = exported
+                .rules
+                .get(key)
+                .ok_or(EngineExecutionError::NotImplemented {
+                    feature: "an exported macro body outside the scalar quotation compiler",
+                })?;
+            let rule = macros::scalar_registration(key, rule.cases())?;
+            if rule.cases().count() != registration.clauses {
+                return Err(Self::module_phase_refusal());
+            }
+            let rule_scope = exported
+                .rule_scopes
+                .get(key)
+                .and_then(|scopes| scopes.first())
+                .cloned()
+                .flatten();
+            // The owner is chosen against the exact admitted predecessor in
+            // admit_parser; this placeholder grants no publication authority.
+            let proposed = SourceMacroDefinition {
+                module: module.clone(),
+                key_module: parser.module.clone(),
+                declaration: parser.decl.clone(),
+                key: key.clone(),
+                scope: rule_scope,
+                uses_scalar_coercions: registration.uses_scalar_coercions,
+                uses_raw_coercions: registration.uses_raw_coercions,
+                rule: Arc::clone(&rule),
+            };
+            macros::validate_shape(&proposed, MacroDeclarationLimits::default())?;
+            self.pending_macros.push(proposed);
+        }
+        Ok(())
     }
 
     /// Apply a generated meta definition's explicit exposure attributes without
@@ -1523,7 +1550,8 @@ impl SourceGrammar {
             effective.expose_definitions = false;
             return Ok(effective);
         }
-        if self.declared_parser.is_none() && self.pending_macros.is_empty() {
+        if self.declared_parser.is_none() && (!self.module_system || self.pending_macros.is_empty())
+        {
             return Ok(scope.clone());
         }
         let Some(parsed) = &self.declared_command else {
@@ -1709,79 +1737,118 @@ impl SourceGrammar {
         }
         let mut proposed_macros = Vec::new();
         if !self.pending_macros.is_empty() {
-            match macros::validate_selection(engine.environment(), scope, limits.kernel)? {
-                Outcome::Complete(()) => {}
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            // A prelude can define a local Lean.Macro alias without the
+            // Lean.MacroM used for dictionary synthesis. In that case keep
+            // ordinary source templates local. Modules still require validation.
+            let has_macro_api = ["Macro", "MacroM"].iter().all(|name| {
+                engine
+                    .environment()
+                    .contains(&Name::from_components(["Lean", *name]))
+            });
+            if self.module_system || has_macro_api {
+                match self.prepare_pending_macros(engine, limits, scope) {
+                    Ok(Outcome::Complete((macro_candidates, macro_defs))) => {
+                        candidates.extend(macro_candidates);
+                        proposed_macros = macro_defs;
+                    }
+                    Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+                    Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+                    Err(EngineExecutionError::NotImplemented { .. }) if !self.module_system => {}
+                    Err(error) => return Err(error),
+                }
             }
-            match macros::validate_coercions(
-                engine.environment(),
-                scope,
-                limits.kernel,
-                &self.pending_coercions,
-            )? {
-                Outcome::Complete(()) => {}
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            }
-            match macros::validate_kinds(
-                engine.environment(),
-                scope,
-                limits.kernel,
-                &self.pending_kind_literals,
-            )? {
-                Outcome::Complete(()) => {}
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            }
-            match macros::validate_raw(
-                engine.environment(),
-                scope,
-                limits.kernel,
-                &self.pending_raw_results,
-            )? {
-                Outcome::Complete(()) => {}
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            }
-            let mut generated = BTreeSet::new();
-            for pending in &self.pending_macros {
-                let module = &pending.module;
-                let macro_name =
-                    macros::declaration_name(module, &pending.key, &scope.namespace, |name| {
-                        let private =
-                            Name::num(Name::from_components(["_private"]).append_core(module), 0)
-                                .append_core(name);
-                        engine.environment().contains(name)
-                            || generated.contains(name)
-                            || engine.environment().contains(&private)
-                            || self
-                                .declared_parser
-                                .as_ref()
-                                .is_some_and(|parser| *name == parser.decl)
-                    })?;
-                generated.insert(macro_name.clone());
-                let definition = SourceMacroDefinition {
-                    declaration: macro_name,
-                    ..pending.clone()
-                };
-                candidates.push(generate_source_macro(
-                    &definition,
-                    engine.environment(),
-                    MacroDeclarationLimits::default(),
-                )?);
-                proposed_macros.push(definition);
-            }
+        }
+        if candidates.is_empty() {
+            self.pending_macros.clear();
+            return Ok(Outcome::Complete(None));
         }
         match engine.admit_declarations(&candidates, options, limits)? {
             Outcome::Complete(admitted) => {
-                self.own_macros.extend(proposed_macros.iter().cloned());
-                self.pending_macros = proposed_macros;
+                if self.module_system {
+                    self.own_macros.extend(proposed_macros.iter().cloned());
+                    self.pending_macros = proposed_macros;
+                } else {
+                    self.pending_macros.clear();
+                }
                 Ok(Outcome::Complete(Some(admitted)))
             }
             Outcome::Inconclusive(reason) => Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => Ok(Outcome::InternalFault(fault)),
         }
+    }
+
+    fn prepare_pending_macros(
+        &self,
+        engine: &Engine,
+        limits: EngineAdmissionLimits,
+        scope: &SourceScope,
+    ) -> Result<Outcome<PreparedMacros>, EngineExecutionError> {
+        match macros::validate_selection(engine.environment(), scope, limits.kernel)? {
+            Outcome::Complete(()) => {}
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        }
+        match macros::validate_coercions(
+            engine.environment(),
+            scope,
+            limits.kernel,
+            &self.pending_coercions,
+        )? {
+            Outcome::Complete(()) => {}
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        }
+        match macros::validate_kinds(
+            engine.environment(),
+            scope,
+            limits.kernel,
+            &self.pending_kind_literals,
+        )? {
+            Outcome::Complete(()) => {}
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        }
+        match macros::validate_raw(
+            engine.environment(),
+            scope,
+            limits.kernel,
+            &self.pending_raw_results,
+        )? {
+            Outcome::Complete(()) => {}
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        }
+        let mut macro_candidates = Vec::with_capacity(self.pending_macros.len());
+        let mut proposed_macros = Vec::with_capacity(self.pending_macros.len());
+        let mut generated = BTreeSet::new();
+        for pending in &self.pending_macros {
+            let module = &pending.module;
+            let macro_name =
+                macros::declaration_name(module, &pending.key, &scope.namespace, |name| {
+                    let private =
+                        Name::num(Name::from_components(["_private"]).append_core(module), 0)
+                            .append_core(name);
+                    engine.environment().contains(name)
+                        || generated.contains(name)
+                        || engine.environment().contains(&private)
+                        || self
+                            .declared_parser
+                            .as_ref()
+                            .is_some_and(|parser| *name == parser.decl)
+                })?;
+            generated.insert(macro_name.clone());
+            let definition = SourceMacroDefinition {
+                declaration: macro_name,
+                ..pending.clone()
+            };
+            macro_candidates.push(generate_source_macro(
+                &definition,
+                engine.environment(),
+                MacroDeclarationLimits::default(),
+            )?);
+            proposed_macros.push(definition);
+        }
+        Ok(Outcome::Complete((macro_candidates, proposed_macros)))
     }
 
     fn admit_category(
