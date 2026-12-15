@@ -8,8 +8,9 @@
 //! That duplication is not merely untidy. A hard-coded path can probe a toolchain the lock
 //! does not pin, and the run would look **exactly** as green: the oracle answers, the
 //! comparison passes, and the answer is about a different Reference than the one this epoch
-//! is defined against. Resolving the tag from `SUITE.lock` — the single pin ceremony
-//! (D15) — makes that state unrepresentable rather than unlikely.
+//! is defined against. Resolving a path from `SUITE.lock` does not identify the binary
+//! at that path. The option and constructor probes use [`ask`] to check the identity
+//! reported by the process returning their values.
 //!
 //! Absence is never a pass. Callers get [`None`] and use [`RigRun::typed_skip`] to emit both
 //! the human notice and, when a collector is configured, a structured record saying what
@@ -484,6 +485,56 @@ fn field_from_lock(lock: &str, prefix: &str) -> Option<String> {
         .find_map(|field| field.strip_prefix(prefix).map(str::to_string))
 }
 
+/// Read both coordinates from one unambiguous Reference row. A shortened
+/// commit or a digest from another field cannot identify an oracle run.
+pub(crate) fn reference_identity(lock: &str) -> Result<(&str, &str), String> {
+    let mut rows = lock
+        .lines()
+        .filter_map(|line| line.strip_prefix("reference leanprover/lean4 "));
+    let row = rows.next().ok_or("SUITE.lock has no Lean Reference")?;
+    if rows.next().is_some() {
+        return Err("duplicate Lean Reference in SUITE.lock".into());
+    }
+    let unique = |prefix: &str| {
+        let mut values = row
+            .split_whitespace()
+            .filter_map(|s| s.strip_prefix(prefix));
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    let tag = unique("tag=")
+        .filter(|v| v.starts_with('v') && v.len() > 1)
+        .ok_or("invalid Lean Reference tag in SUITE.lock")?;
+    let commit = unique("commit=")
+        .filter(|v| {
+            v.len() == 40
+                && v.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or("invalid Lean Reference commit in SUITE.lock")?;
+    Ok((tag, commit))
+}
+
+fn verify_probe_identity(output: &str, lock: &str) -> Result<(), String> {
+    let (tag, commit) = reference_identity(lock)?;
+    let expected = format!("FLN_ORACLE|{tag}|{commit}");
+    let mut reports = output
+        .lines()
+        .filter(|line| line.starts_with("FLN_ORACLE|"));
+    let report = reports
+        .next()
+        .ok_or("missing Reference identity in oracle response")?;
+    if reports.next().is_some() {
+        return Err("ambiguous Reference identity in oracle response".into());
+    }
+    if report != expected {
+        return Err(format!(
+            "Reference pin mismatch, expected {expected}, observed {report}"
+        ));
+    }
+    Ok(())
+}
+
 /// The pinned `lean` binary. `FLN_REFERENCE_BIN` and `FLN_REFERENCE_LEAN`
 /// override for hosts that install the toolchain elsewhere; otherwise the elan
 /// layout (`ELAN_HOME` or `HOME/.elan`) for the tag the lock pins.
@@ -526,7 +577,8 @@ pub struct Answer {
     pub success: bool,
 }
 
-/// Ask the pinned binary a question, as a Lean file it elaborates and reports on.
+/// Ask the pinned binary a question, as a Lean file importing `Lean`.
+/// On success require its own version and commit from the same invocation.
 ///
 /// This is the *oracle* capacity D8 reserves for the Reference: the binary is asked and its
 /// answer compared, never linked, patched, or executed as a component. Every rig that needs
@@ -542,7 +594,12 @@ pub fn ask(lean: &Path, rig: &str, probe: &str) -> Result<Answer, String> {
     let dir = std::env::temp_dir().join(format!("fln-probe-{rig}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|error| format!("probe scratch {dir:?}: {error}"))?;
     let file = dir.join(format!("{rig}.lean"));
-    std::fs::write(&file, probe).map_err(|error| format!("writing {file:?}: {error}"))?;
+    let lock = std::fs::read_to_string(workspace_root().join("SUITE.lock"))
+        .map_err(|error| format!("reading SUITE.lock: {error}"))?;
+    let source = format!(
+        "{probe}\n#eval IO.println s!\"FLN_ORACLE|v{{Lean.versionString}}|{{Lean.githash}}\"\n"
+    );
+    std::fs::write(&file, source).map_err(|error| format!("writing {file:?}: {error}"))?;
 
     let out = Command::new(lean)
         .arg(&file)
@@ -553,8 +610,12 @@ pub fn ask(lean: &Path, rig: &str, probe: &str) -> Result<Answer, String> {
     let _ = std::fs::remove_dir_all(&dir);
     let out = out?;
 
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() {
+        verify_probe_identity(&stdout, &lock)?;
+    }
     Ok(Answer {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stdout,
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         code: out.status.code(),
         success: out.status.success(),
@@ -578,6 +639,28 @@ fn skip_notice(rig: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_probe_values_require_one_exact_self_report_from_the_pin() {
+        let hash = "a".repeat(40);
+        let lock = format!("reference leanprover/lean4 tag=v1 commit={hash}");
+        let values = "OPTION|maxRecDepth|512\nTABLE_SIZE|1\n";
+        let report = format!("FLN_ORACLE|v1|{hash}\n");
+        let valid = format!("{values}{report}");
+        verify_probe_identity(&valid, &lock).unwrap();
+        for wrong in [
+            values.to_owned(),
+            format!("{valid}{report}"),
+            valid.replace("|v1|", "|v2|"),
+            valid.replace(&hash, &"b".repeat(40)),
+            valid.replace(&hash, &hash[..12]),
+        ] {
+            assert!(verify_probe_identity(&wrong, &lock).is_err(), "{wrong}");
+        }
+        assert!(verify_probe_identity(&valid, &format!("{lock}\n{lock}")).is_err());
+        assert!(verify_probe_identity(&valid, &format!("{lock} commit={hash}")).is_err());
+        verify_probe_identity(&valid.replace("v1", "v2"), &lock.replace("v1", "v2")).unwrap();
+    }
 
     #[test]
     fn the_tag_comes_from_the_reference_row_and_nowhere_else() {
