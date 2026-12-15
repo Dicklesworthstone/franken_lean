@@ -4,6 +4,55 @@
 use super::*;
 use fln_env::constants::ConstantVal;
 
+// Minimal Init.Prelude declarations for the native source runner.
+const AUTO_PARAM_QUOTATION_SEED: &str = "\
+structure Array.{u} (α : Type u) where\n\
+  toList : List α\n\
+structure String.Pos.Raw where\n\
+  byteIdx : Nat\n\
+structure Substring.Raw where\n\
+  str : String\n\
+  startPos : String.Pos.Raw\n\
+  stopPos : String.Pos.Raw\n\
+inductive Lean.Name where\n\
+  | anonymous\n\
+  | str (pre : Lean.Name) (str : String)\n\
+  | num (pre : Lean.Name) (i : Nat)\n\
+inductive Lean.SourceInfo where\n\
+  | original (leading : Substring.Raw) (pos : String.Pos.Raw) (trailing : Substring.Raw) (endPos : String.Pos.Raw)\n\
+  | synthetic (pos : String.Pos.Raw) (endPos : String.Pos.Raw) (canonical : Bool)\n\
+  | none\n\
+inductive Lean.Syntax.Preresolved where\n\
+  | namespace (ns : Lean.Name)\n\
+  | decl (name : Lean.Name) (fields : List String)\n\
+inductive Lean.Syntax where\n\
+  | missing\n\
+  | node (info : Lean.SourceInfo) (kind : Lean.Name) (args : Array Lean.Syntax)\n\
+  | atom (info : Lean.SourceInfo) (val : String)\n\
+  | ident (info : Lean.SourceInfo) (rawVal : Substring.Raw) (val : Lean.Name) (preresolved : List Lean.Syntax.Preresolved)\n\
+abbrev autoParam.{u} (α : Sort u) (tactic : Lean.Syntax) : Sort u := α\n";
+
+impl Engine {
+    /// Extend a fresh source seed with the quotation declarations used by
+    /// `fln run`. A deferred tactic default such as a field's `:= by rfl`
+    /// needs a checked `Lean.Syntax` value and an `autoParam` binder.
+    ///
+    /// This is an explicit, ordinary source admission. The original engine
+    /// stays unchanged. Engines that already import Init should use their
+    /// imported declarations instead of redeclaring these names.
+    pub fn admit_auto_param_quotations(
+        &self,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<Self>, SourceCheckError> {
+        self.check_source_files(
+            &[AUTO_PARAM_QUOTATION_SEED.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+        .map(|outcome| outcome.map_complete(|checked| checked.engine))
+    }
+}
+
 enum Part<'a> {
     Declared(&'a Name),
     Expression(&'a Expr),

@@ -8,12 +8,27 @@ fn run(source: &str, expected: &str) -> u64 {
     run_in(Mode::DEFAULT, source, expected)
 }
 fn run_in(mode: Mode, source: &str, expected: &str) -> u64 {
-    let batch = Engine::builder()
+    let engine = Engine::builder()
         .mode(mode)
         .build_with_source_seed(EngineAdmissionLimits::new(limits().kernel))
         .unwrap()
         .into_complete()
+        .unwrap();
+    run_on(&engine, source, expected)
+}
+fn quotation_engine() -> Engine {
+    let admission = EngineAdmissionLimits::new(limits().kernel);
+    Engine::with_source_seed(admission)
         .unwrap()
+        .into_complete()
+        .unwrap()
+        .admit_auto_param_quotations(admission)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+}
+fn run_on(engine: &Engine, source: &str, expected: &str) -> u64 {
+    let batch = engine
         .execute_source_definitions(&[source.as_bytes()], &KVMap::new(), limits())
         .unwrap_or_else(|e| panic!("{source}\n{e:?}"))
         .into_complete()
@@ -52,11 +67,14 @@ fn proof_bearing_variants_and_recursive_cases_execute() {
 }
 #[test]
 fn function_fields_and_defaults_accept_erased_evidence() {
-    run(
+    let engine = quotation_engine();
+    run_on(
+        &engine,
         "structure Runner where\n  proof : 0 = 0 := by rfl\n  run : (n : Nat) -> n = n -> Nat\ndef r : Runner := { run := fun n h => n + 2 }\n#eval r.run 40 (by rfl)",
         "42",
     );
-    run(
+    run_on(
+        &engine,
         "structure Certified where\n  value : Nat\n  proof : value = value := by rfl\ndef c : Certified := { value := 40 }\n#eval { c with value := 42, proof := by rfl }.value",
         "42",
     );
@@ -205,23 +223,28 @@ fn direct_core_projections_share_the_post_admission_erasure_barrier() {
 #[test]
 fn fields_before_and_after_a_proof_remain_strict_but_proof_receivers_are_erased() {
     let data = "structure Certified where\n  before : Nat\n  proof : 0 = 0\n  after : Nat\ndef work (n : Nat) : Nat := match n with | .zero => 0 | .succ k => work k + 1\ndef evidence (n : Nat) : 0 = 0 := let discarded : Nat := work n; by rfl\ndef keep (h : 0 = 0) : Nat := 42\n";
-    let source = |proof: u64, before: u64, after: u64| {
+    let source = |proof: u64, before: u64, after: u64, body: &str| {
         format!(
-            "{data}#eval let c : Certified := {{ before := work {before}, proof := evidence {proof}, after := work {after} }}; 42"
+            "{data}#eval let c : Certified := {{ before := work {before}, proof := evidence {proof}, after := work {after} }}; {body}"
         )
     };
-    let cheap = run(&source(0, 0, 0), "42");
+    // An unused record disappears entirely, including both data fields.
+    let unused = run(&source(0, 0, 0, "42"), "42");
+    assert_eq!(unused, run(&source(1000000, 0, 0, "42"), "42"));
+    assert_eq!(unused, run(&source(0, 40, 60, "42"), "42"));
+    let live = "c.before + c.after";
+    let cheap = run(&source(0, 0, 0, live), "0");
     assert_eq!(
         cheap,
-        run(&source(1000000, 0, 0), "42"),
+        run(&source(1000000, 0, 0, live), "0"),
         "field evidence reached the VM"
     );
     assert!(
-        run(&source(0, 40, 60), "42") > cheap + 100,
+        run(&source(0, 40, 60, live), "100") > cheap + 100,
         "ordinary object fields were erased"
     );
     // The entire projection is a proof. Its discarded receiver computation is
-    // part of constructing evidence, unlike the strict ordinary let above.
+    // part of constructing evidence, even when the proof is passed to keep.
     let proof_projection = |n| {
         format!(
             "{data}#eval keep ({{ before := work {n}, proof := by rfl, after := work {n} }} : Certified).proof"
@@ -275,7 +298,8 @@ fn ground_proposition_parameters_and_inherited_class_defaults_execute() {
         "structure ProofBox (p : Prop) where\n  evidence : p\n  value : Nat\ndef use (p : Prop) (b : ProofBox p) : Nat := b.value\n#eval use (0 = 0) { evidence := by rfl, value := 42 }",
         "42",
     );
-    run(
+    run_on(
+        &quotation_engine(),
         "class Base where\n  value : Nat\n  proof : value = value := by rfl\nclass Child extends Base where\n  offset : Nat\ndef c : Child := { value := 40, offset := 2 }\n#eval c.value + c.offset",
         "42",
     );
@@ -336,11 +360,27 @@ fn function_child_recursion_composes_with_dependent_proof_slots() {
 }
 
 #[test]
+fn tactic_defaults_check_the_proof_when_the_field_is_filled() {
+    let base = quotation_engine();
+    let options = KVMap::new();
+    let root = base.logical_root(&options);
+    let source = b"structure Bad where\n  value : Nat\n  proof : 0 = 1 := by rfl\ndef b : Bad := { value := 42 }\n#eval b.value";
+    let error = base
+        .execute_source_definitions(&[source], &options, limits())
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            fln::EngineExecutionError::BatchCommand { index: 1, .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(root, base.logical_root(&options));
+}
+
+#[test]
 fn successful_execution_preserves_the_check_only_logical_environment() {
-    let base = Engine::with_source_seed(EngineAdmissionLimits::new(limits().kernel))
-        .unwrap()
-        .into_complete()
-        .unwrap();
+    let base = quotation_engine();
     let source = b"structure Certified where\n  value : Nat\n  proof : value = value := by rfl\ndef keep (n : Nat) (h : n = n) : Nat := n\ndef c : Certified := { value := 42 }";
     let options = KVMap::new();
     let checked = base
