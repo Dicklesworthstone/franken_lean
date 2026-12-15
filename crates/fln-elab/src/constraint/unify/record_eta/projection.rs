@@ -13,7 +13,7 @@ impl Engine<'_> {
     /// `isDefEqProjDelta` has tried quick assignment and lazy receiver delta.
     /// Once both constructors are exposed, compare only the selected fields:
     /// unrelated data (and holes in that data) must not constrain this equation.
-    pub(super) fn compare_projection_delta(
+    pub(in crate::constraint::unify) fn compare_projection_delta(
         &mut self,
         left: &Expr,
         right: &Expr,

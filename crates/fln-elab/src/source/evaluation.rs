@@ -66,7 +66,7 @@ fn eval_term(
     generated_name: &Name,
     context: &mut Context,
 ) -> Result<Typed, NatDefinitionElabError> {
-    let (term, _, _) = query_term(syntax, generated_name, context, true)?;
+    let QueryTerm { term, .. } = query_term(syntax, generated_name, context, true)?;
     let type_ = context.whnf(&term.type_)?;
     if let ExprNode::Sort { level } = type_.node() {
         if !level.is_zero() {
