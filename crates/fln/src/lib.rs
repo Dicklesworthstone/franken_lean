@@ -12143,9 +12143,8 @@ pub enum EngineExecutionError {
         index: usize,
         error: Box<EngineExecutionError>,
         /// Byte offset (file coordinates) of the command that failed, when the
-        /// caller knew it. Locates an elaboration or kernel refusal — which carry
-        /// no source position of their own — to the command's line; a parse
-        /// refusal keeps its own token-precise offset in preference.
+        /// caller knew it. Locates an elaboration or kernel refusal at the
+        /// command. A parse refusal keeps its rebased token position.
         at: Option<fln_parse::BytePos>,
     },
     StandaloneCheckRequired,
@@ -12255,19 +12254,23 @@ impl EngineExecutionError {
 
     /// The primary source byte offset this failure points at, or `None`.
     ///
-    /// A frontend refusal delegates to [`NatDefinitionFrontendError::primary_offset`]
-    /// for a token-precise byte in the original source file. A per-command failure
-    /// retains that inner position or falls back to the command's known start.
-    /// Errors with neither a token position nor a source-command start return `None`.
+    /// For a batch, prefer a file-relative parse position, then the innermost
+    /// known command start. Elaborator offsets are local to the command slice.
+    /// [`Self::lean_source_diagnostic`] translates them for display. Without a
+    /// command start, the frontend position refers to the supplied input.
     pub fn primary_source_offset(&self) -> Option<fln_parse::BytePos> {
-        match self {
-            // Prefer the inner error's own token-precise offset (a parse refusal
-            // has one) and fall back to the command-level offset the loop
-            // attached — the only position an elaboration or kernel refusal can
-            // offer.
-            Self::BatchCommand { error, at, .. } => error.primary_source_offset().or(*at),
-            Self::Frontend(error) => error.primary_offset(),
-            _ => None,
+        let mut cause = self;
+        let mut start = None;
+        while let Self::BatchCommand { error, at, .. } = cause {
+            start = at.or(start);
+            cause = error;
+        }
+        match cause {
+            Self::Frontend(NatDefinitionFrontendError::Parse(error)) => {
+                error.primary_offset().or(start)
+            }
+            Self::Frontend(error) => start.or_else(|| error.primary_offset()),
+            _ => start,
         }
     }
 

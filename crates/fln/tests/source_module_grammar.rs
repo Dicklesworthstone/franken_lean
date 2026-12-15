@@ -922,36 +922,54 @@ fn terminal_module_errors_keep_the_query_offset_and_inner_parse_position() {
         invalid.find("#check"),
         "an elaboration failure must retain the terminal command's file offset: {error:?}"
     );
+    let (at, tag, _) = error
+        .lean_source_diagnostic(fln_parse::BytePos(0))
+        .expect("the batch supplies the start of the terminal query");
+    assert_eq!(tag, "error(lean.unknownIdentifier)");
+    assert_eq!(Some(at.0), invalid.find("unknownTerminal"));
     assert_eq!(base.logical_root(&options), before);
     assert!(!base.environment().contains(&name("libValue")));
 
-    let unlocated = "-- 😀\r\nimport Lib\r\n\r\n#check (7 : )\r\n";
-    assert!(
-        with_modules(&[("Main", unlocated), ("Lib", library)], |inputs| {
-            base.check_terminal_source_modules(inputs, &name("Main"), &options, execution)
-        })
-        .is_err()
+    // Lean v4.36.0 infers Nat when the type after the colon is omitted.
+    // A second colon in the same position is a syntax error.
+    let inferred = "-- 😀\r\nimport Lib\r\n\r\n#check (7 : )\r\n";
+    let checked = with_modules(&[("Main", inferred), ("Lib", library)], |inputs| {
+        base.check_terminal_source_modules(inputs, &name("Main"), &options, execution)
+    })
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    assert_eq!(
+        checked.check.checked_type,
+        fln::Expr::const_(name("Nat"), Vec::new())
     );
     assert_eq!(base.logical_root(&options), before);
+
+    let parse_refusal = |source: &str| {
+        let error = with_modules(&[("Main", source), ("Lib", library)], |inputs| {
+            base.check_terminal_source_modules(inputs, &name("Main"), &options, execution)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                fln::EngineExecutionError::BatchCommand { error, .. }
+                    if matches!(error.as_ref(), fln::EngineExecutionError::Frontend(
+                        fln::NatDefinitionFrontendError::Parse(_)
+                    ))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(base.logical_root(&options), before);
+        error
+    };
+    parse_refusal("-- 😀\r\nimport Lib\r\n\r\n#check (7 : :)\r\n");
 
     // `#check 1 2` parses (an application, which elaboration then refuses), so the parse
     // failure is an unclosed parenthesis met by `]`. With no space before it, the pin's position
     // (the end of the previous token) and the token's own offset coincide.
     let malformed = "-- 😀\r\nimport Lib\r\n\r\n#check (1]\r\n";
-    let error = with_modules(&[("Main", malformed), ("Lib", library)], |inputs| {
-        base.check_terminal_source_modules(inputs, &name("Main"), &options, execution)
-    })
-    .unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            fln::EngineExecutionError::BatchCommand { error, .. }
-                if matches!(error.as_ref(), fln::EngineExecutionError::Frontend(
-                    fln::NatDefinitionFrontendError::Parse(_)
-                ))
-        ),
-        "{error:?}"
-    );
+    let error = parse_refusal(malformed);
     assert_eq!(
         error.primary_source_offset().map(|offset| offset.0),
         malformed.find(']'),
@@ -979,6 +997,30 @@ fn terminal_module_errors_keep_the_query_offset_and_inner_parse_position() {
             .contains(&name("libValue"))
     );
     assert_eq!(base.logical_root(&options), before);
+}
+
+#[test]
+fn terminal_check_keeps_command_and_identifier_locations_distinct() {
+    let base = engine();
+    let execution = EngineExecutionLimits::new(limits().source.admission.kernel);
+    for source in [
+        "#check missingName",
+        "-- missingName 😀\r\ndef localValue : Nat := 7\r\n#check   missingName\r\n",
+    ] {
+        let error = base
+            .check_terminal_source_command(source.as_bytes(), &KVMap::new(), execution)
+            .unwrap_err();
+        assert_eq!(
+            error.primary_source_offset().map(|at| at.0),
+            source.find("#check"),
+            "{error:?}"
+        );
+        let (at, tag, _) = error
+            .lean_source_diagnostic(fln_parse::BytePos(0))
+            .expect("a located identifier refusal");
+        assert_eq!(tag, "error(lean.unknownIdentifier)");
+        assert_eq!(Some(at.0), source.rfind("missingName"));
+    }
 }
 
 #[test]
