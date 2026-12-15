@@ -698,6 +698,16 @@ impl Context {
             self.constrain_expected_type(&term.type_, expected)?;
             return Ok(term);
         }
+        self.coerce_with_classes(term, expected)
+    }
+
+    // Keep speculative contexts off the recursive elaboration stack until
+    // there is a coercion class to try, including during Prelude bootstrap.
+    fn coerce_with_classes(
+        &mut self,
+        term: Typed,
+        expected: &Expr,
+    ) -> Result<Typed, NatDefinitionElabError> {
         let mut trial = self.clone();
         let normal = (|| {
             trial.constrain_expected_type(&term.type_, expected)?;

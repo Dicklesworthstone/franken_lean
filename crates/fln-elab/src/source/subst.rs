@@ -391,6 +391,9 @@ impl Context {
                 // Elaborate the operand first (matching Lean's `elabSubst`),
                 // keeping `self` clean until the direct `Eq.rec` succeeds so a
                 // bad motive can still fall back to `by subst; exact`.
+                // Commit by swapping the completed trial on the way out. Moving
+                // a Context at each exit reserves a separate large temporary
+                // per exit in debug builds, even while elaborating nested ▸.
                 let mut op_trial = self.clone();
                 let op_result =
                     op_trial.substitution_operand(operand, &operand_expected, &oriented, &proof);
@@ -409,7 +412,7 @@ impl Context {
                             op_trial.txn.budget.heartbeats_consumed;
                         match direct {
                             Ok(result) => {
-                                *self = op_trial;
+                                std::mem::swap(self, &mut op_trial);
                                 Ok(result)
                             }
                             Err(NatDefinitionElabError::Inference(
@@ -437,7 +440,7 @@ impl Context {
                                     self.txn.budget.heartbeats_consumed =
                                         op_trial.txn.budget.heartbeats_consumed;
                                     let result = fallback?;
-                                    *self = op_trial;
+                                    std::mem::swap(self, &mut op_trial);
                                     return Ok(result);
                                 }
                                 if !trial_clean
@@ -468,7 +471,7 @@ impl Context {
                             )
                         ) =>
                     {
-                        *self = op_trial;
+                        std::mem::swap(self, &mut op_trial);
                         Err(error)
                     }
                     Err(error) if is_subst_non_recoverable(&error) => Err(error),
@@ -524,7 +527,7 @@ impl Context {
                                             infer_trial.txn.budget.heartbeats_consumed;
                                         match res {
                                             Ok(result) => {
-                                                *self = infer_trial;
+                                                std::mem::swap(self, &mut infer_trial);
                                                 return Ok(result);
                                             }
                                             Err(err) if is_subst_non_recoverable(&err) => {
@@ -534,7 +537,7 @@ impl Context {
                                                         SourceInferenceError::ObservationComplete
                                                     )
                                                 ) {
-                                                    *self = infer_trial;
+                                                    std::mem::swap(self, &mut infer_trial);
                                                 }
                                                 return Err(err);
                                             }
@@ -549,7 +552,7 @@ impl Context {
                                                 SourceInferenceError::ObservationComplete
                                             )
                                         ) {
-                                            *self = infer_trial;
+                                            std::mem::swap(self, &mut infer_trial);
                                         }
                                         return Err(err);
                                     }
