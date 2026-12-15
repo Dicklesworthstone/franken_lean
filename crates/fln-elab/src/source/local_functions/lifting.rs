@@ -253,6 +253,7 @@ impl Context {
                     && self.allow_auxiliary_declarations
                     && !self.private_definition_body
                     && !self.private_instance_body
+                    && !self.auxiliary_declarations_are_private()
                     && !helper_def.base.name.to_display_string().starts_with("_fln")
                     && let Some(body_syntax) = body_syntaxes.get(&helper_def.base.name)
                 {

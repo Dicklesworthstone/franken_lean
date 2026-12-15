@@ -178,6 +178,14 @@ impl Context {
         cx.native = self.native.clone();
         cx.private_decl_world = self.private_decl_world.clone();
         cx.protected_declarations = self.protected_declarations.clone();
+        cx.aux_names = self.aux_names.clone();
+        cx.header_aux_names = self.header_aux_names.clone();
+        cx.aux_lemma_cache = self.aux_lemma_cache.clone();
+        cx.private_auxiliary_declarations = self.private_auxiliary_declarations;
+        cx.auxiliary_visibility = self.auxiliary_visibility.clone();
+        cx.inline_matcher_as_auxiliary = self.inline_matcher_as_auxiliary;
+        let prior_aux_len = self.auxiliary_declarations.len();
+        cx.auxiliary_declarations = self.auxiliary_declarations.clone();
         cx.txn.budget = self.txn.budget.clone();
         cx.txn.lctx = LocalContext::new();
         cx.level_params = definition.base.level_params.clone();
@@ -192,7 +200,28 @@ impl Context {
         self.txn.budget.heartbeats_consumed = cx.txn.budget.heartbeats_consumed;
         let result = super::macro_replay::capture_result(result)?;
         work?;
-        Ok(result.flatten())
+        let captured = result.flatten();
+        if captured.is_some()
+            && (cx.auxiliary_declarations.len() > prior_aux_len || cx.matcher_state.is_some())
+        {
+            self.txn.env = cx.txn.env;
+            self.auxiliary_declarations
+                .extend(cx.auxiliary_declarations.drain(prior_aux_len..));
+            self.auxiliary_visibility = cx.auxiliary_visibility;
+            self.private_decl_world = cx.private_decl_world;
+            self.aux_names = cx.aux_names;
+            self.header_aux_names = cx.header_aux_names;
+            self.aux_lemma_cache = cx.aux_lemma_cache;
+            self.noncomputable_definition |= cx.noncomputable_definition;
+            if let Some(cx_matchers) = cx.matcher_state {
+                self.matcher_state
+                    .get_or_insert_with(|| Box::new(MatcherState::default()))
+                    .matchers
+                    .extend(cx_matchers.matchers);
+            }
+            self.clear_world_caches();
+        }
+        Ok(captured)
     }
 
     fn capture(

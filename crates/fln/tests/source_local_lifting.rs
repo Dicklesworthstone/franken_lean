@@ -618,6 +618,11 @@ public def hiddenIter (n : Nat) : Nat :=
     | _, .zero => acc
     | _, .succ k => go (acc + secret) k
   go 0 n
+
+public def hiddenMatch (n : Nat) : Nat :=
+  match n with
+  | .zero => secret
+  | .succ k => k
 "#;
     let mod_checked = with_unit
         .check_source_modules(

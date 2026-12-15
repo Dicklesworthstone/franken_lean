@@ -25,6 +25,7 @@ impl Context {
             && self.declaration_header_probe.is_none()
             && !self.private_definition_body
             && !self.private_instance_body
+            && !self.private_auxiliary_declarations
             && self.root_def_match_syntax != Some(std::ptr::from_ref(original).addr())
             && self.txn.env.contains(&name("Unit"))
             && self.txn.env.contains(&name("Unit.unit"))
@@ -46,6 +47,7 @@ impl Context {
             || self.declaration_header_probe.is_some()
             || self.private_definition_body
             || self.private_instance_body
+            || self.private_auxiliary_declarations
         {
             return Ok(None);
         }

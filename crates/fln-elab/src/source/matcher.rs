@@ -78,9 +78,6 @@ pub struct Matcher {
     /// Its declaration; absent when an earlier matcher of the same shape is shared.
     pub declaration: Option<DefinitionVal>,
     pub info: journal::Row,
-    /// `bootstrap.genMatcherCode` at creation time (`Lean/Meta/Match/Match.lean:1096,1127`):
-    /// when `true` (default), `mkMatcherAuxDefinition` tags the matcher `@[inline]`.
-    pub compile: bool,
 }
 
 /// The matcher and the definition's value applying it.
@@ -501,7 +498,9 @@ impl Context {
         result: &Expr,
         arms: &[Arm],
     ) -> Result<Option<(Matcher, Expr)>, NatDefinitionElabError> {
-        if !self.allow_auxiliary_declarations || owner_name.to_display_string().starts_with("_fln")
+        if !self.allow_auxiliary_declarations
+            || self.private_auxiliary_declarations
+            || owner_name.to_display_string().starts_with("_fln")
         {
             return Ok(None);
         }
@@ -808,12 +807,17 @@ impl Context {
             return Ok(None);
         }
         let key = erase_names(&value, &level_params);
+        let compile = self.txn.options.get_bool(
+            &Name::from_components(["bootstrap", "genMatcherCode"]),
+            true,
+        );
         let is_private_def = owner_name.to_display_string().starts_with("_private");
         // In module mode, a public definition cannot reuse a private matcher
         // (`Match.lean:1101-1107`). Outside module mode, private matchers are
         // visible in the same file, so `pv.match_1` can be shared by later defs.
         let shared = journal::read(&self.txn.env)?.into_iter().find(|row| {
             row.key == key
+                && row.compile == compile
                 && !(self.source_scope.private_module.is_some()
                     && !is_private_def
                     && row.matcher.to_display_string().starts_with("_private"))
@@ -854,6 +858,7 @@ impl Context {
             num_discrs: discriminants.len(),
             alt_fields: arms.iter().map(|arm| arm.fields.len()).collect(),
             u_elim_pos,
+            compile,
             key,
         };
         // The call-site application: the matcher at the enclosing universes and the motive's,
@@ -911,18 +916,7 @@ impl Context {
             };
             application = Expr::app(application, alternative);
         }
-        let compile = self.txn.options.get_bool(
-            &Name::from_components(["bootstrap", "genMatcherCode"]),
-            true,
-        );
-        Ok(Some((
-            Matcher {
-                declaration,
-                info,
-                compile,
-            },
-            application,
-        )))
+        Ok(Some((Matcher { declaration, info }, application)))
     }
 
     fn instantiate_level(&mut self, level: &Level) -> Result<Level, NatDefinitionElabError> {

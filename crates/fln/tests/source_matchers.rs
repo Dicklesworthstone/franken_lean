@@ -703,6 +703,16 @@ def wildVec {A : Type} (k : Nat) {n : Nat} (xs : Vec A n) : Bool :=
 def first {A : Type} {n : Nat} : Vec A (Nat.succ n) → A
   | Vec.cons x _ => x
 
+def firstNonEmpty {A : Type} (n : Nat) (xs : Vec A n) (h : n = 0 → False) : A :=
+  match xs, h with
+  | Vec.nil, h => False.elim (h (by rfl))
+  | Vec.cons x _, _ => x
+
+def nestedInIndexedArm {A : Type} (n : Nat) (xs : Vec A n) (k : Nat) : Nat :=
+  match xs with
+  | Vec.nil => match k with | Nat.zero => 0 | Nat.succ m => m
+  | Vec.cons _ _ => k
+
 inductive Tree : Nat → Type where
   | leaf : Nat → Tree 0
   | node : ((n : Nat) → Tree n) → Tree 1
@@ -745,6 +755,12 @@ theorem isNil_nil : isNil (Vec.nil : Vec Nat 0) = true := rfl
 theorem isNil_cons : isNil (Vec.cons 1 Vec.nil) = false := rfl
 theorem wildVec_zero {A : Type} {n : Nat} (xs : Vec A n) : wildVec 0 xs = true := wildVec.eq_1 xs
 theorem first_cons : first (Vec.cons 9 Vec.nil) = 9 := rfl
+theorem firstNonEmpty_cons (h : 1 = 0 → False) :
+    firstNonEmpty 1 (Vec.cons 40 Vec.nil) h = 40 := rfl
+theorem nestedInIndexedArm_nil :
+    nestedInIndexedArm (A := Nat) 0 Vec.nil 4 = 3 := rfl
+theorem nestedInIndexedArm_cons :
+    nestedInIndexedArm 1 (Vec.cons 9 Vec.nil) 7 = 7 := rfl
 theorem mapTree_leaf (f : Nat → Nat) (x : Nat) :
     mapTree f (Tree.leaf x) = Tree.leaf (f x) := mapTree.eq_1 f x
 theorem mapTree_node (f : Nat → Nat) (g : (n : Nat) → Tree n) :
@@ -824,6 +840,21 @@ theorem taggedTrace_step {A : Type} {P : A → Type} (a : A) (v : P a) (tag : Bo
         .unwrap()
         .expect("wildVec.match_1 must be declared");
     assert_eq!((wild_vec_row.num_params, wild_vec_row.num_discrs), (2, 2));
+
+    // A captured match whose arm RHS runs a tactic block (`by rfl`) must keep the enclosing
+    // body's `aux_names` (never misclassifying it as a header proof) and propagate any real
+    // auxiliary declarations / nested inline matchers created during capture.
+    let first_non_empty_row =
+        fln_elab::source::matcher::journal::find(env, &name("firstNonEmpty.match_1"))
+            .unwrap()
+            .expect("firstNonEmpty.match_1 must be declared");
+    assert_eq!(first_non_empty_row.num_discrs, 3);
+    assert!(env.find(&name("firstNonEmpty")).is_some());
+    assert!(
+        fln_elab::source::matcher::journal::find(env, &name("nestedInIndexedArm.match_1"))
+            .unwrap()
+            .is_some()
+    );
 
     // Higher-order indexed inductive (`Tree`).
     let map_tree_row = fln_elab::source::matcher::journal::find(env, &name("mapTree.match_1"))
