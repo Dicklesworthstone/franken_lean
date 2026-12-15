@@ -435,7 +435,7 @@ impl Context {
                 assert!(report.awakened.is_empty(), "private source queue");
                 Ok(true)
             }
-            Err(UnificationError::Deferred(_)) => Ok(false),
+            Err(UnificationError::Deferred(_) | UnificationError::NatOffsetMismatch) => Ok(false),
             Err(UnificationError::AssignmentCheck { outcome, .. })
                 if matches!(*outcome, Outcome::Complete(Verdict::Rejected { .. })) =>
             {

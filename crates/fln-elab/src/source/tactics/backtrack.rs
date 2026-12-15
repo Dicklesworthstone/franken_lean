@@ -236,6 +236,7 @@ pub(in crate::source) fn recoverable(problem: &NatDefinitionElabError) -> bool {
         ) => true,
         NatDefinitionElabError::Inference(SourceInferenceError::Unification(reason)) => {
             match reason.as_ref() {
+                UnificationError::NatOffsetMismatch => true,
                 UnificationError::Deferred(reason) => !matches!(
                     reason,
                     crate::constraint::unify::UnificationDeferred::InvalidLocalContext

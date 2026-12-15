@@ -281,6 +281,7 @@ pub(super) fn nonmatch(error: &NatDefinitionElabError) -> bool {
     };
     match error.as_ref() {
         UnificationError::Deferred(_)
+        | UnificationError::NatOffsetMismatch
         | UnificationError::Metavariable(MetavarError::OccursCheckFailed { .. }) => true,
         UnificationError::AssignmentCheck { outcome, .. } => matches!(
             outcome.as_ref(),

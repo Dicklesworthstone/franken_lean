@@ -2088,6 +2088,49 @@ fn implicit_argument_comparisons_raise_transparency_only_inside_the_binder() {
 }
 
 #[test]
+fn class_offsets_refute_impossible_equations_without_postponing_the_batch() {
+    let mut initial = class_offset_transaction();
+    let x = local(&mut initial, "offsetBase", nat());
+    let assigned = natural(&mut initial, "beforeRefutation", nat());
+    let canonical = Expr::const_(name("instAddNat"), vec![]);
+    for impossible in [
+        numeral(1),
+        successor(x.clone()),
+        class_add(canonical.clone(), x.clone(), false),
+        class_add(hadd_dictionary(canonical, Level::zero()), x.clone(), true),
+    ] {
+        let zero = numeral(0);
+        for (left, right) in [(&impossible, &zero), (&zero, &impossible)] {
+            // A blocked equation must not hide a later decisive answer, and
+            // a refutation must not publish an earlier assignment.
+            let mut txn = initial.clone();
+            let equations = [
+                (Expr::mvar(assigned.clone()), numeral(8)),
+                (x.clone(), numeral(7)),
+                (left.clone(), right.clone()),
+            ];
+            let result = txn.unify_many_with(&equations, class_offset_budget(), &|| false);
+            assert!(
+                matches!(result, Err(UnificationError::NatOffsetMismatch)),
+                "{left:?} vs {right:?}: {result:?}"
+            );
+            assert_semantics_unchanged(&txn, &initial);
+            assert!(matches!(
+                txn.unify_many_with(&equations, class_offset_budget(), &|| true),
+                Err(UnificationError::Cancelled)
+            ));
+            assert_semantics_unchanged(&txn, &initial);
+        }
+    }
+    assert!(matches!(
+        initial.unify(&x, &numeral(7), class_offset_budget()),
+        Err(UnificationError::Deferred(
+            UnificationDeferred::UnsupportedEquation
+        ))
+    ));
+}
+
+#[test]
 fn class_offsets_compare_instance_aliases_at_instances_transparency() {
     use fln_elab::reducibility::Reducibility;
     for status in [

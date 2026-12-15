@@ -146,6 +146,10 @@ pub enum UnificationDeferred {
 #[derive(Debug, Clone, PartialEq)]
 pub enum UnificationError {
     Deferred(UnificationDeferred),
+    /// The canonical Nat comparison decided false. Retrying after other
+    /// assignments cannot solve this equation. A speculative match can
+    /// still backtrack to another candidate.
+    NatOffsetMismatch,
     Cancelled,
     StepLimit {
         limit: u64,
@@ -184,6 +188,7 @@ impl std::fmt::Display for UnificationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Deferred(reason) => write!(f, "unification deferred: {reason:?}"),
+            Self::NatOffsetMismatch => write!(f, "natural number offsets cannot be equal"),
             Self::Cancelled => write!(f, "unification cancelled"),
             Self::StepLimit { limit } => write!(f, "unification step limit {limit} reached"),
             Self::NodeLimit { limit } => write!(f, "unification node limit {limit} reached"),
@@ -2066,9 +2071,7 @@ impl Engine<'_> {
         match self.class_offset_equation(left, right, locals)? {
             reduce::ClassOffset::Undecided => Ok(false),
             reduce::ClassOffset::Equal => Ok(true),
-            reduce::ClassOffset::Refuted => Err(UnificationError::Deferred(
-                UnificationDeferred::UnsupportedEquation,
-            )),
+            reduce::ClassOffset::Refuted => Err(UnificationError::NatOffsetMismatch),
             reduce::ClassOffset::Equation(left, right) => {
                 pending.push_front((left, right, locals.clone()));
                 Ok(true)

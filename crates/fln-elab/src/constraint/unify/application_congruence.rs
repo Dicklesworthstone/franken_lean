@@ -683,6 +683,7 @@ impl Engine<'_> {
                 let recoverable = matches!(
                     &error,
                     UnificationError::Deferred(_)
+                        | UnificationError::NatOffsetMismatch
                         | UnificationError::Metavariable(MetavarError::OccursCheckFailed { .. })
                 ) || matches!(
                     &error,
@@ -798,6 +799,7 @@ impl Engine<'_> {
                 Ok(true)
             }
             Err(UnificationError::Deferred(_))
+            | Err(UnificationError::NatOffsetMismatch)
             // This zero is the query's deliberate freeze, not exhaustion of
             // the caller's assignment allowance.
             | Err(UnificationError::AssignmentLimit { limit: 0 })

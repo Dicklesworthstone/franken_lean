@@ -87,6 +87,19 @@ fn ours(lib: &Path, root: &Path, name: &str) -> (i32, String, String) {
 /// `(file, program, the pin's stdout)`: programs the pin accepts.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        r#"OffsetBacktracking.lean"#,
+        r#"prelude
+import Init.Core
+example (n : Nat) (h : n = 1) (_bad : n = 2) : n = 1 := by
+  with_reducible assumption
+example (n : Nat) (h : n = 1) (_bad : n = 2) : n = 1 := by
+  with_reducible first | exact _bad | exact h
+abbrev ignoreNat (_ : Nat) := 3
+example : ignoreNat 1 = ignoreNat 2 := by with_reducible rfl
+"#,
+        r#""#,
+    ),
+    (
         r#"RedRflAbbrev.lean"#,
         r#"prelude
 import Init.Core
@@ -210,6 +223,22 @@ fn transparency_scopes_unfold_what_the_pin_unfolds() {
 
 /// `(file, program, this engine's reason)`: programs the pin rejects.
 const REFUSED: &[(&str, &str, &str)] = &[
+    (
+        r#"OffsetUnderflow.lean"#,
+        r#"prelude
+import Init.Core
+example (n : Nat) : n + 1 = 0 := by with_reducible rfl
+"#,
+        r#"elaboration refused source: natural number offsets cannot be equal"#,
+    ),
+    (
+        r#"UnequalLiterals.lean"#,
+        r#"prelude
+import Init.Core
+example : (2 : Nat) = 3 := by with_reducible rfl
+"#,
+        r#"elaboration refused source: natural number offsets cannot be equal"#,
+    ),
     (
         r#"RedRflDefRefused.lean"#,
         r#"prelude
