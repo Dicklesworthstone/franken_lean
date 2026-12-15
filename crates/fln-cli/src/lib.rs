@@ -12358,8 +12358,12 @@ impl TrustSurfaceError {
     fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
+            // Trust queries cannot decode the dependency graph without the
+            // complete module. Keep their wire class for missing parts even
+            // though check-olean reports this as an input error.
+            Self::Decode(fln::OleanCheckError::MissingCompanionParts { .. })
+            | Self::MissingImports { .. } => "decode",
             Self::Decode(error) => check_olean_error_disposition(error).0,
-            Self::MissingImports { .. } => "decode",
             Self::DuplicateModule(_)
             | Self::DuplicateConstant { .. }
             | Self::EmptySet
@@ -19531,10 +19535,8 @@ mod tests {
     use std::io::Cursor;
     use std::path::{Path, PathBuf};
 
-    const PINNED_OLEAN: &[u8] =
-        include_bytes!("../../../tribunal/fixtures/c3/Init.BinderNameHint.olean");
-    const SECOND_PINNED_OLEAN: &[u8] =
-        include_bytes!("../../../tribunal/fixtures/c3/Init.SizeOfLemmas.olean");
+    const BINDER_HINT: &str = "Init.BinderNameHint.olean";
+    const SIZE_LEMMAS: &str = "Init.SizeOfLemmas.olean";
     const PINNED_ILEAN_HEX: &str = include_str!("../../fln-olean/tests/corpus/ilean_probe.hex");
     const OLD_STRING_FLBC: &[u8] = b"FLNFLBC\0\x08\0\x0d\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\x02\0\0\0\x01\0\0\x02\0\0\0hi\x0d\0\0";
 
@@ -19579,6 +19581,17 @@ mod tests {
             .find(|candidate| candidate.join("crates/fln-cli/Cargo.toml").is_file())
             .expect("the test is invoked from inside the FrankenLean workspace");
         root.join(relative)
+    }
+
+    // The unversioned C3 directory holds historical inputs. Use the same
+    // release for in-memory and path-based tests, including directory walks.
+    fn pinned_c3() -> PathBuf {
+        repository_path("tribunal/fixtures/c3").join(fln::OLEAN_PIN_TAG)
+    }
+
+    fn pinned_olean(name: &str) -> Vec<u8> {
+        let path = pinned_c3().join(name);
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
     }
 
     fn pinned_ilean_bytes() -> Vec<u8> {
@@ -19862,14 +19875,40 @@ mod tests {
     }
 
     #[test]
+    fn archived_c3_inputs_stop_at_the_header_before_inspection_or_rebuild() {
+        for name in ["Init.olean", BINDER_HINT, SIZE_LEMMAS] {
+            let archived = repository_path("tribunal/fixtures/c3").join(name);
+            let bytes = std::fs::read(archived).unwrap();
+            for (output, class) in [
+                (
+                    inspect_olean_bytes(&bytes, bytes.len(), true, false),
+                    "decode",
+                ),
+                (
+                    verify_olean_rebuild_bytes(&bytes, bytes.len(), true),
+                    "header",
+                ),
+            ] {
+                assert_eq!(output.exit_code, 1, "{name}: {}", output.stderr);
+                assert!(output.stdout.is_empty());
+                assert!(output.stderr.contains(&format!(r#""class":"{class}""#)));
+                assert!(output.stderr.contains("incompatible .olean header"));
+                assert!(output.stderr.contains("4.32.0"));
+                assert!(output.stderr.contains(fln::OLEAN_PIN_TAG));
+            }
+        }
+    }
+
+    #[test]
     fn olean_inspect_reports_a_real_pinned_artifact_in_human_and_robot_forms() {
-        let human = inspect_olean_bytes(PINNED_OLEAN, PINNED_OLEAN.len(), false, false);
+        let bytes = pinned_olean(BINDER_HINT);
+        let human = inspect_olean_bytes(&bytes, bytes.len(), false, false);
         assert_eq!(human.exit_code, 0, "{}", human.stderr);
         assert!(human.stderr.is_empty());
         assert!(human.stdout.contains("pinned .olean audit: complete"));
         assert!(human.stdout.contains("constants: 2\n"));
 
-        let robot = inspect_olean_bytes(PINNED_OLEAN, PINNED_OLEAN.len(), true, false);
+        let robot = inspect_olean_bytes(&bytes, bytes.len(), true, false);
         assert_eq!(robot.exit_code, 0, "{}", robot.stderr);
         assert!(robot.stderr.is_empty());
         assert!(
@@ -20117,7 +20156,9 @@ mod tests {
 
     #[test]
     fn olean_diff_separates_byte_identity_from_decoded_semantic_changes() {
-        let identical = diff_olean_bytes(PINNED_OLEAN, PINNED_OLEAN, PINNED_OLEAN.len() * 2, true);
+        let first = pinned_olean(BINDER_HINT);
+        let second = pinned_olean(SIZE_LEMMAS);
+        let identical = diff_olean_bytes(&first, &first, first.len() * 2, true);
         assert_eq!(identical.exit_code, 0, "{}", identical.stderr);
         assert!(identical.stderr.is_empty());
         assert!(
@@ -20131,24 +20172,14 @@ mod tests {
         assert!(identical.stdout.contains("\"changes\":[]"));
         assert!(identical.stdout.contains("\"omittedChanges\":0"));
 
-        let changed = diff_olean_bytes(
-            PINNED_OLEAN,
-            SECOND_PINNED_OLEAN,
-            PINNED_OLEAN.len() + SECOND_PINNED_OLEAN.len(),
-            true,
-        );
+        let changed = diff_olean_bytes(&first, &second, first.len() + second.len(), true);
         assert_eq!(changed.exit_code, 0, "{}", changed.stderr);
         assert!(changed.stderr.is_empty());
         assert!(changed.stdout.contains("\"byteIdentity\":false"));
         assert!(changed.stdout.contains("\"semanticIdentity\":false"));
         assert!(!changed.stdout.contains("\"changes\":[]"));
 
-        let human = diff_olean_bytes(
-            PINNED_OLEAN,
-            SECOND_PINNED_OLEAN,
-            PINNED_OLEAN.len() + SECOND_PINNED_OLEAN.len(),
-            false,
-        );
+        let human = diff_olean_bytes(&first, &second, first.len() + second.len(), false);
         assert_eq!(human.exit_code, 0, "{}", human.stderr);
         assert!(human.stderr.is_empty());
         assert!(
@@ -20162,8 +20193,8 @@ mod tests {
             OsString::from("olean"),
             OsString::from("diff"),
             OsString::from("--json"),
-            repository_path("tribunal/fixtures/c3/Init.BinderNameHint.olean").into_os_string(),
-            repository_path("tribunal/fixtures/c3/Init.SizeOfLemmas.olean").into_os_string(),
+            pinned_c3().join(BINDER_HINT).into_os_string(),
+            pinned_c3().join(SIZE_LEMMAS).into_os_string(),
         ]);
         assert_eq!(wired.exit_code, 0, "{}", wired.stderr);
         assert!(wired.stderr.is_empty());
@@ -20232,26 +20263,18 @@ mod tests {
 
     #[test]
     fn olean_diff_preserves_side_and_resource_failures_as_non_authority() {
-        let mut corrupt = SECOND_PINNED_OLEAN.to_vec();
+        let first = pinned_olean(BINDER_HINT);
+        let second = pinned_olean(SIZE_LEMMAS);
+        let mut corrupt = second.clone();
         corrupt[0] ^= 0xff;
-        let malformed = diff_olean_bytes(
-            PINNED_OLEAN,
-            &corrupt,
-            PINNED_OLEAN.len() + corrupt.len(),
-            true,
-        );
+        let malformed = diff_olean_bytes(&first, &corrupt, first.len() + corrupt.len(), true);
         assert_eq!(malformed.exit_code, 1);
         assert!(malformed.stdout.is_empty());
         assert!(malformed.stderr.contains("\"authority\":false"));
         assert!(malformed.stderr.contains("\"class\":\"decode\""));
         assert!(malformed.stderr.contains("right artifact"));
 
-        let exhausted = diff_olean_bytes(
-            PINNED_OLEAN,
-            SECOND_PINNED_OLEAN,
-            PINNED_OLEAN.len() + SECOND_PINNED_OLEAN.len() - 1,
-            true,
-        );
+        let exhausted = diff_olean_bytes(&first, &second, first.len() + second.len() - 1, true);
         assert_eq!(exhausted.exit_code, 3);
         assert!(exhausted.stdout.is_empty());
         assert!(exhausted.stderr.contains("\"authority\":false"));
@@ -20260,11 +20283,9 @@ mod tests {
 
     #[test]
     fn olean_diff_detects_same_name_changes_and_observable_constant_order() {
-        let left = fln::decode_olean_artifact(
-            PINNED_OLEAN,
-            fln::OleanDecodeLimits::new(PINNED_OLEAN.len()),
-        )
-        .expect("decode the real pinned diff fixture");
+        let bytes = pinned_olean(BINDER_HINT);
+        let left = fln::decode_olean_artifact(&bytes, fln::OleanDecodeLimits::new(bytes.len()))
+            .expect("decode the real pinned diff fixture");
         let mut changed = left.clone();
         let first = changed.constants.first_mut();
         assert!(
@@ -20282,7 +20303,7 @@ mod tests {
             return;
         };
         definition.safety = fln::DefinitionSafety::Unsafe;
-        let summary = super::compare_decoded_oleans(PINNED_OLEAN, &left, PINNED_OLEAN, &changed)
+        let summary = super::compare_decoded_oleans(&bytes, &left, &bytes, &changed)
             .expect("compare the planted same-name semantic change");
         assert!(summary.byte_identity);
         assert!(!summary.semantic_identity());
@@ -20295,9 +20316,8 @@ mod tests {
 
         let mut reordered = left.clone();
         reordered.constants.swap(0, 1);
-        let order_summary =
-            super::compare_decoded_oleans(PINNED_OLEAN, &left, PINNED_OLEAN, &reordered)
-                .expect("compare the planted constant-order change");
+        let order_summary = super::compare_decoded_oleans(&bytes, &left, &bytes, &reordered)
+            .expect("compare the planted constant-order change");
         assert!(!order_summary.constant_sequence_identity);
         assert!(!order_summary.semantic_identity());
         assert!(order_summary.changes.is_empty());
@@ -20623,7 +20643,7 @@ mod tests {
 
     #[test]
     fn check_olean_path_wiring_refuses_a_module_system_public_part_without_companions() {
-        let artifact = repository_path("tribunal/fixtures/c3/Init.BinderNameHint.olean");
+        let artifact = pinned_c3().join(BINDER_HINT);
         let imported = run([
             OsString::from("check-olean"),
             OsString::from("--json"),
@@ -20643,7 +20663,7 @@ mod tests {
         assert!(missing.stderr.contains("check-olean requires PATH"));
         let extra = run([
             OsString::from("check-olean"),
-            repository_path("tribunal/fixtures/c3/Init.BinderNameHint.olean").into_os_string(),
+            pinned_c3().join(BINDER_HINT).into_os_string(),
             OsString::from("second.olean"),
         ]);
         assert_eq!(extra.exit_code, 1);
@@ -20700,7 +20720,7 @@ mod tests {
             "Init.Prelude"
         );
 
-        let fixture_directory = repository_path("tribunal/fixtures/c3");
+        let fixture_directory = pinned_c3();
         let traversed = run([
             OsString::from("check-olean"),
             OsString::from("--json"),
@@ -20718,7 +20738,7 @@ mod tests {
 
     #[test]
     fn olean_inspect_preserves_corruption_as_a_typed_robot_error() {
-        let mut bytes = PINNED_OLEAN.to_vec();
+        let mut bytes = pinned_olean(BINDER_HINT);
         bytes[0] ^= u8::MAX;
 
         let output = inspect_olean_bytes(&bytes, bytes.len(), true, false);
@@ -20731,7 +20751,7 @@ mod tests {
 
     #[test]
     fn olean_verify_rebuild_rederives_real_bytes_in_human_and_robot_forms() {
-        let artifact = repository_path("tribunal/fixtures/c3/Init.BinderNameHint.olean");
+        let artifact = pinned_c3().join(BINDER_HINT);
         let human = run([
             OsString::from("olean"),
             OsString::from("verify-rebuild"),
@@ -20767,7 +20787,8 @@ mod tests {
 
     #[test]
     fn olean_verify_rebuild_preserves_corruption_and_resource_stops() {
-        let mut corrupted = PINNED_OLEAN.to_vec();
+        let bytes = pinned_olean(BINDER_HINT);
+        let mut corrupted = bytes.clone();
         corrupted[0] ^= u8::MAX;
         let invalid = verify_olean_rebuild_bytes(&corrupted, corrupted.len(), true);
         assert_eq!(invalid.exit_code, 1);
@@ -20775,7 +20796,7 @@ mod tests {
         assert!(invalid.stderr.contains("\"class\":\"rebuild\""));
         assert!(invalid.stderr.contains("bad magic (not an olean file)"));
 
-        let exhausted = verify_olean_rebuild_bytes(PINNED_OLEAN, PINNED_OLEAN.len() - 1, true);
+        let exhausted = verify_olean_rebuild_bytes(&bytes, bytes.len() - 1, true);
         assert_eq!(exhausted.exit_code, 3);
         assert!(exhausted.stdout.is_empty());
         assert!(exhausted.stderr.contains("\"class\":\"resource\""));
@@ -20844,7 +20865,8 @@ mod tests {
         assert!(error.to_string().contains("16-byte input limit"));
         assert!(error.to_string().contains("17 bytes"));
 
-        let output = inspect_olean_bytes(PINNED_OLEAN, PINNED_OLEAN.len() - 1, true, false);
+        let bytes = pinned_olean(BINDER_HINT);
+        let output = inspect_olean_bytes(&bytes, bytes.len() - 1, true, false);
         assert_eq!(output.exit_code, 3);
         assert!(output.stdout.is_empty());
         assert!(output.stderr.contains("\"class\":\"resource\""));
@@ -22924,6 +22946,11 @@ mod tests {
                 why_trusts("Absent", &file, &[], 1_000_000, 10, None, true),
             ] {
                 assert_eq!(output.exit_code, 1);
+                assert!(
+                    output.stderr.contains(r#""class":"decode""#),
+                    "{}",
+                    output.stderr
+                );
                 assert!(output.stderr.contains(expected), "{}", output.stderr);
                 assert!(output.stdout.is_empty());
             }
@@ -22933,6 +22960,11 @@ mod tests {
         std::fs::write(directory.join("Exported.olean"), &bytes).unwrap();
         let output = why_trusts("Absent", &directory, &[], 1_000_000, 10, None, true);
         assert_eq!(output.exit_code, 1);
+        assert!(
+            output.stderr.contains(r#""class":"decode""#),
+            "{}",
+            output.stderr
+        );
         assert!(output.stderr.contains(".olean.server and .olean.private"));
     }
 
@@ -23437,7 +23469,7 @@ mod tests {
 
     #[test]
     fn trust_surface_refuses_incomplete_module_system_and_stray_companion_parts() {
-        let incomplete = repository_path("tribunal/fixtures/c3/Init.BinderNameHint.olean");
+        let incomplete = pinned_c3().join(BINDER_HINT);
         let why_missing = run([
             OsString::from("why-trusts"),
             OsString::from("--json"),
@@ -23618,9 +23650,7 @@ mod tests {
     /// `failed` count.
     #[test]
     fn a_decode_budget_stop_renders_as_inconclusive_with_its_allowance() {
-        let fixture = fln_core::checked_workspace_root!()
-            .join("tribunal/fixtures/c3/Init.SizeOfLemmas.olean");
-        let bytes = std::fs::read(&fixture).expect("the C3 fixture is checked in");
+        let bytes = pinned_olean(SIZE_LEMMAS);
         let name = fln::Name::from_components(["Init", "SizeOfLemmas"]);
         let inputs = [fln::OleanModuleInput {
             name: &name,
