@@ -285,9 +285,13 @@ fn non_module_public_macros_collect_pending_definitions_and_fallback_cleanly() {
     // app unexpander; macros, macro_rules, local notations, and duplicate-variable
     // notations do not.
     let mut unexp = SourceGrammar::for_header(Some(&module), false, false, &[]);
-    let resolve_double = |ident: &Name| {
+    let resolve_foo = |ident: &Name| {
         if *ident == Name::from_components(["double"]) {
             Resolution::Global(Name::from_components(["Foo", "double"]))
+        } else if *ident == Name::from_components(["zero"]) {
+            Resolution::Global(Name::from_components(["Foo", "zero"]))
+        } else if *ident == Name::from_components(["addPair"]) {
+            Resolution::Global(Name::from_components(["Foo", "addPair"]))
         } else {
             Resolution::Nothing
         }
@@ -296,11 +300,12 @@ fn non_module_public_macros_collect_pending_definitions_and_fallback_cleanly() {
         unexp
             .declare(
                 r#"notation "⟪" n "⟫" => double n"#.as_bytes(),
-                resolve_double,
+                resolve_foo,
                 |_| false,
             )
             .unwrap()
     );
+    assert_eq!(unexp.pending_macros.len(), 1);
     assert_eq!(unexp.pending_unexpanders.len(), 1);
     assert_eq!(
         unexp.pending_unexpanders[0].2.head,
@@ -318,24 +323,114 @@ fn non_module_public_macros_collect_pending_definitions_and_fallback_cleanly() {
         generated_name,
         Name::from_components(["_aux_UserMacro___unexpand_Foo_double_1"])
     );
+    // 0-ary notation collects both a macro rule and a 0-ary unexpander.
     assert!(
         unexp
             .declare(
-                r#"notation "dup" n => double n n"#.as_bytes(),
-                resolve_double,
+                r#"notation "∅₀" => zero"#.as_bytes(),
+                resolve_foo,
+                |_| false
+            )
+            .unwrap()
+    );
+    assert_eq!(unexp.pending_macros.len(), 1);
+    assert_eq!(unexp.pending_unexpanders.len(), 1);
+    assert_eq!(
+        unexp.pending_unexpanders[0].2.head,
+        Name::from_components(["Foo", "zero"])
+    );
+    assert_eq!(unexp.pending_unexpanders[0].2.arity, 0);
+    // 2-ary infixl mixfix collects both a macro rule and an arity-2 unexpander.
+    assert!(
+        unexp
+            .declare(
+                r#"infixl:65 " +++ " => addPair"#.as_bytes(),
+                resolve_foo,
                 |_| false,
             )
             .unwrap()
     );
+    assert_eq!(unexp.pending_macros.len(), 1);
+    assert_eq!(unexp.pending_unexpanders.len(), 1);
+    assert_eq!(
+        unexp.pending_unexpanders[0].2.head,
+        Name::from_components(["Foo", "addPair"])
+    );
+    assert_eq!(unexp.pending_unexpanders[0].2.arity, 2);
+    // Fixed-ident notation collects both a macro rule and an unexpander with fixed_idents.
+    assert!(
+        unexp
+            .declare(
+                r#"notation "zplus " x => addPair zero x"#.as_bytes(),
+                resolve_foo,
+                |_| false,
+            )
+            .unwrap()
+    );
+    assert_eq!(unexp.pending_macros.len(), 1);
+    assert_eq!(unexp.pending_unexpanders.len(), 1);
+    assert_eq!(unexp.pending_unexpanders[0].2.arity, 2);
+    assert_eq!(
+        unexp.pending_unexpanders[0].2.fixed_idents,
+        vec![(0, Name::from_components(["zero"]))]
+    );
+    // Duplicate-variable notation collects a macro rule but derives no unexpander.
+    assert!(
+        unexp
+            .declare(
+                r#"notation "dup" n => addPair n n"#.as_bytes(),
+                resolve_foo,
+                |_| false,
+            )
+            .unwrap()
+    );
+    assert_eq!(unexp.pending_macros.len(), 1);
     assert!(unexp.pending_unexpanders.is_empty());
+    // Local notation collects neither.
     assert!(
         unexp
             .declare(
                 r#"local notation "loc⟪" n "⟫" => double n"#.as_bytes(),
-                resolve_double,
+                resolve_foo,
                 |_| false,
             )
             .unwrap()
     );
+    assert!(unexp.pending_macros.is_empty());
     assert!(unexp.pending_unexpanders.is_empty());
+
+    // Negative control: an opaque axiom stub for Lean.PrettyPrinter.Unexpander
+    // must be rejected as NotImplemented rather than emitting an ill-typed Defn.
+    let opaque_env = engine
+        .environment()
+        .add_decl(fln_env::constants::ConstantInfo::Axiom(
+            fln_env::constants::AxiomVal {
+                base: fln_env::constants::ConstantVal {
+                    name: Name::from_components(["Lean", "PrettyPrinter", "Unexpander"]),
+                    level_params: Vec::new(),
+                    type_: fln_core::expr::Expr::sort(fln_core::level::Level::one()),
+                },
+                is_unsafe: false,
+            },
+        ))
+        .unwrap();
+    let sample_unexp = fln_parse::extensions::Unexpander {
+        head: Name::from_components(["Foo", "zero"]),
+        arity: 0,
+        fixed_idents: Vec::new(),
+        precedence: 1024,
+        items: Some(vec![fln_parse::extensions::UnexpanderItem::Atom(
+            "∅₀".to_owned(),
+        )]),
+    };
+    assert!(matches!(
+        macros::generate_unexpander(
+            &Name::from_components(["_aux_UserMacro___unexpand_Foo_zero_1"]),
+            &Name::from_components(["term∅₀"]),
+            &sample_unexp,
+            &opaque_env,
+            MacroDeclarationLimits::default(),
+        ),
+        Err(EngineExecutionError::NotImplemented { .. })
+    ));
 }

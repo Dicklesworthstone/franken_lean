@@ -989,8 +989,18 @@ pub(super) fn generate_unexpander(
             "a notation unexpander outside the simple item template compiler",
         ));
     };
+    if !matches!(
+        environment.find(&name("Lean.PrettyPrinter.Unexpander")),
+        Some(ConstantInfo::Defn(_))
+    ) || !matches!(
+        environment.find(&name("Lean.PrettyPrinter.UnexpandM")),
+        Some(ConstantInfo::Defn(_))
+    ) {
+        return Err(unsupported(
+            "unexpander declaration requires checked Unexpander/UnexpandM definitions",
+        ));
+    }
     let required = [
-        "Lean.PrettyPrinter.Unexpander",
         "Lean.Syntax",
         "Unit",
         "Unit.unit",

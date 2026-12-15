@@ -1194,6 +1194,12 @@ impl SourceGrammar {
                 "Command",
                 "macro_rules",
             ]));
+        let is_notation_or_mixfix = matches!(
+            syntax.kind(),
+            Some(kind)
+                if *kind == Name::from_components(["Lean", "Parser", "Command", "notation"])
+                    || *kind == Name::from_components(["Lean", "Parser", "Command", "mixfix"])
+        );
         // FileGrammar lowers notation to its parser and hygienic term rule.
         // Keep the pair on the same checked path as a direct macro.
         let notation = fln_parse::extensions::notation_application_head(syntax);
@@ -1409,13 +1415,14 @@ impl SourceGrammar {
                 self.meta_parsers.insert(declaration.decl.clone());
             }
         }
-        if public_macro
-            && (self.module_system
-                || self
-                    .file
-                    .module_name()
-                    .is_some_and(|module| !module.is_anonymous()))
-        {
+        let collect_non_module_macro = !self.module_system
+            && !Self::is_local_declaration(syntax)
+            && (public_macro || is_notation_or_mixfix)
+            && self
+                .file
+                .module_name()
+                .is_some_and(|module| !module.is_anonymous());
+        if (self.module_system && public_macro) || collect_non_module_macro {
             match self.collect_pending_macros(syntax, macro_rules, &fresh_macro_cases, &resolve) {
                 Ok(()) => {}
                 Err(EngineExecutionError::NotImplemented { .. }) if !self.module_system => {
@@ -1427,7 +1434,7 @@ impl SourceGrammar {
                 Err(error) => return Err(error),
             }
             if !self.module_system
-                && notation.is_some()
+                && is_notation_or_mixfix
                 && let Some(module) = self.file.module_name()
                 && !module.is_anonymous()
                 && let Some(parser) = &self.declared_parser
@@ -1653,6 +1660,8 @@ impl SourceGrammar {
                         feature: "module parser declarations require the checked ParserDescr algebra",
                     });
                 }
+                self.pending_macros.clear();
+                self.pending_unexpanders.clear();
                 return Ok(Outcome::Complete(None));
             }
             let Some(parsed) = &self.declared_command else {
