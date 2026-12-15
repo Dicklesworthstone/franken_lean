@@ -3,6 +3,7 @@
 //! `fln docs` (Folio `fln-doc`) and `fln goals --tui/--robot-ndjson` (`fln-tui`) CLI surfaces.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,12 +13,16 @@ struct ScratchDir(PathBuf);
 impl ScratchDir {
     fn new(tag: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("fln-docs-tui-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create scratch dir");
-        Self(dir)
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("fln-docs-tui-{tag}-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create scratch directory {dir:?}: {err}"),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -29,6 +34,94 @@ impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn docs_keep_named_declarations_distinct_and_link_back_to_the_owning_module() {
+    let scratch = ScratchDir::new("page-identity");
+    let dir = scratch.path();
+    for (file, declarations) in [
+        ("One", &["same", "One", "A.B", "«A.B»"][..]),
+        ("Two", &["same"][..]),
+        ("Three", &["One.same"][..]),
+    ] {
+        let mut source = String::from("prelude\n");
+        for name in declarations {
+            source.push_str(&format!("def {name} (P : Prop) (h : P) : P := h\n"));
+        }
+        fs::File::create_new(dir.join(format!("{file}.lean")))
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+    }
+    let site = dir.join("site");
+    let build = || {
+        let result = Command::new(env!("CARGO_BIN_EXE_fln"))
+            .current_dir(dir)
+            .args([
+                "docs",
+                "--out",
+                "site",
+                "--format",
+                "both",
+                "--incremental",
+                "--json",
+                "One.lean",
+                "Two.lean",
+                "Three.lean",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let first = build();
+    assert!(first.contains(r#""declarations":6"#), "{first}");
+    assert!(first.contains(r#""pagesRendered":9"#), "{first}");
+    let index = fs::read_to_string(site.join("index.html")).unwrap();
+    assert!(index.contains(">A.B</a>"));
+    assert!(index.contains(">«A.B»</a>"));
+    let links = |html: &str| {
+        html.split(r#"class="fln-xref" href=""#)
+            .skip(1)
+            .map(|link| link.split_once('"').unwrap().0.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let pages = links(&index);
+    let mut visited = std::collections::BTreeSet::new();
+    for module in pages.iter().filter(|name| name.starts_with("mod-")) {
+        let html = fs::read_to_string(site.join(module)).unwrap();
+        let targets = links(&html);
+        assert_eq!(
+            targets.len(),
+            if module.starts_with("mod-One-") { 4 } else { 1 }
+        );
+        if module.starts_with("mod-Three-") {
+            assert!(targets[0].starts_with("decl-One_same-"), "{targets:?}");
+        }
+        for target in targets {
+            assert!(target.starts_with("decl-"), "{target}");
+            assert!(visited.insert(target.clone()), "shared target {target}");
+            let path = site.join(&target);
+            assert!(path.with_extension("pdf").is_file());
+            let declaration = fs::read_to_string(path).unwrap();
+            assert_eq!(
+                links(&declaration),
+                std::slice::from_ref(module),
+                "{target}"
+            );
+        }
+    }
+    assert_eq!(visited.len(), 6);
+    let second = build();
+    assert!(second.contains(r#""pagesSkipped":9"#), "{second}");
+    let changed = site.join(visited.first().unwrap()).with_extension("pdf");
+    let original = fs::read(&changed).unwrap();
+    fs::write(&changed, b"incomplete").unwrap();
+    let repaired = build();
+    assert!(repaired.contains(r#""pagesRendered":1"#), "{repaired}");
+    assert!(repaired.contains(r#""pagesSkipped":8"#), "{repaired}");
+    assert_eq!(fs::read(changed).unwrap(), original);
 }
 
 #[test]

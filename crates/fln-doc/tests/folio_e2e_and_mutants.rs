@@ -32,18 +32,65 @@ fn n(parts: &[&str]) -> Name {
     Name::from_components(parts.iter().copied())
 }
 
+#[test]
+fn page_urls_preserve_component_boundaries_and_existing_ordinary_links() {
+    let slug = |name: Name| slug_for_page(DocPageKind::Declaration, &name);
+    let qualified = n(&["A", "B"]);
+    let dotted = n(&["A.B"]);
+    assert_eq!(qualified.to_display_string(), dotted.to_display_string());
+    assert_eq!(slug(qualified.clone()), "decl-A_B-78dad893");
+    assert_ne!(slug(qualified), slug(dotted));
+    assert_ne!(slug(n(&["", "A"])), slug(n(&["A"])));
+    assert_ne!(slug(Name::anonymous()), slug(n(&["[anonymous]"])));
+    assert_ne!(slug(Name::num(n(&["A"]), 1)), slug(n(&["A", "1"])));
+    assert_ne!(
+        slug(Name::num(n(&["A"]), u64::MAX)),
+        slug(Name::num_overflowing(n(&["A"]), u64::MAX))
+    );
+}
+
+#[test]
+fn a_declaration_cannot_fill_in_for_a_missing_module_backlink() {
+    let name = n(&["Twin"]);
+    let mut site = FolioSite::new("Twin", [0; 32]);
+    let limits = FolioLimits::default();
+    let mut page = DocPage {
+        name: name.clone(),
+        kind: DocPageKind::Declaration,
+        logical_root: [0; 32],
+        stale: false,
+        sections: vec![DocSection {
+            heading: "Source".into(),
+            blocks: vec![DocBlock::PageRef {
+                kind: DocPageKind::Module,
+                target: name.clone(),
+                label: "Module Twin".into(),
+            }],
+        }],
+    };
+    site.add_page(page.clone(), limits).unwrap();
+    assert!(matches!(
+        site.validate_cross_refs(&BTreeSet::from([name])),
+        Err(FolioError::DanglingCrossRef { .. })
+    ));
+    page.kind = DocPageKind::Module;
+    page.sections.clear();
+    site.add_page(page, limits).unwrap();
+    site.validate_cross_refs(&BTreeSet::new()).unwrap();
+}
+
 fn unique_temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "fln_doc_test_{}_{}_{}",
-        tag,
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("fln_doc_test_{tag}_{}_{seq}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("create Folio test directory {dir:?}: {err}"),
+        }
+    }
 }
 
 #[test]
@@ -290,6 +337,45 @@ fn incremental_atomic_site_publication_cancellation_and_thread_determinism() {
     };
     let mut cache = FolioBuildCache::default();
 
+    // A render can have tighter limits than the original site construction.
+    let limits = FolioLimits {
+        max_pages: 2,
+        ..FolioLimits::default()
+    };
+    assert_eq!(
+        render_site(&site, &cfg, &mut cache, limits, &mut || false).unwrap_err(),
+        FolioError::Inconclusive(FolioInconclusive::PageLimit)
+    );
+    let limits = FolioLimits {
+        max_steps: 2,
+        ..FolioLimits::default()
+    };
+    assert_eq!(
+        render_site(&site, &cfg, &mut cache, limits, &mut || false).unwrap_err(),
+        FolioError::Inconclusive(FolioInconclusive::StepLimit)
+    );
+
+    // Different ordinary identifiers with the same first 64 characters and
+    // the same 32-bit URL suffix (88d969bb). Refuse before writing either.
+    let mut collision = FolioSite::new("Collision", root);
+    for suffix in ["50149", "50915"] {
+        let mut page = site.pages().next().unwrap().clone();
+        page.name = n(&[&format!("{}{suffix}", "a".repeat(64))]);
+        collision.add_page(page, FolioLimits::default()).unwrap();
+    }
+    assert!(matches!(
+        render_site(
+            &collision,
+            &cfg,
+            &mut cache,
+            FolioLimits::default(),
+            &mut || false
+        ),
+        Err(FolioError::UnsafeOutputPath(_))
+    ));
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    assert!(cache.rendered_digests.is_empty());
+
     // First build renders all 3 pages (HTML + PDF + index.html + folio-manifest.json).
     let out1 = render_site(&site, &cfg, &mut cache, FolioLimits::default(), &mut || {
         false
@@ -308,6 +394,23 @@ fn incremental_atomic_site_publication_cancellation_and_thread_determinism() {
     .unwrap();
     assert_eq!(out2.pages_rendered, 0);
     assert_eq!(out2.pages_skipped, 3);
+
+    // Reuse the same library cache after one artifact changes on disk.
+    // In Both mode either half must invalidate the whole page.
+    let slug = slug_for_page(DocPageKind::Declaration, &n(&["Pkg", "alpha"]));
+    for extension in ["html", "pdf"] {
+        let path = dir.join(format!("{slug}.{extension}"));
+        let original = fs::read(&path).unwrap();
+        let mut changed = original.clone();
+        changed[0] ^= 1;
+        fs::write(&path, changed).unwrap();
+        let repaired = render_site(&site, &cfg, &mut cache, FolioLimits::default(), &mut || {
+            false
+        })
+        .unwrap();
+        assert_eq!((repaired.pages_rendered, repaired.pages_skipped), (1, 2));
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
 
     // Editing ONE page re-renders ONLY that 1 page and skips the other 2!
     for page in site.pages_mut() {

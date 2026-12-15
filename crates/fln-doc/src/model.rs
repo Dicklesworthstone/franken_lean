@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use fln_core::name::Name;
+use fln_core::name::{LeafView, Name};
 
 use crate::{DocBlock, DocPage, DocPageKind};
 
@@ -160,12 +160,15 @@ pub fn reconcile_page_freshness(
     }
 }
 
-/// Deterministic, path-traversal-proof file stem for a `(DocPageKind, Name)`.
-///
-/// Every output character is restricted to `[a-zA-Z0-9._-]`, never starts with
-/// `.` or `/`, and includes a short SHA-256 disambiguation suffix so distinct
-/// Lean names that normalize similarly (e.g. `Foo.bar` vs `Foo_bar`) NEVER
-/// collide on case-insensitive or flat filesystems!
+/// Preserve Lean's quoted component boundaries in headings and link labels.
+pub fn page_name(name: &Name) -> String {
+    fln_core::name::identifier::to_identifier_string(name, usize::MAX)
+        .unwrap_or_else(|_| name.to_display_string())
+}
+
+/// Stable file stem for a page. Preserve existing URLs for ordinary dotted
+/// identifiers. A quoted dot, empty component or numeric node needs its own
+/// structural encoding because display text loses the component boundaries.
 pub fn slug_for_page(kind: DocPageKind, name: &Name) -> String {
     let prefix = match kind {
         DocPageKind::Module => "mod",
@@ -187,13 +190,42 @@ pub fn slug_for_page(kind: DocPageKind, name: &Name) -> String {
     let safe = safe.trim_matches(|c| c == '.' || c == '-' || c == '_');
     let stem = if safe.is_empty() { "anon" } else { safe };
 
-    // Deterministic 8-hex-char collision disambiguator over exact `(kind, raw)`.
     let mut hash_input = Vec::with_capacity(prefix.len() + 1 + raw.len());
     hash_input.extend_from_slice(prefix.as_bytes());
-    hash_input.push(b':');
-    hash_input.extend_from_slice(raw.as_bytes());
+    let mut cursor = name.clone();
+    while let LeafView::Str(part) = cursor.leaf_view() {
+        if part.is_empty() || part.contains('.') {
+            break;
+        }
+        cursor = cursor.parent();
+    }
+    let ordinary = cursor.is_anonymous() && !name.is_anonymous();
+    if ordinary {
+        hash_input.push(b':');
+        hash_input.extend_from_slice(raw.as_bytes());
+    } else {
+        // A separate domain and length-delimited components, leaf first.
+        hash_input.push(0);
+        cursor = name.clone();
+        loop {
+            match cursor.leaf_view() {
+                LeafView::Anonymous => break,
+                LeafView::Str(part) => {
+                    hash_input.push(1);
+                    hash_input.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                    hash_input.extend_from_slice(part.as_bytes());
+                }
+                LeafView::Num(n) => {
+                    hash_input.push(2);
+                    hash_input.push(u8::from(cursor.component_overflowed()));
+                    hash_input.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            cursor = cursor.parent();
+        }
+    }
     let digest = sha256(&hash_input);
-    let suffix = hex_prefix(&digest, 4);
+    let suffix = hex_prefix(&digest, if ordinary { 4 } else { 16 });
     format!("{prefix}-{stem}-{suffix}")
 }
 
@@ -278,8 +310,8 @@ impl FolioSite {
             .collect()
     }
 
-    /// Verify every [`DocBlock::CrossRef`] points to a declaration/module present
-    /// in this site (or in `external_known_names`).
+    /// A typed page link must resolve locally at the requested kind. Generic
+    /// references can also name an externally known declaration.
     pub fn validate_cross_refs(
         &self,
         external_known_names: &BTreeSet<Name>,
@@ -287,15 +319,26 @@ impl FolioSite {
         for page in self.pages.values() {
             for sec in &page.sections {
                 for blk in &sec.blocks {
-                    if let DocBlock::CrossRef { target, .. } = blk
-                        && !self.known_names.contains(target)
-                        && !external_known_names.contains(target)
-                    {
-                        return Err(FolioError::DanglingCrossRef {
-                            from: page.name.clone(),
-                            target: target.clone(),
-                        });
-                    }
+                    let target = match blk {
+                        DocBlock::CrossRef { target, .. }
+                            if !self.known_names.contains(target)
+                                && !external_known_names.contains(target) =>
+                        {
+                            target
+                        }
+                        DocBlock::PageRef { kind, target, .. }
+                            if !self
+                                .pages
+                                .contains_key(&(page_kind_tag(*kind), target.clone())) =>
+                        {
+                            target
+                        }
+                        _ => continue,
+                    };
+                    return Err(FolioError::DanglingCrossRef {
+                        from: page.name.clone(),
+                        target: target.clone(),
+                    });
                 }
             }
         }

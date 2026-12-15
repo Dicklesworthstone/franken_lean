@@ -97,11 +97,17 @@ pub enum DocBlock {
         /// Nodes in the graph.
         nodes: Vec<Name>,
     },
-    /// A cross-reference link to another declaration.
+    /// A cross-reference by name, preferring declarations when ambiguous.
     CrossRef {
         /// Target declaration.
         target: Name,
         /// Display text.
+        label: String,
+    },
+    /// A link to a specific page, even when a module and declaration share a name.
+    PageRef {
+        kind: DocPageKind,
+        target: Name,
         label: String,
     },
 }

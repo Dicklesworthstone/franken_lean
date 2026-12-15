@@ -2,17 +2,18 @@
 //! highlighting, TeX-math rendering, accessible SVG dependency/instance graphs),
 //! self-contained PDF 1.4 writer, and crash-safe atomic incremental site publisher.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fln_core::name::Name;
 
 use crate::model::{
-    FolioBuildCache, FolioError, FolioInconclusive, FolioLimits, FolioSite, hex_32, sha256,
-    slug_for_page,
+    FolioBuildCache, FolioError, FolioInconclusive, FolioLimits, FolioSite, hex_32, page_name,
+    sha256, slug_for_page,
 };
 use crate::{DocBlock, DocGraphKind, DocPage, OutputFormat, RenderConfig, RenderOutcome};
 
@@ -26,7 +27,7 @@ pub fn render_page_html(
     config: &RenderConfig,
     limits: FolioLimits,
 ) -> Result<String, FolioError> {
-    let title = page.name.to_display_string();
+    let title = page_name(&page.name);
     let root_hex = hex_32(&page.logical_root);
     let freshness = if page.stale { "stale" } else { "fresh" };
 
@@ -143,20 +144,23 @@ pub fn render_page_html(
                     out.push_str(&render_graph_svg(*kind, nodes));
                     out.push('\n');
                 }
-                DocBlock::CrossRef { target, label } => {
-                    let href = site
-                        .and_then(|s| s.resolve_html_href(target))
-                        .unwrap_or_else(|| {
-                            format!(
-                                "{}.html",
-                                slug_for_page(crate::DocPageKind::Declaration, target)
-                            )
-                        });
+                DocBlock::CrossRef { target, label } | DocBlock::PageRef { target, label, .. } => {
+                    let href = if let DocBlock::PageRef { kind, .. } = block {
+                        format!("{}.html", slug_for_page(*kind, target))
+                    } else {
+                        site.and_then(|s| s.resolve_html_href(target))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{}.html",
+                                    slug_for_page(crate::DocPageKind::Declaration, target)
+                                )
+                            })
+                    };
                     let _ = writeln!(
                         out,
                         "<p><a class=\"fln-xref\" href=\"{}\" data-target=\"{}\">{}</a></p>",
                         html_escape(&href),
-                        html_escape(&target.to_display_string()),
+                        html_escape(&page_name(target)),
                         html_escape(label)
                     );
                 }
@@ -180,7 +184,7 @@ pub fn render_page_pdf(
     limits: FolioLimits,
 ) -> Result<Vec<u8>, FolioError> {
     let mut lines: Vec<String> = Vec::new();
-    let title = page.name.to_display_string();
+    let title = page_name(&page.name);
     let root_hex = hex_32(&page.logical_root);
     lines.push(format!("Folio ({}) - {title}", page.kind));
     lines.push(format!("Logical root: {root_hex}"));
@@ -265,7 +269,7 @@ pub fn render_page_pdf(
                     if nodes.len() > limits.max_graph_nodes {
                         return Err(FolioInconclusive::GraphLimit.into());
                     }
-                    let joined: Vec<String> = nodes.iter().map(Name::to_display_string).collect();
+                    let joined: Vec<String> = nodes.iter().map(page_name).collect();
                     push_wrapped_ascii_lines(
                         &joined.join(" -> "),
                         &format!("GRAPH[{kind}]: "),
@@ -275,9 +279,9 @@ pub fn render_page_pdf(
                         limits.max_bytes_per_page,
                     )?;
                 }
-                DocBlock::CrossRef { target, label } => {
+                DocBlock::CrossRef { target, label } | DocBlock::PageRef { target, label, .. } => {
                     push_wrapped_ascii_lines(
-                        &format!("{label} -> {}", target.to_display_string()),
+                        &format!("{label} -> {}", page_name(target)),
                         "REF: ",
                         84,
                         &mut lines,
@@ -302,9 +306,8 @@ pub fn render_page_pdf(
     Ok(pdf_bytes)
 }
 
-/// Publish an entire [`FolioSite`] incrementally and atomically to
-/// `config.output_dir`, writing `index.html`, per-page `.html` and/or `.pdf`,
-/// and `folio-manifest.json`.
+/// Publish a [`FolioSite`] with atomic replacement of each artifact. The manifest
+/// is written last. Cancellation can leave a partially updated directory.
 pub fn render_site(
     site: &FolioSite,
     config: &RenderConfig,
@@ -322,22 +325,40 @@ pub fn render_site(
     let mut pages_rendered = 0u64;
     let mut pages_skipped = 0u64;
     let mut pages_stale = 0u64;
-    let mut steps = 0u64;
     let mut manifest_rows: Vec<(String, String, bool, String)> = Vec::new();
 
+    // Check every filename before writing the first artifact. Even different
+    // names can share a shortened digest on a case-insensitive filesystem.
+    let mut filenames = BTreeSet::new();
+    let mut pages = Vec::new();
     for page in site.pages() {
         if cancel() {
             return Err(FolioInconclusive::Cancelled.into());
         }
-        steps = steps.saturating_add(1);
-        if steps > limits.max_steps {
+        if pages.len() as u64 >= limits.max_steps {
             return Err(FolioInconclusive::StepLimit.into());
+        }
+        if pages.len() >= limits.max_pages {
+            return Err(FolioInconclusive::PageLimit.into());
+        }
+        let slug = slug_for_page(page.kind, &page.name);
+        if !filenames.insert(slug.to_ascii_lowercase()) {
+            return Err(FolioError::UnsafeOutputPath(format!(
+                "duplicate output stem {slug}"
+            )));
+        }
+        pages.push((page, slug));
+    }
+    drop(filenames);
+
+    for (page, slug) in pages {
+        if cancel() {
+            return Err(FolioInconclusive::Cancelled.into());
         }
         if page.stale {
             pages_stale += 1;
         }
 
-        let slug = slug_for_page(page.kind, &page.name);
         let html_bytes = match config.format {
             OutputFormat::Html | OutputFormat::Both => {
                 Some(render_page_html(page, Some(site), config, limits)?.into_bytes())
@@ -355,16 +376,16 @@ pub fn render_site(
 
         let html_path = config.output_dir.join(format!("{slug}.html"));
         let pdf_path = config.output_dir.join(format!("{slug}.pdf"));
-        let outputs_exist = match config.format {
-            OutputFormat::Html => html_path.is_file(),
-            OutputFormat::Pdf => pdf_path.is_file(),
-            OutputFormat::Both => html_path.is_file() && pdf_path.is_file(),
-        };
-
         let is_cached = config.incremental
             && !page.stale
-            && outputs_exist
-            && cache.rendered_digests.get(&slug) == Some(&page_digest);
+            && cache.rendered_digests.get(&slug) == Some(&page_digest)
+            && verify_cached_page_digest(
+                &config.output_dir,
+                &slug,
+                config.format,
+                &page_digest,
+                limits.max_bytes_per_page,
+            );
 
         if is_cached {
             pages_skipped += 1;
@@ -381,7 +402,7 @@ pub fn render_site(
 
         manifest_rows.push((
             slug,
-            page.name.to_display_string(),
+            page_name(&page.name),
             page.stale,
             hex_32(&page_digest),
         ));
@@ -444,7 +465,13 @@ pub fn verify_cached_page_digest(
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes as u64 {
             return None;
         }
-        fs::read(path).ok().filter(|bytes| bytes.len() <= max_bytes)
+        let mut bytes = Vec::new();
+        File::open(path)
+            .ok()?
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= max_bytes).then_some(bytes)
     };
     let html = match format {
         OutputFormat::Html | OutputFormat::Both => {
@@ -563,7 +590,7 @@ pub fn render_graph_svg(kind: DocGraphKind, nodes: &[Name]) -> String {
 
     for (i, node) in nodes.iter().enumerate() {
         let (x, y) = coords[i];
-        let label = node.to_display_string();
+        let label = page_name(node);
         let short = if label.chars().count() > 22 {
             let prefix: String = label.chars().take(19).collect();
             format!("{prefix}...")
@@ -1102,12 +1129,21 @@ fn atomic_write_artifact(dest: &Path, bytes: &[u8]) -> Result<(), FolioError> {
         .ok_or_else(|| FolioError::UnsafeOutputPath("invalid target filename".to_owned()))?;
     let seq = TMP_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dest.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    publish_via_temporary_file(dest, &tmp, bytes)
+}
+
+fn publish_via_temporary_file(dest: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), FolioError> {
+    // A failed exclusive open gives us no temporary file to clean up.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|err| FolioError::Io(err.to_string()))?;
     let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, dest)?;
+        fs::rename(tmp, dest)?;
         if let Some(parent) = dest.parent()
             && let Ok(dir) = File::open(parent)
         {
@@ -1116,7 +1152,7 @@ fn atomic_write_artifact(dest: &Path, bytes: &[u8]) -> Result<(), FolioError> {
         Ok(())
     })();
     if let Err(err) = res {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         return Err(FolioError::Io(err.to_string()));
     }
     Ok(())
@@ -1126,6 +1162,29 @@ fn atomic_write_artifact(dest: &Path, bytes: &[u8]) -> Result<(), FolioError> {
 mod tests {
     use super::*;
     use crate::{DocPageKind, DocSection};
+
+    #[test]
+    fn occupied_temporary_path_leaves_both_existing_files_alone() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fln-folio-occupied-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join("index.html");
+        let tmp = dir.join("occupied.tmp");
+        fs::write(&dest, "published").unwrap();
+        fs::write(&tmp, "other writer").unwrap();
+        assert!(matches!(
+            publish_via_temporary_file(&dest, &tmp, b"new"),
+            Err(FolioError::Io(_))
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), b"published");
+        assert_eq!(fs::read(&tmp).unwrap(), b"other writer");
+        publish_via_temporary_file(&dest, &dir.join("available.tmp"), b"new").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+    }
 
     #[test]
     fn render_tex_unicode_preserves_double_backslash_line_break() {

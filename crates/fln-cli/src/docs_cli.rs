@@ -12,10 +12,10 @@ use crate::{
 };
 use fln::source_check::modules::reuse::ImportPosture;
 use fln_core::name::Name;
+use fln_doc::model::page_name as doc_name;
 use fln_doc::{
     DocBlock, DocGraphKind, DocPage, DocPageKind, DocSection, FolioBuildCache, FolioError,
     FolioLimits, FolioSite, OutputFormat, RenderConfig, hex_32, render_site,
-    verify_cached_page_digest,
 };
 use fln_hash::domain::{Domain, DomainHasher};
 use fln_server::json_string;
@@ -304,11 +304,7 @@ fn unique_module_name_from_path(
     }
 }
 
-fn seed_cache_from_manifest(
-    output_dir: &Path,
-    format: OutputFormat,
-    max_bytes: usize,
-) -> FolioBuildCache {
+fn seed_cache_from_manifest(output_dir: &Path, max_bytes: usize) -> FolioBuildCache {
     let mut cache = FolioBuildCache::default();
     let manifest_path = output_dir.join("folio-manifest.json");
     let cap = max_bytes.min(16 * 1024 * 1024);
@@ -331,9 +327,8 @@ fn seed_cache_from_manifest(
         let Some(digest) = parse_hex32(&hex) else {
             continue;
         };
-        if verify_cached_page_digest(output_dir, &slug, format, &digest, cap) {
-            cache.rendered_digests.insert(slug, digest);
-        }
+        // This is a hint. Folio checks the actual files at the point of reuse.
+        cache.rendered_digests.insert(slug, digest);
     }
     cache
 }
@@ -440,16 +435,15 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
         checked_modules.push(CheckedDocModule { page_name, view });
     }
 
-    // Count declaration display names across modules so equal names in isolated
-    // roots never collide or silently drop pages.
-    let mut decl_name_counts: BTreeMap<Name, usize> = BTreeMap::new();
+    // Reserve authored names before synthesizing any qualified ones. For
+    // example, qualifying two modules' `same` can otherwise steal the page
+    // of a third module's literal `One.same` declaration.
+    let mut allocated = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
     for module in &checked_modules {
-        let mut per_mod_seen = BTreeSet::new();
         for decl in &module.view.declarations {
-            if per_mod_seen.insert(decl.display_name.clone()) {
-                *decl_name_counts
-                    .entry(decl.display_name.clone())
-                    .or_insert(0) += 1;
+            if !allocated.insert(decl.display_name.clone()) {
+                repeated.insert(decl.display_name.clone());
             }
         }
     }
@@ -462,7 +456,7 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
 
     let limits = FolioLimits::default();
     let mut site = FolioSite::new(cmd.title.clone(), site_root);
-    let mut seen_decl_pages: BTreeSet<Name> = BTreeSet::new();
+    let mut next_suffix = BTreeMap::new();
 
     for CheckedDocModule {
         page_name: mod_name,
@@ -474,7 +468,7 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
         if view.module_docstrings.is_empty() {
             overview_blocks.push(DocBlock::Prose(format!(
                 "Kernel-checked module `{}` with {} admitted declaration(s).",
-                mod_name.to_display_string(),
+                doc_name(mod_name),
                 view.declarations.len(),
             )));
         } else {
@@ -507,23 +501,17 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
 
         // Resolve page names for this module's own declarations.
         let mut page_targets: Vec<(Name, usize)> = Vec::with_capacity(view.declarations.len());
-        let mut per_mod_decl_pages: BTreeSet<Name> = BTreeSet::new();
         for (decl_idx, decl) in view.declarations.iter().enumerate() {
-            let collides_across_modules = decl_name_counts
-                .get(&decl.display_name)
-                .copied()
-                .unwrap_or(0)
-                > 1;
-            let base_target = if collides_across_modules {
-                mod_name.append_core(&decl.display_name)
-            } else {
-                decl.display_name.clone()
-            };
-            let target = if per_mod_decl_pages.insert(base_target.clone()) {
-                base_target
-            } else {
-                decl.admitted_name.clone()
-            };
+            let mut target = decl.display_name.clone();
+            if repeated.contains(&target) {
+                let qualified = mod_name.append_core(&target);
+                target = qualified.clone();
+                while !allocated.insert(target.clone()) {
+                    let suffix = next_suffix.entry(qualified.clone()).or_insert(0u64);
+                    *suffix += 1;
+                    target = Name::num(qualified.clone(), *suffix);
+                }
+            }
             page_targets.push((target, decl_idx));
         }
 
@@ -541,12 +529,13 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
             for (target, decl_idx) in &page_targets {
                 let decl = &view.declarations[*decl_idx];
                 let vis = if decl.is_private { "private " } else { "" };
-                decl_blocks.push(DocBlock::CrossRef {
+                decl_blocks.push(DocBlock::PageRef {
+                    kind: DocPageKind::Declaration,
                     target: target.clone(),
                     label: format!(
                         "{vis}{} {}",
                         decl.info.kind_name(),
-                        decl.display_name.to_display_string()
+                        doc_name(&decl.display_name)
                     ),
                 });
             }
@@ -568,9 +557,6 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
         }
 
         for (target, decl_idx) in &page_targets {
-            if !seen_decl_pages.insert(target.clone()) {
-                continue;
-            }
             let decl = &view.declarations[*decl_idx];
             let kind_label = decl.info.kind_name();
             let visibility = if decl.is_private { "private" } else { "public" };
@@ -591,8 +577,8 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
             });
             blocks.push(DocBlock::Prose(format!(
                 "Kernel-checked {visibility} `{kind_label}` declaration `{}` from module `{}`.{span_note}",
-                decl.display_name.to_display_string(),
-                mod_name.to_display_string(),
+                doc_name(&decl.display_name),
+                doc_name(mod_name),
             )));
             if let Some(origin) = &decl.origin
                 && let Some(excerpt) = view.source.get(origin.range.clone())
@@ -602,9 +588,10 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
                     receipt: Some(root),
                 });
             }
-            blocks.push(DocBlock::CrossRef {
+            blocks.push(DocBlock::PageRef {
+                kind: DocPageKind::Module,
                 target: mod_name.clone(),
-                label: format!("Module {}", mod_name.to_display_string()),
+                label: format!("Module {}", doc_name(mod_name)),
             });
             let decl_page = DocPage {
                 name: target.clone(),
@@ -634,7 +621,7 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
         incremental: cmd.incremental,
     };
     let mut cache = if cmd.incremental {
-        seed_cache_from_manifest(&cmd.output_dir, cmd.format, cmd.max_bytes)
+        seed_cache_from_manifest(&cmd.output_dir, cmd.max_bytes)
     } else {
         FolioBuildCache::default()
     };
@@ -681,8 +668,8 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
                         );
                         format!(
                             "{{\"name\":{},\"admittedName\":{},\"kind\":{},\"isPrivate\":{},\"docstring\":{doc_json},\"span\":{span_json}}}",
-                            json_string(&d.display_name.to_display_string()),
-                            json_string(&d.admitted_name.to_display_string()),
+                            json_string(&doc_name(&d.display_name)),
+                            json_string(&doc_name(&d.admitted_name)),
                             json_string(d.info.kind_name()),
                             d.is_private,
                         )
@@ -710,7 +697,7 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
                 format!(
                     "{{\"module\":{},\"pageName\":{},\"source\":{},\"seed\":{},\"prelude\":{},\"posture\":{},\"logicalRoot\":{},\"importedLogicalRoot\":{},\"importClosureDigest\":{},\"sourceBytes\":{},\"imports\":[{}],\"localDependencies\":[{}],\"externalImports\":[{}]{posture_report_json},\"declarations\":[{}]}}",
                     json_string(&m.view.identity.module_name.to_display_string()),
-                    json_string(&m.page_name.to_display_string()),
+                    json_string(&doc_name(&m.page_name)),
                     json_string(&m.view.origin_label),
                     json_string(m.view.seed_label()),
                     m.view.prelude,
