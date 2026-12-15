@@ -169,6 +169,7 @@ impl Context {
                 type_: discr_type,
                 parameter,
                 binder_info: BinderInfo::Default,
+                is_index: false,
             });
             motive_names.push(m_name);
         }

@@ -53,6 +53,10 @@ pub(in crate::source) struct Discriminant {
     /// Binder info used in the matcher's motive and discriminant telescope (`Default` for
     /// explicit discriminants; preserved for generalized dependent parameters).
     pub binder_info: BinderInfo,
+    /// True when this discriminant is an index parameter prepended for a later indexed
+    /// inductive discriminant (its column carries inaccessible index patterns refined
+    /// when the indexed inductive is case-split via `casesOn`).
+    pub is_index: bool,
 }
 
 /// A recorded root `match` of a definition, over its opened parameters.
@@ -89,6 +93,8 @@ pub(in crate::source) struct Built {
 enum Pattern {
     /// A pattern variable, or `None` for a position a variable pattern expanded into.
     Variable(Option<FVarId>),
+    /// An inaccessible index pattern refined by splitting the indexed inductive that owns it.
+    Inaccessible(Expr),
     Constructor {
         name: Name,
         fields: Vec<Pattern>,
@@ -604,16 +610,20 @@ impl Context {
         // Patterns as the compiler reads them.
         let mut rows = Vec::new();
         for (index, arm) in arms.iter().enumerate() {
-            let mut patterns = Vec::new();
-            for pattern in &arm.patterns {
-                let pattern = self.instantiate(pattern)?;
-                let Some(pattern) = self.read_pattern(&pattern, &arm.fields)? else {
-                    return Ok(None);
-                };
-                patterns.push(pattern);
-            }
-            if patterns.len() != discriminants.len() {
+            if arm.patterns.len() != discriminants.len() {
                 return Ok(None);
+            }
+            let mut patterns = Vec::with_capacity(discriminants.len());
+            for (discr, pattern) in discriminants.iter().zip(&arm.patterns) {
+                let pattern = self.instantiate(pattern)?;
+                if discr.is_index {
+                    patterns.push(Pattern::Inaccessible(pattern));
+                } else {
+                    let Some(pattern) = self.read_pattern(&pattern, &arm.fields)? else {
+                        return Ok(None);
+                    };
+                    patterns.push(pattern);
+                }
             }
             rows.push(Row {
                 arm: index,
@@ -970,12 +980,13 @@ impl Context {
 
     /// The pin's `Match.process` over `vars`, for the rows left: a leaf calls the first row's
     /// alternative; a column of variables binds them; a column with a constructor splits the
-    /// variable with `casesOn`. A column of literals and variables is not built here.
+    /// variable with `casesOn`; a column of literals and variables uses `dite`/`Eq.ndrec_symm`.
+    /// Inaccessible index columns wait until the indexed inductive that owns them is split.
     fn compile_match(
         &mut self,
         plan: &Plan<'_>,
-        vars: Vec<Expr>,
-        rows: Vec<Row>,
+        mut vars: Vec<Expr>,
+        mut rows: Vec<Row>,
         goal: Expr,
         depth: usize,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
@@ -984,7 +995,7 @@ impl Context {
         if depth >= MAX_MATCHER_DEPTH {
             return Ok(None);
         }
-        let Some((first, rest)) = vars.split_first() else {
+        if vars.is_empty() {
             let Some(row) = rows.first() else {
                 return Ok(None);
             };
@@ -1000,36 +1011,59 @@ impl Context {
                 leaf = Expr::app(leaf, value.clone());
             }
             return Ok(Some(leaf));
+        }
+        // Pick the first column that is not all-inaccessible (an index column waits for
+        // the indexed inductive column that owns it).
+        let Some(col) = (0..vars.len()).find(|&c| {
+            rows.iter()
+                .any(|row| !matches!(row.patterns[c], Pattern::Inaccessible(_)))
+        }) else {
+            // Only inaccessible columns left (e.g. every arm was a wildcard on the indexed
+            // inductive): bind any bare arm-field FVars and emit the leaf.
+            for row in &mut rows {
+                let arm = &plan.arms[row.arm];
+                for (var, pat) in vars.iter().zip(row.patterns.drain(..)) {
+                    if let Pattern::Inaccessible(expr) = pat
+                        && let ExprNode::FVar { id } = expr.node()
+                        && arm.fields.iter().any(|field| field.id == *id)
+                        && !row.assigned.iter().any(|(existing, _)| existing == id)
+                    {
+                        row.assigned.push((id.clone(), var.clone()));
+                    }
+                }
+            }
+            return self.compile_match(plan, Vec::new(), rows, goal, depth + 1);
         };
-        let rest: Vec<Expr> = rest.to_vec();
         if rows
             .iter()
-            .all(|row| matches!(row.patterns[0], Pattern::Variable(_)))
+            .all(|row| matches!(row.patterns[col], Pattern::Variable(_)))
         {
+            let var = vars.remove(col);
             let rows = rows
                 .into_iter()
                 .map(|mut row| {
-                    if let Pattern::Variable(Some(id)) = row.patterns.remove(0) {
-                        row.assigned.push((id, first.clone()));
+                    if let Pattern::Variable(Some(id)) = row.patterns.remove(col)
+                        && !row.assigned.iter().any(|(existing, _)| existing == &id)
+                    {
+                        row.assigned.push((id, var.clone()));
                     }
                     row
                 })
                 .collect();
-            return self.compile_match(plan, rest, rows, goal, depth + 1);
+            return self.compile_match(plan, vars, rows, goal, depth + 1);
         }
-        let ExprNode::FVar { id: variable } = first.node() else {
+        let ExprNode::FVar { id: variable } = vars[col].node() else {
             return Ok(None);
         };
         let variable = variable.clone();
         let constructors = rows
             .iter()
-            .any(|row| matches!(row.patterns[0], Pattern::Constructor { .. }));
-        let mut rows = rows;
+            .any(|row| matches!(row.patterns[col], Pattern::Constructor { .. }));
         if constructors {
             // `expandNatValuePattern`: beside a constructor a literal is `Nat.zero`/`Nat.succ`.
             for row in &mut rows {
-                if let Pattern::Value { number, expr } = &row.patterns[0] {
-                    row.patterns[0] = match pred_nat_lit(number) {
+                if let Pattern::Value { number, expr } = &row.patterns[col] {
+                    row.patterns[col] = match pred_nat_lit(number) {
                         None => Pattern::Constructor {
                             name: name("Nat.zero"),
                             fields: Vec::new(),
@@ -1047,8 +1081,17 @@ impl Context {
                     };
                 }
             }
-            return self.compile_constructors(plan, &variable, rest, rows, goal, depth + 1);
+            return self.compile_constructors(plan, col, &variable, vars, rows, goal, depth + 1);
         }
+        if col != 0 {
+            vars.remove(col);
+            for row in &mut rows {
+                let pat = row.patterns.remove(col);
+                row.patterns.insert(0, pat);
+            }
+            return self.compile_values(plan, &variable, vars, rows, goal, depth + 1);
+        }
+        let rest = vars[1..].to_vec();
         self.compile_values(plan, &variable, rest, rows, goal, depth + 1)
     }
 
@@ -1269,23 +1312,36 @@ impl Context {
         )))
     }
 
-    /// Collect later local parameters whose types transitively mention `variable`
-    /// (in telescope order) together with the sort level of `∀ deps, goal`.
-    fn collect_dependent_locals(
+    /// Collect later local parameters whose types transitively mention any local in
+    /// `eliminated` (excluding `eliminated` themselves, in telescope order) together
+    /// with the sort level of `∀ deps, goal`.
+    fn collect_dependent_locals_for(
         &mut self,
         plan: &Plan<'_>,
-        variable: &FVarId,
+        eliminated: &[FVarId],
     ) -> Result<Option<(Vec<LocalDecl>, Level)>, NatDefinitionElabError> {
         let decls = self.txn.lctx.decls().to_vec();
-        let Some(var_pos) = decls.iter().position(|d| d.id == *variable) else {
+        let mut start_pos = None;
+        for id in eliminated {
+            let Some(pos) = decls.iter().position(|d| d.id == *id) else {
+                return Ok(None);
+            };
+            start_pos = Some(start_pos.map_or(pos, |cur: usize| cur.min(pos)));
+        }
+        let Some(start_pos) = start_pos else {
             return Ok(None);
         };
         let mut dep_ids: Vec<FVarId> = Vec::new();
         let mut dep_decls: Vec<LocalDecl> = Vec::new();
-        for candidate in &decls[var_pos + 1..] {
+        for candidate in &decls[start_pos + 1..] {
             self.tick()?;
+            if eliminated.contains(&candidate.id) {
+                continue;
+            }
             let ty = self.instantiate(&candidate.type_)?;
-            if mentions(&ty, variable) || dep_ids.iter().any(|id| mentions(&ty, id)) {
+            if eliminated.iter().any(|id| mentions(&ty, id))
+                || dep_ids.iter().any(|id| mentions(&ty, id))
+            {
                 if candidate.is_let() || plan.alternatives.contains(&candidate.id) {
                     return Ok(None);
                 }
@@ -1313,18 +1369,28 @@ impl Context {
         Ok(Some((dep_decls, elim_level)))
     }
 
-    /// Re-introduce copies of `dep_decls` with `variable := value` and earlier
+    fn collect_dependent_locals(
+        &mut self,
+        plan: &Plan<'_>,
+        variable: &FVarId,
+    ) -> Result<Option<(Vec<LocalDecl>, Level)>, NatDefinitionElabError> {
+        self.collect_dependent_locals_for(plan, std::slice::from_ref(variable))
+    }
+
+    /// Re-introduce copies of `dep_decls` with `subs` applied and earlier
     /// reverted locals remapped to their fresh branch copies.
-    fn reintroduce_dependent_locals(
+    fn reintroduce_dependent_locals_multi(
         &mut self,
         dep_decls: &[LocalDecl],
-        variable: &FVarId,
-        value: &Expr,
+        subs: &[(FVarId, Expr)],
     ) -> Result<Vec<FVarId>, NatDefinitionElabError> {
         let mut fresh_deps: Vec<FVarId> = Vec::with_capacity(dep_decls.len());
         for dep in dep_decls {
             self.tick()?;
-            let mut ty = replace(&dep.type_, variable, value)?;
+            let mut ty = dep.type_.clone();
+            for (var, val) in subs {
+                ty = replace(&ty, var, val)?;
+            }
             for (old, new_id) in dep_decls.iter().zip(&fresh_deps) {
                 ty = replace(&ty, &old.id, &Expr::fvar(new_id.clone()))?;
             }
@@ -1337,11 +1403,22 @@ impl Context {
         Ok(fresh_deps)
     }
 
+    fn reintroduce_dependent_locals(
+        &mut self,
+        dep_decls: &[LocalDecl],
+        variable: &FVarId,
+        value: &Expr,
+    ) -> Result<Vec<FVarId>, NatDefinitionElabError> {
+        self.reintroduce_dependent_locals_multi(dep_decls, &[(variable.clone(), value.clone())])
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn compile_constructors(
         &mut self,
         plan: &Plan<'_>,
+        col: usize,
         variable: &FVarId,
-        rest: Vec<Expr>,
+        vars: Vec<Expr>,
         rows: Vec<Row>,
         goal: Expr,
         depth: usize,
@@ -1362,8 +1439,51 @@ impl Context {
         let Some(ConstantInfo::Induct(inductive)) = self.txn.env.find(family).cloned() else {
             return Ok(None);
         };
-        if inductive.num_indices != 0 || type_args.len() != inductive.num_params as usize {
+        let num_params = inductive.num_params as usize;
+        let num_indices = inductive.num_indices as usize;
+        if type_args.len() != num_params + num_indices {
             return Ok(None);
+        }
+        let (params, index_args) = type_args.split_at(num_params);
+        let mut index_ids: Vec<FVarId> = Vec::with_capacity(num_indices);
+        let mut index_cols: Vec<usize> = Vec::with_capacity(num_indices);
+        for idx_arg in index_args {
+            let ExprNode::FVar { id: idx_id } = idx_arg.node() else {
+                return Ok(None);
+            };
+            if idx_id == variable || index_ids.contains(idx_id) {
+                return Ok(None);
+            }
+            let Some(idx_col) = vars.iter().enumerate().position(|(c, v)| {
+                c != col && matches!(v.node(), ExprNode::FVar { id } if id == idx_id)
+            }) else {
+                return Ok(None);
+            };
+            if !rows.iter().all(|row| {
+                matches!(
+                    row.patterns[idx_col],
+                    Pattern::Inaccessible(_) | Pattern::Variable(_)
+                )
+            }) {
+                return Ok(None);
+            }
+            if self.txn.lctx.find(idx_id).is_none() {
+                return Ok(None);
+            }
+            index_ids.push(idx_id.clone());
+            index_cols.push(idx_col);
+        }
+        // Verify index binders form a valid telescope preceding `variable`.
+        for (i, idx_id) in index_ids.iter().enumerate() {
+            let Some(idx_raw_ty) = self.txn.lctx.find(idx_id).map(|decl| decl.type_.clone()) else {
+                return Ok(None);
+            };
+            let idx_ty = self.instantiate(&idx_raw_ty)?;
+            if index_ids[i..].iter().any(|later| mentions(&idx_ty, later))
+                || mentions(&idx_ty, variable)
+            {
+                return Ok(None);
+            }
         }
         let cases_on = Name::str(family.clone(), "casesOn");
         let Some(ConstantInfo::Defn(cases)) = self.txn.env.find(&cases_on).cloned() else {
@@ -1372,10 +1492,25 @@ impl Context {
         if !self.is_auxiliary_recursor(&cases_on)? {
             return Ok(None);
         }
-        let Some((dep_decls, elim_level)) = self.collect_dependent_locals(plan, variable)? else {
+        let mut motive_binders = index_ids.clone();
+        motive_binders.push(variable.clone());
+        let Some((dep_decls, elim_level)) =
+            self.collect_dependent_locals_for(plan, &motive_binders)?
+        else {
             return Ok(None);
         };
         let dep_ids: Vec<FVarId> = dep_decls.iter().map(|d| d.id.clone()).collect();
+        // None of the motive binders (`index_ids` or `variable`) may depend on a generalized dep.
+        for binder_id in &motive_binders {
+            let Some(binder_raw_ty) = self.txn.lctx.find(binder_id).map(|decl| decl.type_.clone())
+            else {
+                return Ok(None);
+            };
+            let binder_ty = self.instantiate(&binder_raw_ty)?;
+            if dep_ids.iter().any(|dep_id| mentions(&binder_ty, dep_id)) {
+                return Ok(None);
+            }
+        }
         let mut cases_levels = Vec::new();
         if cases.base.level_params.len() == family_levels.len() + 1 {
             cases_levels.push(elim_level);
@@ -1386,20 +1521,40 @@ impl Context {
         }
         cases_levels.extend(family_levels.iter().cloned());
         let generalized_goal = self.close_over(&dep_ids, goal.clone(), Binder::Pi)?;
-        let motive_body = generalized_goal
-            .abstract_fvar(variable, 0)
-            .map_err(|_| failure(SourceInferenceError::Scope))?;
-        let motive = Expr::lam(
-            decl.user_name.clone(),
-            variable_type.clone(),
-            motive_body,
-            BinderInfo::Default,
-        );
+        let mut motive = generalized_goal;
+        for binder_id in motive_binders.iter().rev() {
+            let binder_decl = self
+                .txn
+                .lctx
+                .find(binder_id)
+                .cloned()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            let binder_ty = if binder_id == variable {
+                variable_type.clone()
+            } else {
+                self.instantiate(&binder_decl.type_)?
+            };
+            motive = Expr::lam(
+                binder_decl.user_name,
+                binder_ty,
+                motive
+                    .abstract_fvar(binder_id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
+        }
         let mut application = Expr::const_(cases_on, cases_levels);
-        for arg in &type_args {
+        for arg in params {
             application = Expr::app(application, arg.clone());
         }
-        application = app(application, [motive, Expr::fvar(variable.clone())]);
+        application = Expr::app(application, motive);
+        for idx_id in &index_ids {
+            application = Expr::app(application, Expr::fvar(idx_id.clone()));
+        }
+        application = Expr::app(application, Expr::fvar(variable.clone()));
+        let kept_cols: Vec<usize> = (0..vars.len())
+            .filter(|c| *c != col && !index_cols.contains(c))
+            .collect();
         for constructor_name in &inductive.ctors {
             let Some(ConstantInfo::Ctor(constructor)) =
                 self.txn.env.find(constructor_name).cloned()
@@ -1412,8 +1567,9 @@ impl Context {
                 &constructor.base.level_params,
                 family_levels,
             )?;
-            for arg in &type_args {
+            for arg in params {
                 let ExprNode::ForallE { body, .. } = type_.node() else {
+                    self.txn.lctx.truncate(checkpoint);
                     return Ok(None);
                 };
                 type_ = self.substitute(body, arg)?;
@@ -1427,6 +1583,7 @@ impl Context {
                     ..
                 } = type_.node()
                 else {
+                    self.txn.lctx.truncate(checkpoint);
                     return Ok(None);
                 };
                 let (binder_name, binder_type, body) =
@@ -1438,17 +1595,33 @@ impl Context {
                 type_ = self.substitute(&body, &Expr::fvar(id.clone()))?;
                 fields.push(id);
             }
+            let ctor_indices: Vec<Expr> = if num_indices == 0 {
+                Vec::new()
+            } else {
+                let ctor_result = self.whnf(&type_)?;
+                let (_, ctor_args) = spine(&ctor_result);
+                if ctor_args.len() != num_params + num_indices {
+                    self.txn.lctx.truncate(checkpoint);
+                    return Ok(None);
+                }
+                ctor_args[num_params..].to_vec()
+            };
             let mut value = Expr::const_(constructor_name.clone(), family_levels.to_vec());
-            for arg in &type_args {
+            for arg in params {
                 value = Expr::app(value, arg.clone());
             }
             for field in &fields {
                 value = Expr::app(value, Expr::fvar(field.clone()));
             }
-            let fresh_deps = self.reintroduce_dependent_locals(&dep_decls, variable, &value)?;
+            let mut branch_subs: Vec<(FVarId, Expr)> = Vec::with_capacity(num_indices + 1);
+            for (idx_id, ctor_idx) in index_ids.iter().zip(&ctor_indices) {
+                branch_subs.push((idx_id.clone(), ctor_idx.clone()));
+            }
+            branch_subs.push((variable.clone(), value.clone()));
+            let fresh_deps = self.reintroduce_dependent_locals_multi(&dep_decls, &branch_subs)?;
             let mut selected = Vec::new();
             for row in &rows {
-                let mut patterns = match &row.patterns[0] {
+                let mut patterns = match &row.patterns[col] {
                     Pattern::Constructor { name, fields } if name == constructor_name => {
                         fields.clone()
                     }
@@ -1456,27 +1629,49 @@ impl Context {
                     Pattern::Variable(_) => {
                         vec![Pattern::Variable(None); constructor.num_fields as usize]
                     }
-                    Pattern::Value { .. } => {
+                    Pattern::Value { .. } | Pattern::Inaccessible(_) => {
                         self.txn.lctx.truncate(checkpoint);
                         return Ok(None);
                     }
                 };
-                patterns.extend(row.patterns[1..].iter().cloned());
+                for &kept in &kept_cols {
+                    patterns.push(row.patterns[kept].clone());
+                }
                 let mut assigned = Vec::new();
                 for (id, assignment) in &row.assigned {
                     assigned.push((
                         id.clone(),
-                        substitute_branch_expr(
+                        substitute_branch_expr_multi(
                             assignment,
-                            variable,
-                            &value,
+                            &branch_subs,
                             &dep_decls,
                             &fresh_deps,
                         )?,
                     ));
                 }
-                if let Pattern::Variable(Some(id)) = &row.patterns[0] {
+                if let Pattern::Variable(Some(id)) = &row.patterns[col]
+                    && !assigned.iter().any(|(existing, _)| existing == id)
+                {
                     assigned.push((id.clone(), value.clone()));
+                }
+                let arm = &plan.arms[row.arm];
+                for (&idx_col, ctor_idx) in index_cols.iter().zip(&ctor_indices) {
+                    match &row.patterns[idx_col] {
+                        Pattern::Inaccessible(expr) => {
+                            if let ExprNode::FVar { id } = expr.node()
+                                && arm.fields.iter().any(|field| field.id == *id)
+                                && !assigned.iter().any(|(existing, _)| existing == id)
+                            {
+                                assigned.push((id.clone(), ctor_idx.clone()));
+                            }
+                        }
+                        Pattern::Variable(Some(id))
+                            if !assigned.iter().any(|(existing, _)| existing == id) =>
+                        {
+                            assigned.push((id.clone(), ctor_idx.clone()));
+                        }
+                        _ => {}
+                    }
                 }
                 selected.push(Row {
                     arm: row.arm,
@@ -1484,19 +1679,18 @@ impl Context {
                     assigned,
                 });
             }
-            let mut vars: Vec<Expr> = fields.iter().cloned().map(Expr::fvar).collect();
-            for var in &rest {
-                vars.push(substitute_branch_expr(
-                    var,
-                    variable,
-                    &value,
+            let mut next_vars: Vec<Expr> = fields.iter().cloned().map(Expr::fvar).collect();
+            for &kept in &kept_cols {
+                next_vars.push(substitute_branch_expr_multi(
+                    &vars[kept],
+                    &branch_subs,
                     &dep_decls,
                     &fresh_deps,
                 )?);
             }
             let branch_goal =
-                substitute_branch_expr(&goal, variable, &value, &dep_decls, &fresh_deps)?;
-            let body = match self.compile_match(plan, vars, selected, branch_goal, depth) {
+                substitute_branch_expr_multi(&goal, &branch_subs, &dep_decls, &fresh_deps)?;
+            let body = match self.compile_match(plan, next_vars, selected, branch_goal, depth) {
                 Ok(Some(body)) => body,
                 Ok(None) => {
                     self.txn.lctx.truncate(checkpoint);
@@ -1578,6 +1772,22 @@ impl Context {
     }
 }
 
+fn substitute_branch_expr_multi(
+    expr: &Expr,
+    subs: &[(FVarId, Expr)],
+    dep_decls: &[LocalDecl],
+    fresh_deps: &[FVarId],
+) -> Result<Expr, NatDefinitionElabError> {
+    let mut out = expr.clone();
+    for (var, val) in subs {
+        out = replace(&out, var, val)?;
+    }
+    for (dep, fresh_id) in dep_decls.iter().zip(fresh_deps) {
+        out = replace(&out, &dep.id, &Expr::fvar(fresh_id.clone()))?;
+    }
+    Ok(out)
+}
+
 fn substitute_branch_expr(
     expr: &Expr,
     variable: &FVarId,
@@ -1585,11 +1795,12 @@ fn substitute_branch_expr(
     dep_decls: &[LocalDecl],
     fresh_deps: &[FVarId],
 ) -> Result<Expr, NatDefinitionElabError> {
-    let mut out = replace(expr, variable, value)?;
-    for (dep, fresh_id) in dep_decls.iter().zip(fresh_deps) {
-        out = replace(&out, &dep.id, &Expr::fvar(fresh_id.clone()))?;
-    }
-    Ok(out)
+    substitute_branch_expr_multi(
+        expr,
+        &[(variable.clone(), value.clone())],
+        dep_decls,
+        fresh_deps,
+    )
 }
 
 #[derive(Clone, Copy)]

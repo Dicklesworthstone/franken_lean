@@ -665,3 +665,252 @@ theorem out_of_order_eq_2 (k : Nat) (h : Nat.succ k = Nat.succ k) :
     );
     assert_eq!(edges.logical_root(&KVMap::new()), edges_root);
 }
+
+#[test]
+fn indexed_inductive_free_variable_matchers_and_equations_match_pin() {
+    let base = check(
+        &with_unit(),
+        r#"
+inductive Vec (A : Type) : Nat → Type where
+  | nil : Vec A 0
+  | cons : {n : Nat} → A → Vec A n → Vec A (Nat.succ n)
+
+def copyVec {A : Type} {n : Nat} (xs : Vec A n) : Vec A n :=
+  match xs with
+  | Vec.nil => Vec.nil
+  | Vec.cons x tail => Vec.cons x (copyVec tail)
+
+def indexSum {A : Type} {n : Nat} (xs : Vec A n) : Nat :=
+  match xs with
+  | Vec.nil => n
+  | Vec.cons _ tail => Nat.add n (indexSum tail)
+
+def copyTagged {A : Type} (tag : Bool) (n : Nat) (xs : Vec A n) : Vec A n :=
+  match tag, xs with
+  | _, Vec.nil => Vec.nil
+  | _, Vec.cons x tail => Vec.cons x (copyTagged tag _ tail)
+
+def isNil {A : Type} {n : Nat} (xs : Vec A n) : Bool :=
+  match xs with
+  | Vec.nil => true
+  | _ => false
+
+def wildVec {A : Type} (k : Nat) {n : Nat} (xs : Vec A n) : Bool :=
+  match k, xs with
+  | Nat.zero, _ => true
+  | Nat.succ _, _ => false
+
+def first {A : Type} {n : Nat} : Vec A (Nat.succ n) → A
+  | Vec.cons x _ => x
+
+inductive Tree : Nat → Type where
+  | leaf : Nat → Tree 0
+  | node : ((n : Nat) → Tree n) → Tree 1
+
+def mapTree (f : Nat → Nat) {n : Nat} (t : Tree n) : Tree n :=
+  match t with
+  | Tree.leaf x => Tree.leaf (f x)
+  | Tree.node g => Tree.node (fun k => mapTree f (g k))
+
+inductive Trace (A : Type) (P : A → Type) : ∀ a : A, P a → Type where
+  | stop : (a : A) → (v : P a) → Trace A P a v
+  | step : (x y : A) → (vx : P x) → (vy : P y) → Trace A P x vx → Trace A P y vy
+
+def copyTrace {A : Type} {P : A → Type} {a : A} {v : P a} (t : Trace A P a v) : Trace A P a v :=
+  match t with
+  | Trace.stop a v => Trace.stop a v
+  | Trace.step x y vx vy child => Trace.step x y vx vy (copyTrace child)
+
+def taggedTrace {A : Type} {P : A → Type} (tag : Bool) {a : A} {v : P a} (t : Trace A P a v) : Trace A P a v :=
+  match tag, t with
+  | _, Trace.stop a v => Trace.stop a v
+  | _, Trace.step x y vx vy child => Trace.step x y vx vy (taggedTrace tag child)
+
+theorem copyVec_nil : copyVec (Vec.nil : Vec Nat 0) = Vec.nil := rfl
+theorem copyVec_cons : copyVec (Vec.cons 3 Vec.nil) = Vec.cons 3 Vec.nil := rfl
+theorem copyVec_id {A : Type} {n : Nat} (xs : Vec A n) : copyVec xs = xs := by
+  induction xs with
+  | nil => rfl
+  | cons x tail ih => simp only [copyVec, ih]
+
+theorem indexSum_nil : indexSum (Vec.nil : Vec Nat 0) = 0 := indexSum.eq_1
+theorem indexSum_cons {n : Nat} (x : Nat) (tail : Vec Nat n) :
+    indexSum (Vec.cons x tail) = Nat.add (Nat.succ n) (indexSum tail) := indexSum.eq_2 n x tail
+theorem indexSum_eval : indexSum (Vec.cons 7 (Vec.cons 8 Vec.nil)) = 3 := rfl
+theorem copyTagged_nil (tag : Bool) : copyTagged tag 0 (Vec.nil : Vec Nat 0) = Vec.nil := copyTagged.eq_1 tag
+theorem copyTagged_cons {n : Nat} (tag : Bool) (x : Nat) (tail : Vec Nat n) :
+    copyTagged tag (Nat.succ n) (Vec.cons x tail) = Vec.cons x (copyTagged tag n tail) :=
+  copyTagged.eq_2 tag n x tail
+theorem isNil_nil : isNil (Vec.nil : Vec Nat 0) = true := rfl
+theorem isNil_cons : isNil (Vec.cons 1 Vec.nil) = false := rfl
+theorem wildVec_zero {A : Type} {n : Nat} (xs : Vec A n) : wildVec 0 xs = true := wildVec.eq_1 xs
+theorem first_cons : first (Vec.cons 9 Vec.nil) = 9 := rfl
+theorem mapTree_leaf (f : Nat → Nat) (x : Nat) :
+    mapTree f (Tree.leaf x) = Tree.leaf (f x) := mapTree.eq_1 f x
+theorem mapTree_node (f : Nat → Nat) (g : (n : Nat) → Tree n) :
+    mapTree f (Tree.node g) = Tree.node (fun k => mapTree f (g k)) := mapTree.eq_2 f g
+theorem copyTrace_stop {A : Type} {P : A → Type} (a : A) (v : P a) :
+    copyTrace (Trace.stop a v) = Trace.stop a v := copyTrace.eq_1
+theorem copyTrace_step {A : Type} {P : A → Type} (a : A) (v : P a) (x : A) (vx : P x)
+    (child : Trace A P x vx) :
+    copyTrace (Trace.step x a vx v child) = Trace.step x a vx v (copyTrace child) :=
+  copyTrace.eq_2 x vx child
+theorem taggedTrace_stop {A : Type} {P : A → Type} (a : A) (v : P a) (tag : Bool) :
+    taggedTrace tag (Trace.stop a v) = Trace.stop a v := taggedTrace.eq_1 tag
+theorem taggedTrace_step {A : Type} {P : A → Type} (a : A) (v : P a) (tag : Bool)
+    (x : A) (vx : P x) (child : Trace A P x vx) :
+    taggedTrace tag (Trace.step x a vx v child) = Trace.step x a vx v (taggedTrace tag child) :=
+  taggedTrace.eq_2 tag x vx child
+"#,
+    );
+    let env = base.environment();
+
+    // `copyVec.match_1` prepends the free index `n` before `xs` (`num_discrs == 2`) and is shared
+    // by `indexSum` (or `indexSum.match_1` also matches the same signature).
+    let copy_vec_row = fln_elab::source::matcher::journal::find(env, &name("copyVec.match_1"))
+        .unwrap()
+        .expect("copyVec.match_1 must be declared for free-variable indexed Vec");
+    assert_eq!(
+        (
+            copy_vec_row.num_params,
+            copy_vec_row.num_discrs,
+            copy_vec_row.alt_fields
+        ),
+        (1, 2, vec![0, 3])
+    );
+    let Some(ConstantInfo::Defn(copy_vec_sunfold)) = env.find(&name("copyVec._sunfold")) else {
+        panic!("copyVec._sunfold must be declared");
+    };
+    assert!(mentions(&copy_vec_sunfold.value, &name("copyVec.match_1")));
+    assert!(env.find(&name("copyVec.eq_1")).is_some());
+    assert!(env.find(&name("copyVec.eq_2")).is_some());
+
+    // `indexSum` uses the prepended index `n` inside its RHS; it must either share
+    // `copyVec.match_1` or declare `indexSum.match_1`, and emit both equation theorems.
+    let index_sum_sunfold = match env.find(&name("indexSum._sunfold")) {
+        Some(ConstantInfo::Defn(def)) => def,
+        _ => panic!("indexSum._sunfold must be declared"),
+    };
+    assert!(
+        mentions(&index_sum_sunfold.value, &name("copyVec.match_1"))
+            || mentions(&index_sum_sunfold.value, &name("indexSum.match_1"))
+    );
+    assert!(env.find(&name("indexSum.eq_1")).is_some());
+    assert!(env.find(&name("indexSum.eq_2")).is_some());
+
+    // `copyTagged.match_1` prepends `n` before `tag` and `xs` (`num_discrs == 3`).
+    let copy_tagged_row =
+        fln_elab::source::matcher::journal::find(env, &name("copyTagged.match_1"))
+            .unwrap()
+            .expect("copyTagged.match_1 must be declared");
+    assert_eq!(
+        (
+            copy_tagged_row.num_params,
+            copy_tagged_row.num_discrs,
+            copy_tagged_row.alt_fields
+        ),
+        (1, 3, vec![1, 4])
+    );
+    assert!(env.find(&name("copyTagged.eq_1")).is_some());
+    assert!(env.find(&name("copyTagged.eq_2")).is_some());
+
+    // Wildcard fallback on indexed inductive (`isNil`) and non-destructured indexed discriminant
+    // (`wildVec`, which must keep `{n}` as a parameter rather than prepending it).
+    let is_nil_row = fln_elab::source::matcher::journal::find(env, &name("isNil.match_1"))
+        .unwrap()
+        .expect("isNil.match_1 must be declared");
+    assert_eq!(is_nil_row.num_discrs, 2);
+    let wild_vec_row = fln_elab::source::matcher::journal::find(env, &name("wildVec.match_1"))
+        .unwrap()
+        .expect("wildVec.match_1 must be declared");
+    assert_eq!((wild_vec_row.num_params, wild_vec_row.num_discrs), (2, 2));
+
+    // Higher-order indexed inductive (`Tree`).
+    let map_tree_row = fln_elab::source::matcher::journal::find(env, &name("mapTree.match_1"))
+        .unwrap()
+        .expect("mapTree.match_1 must be declared");
+    assert_eq!(map_tree_row.num_discrs, 2);
+    assert!(env.find(&name("mapTree.eq_1")).is_some());
+    assert!(env.find(&name("mapTree.eq_2")).is_some());
+
+    // Dependent 2-index telescope (`Trace A P a v`).
+    let copy_trace_row = fln_elab::source::matcher::journal::find(env, &name("copyTrace.match_1"))
+        .unwrap()
+        .expect("copyTrace.match_1 must be declared");
+    assert_eq!(
+        (
+            copy_trace_row.num_params,
+            copy_trace_row.num_discrs,
+            copy_trace_row.alt_fields
+        ),
+        (2, 3, vec![2, 5])
+    );
+    assert!(env.find(&name("copyTrace.eq_1")).is_some());
+    assert!(env.find(&name("copyTrace.eq_2")).is_some());
+
+    // `taggedTrace.match_1` hoists bare-FVar index fields `(y, vy)` ahead of `(b, x, vx, child)`.
+    let tagged_trace_row =
+        fln_elab::source::matcher::journal::find(env, &name("taggedTrace.match_1"))
+            .unwrap()
+            .expect("taggedTrace.match_1 must be declared");
+    assert_eq!(
+        (
+            tagged_trace_row.num_params,
+            tagged_trace_row.num_discrs,
+            tagged_trace_row.alt_fields
+        ),
+        (2, 4, vec![3, 6])
+    );
+    let Some(ConstantInfo::Defn(tagged_trace_matcher)) = env.find(&name("taggedTrace.match_1"))
+    else {
+        panic!("taggedTrace.match_1 missing");
+    };
+    // Inspect h_2's binder type in `taggedTrace.match_1`: skip 2 params + motive + 4 discrs + h_1.
+    let mut cursor = &tagged_trace_matcher.base.type_;
+    for _ in 0..8 {
+        let fln_core::expr::ExprNode::ForallE { body, .. } = cursor.node() else {
+            panic!("expected forall in taggedTrace.match_1");
+        };
+        cursor = body;
+    }
+    let fln_core::expr::ExprNode::ForallE {
+        binder_type: h_2_ty,
+        ..
+    } = cursor.node()
+    else {
+        panic!("expected h_2 forall in taggedTrace.match_1");
+    };
+    // h_2 should take `(y : A) → (vy : P y) → (b : Bool) → ...` (first 2 binders are A and P y,
+    // third is Bool).
+    let mut h_2_binders = Vec::new();
+    let mut cur = h_2_ty;
+    for _ in 0..3 {
+        let fln_core::expr::ExprNode::ForallE {
+            binder_name, body, ..
+        } = cur.node()
+        else {
+            panic!("expected 3+ binders in h_2");
+        };
+        h_2_binders.push(binder_name.clone());
+        cur = body;
+    }
+    assert_eq!(h_2_binders[0], name("y"));
+    assert_eq!(h_2_binders[1], name("vy"));
+    assert!(env.find(&name("taggedTrace.eq_1")).is_some());
+    assert!(env.find(&name("taggedTrace.eq_2")).is_some());
+
+    // Negative controls: false claims against indexed defs must fail cleanly and leave root intact.
+    let root = base.logical_root(&KVMap::new());
+    for bad in [
+        "theorem bad_indexSum : indexSum (Vec.cons 7 (Vec.cons 8 Vec.nil)) = 2 := rfl",
+        "theorem bad_isNil : isNil (Vec.cons 1 Vec.nil) = true := rfl",
+        "theorem bad_trace : copyTrace (Trace.stop (A := Nat) (P := fun _ => Nat) 1 2) = Trace.stop 1 3 := rfl",
+    ] {
+        assert!(
+            base.check_source_files(&[bad.as_bytes()], &KVMap::new(), limits())
+                .is_err(),
+            "false theorem must fail: {bad}"
+        );
+    }
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+}
