@@ -370,6 +370,38 @@ pub fn public_theorem(
     declaration_in_context(syntax, &mut context, offset, kind)
 }
 
+/// Resolve a complete public header before offering names in an unfinished
+/// body. The private world is needed even during header elaboration so that
+/// a private name cannot be mistaken for a new auto-bound parameter. Stop
+/// before elaborating the placeholder body or producing a candidate.
+pub fn public_body_is_hidden(
+    syntax: &Syntax,
+    worlds: &TheoremWorlds<'_>,
+    kernel: Budget,
+) -> Result<bool, NatDefinitionElabError> {
+    let theorem = is_theorem(syntax);
+    let mut context = if theorem {
+        Context::public_theorem(syntax, worlds, kernel)?
+    } else if is_instance(syntax) {
+        Context::public_instance(syntax, worlds, kernel)?
+    } else {
+        Context::public_definition(syntax, worlds, kernel)?
+    };
+    context.attempt_depth = 1;
+    context.declaration_header_probe = Some(false);
+    match definition_in_context(syntax, &mut context) {
+        Err(NatDefinitionElabError::Inference(SourceInferenceError::ObservationComplete)) => {
+            // Theorem proofs stay private even in an exposed section.
+            context
+                .declaration_header_probe
+                .map(|hidden| theorem || hidden)
+                .ok_or_else(|| failure(SourceInferenceError::Scope))
+        }
+        Err(error) => Err(error),
+        Ok(_) => Err(failure(SourceInferenceError::Scope)),
+    }
+}
+
 /// A provisional observation and the world actually entered at its position.
 /// Header observations never select the hidden implementation's instance scope.
 #[derive(Debug)]

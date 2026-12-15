@@ -777,73 +777,10 @@ pub(crate) enum GoalsOutputMode {
     RobotNdjson,
 }
 
-fn parse_lean_goal_block(index: u32, raw: &str) -> fln_tui::GoalView {
-    let mut tag: Option<String> = None;
-    let mut hypotheses: Vec<fln_tui::HypothesisView> = Vec::new();
-    let mut target_lines: Vec<&str> = Vec::new();
-    let mut in_target = false;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !in_target {
-            if let Some(rest) = trimmed.strip_prefix("case ") {
-                tag = Some(rest.trim().to_owned());
-                continue;
-            }
-            if let Some(rest) = trimmed
-                .strip_prefix('⊢')
-                .or_else(|| trimmed.strip_prefix("|-"))
-            {
-                in_target = true;
-                target_lines.push(rest.trim());
-                continue;
-            }
-            if let Some((lhs, rhs)) = trimmed.split_once(':') {
-                let lhs_trim = lhs.trim();
-                let (ty_part, value_part) = match rhs.split_once(":=") {
-                    Some((t, v)) => (t.trim().to_owned(), Some(v.trim().to_owned())),
-                    None => (rhs.trim().to_owned(), None),
-                };
-                for ident in lhs_trim.split_whitespace() {
-                    let inaccessible = ident.ends_with('✝');
-                    let clean = ident.trim_end_matches('✝');
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    hypotheses.push(fln_tui::HypothesisView {
-                        name: fln_core::name::Name::from_components([clean]),
-                        ty_text: ty_part.clone(),
-                        value_text: value_part.clone(),
-                        inaccessible,
-                    });
-                }
-                continue;
-            }
-        }
-        target_lines.push(trimmed);
-    }
-
-    let target_text = if target_lines.is_empty() {
-        raw.trim().to_owned()
-    } else {
-        target_lines.join(" ")
-    };
-    fln_tui::GoalView {
-        index,
-        tag,
-        target_text,
-        target: fln_core::expr::Expr::sort(fln_core::level::Level::zero()),
-        hypotheses,
-    }
-}
-
 fn render_goals_via_tui(
     uri: &str,
     path: &Path,
-    goals: &[String],
+    snapshot: lsp::GoalSnapshot,
     output_mode: GoalsOutputMode,
 ) -> String {
     let cursor_name = path
@@ -853,11 +790,7 @@ fn render_goals_via_tui(
         .map(|s| fln_core::name::Name::from_components([s]));
     let panel = fln_tui::GoalsPanel {
         cursor_name,
-        goals: goals
-            .iter()
-            .enumerate()
-            .map(|(i, g)| parse_lean_goal_block(i as u32, g))
-            .collect(),
+        goals: snapshot.views,
         provisional: true,
         remaining: 0,
     };
@@ -869,7 +802,7 @@ fn render_goals_via_tui(
         request_id: 1,
         snapshot_id: 1,
         epoch: 1,
-        logical_root: [0u8; 32],
+        logical_root: snapshot.prefix_root,
         receipt_digest: None,
     };
     let limits = fln_tui::TuiLimits::default();
@@ -896,6 +829,24 @@ fn render_goals_via_tui(
         }
         GoalsOutputMode::Plain | GoalsOutputMode::Json => unreachable!(),
     }
+}
+
+// Coordinates count Unicode scalars, but inspection addresses original UTF-8
+// bytes. Clamp past-end columns before the entire LF or CRLF terminator.
+fn goal_cursor_offset(text: &str, line: usize, col: usize) -> usize {
+    let mut start = 0;
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        if i + 1 == line {
+            let content = raw
+                .strip_suffix("\r\n")
+                .or_else(|| raw.strip_suffix('\n'))
+                .unwrap_or(raw);
+            let column = content.char_indices().nth(col.saturating_sub(1));
+            return start + column.map_or(content.len(), |(offset, _)| offset);
+        }
+        start += raw.len();
+    }
+    text.len()
 }
 
 pub(super) fn run_goals(
@@ -929,28 +880,7 @@ pub(super) fn run_goals(
             let mut target_offset = if let Some(off) = offset {
                 off.min(text.len())
             } else if let Some(target_line) = line {
-                let target_col = col.unwrap_or(1);
-                let mut cur_line = 1;
-                let mut cur_col = 1;
-                let mut computed_offset = 0;
-                for (idx, ch) in text.char_indices() {
-                    if cur_line == target_line && cur_col >= target_col {
-                        computed_offset = idx;
-                        break;
-                    }
-                    if ch == '\n' {
-                        if cur_line == target_line {
-                            computed_offset = idx;
-                            break;
-                        }
-                        cur_line += 1;
-                        cur_col = 1;
-                    } else {
-                        cur_col += 1;
-                    }
-                    computed_offset = idx + ch.len_utf8();
-                }
-                computed_offset
+                goal_cursor_offset(&text, target_line, col.unwrap_or(1))
             } else {
                 text.trim_end().len()
             };
@@ -969,25 +899,15 @@ pub(super) fn run_goals(
                 Err(e) => return failed_goals("input", &e.detail, json, 2),
             };
 
-            use fln_server::dispatch::WorkspaceChecker;
             let mut checker = lsp::Checker::new();
-            let _ = checker.check(&uri, &text, &[]);
-            let answer = checker.query(
-                fln_server::dispatch::semantic::Query {
-                    kind: fln_server::dispatch::semantic::QueryKind::Goals,
-                    uri: &uri,
-                    version: 1,
-                    text: &text,
-                    offset: target_offset,
-                },
-                &[],
-            );
-
-            match answer {
-                Ok(Some(fln_server::dispatch::semantic::Answer::Goals { goals })) => {
+            // Inspection checks its own prefix. Checking the entire document first
+            // also ran unrelated commands after the cursor and discarded the result.
+            match checker.goals(&uri, &text, target_offset) {
+                Ok(Some(snapshot)) => {
+                    let goals = &snapshot.displayed;
                     let stdout = match output_mode {
                         GoalsOutputMode::Tui { .. } | GoalsOutputMode::RobotNdjson => {
-                            render_goals_via_tui(&uri, &path, &goals, output_mode)
+                            render_goals_via_tui(&uri, &path, snapshot, output_mode)
                         }
                         GoalsOutputMode::Json => {
                             let rendered = if goals.is_empty() {
@@ -1001,7 +921,7 @@ pub(super) fn run_goals(
                                 .collect::<Vec<_>>()
                                 .join(",");
                             format!(
-                                "{{\"schema\":\"fln.goals/1\",\"outcome\":\"complete\",\"authority\":true,\"file\":{},\"offset\":{},\"rendered\":{},\"goals\":[{}]}}\n",
+                                "{{\"schema\":\"fln.goals/1\",\"outcome\":\"complete\",\"authority\":false,\"file\":{},\"offset\":{},\"rendered\":{},\"goals\":[{}]}}\n",
                                 json_string(&path.to_string_lossy()),
                                 target_offset,
                                 json_string(&rendered),
@@ -1019,19 +939,29 @@ pub(super) fn run_goals(
                     };
                     MultiplexerOutput::success(stdout)
                 }
-                Ok(Some(_)) | Ok(None) => {
+                Ok(None) => {
+                    // The editor returns null here. An empty goal list is reserved
+                    // for an actual observation with no remaining obligations.
+                    let message = "No goal information at cursor";
                     let stdout = match output_mode {
-                        GoalsOutputMode::Tui { .. } | GoalsOutputMode::RobotNdjson => {
-                            render_goals_via_tui(&uri, &path, &[], output_mode)
+                        GoalsOutputMode::Tui { cols: 0, .. } | GoalsOutputMode::Tui { rows: 0, .. } => String::new(),
+                        GoalsOutputMode::Tui { cols, .. } => {
+                            let (line, _) = fln_tui::truncate_display_width(message, usize::from(cols));
+                            format!("{line}\n")
                         }
-                        GoalsOutputMode::Json => {
+                        GoalsOutputMode::Json | GoalsOutputMode::RobotNdjson => {
+                            let schema = if output_mode == GoalsOutputMode::Json {
+                                "fln.goals/1"
+                            } else {
+                                "fln.goals.tui/1"
+                            };
                             format!(
-                                "{{\"schema\":\"fln.goals/1\",\"outcome\":\"complete\",\"authority\":true,\"file\":{},\"offset\":{},\"rendered\":\"no goals\",\"goals\":[]}}\n",
+                                "{{\"schema\":\"{schema}\",\"outcome\":\"unavailable\",\"authority\":false,\"file\":{},\"offset\":{},\"rendered\":\"{message}\",\"goals\":null}}\n",
                                 json_string(&path.to_string_lossy()),
                                 target_offset
                             )
                         }
-                        GoalsOutputMode::Plain => "no goals\n".to_owned(),
+                        GoalsOutputMode::Plain => format!("{message}\n"),
                     };
                     MultiplexerOutput::success(stdout)
                 }

@@ -133,6 +133,16 @@ impl fmt::Display for DisplayGrade {
     }
 }
 
+impl DisplayGrade {
+    pub(crate) fn for_panel(panel: &GoalsPanel, binding: &SnapshotBinding) -> Self {
+        if !panel.provisional && binding.receipt_digest.is_some() {
+            Self::Verified
+        } else {
+            Self::Provisional
+        }
+    }
+}
+
 /// Lantern snapshot identity binding carried by every terminal InfoView update
 /// so terminal and editor views provably share one immutable snapshot truth (§16.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,28 +297,19 @@ impl InfoViewSessionState {
     /// stale updates until [`Self::reconnect`].
     pub fn mark_disconnected(&mut self) {
         self.connected = false;
-        self.active_grade = DisplayGrade::Provisional;
-        if let Some(binding) = self.active_binding.take() {
-            self.released_snapshots.push(binding.snapshot_id);
-        }
+        self.release_active_snapshot();
     }
 
     /// Reconnect to a (possibly restarted) Lantern daemon session at `new_epoch`.
     /// Releases any previously active snapshot and clears stale session state.
     pub fn reconnect(&mut self, new_session_id: impl Into<String>, new_epoch: u64) {
-        if let Some(binding) = self.active_binding.take() {
-            self.released_snapshots.push(binding.snapshot_id);
-        }
-        self.active_panel = None;
-        self.active_diagnostics.clear();
-        self.active_widgets.clear();
+        self.release_active_snapshot();
         self.connected = true;
         self.expected_epoch = new_epoch;
         self.current_session_id = Some(new_session_id.into());
         // Reset monotonic counters for the new daemon session cleanly.
         self.current_document_version = 0;
         self.current_generation = 0;
-        self.active_grade = DisplayGrade::Provisional;
     }
 
     /// Release the currently pinned snapshot cleanly (e.g., on client exit).
@@ -373,11 +374,7 @@ impl InfoViewSessionState {
 
         // Anti-promotion law: provisional panels OR snapshots without a kernel
         // receipt can NEVER display as Verified.
-        let grade = if !panel.provisional && binding.receipt_digest.is_some() {
-            DisplayGrade::Verified
-        } else {
-            DisplayGrade::Provisional
-        };
+        let grade = DisplayGrade::for_panel(&panel, &binding);
 
         // Deterministic diagnostic ordering (severity, line, col, message).
         diagnostics.sort_by(|a, b| {

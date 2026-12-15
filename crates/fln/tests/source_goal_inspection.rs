@@ -507,6 +507,22 @@ fn observation_stop_is_not_swallowed_by_tactic_backtracking() {
     );
 }
 #[test]
+fn goal_cursors_are_boundaries_before_crlf_and_never_inside_it() {
+    let source = "-- 😀\r\ntheorem pending (α : Prop) (h : α) : α := by\r\n  exact h\r\n";
+    let start = source.find("by\r\n").unwrap() + 2;
+    let open = goals(observe(source, start, ObservationKind::Goals));
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        open[0].target,
+        open[0].locals.find_by_user_name(&name("h")).unwrap().type_
+    );
+    let inside = observe(source, start + 1, ObservationKind::Goals);
+    assert!(inside.observation.is_none());
+    let done = source.rfind('\r').unwrap();
+    assert!(goals(observe(source, done, ObservationKind::Goals)).is_empty());
+}
+
+#[test]
 fn crlf_and_unicode_ranges_are_original_byte_ranges() {
     let source =
         "-- 😀\r\ndef π : Nat := 1\r\ntheorem pending (n : Nat) : n = n := by\r\n  exact rfl";

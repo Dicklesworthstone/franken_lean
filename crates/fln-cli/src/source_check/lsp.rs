@@ -937,15 +937,45 @@ fn check_sources_with_cancel(
     }
 }
 
-impl fln_server::dispatch::WorkspaceChecker for Checker {
-    fn semantic_queries(&self) -> bool {
-        true
+/// Both projections come from one native inspection. Only the prefix was
+/// checked. The observed proof state itself is always provisional.
+pub(super) struct GoalSnapshot {
+    pub(super) displayed: Vec<String>,
+    pub(super) views: Vec<fln_tui::GoalView>,
+    pub(super) prefix_root: [u8; 32],
+}
+
+enum QueryResponse {
+    Editor(Option<Answer>),
+    Goals(GoalSnapshot),
+}
+
+impl Checker {
+    pub(super) fn goals(
+        &mut self,
+        uri: &str,
+        text: &str,
+        offset: usize,
+    ) -> Result<Option<GoalSnapshot>, String> {
+        let query = Query {
+            kind: QueryKind::Goals,
+            uri,
+            version: 1,
+            text,
+            offset,
+        };
+        match self.query_native(query, &[])? {
+            QueryResponse::Goals(snapshot) => Ok(Some(snapshot)),
+            QueryResponse::Editor(None) => Ok(None),
+            QueryResponse::Editor(Some(_)) => Err("unexpected semantic answer for goals".into()),
+        }
     }
-    fn query(
+
+    fn query_native(
         &mut self,
         query: Query<'_>,
         documents: &[OpenDocumentSource<'_>],
-    ) -> Result<Option<Answer>, String> {
+    ) -> Result<QueryResponse, String> {
         if query.text.len() > SOURCE_RUN_DEFAULT_MAX_BYTES {
             return Err("editor source exceeds its byte limit".to_owned());
         }
@@ -994,6 +1024,25 @@ impl fln_server::dispatch::WorkspaceChecker for Checker {
             self.sessions = Arc::new(Mutex::new(Sessions::default()));
         }
         result
+    }
+}
+
+impl fln_server::dispatch::WorkspaceChecker for Checker {
+    fn semantic_queries(&self) -> bool {
+        true
+    }
+
+    fn query(
+        &mut self,
+        query: Query<'_>,
+        documents: &[OpenDocumentSource<'_>],
+    ) -> Result<Option<Answer>, String> {
+        Ok(match self.query_native(query, documents)? {
+            QueryResponse::Editor(answer) => answer,
+            QueryResponse::Goals(snapshot) => Some(Answer::Goals {
+                goals: snapshot.displayed,
+            }),
+        })
     }
 
     fn check(
@@ -1057,7 +1106,7 @@ fn inspect_sources(
     sources: &Sources,
     offset: usize,
     kind: QueryKind,
-) -> Result<Option<Answer>, String> {
+) -> Result<QueryResponse, String> {
     let session = match select(sessions, sources) {
         Ok((session, _)) => session,
         Err(Unavailable::Snapshot(_)) => {
@@ -1076,16 +1125,19 @@ fn inspect_sources(
         QueryKind::TermGoal | QueryKind::InteractiveTermGoal => ObservationKind::TermGoal,
         QueryKind::Hover => ObservationKind::Term,
         QueryKind::Definition => {
-            return navigation::definition(session, sources, &inputs, offset);
+            return navigation::definition(session, sources, &inputs, offset)
+                .map(QueryResponse::Editor);
         }
         QueryKind::DocumentSymbols => {
-            return navigation::document_symbols(session, sources, &inputs);
+            return navigation::document_symbols(session, sources, &inputs)
+                .map(QueryResponse::Editor);
         }
         QueryKind::SemanticTokens => {
-            return tokens::collect(session, sources, &inputs);
+            return tokens::collect(session, sources, &inputs).map(QueryResponse::Editor);
         }
         QueryKind::Completion => {
-            return completion::complete(session, sources, &inputs, offset);
+            return completion::complete(session, sources, &inputs, offset)
+                .map(QueryResponse::Editor);
         }
     };
     let mut locations = None;
@@ -1119,7 +1171,7 @@ fn inspect_sources(
             return Err(format!("native inspection fault: {reason:?}"));
         }
     };
-    Ok(match inspected.observation {
+    let answer = match inspected.observation {
         None => None,
         Some(SourceObservation::Completion { .. }) => {
             return Err("completion context reached a different editor query".to_owned());
@@ -1146,6 +1198,7 @@ fn inspect_sources(
                 return Err("term inspection did not return exactly one goal".to_owned());
             }
             let mut displayed = Vec::new();
+            let mut views = Vec::new();
             let mut total = 0usize;
             for goal in goals {
                 let mut renderer = render::Renderer::new();
@@ -1154,27 +1207,51 @@ fn inspect_sources(
                     names.push(renderer.local(&local.id, &local.user_name)?);
                 }
                 let mut lines = Vec::new();
+                let mut hypotheses = Vec::new();
                 for (local, name) in goal.locals.decls().iter().zip(names) {
-                    let type_ = renderer.expr(&local.type_)?;
-                    let value = match &local.value {
-                        Some(v) => format!(" := {}", renderer.expr(v)?),
-                        None => String::new(),
-                    };
-                    lines.push(format!("{name} : {type_}{value}"));
+                    let ty_text = renderer.expr(&local.type_)?;
+                    let value_text = local.value.as_ref().map(|v| renderer.expr(v)).transpose()?;
+                    let mut line = format!("{name} : {ty_text}");
+                    if let Some(value) = &value_text {
+                        line.push_str(" := ");
+                        line.push_str(value);
+                    }
+                    lines.push(line);
+                    hypotheses.push(fln_tui::HypothesisView {
+                        // A display name is one local, even if it contains whitespace,
+                        // punctuation, or a literal dagger. Keep freshened names intact.
+                        name: fln::Name::str(fln::Name::anonymous(), name),
+                        ty_text,
+                        value_text,
+                        inaccessible: local.user_name.has_macro_scopes(),
+                    });
                 }
-                lines.push(format!("⊢ {}", renderer.expr(&goal.target)?));
+                let target_text = renderer.expr(&goal.target)?;
+                lines.push(format!("⊢ {target_text}"));
                 let text = lines.join("\n");
                 total = total
                     .checked_add(text.len())
                     .filter(|bytes| *bytes <= 64 * 1024)
                     .ok_or("goal display exceeded its byte limit")?;
                 displayed.push(text);
+                views.push(fln_tui::GoalView {
+                    index: views.len() as u32,
+                    tag: goal.user_name.as_ref().map(fln::Name::to_display_string),
+                    target_text,
+                    target: goal.target,
+                    hypotheses,
+                });
             }
             if kind == QueryKind::TermGoal {
                 let goal = displayed.pop().ok_or("term goal display is missing")?;
                 Some(Answer::TermGoal { goal, range })
             } else {
-                Some(Answer::Goals { goals: displayed })
+                let root = inspected.prefix.checked.checked.result_logical_root;
+                return Ok(QueryResponse::Goals(GoalSnapshot {
+                    displayed,
+                    views,
+                    prefix_root: root.0.0,
+                }));
             }
         }
         Some(SourceObservation::Term {
@@ -1196,7 +1273,8 @@ fn inspect_sources(
                 range,
             })
         }
-    })
+    };
+    Ok(QueryResponse::Editor(answer))
 }
 
 #[cfg(test)]

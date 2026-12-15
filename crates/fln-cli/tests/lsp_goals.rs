@@ -41,7 +41,19 @@ fn query(id: &str, method: &str, uri: &str, line: usize, column: usize) -> Strin
         quote(uri)
     )
 }
-fn run(binary: &str, args: &[&str], messages: Vec<String>) -> Vec<String> {
+fn fln_lsp() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fln"));
+    command.arg("serve-lsp");
+    command
+}
+
+fn both_servers() -> [Command; 2] {
+    let mut lean = Command::new(env!("CARGO_BIN_EXE_lean"));
+    lean.arg("--server");
+    [fln_lsp(), lean]
+}
+
+fn run(mut server: Command, messages: Vec<String>) -> Vec<String> {
     let mut wire = Vec::new();
     for m in [
         r#"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}"#.to_owned(),
@@ -55,8 +67,7 @@ fn run(binary: &str, args: &[&str], messages: Vec<String>) -> Vec<String> {
     ]) {
         fln_server::transport::write_message(&mut wire, m.as_bytes()).unwrap();
     }
-    let mut child = Command::new(binary)
-        .args(args)
+    let mut child = server
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -93,13 +104,9 @@ const URI: &str = "file:///tmp/Native%20Goals.lean";
 fn both_installed_doors_show_real_unfinished_goals_and_local_hover() {
     let unfinished = "theorem pending (P : Prop) (h : P) : P := by";
     let complete = "theorem pending (P : Prop) (h : P) : P := by\n  exact h";
-    for (binary, args) in [
-        (env!("CARGO_BIN_EXE_fln"), &["serve-lsp"][..]),
-        (env!("CARGO_BIN_EXE_lean"), &["--server"][..]),
-    ] {
+    for server in both_servers() {
         let messages = run(
-            binary,
-            args,
+            server,
             vec![
                 open(URI, unfinished),
                 query("goal", "$/lean/plainGoal", URI, 0, unfinished.len()),
@@ -139,11 +146,38 @@ fn both_installed_doors_show_real_unfinished_goals_and_local_hover() {
     }
 }
 #[test]
+fn plain_goals_at_the_end_of_a_crlf_line_match_lf_after_an_edit() {
+    let lf = "-- 😀\ntheorem pending (α : Prop) (h : α) : α := by\n  exact h\n";
+    let crlf = lf.replace('\n', "\r\n");
+    for server in both_servers() {
+        let messages = run(
+            server,
+            vec![
+                open(URI, &crlf),
+                query("open", "$/lean/plainGoal", URI, 1, 999),
+                query("done", "$/lean/plainGoal", URI, 2, 999),
+                change(URI, 2, lf),
+                query("after-edit", "$/lean/plainGoal", URI, 1, 999),
+            ],
+        );
+        for id in ["open", "after-edit"] {
+            assert!(
+                reply(&messages, id).contains("α : Prop\\nh : α\\n⊢ α"),
+                "{messages:#?}"
+            );
+        }
+        assert!(
+            reply(&messages, "done").contains(r#""goals":[]"#),
+            "{messages:#?}"
+        );
+    }
+}
+
+#[test]
 fn real_multiple_goals_keep_their_own_context() {
     let source = "theorem pending (P Q : Prop) (h : P) (k : Q) : And P Q := by\n  constructor\n  exact h\n  exact k";
     let messages = run(
-        env!("CARGO_BIN_EXE_fln"),
-        &["serve-lsp"],
+        fln_lsp(),
         vec![
             open(URI, source),
             query("split", "$/lean/plainGoal", URI, 2, 2),
@@ -169,8 +203,7 @@ fn query_lifecycle_never_falls_back_to_stale_or_invalid_text() {
         quote(URI)
     );
     let messages = run(
-        env!("CARGO_BIN_EXE_fln"),
-        &["serve-lsp"],
+        fln_lsp(),
         vec![
             open(URI, source),
             change(URI, 2, "theorem pending : False := by"),
@@ -196,8 +229,7 @@ fn unicode_hover_uses_original_utf16_ranges_and_rejects_bad_coordinates() {
     let mut duplicate = query("duplicate", "textDocument/hover", URI, 2, 8);
     duplicate = duplicate.replace("\"line\":2", "\"line\":2,\"line\":1");
     let messages = run(
-        env!("CARGO_BIN_EXE_fln"),
-        &["serve-lsp"],
+        fln_lsp(),
         vec![
             open(URI, source),
             query("unicode", "textDocument/hover", URI, 2, 8),
@@ -219,8 +251,7 @@ fn unicode_hover_uses_original_utf16_ranges_and_rejects_bad_coordinates() {
 #[test]
 fn invalid_prefix_and_earlier_tactic_failures_are_not_successful_queries() {
     let messages = run(
-        env!("CARGO_BIN_EXE_fln"),
-        &["serve-lsp"],
+        fln_lsp(),
         vec![
             open(URI, "def bad : Nat := true\ntheorem pending : False := by"),
             query("prefix", "$/lean/plainGoal", URI, 1, 999),
@@ -241,8 +272,7 @@ fn queries_check_the_current_unsaved_import_closure() {
     let main = "file:///tmp/GoalMain.lean";
     let source = "import GoalBase\ntheorem pending : Nat := by\n  exact value";
     let messages = run(
-        env!("CARGO_BIN_EXE_fln"),
-        &["serve-lsp"],
+        fln_lsp(),
         vec![
             open(base, "def value : Nat := 42"),
             open(main, source),
@@ -272,13 +302,9 @@ fn public_goals_and_hover_use_the_checked_exported_prefix_even_on_cache_hits() {
     let invalid = format!("{pending}\n  exact hidden A x");
     let private =
         format!("{prefix}private def use (A : Type) (x : A) : A := by\n  exact hidden A x");
-    for (binary, args) in [
-        (env!("CARGO_BIN_EXE_fln"), &["serve-lsp"][..]),
-        (env!("CARGO_BIN_EXE_lean"), &["--server"][..]),
-    ] {
+    for server in both_servers() {
         let messages = run(
-            binary,
-            args,
+            server,
             vec![
                 open(uri, &pending),
                 query("public-goal", "$/lean/plainGoal", uri, 4, 999),
@@ -337,13 +363,9 @@ fn module_queries_restore_each_worlds_scoped_instance_chronology_on_cache_hits()
         "{prefix}@[expose] public def verified (P : Token -> Prop) (h : P Token.third) : P Pick.value := by\n  exact h"
     );
     let body_line = prefix.lines().count() + 1;
-    for (binary, args) in [
-        (env!("CARGO_BIN_EXE_fln"), &["serve-lsp"][..]),
-        (env!("CARGO_BIN_EXE_lean"), &["--server"][..]),
-    ] {
+    for server in both_servers() {
         let messages = run(
-            binary,
-            args,
+            server,
             vec![
                 open(base_uri, base),
                 open(hidden_uri, hidden),
@@ -384,8 +406,7 @@ fn mutual_import_goals_use_current_editor_text_and_recover_after_a_bad_group() {
     let source = "import MutualGoalData\ndef pending : Tree Nat := by";
     let branch = "import MutualGoalData\ntheorem pending (t : Tree Nat) (P : Tree Nat -> Prop) (h : P t) : P t := by\n  cases t with\n  | node n xs => exact h";
     let messages = run(
-        env!("CARGO_BIN_EXE_fln"),
-        &["serve-lsp"],
+        fln_lsp(),
         vec![
             open(data_uri, library),
             open(main_uri, source),
@@ -438,13 +459,9 @@ fn public_theorem_queries_use_public_statements_and_private_proofs() {
     );
     let invalid_proof = format!("{pending}\n  exact absentProof P h");
     let body_line = prefix.lines().count() + 1;
-    for (binary, args) in [
-        (env!("CARGO_BIN_EXE_fln"), &["serve-lsp"][..]),
-        (env!("CARGO_BIN_EXE_lean"), &["--server"][..]),
-    ] {
+    for server in both_servers() {
         let messages = run(
-            binary,
-            args,
+            server,
             vec![
                 open(uri, &pending),
                 query("goal", "$/lean/plainGoal", uri, body_line - 1, 999),

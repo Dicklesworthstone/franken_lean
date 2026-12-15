@@ -249,19 +249,27 @@ pub fn str_display_width(s: &str) -> usize {
 /// Truncate a string to fit within `max_cols` terminal cells cleanly on
 /// character boundaries, appending `...` (or `~` on ultra-narrow widths) when clipped.
 pub fn truncate_display_width(input: &str, max_cols: usize) -> (String, bool) {
+    truncate_line(input, max_cols, usize::MAX)
+}
+
+fn truncate_line(input: &str, max_cols: usize, max_chars: usize) -> (String, bool) {
     let clean = sanitize_terminal_text(input);
-    if max_cols == 0 {
+    if max_cols == 0 || max_chars == 0 {
         return (String::new(), !clean.is_empty());
     }
-    if str_display_width(&clean) <= max_cols {
+    if str_display_width(&clean) <= max_cols && clean.chars().count() <= max_chars {
         return (clean, false);
     }
-    let ellipsis = if max_cols >= 4 { "..." } else { "~" };
+    let ellipsis = if max_cols.min(max_chars) >= 4 {
+        "..."
+    } else {
+        "~"
+    };
     let ellipsis_w = ellipsis.len();
     let target_w = max_cols.saturating_sub(ellipsis_w);
     let mut out = String::new();
     let mut used = 0usize;
-    for ch in clean.chars() {
+    for ch in clean.chars().take(max_chars - ellipsis_w) {
         let w = char_display_width(ch);
         if used + w > target_w {
             break;
@@ -271,6 +279,13 @@ pub fn truncate_display_width(input: &str, max_cols: usize) -> (String, bool) {
     }
     out.push_str(ellipsis);
     (out, true)
+}
+
+// Include obligations omitted upstream as well as goals hidden by this view.
+fn goal_counts(panel: &GoalsPanel, limits: TuiLimits) -> (usize, usize) {
+    let shown = panel.goals.len().min(limits.max_goals);
+    let hidden = (panel.goals.len() - shown).saturating_add(panel.remaining as usize);
+    (shown, hidden)
 }
 
 /// Render the live `fln goals` InfoView panel within exact `(TerminalSize, PanelBudget, TuiLimits)`.
@@ -296,11 +311,9 @@ pub fn render_goals_panel(
     let max_cols = usize::from(size.cols).min(limits.max_line_chars);
 
     // Anti-promotion law: re-verify grade right at render time!
-    let grade = if !panel.provisional && binding.receipt_digest.is_some() {
-        DisplayGrade::Verified
-    } else {
-        DisplayGrade::Provisional
-    };
+    let grade = DisplayGrade::for_panel(panel, binding);
+    let (shown_goals, hidden_goals) = goal_counts(panel, limits);
+    let mut omitted = hidden_goals > 0;
 
     let mut raw_lines: Vec<(Option<&'static str>, String)> = Vec::new();
     let cursor = panel
@@ -325,13 +338,13 @@ pub fn render_goals_panel(
         ),
     ));
 
-    if panel.goals.is_empty() {
-        raw_lines.push((
-            Some("\x1b[32m"),
-            "No goals (proof complete at cursor)".to_owned(),
-        ));
+    if panel.goals.is_empty() && hidden_goals == 0 {
+        let message = match grade {
+            DisplayGrade::Verified => "No goals (proof complete at cursor)",
+            DisplayGrade::Provisional => "No goals at cursor (provisional)",
+        };
+        raw_lines.push((grade_ansi, message.to_owned()));
     } else {
-        let shown_goals = panel.goals.len().min(limits.max_goals);
         for goal in &panel.goals[..shown_goals] {
             let tag_str = goal
                 .tag
@@ -358,6 +371,7 @@ pub fn render_goals_panel(
                 raw_lines.push((None, line));
             }
             if goal.hypotheses.len() > shown_hyps {
+                omitted = true;
                 raw_lines.push((
                     Some("\x1b[2m"),
                     format!(
@@ -380,8 +394,6 @@ pub fn render_goals_panel(
                 ),
             ));
         }
-        let hidden_goals =
-            (panel.goals.len() - shown_goals).saturating_add(panel.remaining as usize);
         if hidden_goals > 0 {
             raw_lines.push((Some("\x1b[2m"), format!("... +{hidden_goals} more goal(s)")));
         }
@@ -412,6 +424,7 @@ pub fn render_goals_panel(
             ));
         }
         if diagnostics.len() > shown_diags {
+            omitted = true;
             raw_lines.push((
                 Some("\x1b[2m"),
                 format!(
@@ -446,6 +459,7 @@ pub fn render_goals_panel(
                 raw_lines.push((None, format!("  {}", sanitize_terminal_text(wl))));
             }
             if w.lines.len() > shown_wlines {
+                omitted = true;
                 raw_lines.push((
                     Some("\x1b[2m"),
                     format!(
@@ -456,6 +470,7 @@ pub fn render_goals_panel(
             }
         }
         if widgets.len() > shown_widgets {
+            omitted = true;
             raw_lines.push((
                 Some("\x1b[2m"),
                 format!("... +{} more widget(s)", widgets.len() - shown_widgets),
@@ -463,7 +478,10 @@ pub fn render_goals_panel(
         }
     }
 
-    finalize_bounded_frame(raw_lines, max_cols, max_rows, mode)
+    let mut frame =
+        finalize_bounded_frame(raw_lines, max_cols, max_rows, limits.max_line_chars, mode);
+    frame.truncated |= omitted;
+    frame
 }
 
 /// Render the incremental build progress panel within exact bounds.
@@ -510,7 +528,7 @@ pub fn render_build_progress(
         ));
     }
 
-    finalize_bounded_frame(raw_lines, max_cols, max_rows, mode)
+    finalize_bounded_frame(raw_lines, max_cols, max_rows, usize::MAX, mode)
 }
 
 /// Render the Tribunal conformance dashboard within exact bounds.
@@ -546,13 +564,15 @@ pub fn render_tribunal_panel(
         Some("\x1b[1m"),
         "Surface              | Ev | Rel | Pass | Fail | Pend".to_owned(),
     ));
+    let mut omitted = false;
     for row in &panel.rows {
         let color = if row.failing > 0 {
             Some("\x1b[31m")
         } else {
             None
         };
-        let (surf, _) = truncate_display_width(&row.surface, 20);
+        let (surf, clipped) = truncate_display_width(&row.surface, 20);
+        omitted |= clipped;
         let pad = 20usize.saturating_sub(str_display_width(&surf));
         raw_lines.push((
             color,
@@ -568,19 +588,22 @@ pub fn render_tribunal_panel(
         ));
     }
 
-    finalize_bounded_frame(raw_lines, max_cols, max_rows, mode)
+    let mut frame = finalize_bounded_frame(raw_lines, max_cols, max_rows, usize::MAX, mode);
+    frame.truncated |= omitted;
+    frame
 }
 
 fn finalize_bounded_frame(
     raw_lines: Vec<(Option<&'static str>, String)>,
     max_cols: usize,
     max_rows: usize,
+    max_chars: usize,
     mode: RenderMode,
 ) -> RenderedFrame {
     if max_rows == 0 || max_cols == 0 {
         return RenderedFrame {
             width: max_cols as u16,
-            height: max_rows as u16,
+            height: 0,
             lines: Vec::new(),
             truncated: !raw_lines.is_empty(),
         };
@@ -597,7 +620,7 @@ fn finalize_bounded_frame(
 
     let mut lines = Vec::with_capacity(max_rows.min(raw_lines.len()));
     for (ansi, text) in raw_lines.iter().take(take_count) {
-        let (clipped, was_clipped) = truncate_display_width(text, max_cols);
+        let (clipped, was_clipped) = truncate_line(text, max_cols, max_chars);
         if was_clipped {
             truncated = true;
         }
@@ -632,11 +655,7 @@ pub fn render_goals_robot_ndjson(
     widgets: &[WidgetProjection],
     limits: TuiLimits,
 ) -> String {
-    let grade = if !panel.provisional && binding.receipt_digest.is_some() {
-        DisplayGrade::Verified
-    } else {
-        DisplayGrade::Provisional
-    };
+    let grade = DisplayGrade::for_panel(panel, binding);
 
     let mut out = String::with_capacity(512);
     out.push('{');
@@ -682,11 +701,12 @@ pub fn render_goals_robot_ndjson(
         }
         None => out.push_str("\"cursor\":null,"),
     }
-    let _ = write!(out, "\"remaining_goals\":{},", panel.remaining);
+    let (shown_goals, hidden_goals) = goal_counts(panel, limits);
+    let _ = write!(out, "\"remaining_goals\":{hidden_goals},");
 
     // Goals array (exact order).
     out.push_str("\"goals\":[");
-    let shown_goals = panel.goals.len().min(limits.max_goals);
+    let mut clipped_goals = hidden_goals > 0;
     for (gi, g) in panel.goals[..shown_goals].iter().enumerate() {
         if gi > 0 {
             out.push(',');
@@ -719,7 +739,9 @@ pub fn render_goals_robot_ndjson(
                 None => out.push_str(",\"value\":null}"),
             }
         }
-        out.push_str("]}");
+        let clipped = g.hypotheses.len() - shown_hyps;
+        clipped_goals |= clipped > 0;
+        let _ = write!(out, "],\"clipped_hypotheses\":{clipped}}}");
     }
     out.push_str("],");
 
@@ -778,7 +800,7 @@ pub fn render_goals_robot_ndjson(
     let _ = write!(
         out,
         "],\"truncated\":{{\"goals\":{},\"diagnostics\":{},\"widgets\":{}}}}}",
-        panel.goals.len() > shown_goals,
+        clipped_goals,
         diagnostics.len() > shown_diags,
         widgets.len() > shown_widgets
     );

@@ -34,6 +34,22 @@ pub struct SourceInspection {
     pub observation: Option<SourceObservation>,
 }
 
+/// An editor cursor denotes a boundary. Before CRLF it denotes the end
+/// of the preceding text, which is the normalized LF position. There is
+/// no corresponding cursor between the two bytes.
+fn parser_cursor(
+    view: &fln_syntax::view::SourceView,
+    original: &[u8],
+    offset: usize,
+) -> Option<fln_parse::BytePos> {
+    let tail = original.get(offset..)?;
+    if offset > 0 && original[offset - 1] == b'\r' && tail.starts_with(b"\n") {
+        return None;
+    }
+    let byte = offset + usize::from(tail.starts_with(b"\r\n"));
+    view.from_original(fln_parse::BytePos(byte))
+}
+
 pub(super) fn module(
     session: &mut SourceModuleSession,
     modules: &[SourceModuleInput<'_>],
@@ -171,10 +187,8 @@ pub(super) fn module(
             } else {
                 prefix.checked.checked.engine.environment()
             };
-            // A CR removed by CRLF normalization has no parser coordinate.
-            if let Some(position) = parsed
-                .source_view()
-                .from_original(fln_parse::BytePos(offset - prefix_end))
+            if let Some(position) =
+                parser_cursor(parsed.source_view(), command, offset - prefix_end)
             {
                 let mut private_body = false;
                 let observed = if public_instance {
@@ -257,16 +271,11 @@ pub(super) fn module(
                         | SourceObservation::Completion { range, .. } => range,
                     };
                     let view = parsed.source_view();
-                    let start = view.to_original(fln_parse::BytePos(range.start)).0;
-                    // A half-open endpoint follows the last INCLUDED byte. At a
-                    // normalized LF, to_original(end) names the original LF,
-                    // inside CRLF, rather than the end of the preceding token.
-                    // Keep point observations empty and map nonempty spans via
-                    // their last byte; byte maps do not require scalar boundaries.
-                    let end = if range.start == range.end {
-                        start
+                    let end = view.to_original_end(fln_parse::BytePos(range.end)).0;
+                    let start = if range.start == range.end {
+                        end
                     } else {
-                        view.to_original(fln_parse::BytePos(range.end - 1)).0 + 1
+                        view.to_original(fln_parse::BytePos(range.start)).0
                     };
                     *range = prefix_end + start..prefix_end + end;
                 }

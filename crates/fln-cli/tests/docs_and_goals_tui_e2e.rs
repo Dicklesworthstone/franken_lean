@@ -237,6 +237,104 @@ fn fln_docs_renders_receipt_bound_html_pdf_incremental_and_refuses_ill_typed_sou
 }
 
 #[test]
+fn goals_coordinates_do_not_silently_select_a_different_cursor() {
+    let scratch = ScratchDir::new("coordinates");
+    let path = scratch.path().join("位置.lean");
+    let first = "theorem idP (α : Prop) (h : α) : α := by";
+    fs::write(&path, format!("{first}\r\n  exact h\r\n")).unwrap();
+    for args in [
+        &["--col", "2"][..],
+        &["--line", "0"],
+        &["--line", "1", "--col", "0"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+            .arg("goals")
+            .args(args)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+    let end = goals_output(&path, "--json", "1", "999");
+    assert!(
+        end.contains(&format!("\"offset\":{},", first.len())),
+        "{end}"
+    );
+    let exact = goals_output(
+        &path,
+        "--json",
+        "1",
+        &(first.chars().count() + 1).to_string(),
+    );
+    assert_eq!(exact, end);
+    assert!(end.contains("⊢ α"), "{end}");
+}
+
+#[test]
+fn goals_preserve_native_local_names_and_the_checked_prefix() {
+    let scratch = ScratchDir::new("native-goals");
+    let path = scratch.path().join("Names.lean");
+    let source = "def seed : Nat := 7\ntheorem demo (P : Prop) («left side» : P) («x:y» : P) : ∀ (_ : P), P := by\n  intro x\n  exact «left side»\n";
+    fs::write(&path, source).unwrap();
+    let inspect = |mode| goals_output(&path, mode, "4", "2");
+    let robot = inspect("--robot-ndjson");
+    assert!(
+        robot.contains(r#""name":"left side","type":"P""#),
+        "{robot}"
+    );
+    assert!(robot.contains(r#""name":"x:y","type":"P""#), "{robot}");
+    assert_eq!(robot.matches(r#""name":"#).count(), 4, "{robot}");
+    assert!(!robot.contains(&"0".repeat(64)), "{robot}");
+    assert!(robot.contains(r#""receipt_digest":null"#), "{robot}");
+    let terminal = inspect("--assistive");
+    assert!(
+        terminal.contains("  left side : P\n  x:y : P\n  x : P\n  |- P\n"),
+        "{terminal}"
+    );
+    let json = inspect("--json");
+    assert!(json.contains(r#""authority":false"#), "{json}");
+    assert!(
+        json.contains(r#"left side : P\nx:y : P\nx : P\n⊢ P"#),
+        "{json}"
+    );
+}
+
+fn goals_output(path: &Path, mode: &str, line: &str, col: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["goals", mode, "--line", line, "--col", col])
+        .arg(path)
+        .output()
+        .expect("inspect real Lean source");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn goals_distinguish_unavailable_from_an_observed_empty_tactic_state() {
+    let scratch = ScratchDir::new("empty-goals");
+    let path = scratch.path().join("Empty.lean");
+    fs::write(
+        &path,
+        "theorem demo (P : Prop) (h : P) : P := by\n  exact h\n",
+    )
+    .unwrap();
+    for mode in ["--json", "--robot-ndjson"] {
+        let absent = goals_output(&path, mode, "1", "1");
+        assert!(absent.contains(r#""outcome":"unavailable""#), "{absent}");
+        assert!(absent.contains(r#""goals":null"#), "{absent}");
+        let solved = goals_output(&path, mode, "2", "999");
+        assert!(solved.contains(r#""goals":[]"#), "{solved}");
+        assert!(!solved.contains(r#""authority":true"#), "{solved}");
+    }
+    let absent = goals_output(&path, "--no-color", "1", "1");
+    assert!(absent.contains("No goal information"), "{absent}");
+    let solved = goals_output(&path, "--no-color", "2", "999");
+    assert!(solved.contains("No goals"), "{solved}");
+    assert!(!solved.contains("proof complete"), "{solved}");
+}
+
+#[test]
 fn fln_goals_tui_no_color_assistive_robot_ndjson_and_mid_utf8_offset() {
     let scratch = ScratchDir::new("goals-tui");
     let src_path = scratch.path().join("GoalDemo.lean");

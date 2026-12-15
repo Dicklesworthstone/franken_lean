@@ -48,7 +48,7 @@ fn references(expr: &Expr, target: &Name) -> bool {
     false
 }
 const BASE: &str = "prelude\ninductive Bit where\n| off\n| on\nclass Pick where\n  value : Bit";
-const SECRET: &str =
+const PRIVATE_IMPORT: &str =
     "prelude\nimport Base\ndef hiddenValue : Bit := Bit.on\ndef Hidden : Type := Bit";
 const PREFIX: &str = "module\nprelude\npublic import Base\nimport Secret\nprivate def hiddenLocal : Bit := hiddenValue\n";
 fn inputs<'a>(names: &'a [Name; 3], source: &'a str) -> [SourceModuleInput<'a>; 3] {
@@ -59,7 +59,7 @@ fn inputs<'a>(names: &'a [Name; 3], source: &'a str) -> [SourceModuleInput<'a>; 
         },
         SourceModuleInput {
             name: &names[1],
-            source: SECRET.as_bytes(),
+            source: PRIVATE_IMPORT.as_bytes(),
         },
         SourceModuleInput {
             name: &names[2],
@@ -167,6 +167,16 @@ fn completion_uses_header_checked_declaration_specific_exposure() {
         ("public def pending : hid", false),
         ("public def pending (x : hid", false),
         ("public def pending : Bit := hid", true),
+        ("public def pending (x : Fresh) : Bit := hid", true),
+        (
+            "public def pending (Hidden : Type) (x : Hidden) : Bit := hid",
+            true,
+        ),
+        ("public theorem pending (P : Prop) : P := hid", true),
+        (
+            "@[expose] public section\ntheorem pending (P : Prop) : P := hid",
+            true,
+        ),
         ("public def pending := hid", true),
         ("@[expose] public def pending : Bit := hid", false),
         ("@[expose, no_expose] public def pending : Bit := hid", true),
@@ -240,6 +250,8 @@ fn private_header_dependencies_and_exposed_bodies_cannot_be_rescued_by_inspectio
         );
     }
     for declaration in [
+        "public theorem pending (x : Hidden) (P : Prop) : P := hid",
+        "@[no_expose] public instance pending (x : Hidden) : Pick := hid",
         "public def pending : Hidden := hid",
         "public def pending (x : Hidden) : Bit := hid",
         "public opaque pending : Hidden := hid",

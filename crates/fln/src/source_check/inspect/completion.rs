@@ -9,6 +9,9 @@
 //! field and tactic-name completion remain outside this query's profile.
 use super::*;
 use fln_core::name::LeafView;
+use fln_parse::command_scope::modifiers::{
+    definition_body_start, instance_body_start, theorem_body_start,
+};
 use fln_syntax::source::{BytePos, SourceText};
 use fln_syntax::token::{TokenError, TokenKind, TokenTable, is_id_first, is_id_rest, lex_token};
 use fln_syntax::trivia::{opens_doc_comment, scan_trivia};
@@ -235,25 +238,20 @@ impl SourceModuleSession {
         let scope = enclosing
             .for_command_prefix(command_prefix)
             .map_err(|error| invalid(entry, prefix_end, &error.to_string()))?;
-        // Public headers see only exported names. Definitions and instances
-        // resolve the complete header and declaration-specific exposure policy
-        // before an unfinished body may see private helpers. The placeholder
-        // used for this bounded query is never elaborated or admitted.
+        // A value opener locates the header. Only a resolved public signature
+        // and the declaration's exposure policy may select private helpers.
         let mut private_body = false;
         if scope.exports_declaration() {
-            private_body = fln_parse::command_scope::modifiers::theorem_body_start(command_prefix)
-                .map_err(|error| invalid(entry, prefix_end, &error.to_string()))?
-                .is_some();
-            let body = fln_parse::command_scope::modifiers::instance_body_start(command_prefix)
-                .map_err(|error| invalid(entry, prefix_end, &error.to_string()))?
-                .map(|body| (body, true));
-            let body = match body {
-                Some(body) => Some(body),
-                None => fln_parse::command_scope::modifiers::definition_body_start(command_prefix)
-                    .map_err(|error| invalid(entry, prefix_end, &error.to_string()))?
-                    .map(|body| (body, false)),
-            };
-            if let Some((body, instance)) = body {
+            let body = [
+                theorem_body_start,
+                instance_body_start,
+                definition_body_start,
+            ]
+            .into_iter()
+            .find_map(|start| start(command_prefix).transpose())
+            .transpose()
+            .map_err(|error| invalid(entry, prefix_end, &error.to_string()))?;
+            if let Some(body) = body {
                 let size = body
                     .checked_add(5)
                     .filter(|size| *size <= limits.max_source_bytes)
@@ -293,17 +291,18 @@ impl SourceModuleSession {
                         .instance_scopes
                         .clone()
                 };
-                let classify = if instance {
-                    fln_elab::source::public_instance_header_is_hidden
-                } else {
-                    fln_elab::source::public_definition_header_is_hidden
-                };
-                let classified = source_records::elaboration_outcome(classify(
-                    parsed.syntax(),
-                    public,
-                    self.inspection_kernel_budget(),
-                    &public_scope,
-                ))
+                let classified = source_records::elaboration_outcome(
+                    fln_elab::source::inspect::public_body_is_hidden(
+                        parsed.syntax(),
+                        &fln_elab::source::TheoremWorlds {
+                            public,
+                            private: checked.checked.checked.engine.environment(),
+                            public_scope: &public_scope,
+                            private_scope: &scope,
+                        },
+                        self.inspection_kernel_budget(),
+                    ),
+                )
                 .map_err(|error| SourceModuleCheckError::Source {
                     module: entry.clone(),
                     error: SourceCheckError::Command {
@@ -573,19 +572,7 @@ fn completion_token(
     let original = SourceText::from_utf8(source)
         .map_err(|_| limit("completion UTF-8 source", limits.max_source_bytes))?;
     let view = SourceView::of(&original);
-    // SourceView maps bytes, whereas an editor cursor denotes a boundary. The
-    // valid boundary immediately BEFORE a CRLF maps to the normalized LF; the
-    // boundary between CR and LF is not a valid LSP position.
-    let bytes = original.as_bytes();
-    if offset > 0 && bytes.get(offset - 1) == Some(&b'\r') && bytes.get(offset) == Some(&b'\n') {
-        return Ok(None);
-    }
-    let cursor = view.from_original(BytePos(offset)).or_else(|| {
-        (bytes.get(offset) == Some(&b'\r') && bytes.get(offset + 1) == Some(&b'\n'))
-            .then(|| view.from_original(BytePos(offset + 1)))
-            .flatten()
-    });
-    let Some(cursor) = cursor else {
+    let Some(cursor) = parser_cursor(&view, source, offset) else {
         return Ok(None);
     };
     let text = view.normalized();
@@ -647,8 +634,7 @@ fn completion_token(
                     }
                     let filter = raw.to_owned();
                     return Ok(Some((
-                        original_boundary(&view, bytes, stop)
-                            ..original_boundary(&view, bytes, BytePos(end)),
+                        view.to_original_end(stop).0..view.to_original_end(BytePos(end)).0,
                         filter,
                     )));
                 }
@@ -667,18 +653,6 @@ fn completion_token(
         }
     }
     Ok(None)
-}
-
-fn original_boundary(view: &SourceView, original: &[u8], at: BytePos) -> usize {
-    let offset = view.to_original(at).0;
-    if offset > 0
-        && original.get(offset - 1) == Some(&b'\r')
-        && original.get(offset) == Some(&b'\n')
-    {
-        offset - 1
-    } else {
-        offset
-    }
 }
 
 fn doc_comment_end(bytes: &[u8], start: usize) -> Option<usize> {

@@ -80,6 +80,124 @@ fn sample_panel(provisional: bool) -> GoalsPanel {
 }
 
 #[test]
+fn disconnect_drops_the_entire_snapshot_and_is_idempotent() {
+    let mut session = InfoViewSessionState::new(432);
+    session
+        .apply_update(
+            sample_binding(1, 1, 43, Some([1; 32])),
+            sample_panel(false),
+            vec![TuiDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                line: 1,
+                column: 3,
+                message: "old error".into(),
+            }],
+            vec![WidgetProjection {
+                widget_id: "old".into(),
+                widget_kind: "text".into(),
+                grade: WidgetGrade::NativeText,
+                lines: vec!["old text".into()],
+            }],
+        )
+        .unwrap();
+    assert!(session.cursor_name().is_some());
+    session.mark_disconnected();
+    session.mark_disconnected();
+    assert_eq!(session.released_snapshots(), &[43]);
+    assert!(session.active_binding().is_none());
+    assert!(session.active_panel().is_none());
+    assert!(session.cursor_name().is_none());
+    assert!(session.active_diagnostics().is_empty());
+    assert!(session.active_widgets().is_empty());
+}
+
+#[test]
+fn hidden_obligations_are_counted_even_when_no_goal_is_visible() {
+    let binding = sample_binding(1, 1, 1, None);
+    let mut panel = sample_panel(true);
+    panel.goals.clear();
+    panel.remaining = 2;
+    let limits = TuiLimits::default();
+    let frame = render_goals_panel(
+        &panel,
+        &binding,
+        &[],
+        &[],
+        TerminalSize { cols: 90, rows: 20 },
+        PanelBudget::default(),
+        limits,
+        RenderMode::NoColor,
+    );
+    assert!(frame.truncated);
+    let text = frame.lines.join("\n");
+    assert!(text.contains("+2 more goal(s)"), "{text}");
+    assert!(!text.contains("No goals"), "{text}");
+    let robot = render_goals_robot_ndjson(&panel, &binding, &[], &[], limits);
+    assert!(robot.contains(r#""remaining_goals":2"#), "{robot}");
+    assert!(robot.contains(r#""truncated":{"goals":true"#), "{robot}");
+}
+
+#[test]
+fn projection_limits_report_omissions_without_terminal_overflow() {
+    let binding = sample_binding(1, 1, 1, None);
+    let mut panel = sample_panel(true);
+    panel.remaining = 2;
+    panel.goals.push(panel.goals[0].clone());
+    panel.goals[1].index = 1;
+    let limits = TuiLimits {
+        max_goals: 1,
+        max_hypotheses_per_goal: 2,
+        ..TuiLimits::default()
+    };
+    let frame = render_goals_panel(
+        &panel,
+        &binding,
+        &[],
+        &[],
+        TerminalSize {
+            cols: 100,
+            rows: 30,
+        },
+        PanelBudget::default(),
+        limits,
+        RenderMode::NoColor,
+    );
+    assert!(frame.truncated);
+    let text = frame.lines.join("\n");
+    assert!(text.contains("+3 more goal(s)"), "{text}");
+    assert!(text.contains("+1 more hypothesis(es)"), "{text}");
+    let robot = render_goals_robot_ndjson(&panel, &binding, &[], &[], limits);
+    assert!(robot.contains(r#""remaining_goals":3"#), "{robot}");
+    assert!(robot.contains(r#""clipped_hypotheses":1"#), "{robot}");
+}
+
+#[test]
+fn invisible_scalars_still_spend_the_character_budget() {
+    let binding = sample_binding(1, 1, 1, None);
+    let mut panel = sample_panel(true);
+    panel.goals[0].target_text = format!("x{}", "\u{301}".repeat(200));
+    let frame = render_goals_panel(
+        &panel,
+        &binding,
+        &[],
+        &[],
+        TerminalSize {
+            cols: 100,
+            rows: 30,
+        },
+        PanelBudget::default(),
+        TuiLimits {
+            max_line_chars: 80,
+            ..TuiLimits::default()
+        },
+        RenderMode::NoColor,
+    );
+    assert!(frame.truncated);
+    assert!(frame.lines.iter().all(|line| line.chars().count() <= 80));
+    assert!(frame.lines.last().unwrap().ends_with("..."));
+}
+
+#[test]
 fn session_guards_anti_promotion_reconnect_and_snapshot_release() {
     let mut sess = InfoViewSessionState::new(432);
 

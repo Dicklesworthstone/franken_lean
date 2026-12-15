@@ -260,7 +260,7 @@ const USAGE: &str = concat!(
     "  fln diff --source [--json] [--max-bytes BYTES] LEFT.lean RIGHT.lean\n",
     "  fln diff --merge [--json] [--max-bytes BYTES] BASE.lean LEFT.lean RIGHT.lean\n",
     "  fln search [--text | --pattern] [--limit N] [--max-bytes BYTES] [--json] QUERY FILE...\n",
-    "  fln goals [--json | --tui [--no-color | --assistive] [--cols N] [--rows N] | --robot-ndjson] [--max-bytes BYTES] [--offset OFFSET | --line LINE [--col COL]] PATH\n",
+    "  fln goals [--json | --tui [--no-color | --assistive] [--cols N] [--rows N] | --robot-ndjson] [--max-bytes BYTES] [--offset OFFSET | --line LINE [--col COL]] PATH[:LINE[:COL]]\n",
     "  fln docs [--out DIR] [--format html|pdf|both] [--title TITLE] [--incremental] [--no-graphs] [--no-source] [--max-bytes BYTES] [--json] FILE...\n",
     "  fln olean verify-rebuild [--json] [--max-bytes BYTES] PATH\n",
     "  fln ilean inspect [--json] [--max-bytes BYTES] PATH\n",
@@ -286,7 +286,8 @@ const USAGE: &str = concat!(
     "\n",
     "`diff` compares two pinned-format .oleans (alias for `olean diff`), or with `--source` / `--merge` runs Palimpsest multi-level semantic diff / 3-way conflict-aware semantic merge over kernel-checked Lean source files.\n",
     "`search` indexes declarations from Lean `.lean` files and/or `.olean` artifacts into Bloodhound for lexical or Loogle-style `--pattern` type-shape search.\n",
-    "`goals` inspects proof goals at a specified source line/column or byte offset (with optional --tui / --robot-ndjson InfoView rendering).\n",
+    "`goals` inspects provisional proof goals using one-based lines and Unicode scalar columns or a zero-based byte offset.\n",
+    "JSON goals are null outside a tactic observation and [] when no obligations remain. Neither certifies a proof.\n",
     "`docs` elaborates and kernel-checks Lean source files and publishes receipt-bound Folio HTML/PDF documentation.\n",
     "`doctor` probes the local toolchain environment (pinned Reference toolchain,\n",
     "pin agreement, census shards, optional D2 tools, a live kernel admission) and\n",
@@ -1987,22 +1988,14 @@ fn parse_ir_inspect(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
 }
 
 fn parse_path_line_col(s: &str) -> Option<(&str, usize, Option<usize>)> {
-    let mut parts = s.rsplitn(3, ':');
-    let last = parts.next()?;
-    let second = parts.next()?;
-    if let (Ok(c), Ok(l)) = (last.parse::<usize>(), second.parse::<usize>()) {
-        let p = parts.next()?;
-        if !p.is_empty() {
-            return Some((p, l, Some(c)));
-        }
+    let (prefix, last) = s.rsplit_once(':')?;
+    let last = last.parse().ok()?;
+    if let Some((path, line)) = prefix.rsplit_once(':')
+        && let Ok(line) = line.parse()
+    {
+        return (!path.is_empty()).then_some((path, line, Some(last)));
     }
-    if let Ok(l) = last.parse::<usize>() {
-        let p = second;
-        if !p.is_empty() && parts.next().is_none() {
-            return Some((p, l, None));
-        }
-    }
-    None
+    (!prefix.is_empty()).then_some((prefix, last, None))
 }
 
 fn parse_goals(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
@@ -2124,8 +2117,7 @@ fn parse_goals(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
                 "goals accepts exactly one input path".to_owned(),
             ));
         }
-        let arg_str = arg.to_string_lossy();
-        if let Some((p, l, c)) = parse_path_line_col(&arg_str) {
+        if let Some((p, l, c)) = arg.to_str().and_then(parse_path_line_col) {
             path = Some(PathBuf::from(p));
             if line.is_none() {
                 line = Some(l);
@@ -2146,6 +2138,12 @@ fn parse_goals(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
         return Err(UsageError(
             "cannot combine --offset with --line or --col".to_owned(),
         ));
+    }
+    if col.is_some() && line.is_none() {
+        return Err(UsageError("--col requires a line number".to_owned()));
+    }
+    if line == Some(0) || col == Some(0) {
+        return Err(UsageError("goal lines and columns start at 1".to_owned()));
     }
 
     let modes_selected = usize::from(json) + usize::from(tui) + usize::from(robot_ndjson);
@@ -22719,6 +22717,20 @@ mod tests {
         assert!(output.stderr.contains("\"authority\":false"));
         assert!(output.stderr.contains("\"class\":\"resource\""));
         assert!(output.stderr.contains("0-byte input limit"));
+    }
+
+    #[test]
+    fn goals_coordinates_keep_colons_inside_paths() {
+        for (input, path, line, col) in [
+            ("a:b.lean:7", "a:b.lean", 7, None),
+            (r"C:\work\A.lean:2:3", r"C:\work\A.lean", 2, Some(3)),
+            ("12:4", "12", 4, None),
+        ] {
+            assert_eq!(super::parse_path_line_col(input), Some((path, line, col)));
+        }
+        for input in ["A.lean:0", "A.lean:3:0"] {
+            assert!(super::parse_goals(vec![input.into()]).is_err());
+        }
     }
 
     #[test]
