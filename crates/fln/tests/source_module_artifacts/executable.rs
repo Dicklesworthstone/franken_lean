@@ -983,7 +983,7 @@ fn private_decl_bridges_private_proofs_without_leaking_private_types() {
     // Positive control: inside an `@[expose]` public definition in a `module`,
     // `private_decl%` can call a private helper theorem (`isValidChar_UInt32`
     // shape from `Init/Prelude.lean:2855`), exposing only a checked public
-    // auxiliary signature while retaining the checked private proof in the
+    // auxiliary signature while retaining the checked private definition in the
     // private artifact.
     let built = build(
         &engine,
@@ -1000,10 +1000,15 @@ fn private_decl_bridges_private_proofs_without_leaking_private_types() {
                val : N\n\
                proof : Q val\n\
              private theorem pToQ (n : N) (h : P n) : Q n := Q.ok n\n\
+             private theorem inferQ {m n : N} (_g : P m) (_h : P n) : Q n := Q.ok n\n\
              private def stepN (n : N) : N := N.s n\n\
              private axiom privAx : N\n\
              @[expose] def mkBox (n : N) (h : P n) : Box :=\n\
                Box.mk n (private_decl% pToQ n h)\n\
+             @[expose] def inferred (n : N) (h : P n) : Box :=\n\
+               Box.mk n (private_decl% inferQ h h)\n\
+             @[expose] def explicit (n : N) (h : P n) : Box :=\n\
+               Box.mk n (private_decl% @inferQ h h)\n\
              @[expose] def pubStep (n : N) : N :=\n\
                private_decl% stepN n\n\
              @[expose] noncomputable def pubNoncomp : N :=\n\
@@ -1021,6 +1026,78 @@ fn private_decl_bridges_private_proofs_without_leaking_private_types() {
     .expect("private_decl% in exposed public definition succeeds")
     .into_complete()
     .expect("private_decl% build completes");
+    let view = fln_olean::region::OleanView::parse(&built.artifacts[0].bytes).unwrap();
+    let public = fln_olean::decl::DeclDecoder::new(&view, fln::OleanWalkBudget::default())
+        .decode_module_constants()
+        .unwrap();
+    let private = built.checked.checked.engine.environment();
+    let rows = metadata(&built.artifacts[0].bytes).inline;
+    for auxiliary in [
+        "mkBox._private_1",
+        "pubStep._private_1",
+        "inferred._private_1",
+        "explicit._private_1",
+    ] {
+        let owner = name(auxiliary);
+        assert!(matches!(
+            public.iter().find(|info| info.name() == &owner),
+            Some(fln::ConstantInfo::Axiom(axiom)) if !axiom.is_unsafe
+        ));
+        assert!(matches!(
+            private.find(&owner),
+            Some(fln::ConstantInfo::Defn(_))
+        ));
+        assert!(
+            fln_elab::macro_inline::read_inline(private)
+                .unwrap()
+                .contains(&owner)
+        );
+        assert!(
+            !fln_elab::macro_inline::read(private)
+                .unwrap()
+                .contains(&owner)
+        );
+        assert!(rows.contains(&fln_olean::source_extensions::InlineEntry {
+            declaration: owner,
+            kind: fln_olean::source_extensions::InlineKind::Inline,
+        }));
+    }
+    // With @ the private head retains its own implicit telescope. Otherwise
+    // the two inferred arguments become explicit closure parameters.
+    use fln_core::expr::{BinderInfo, ExprNode};
+    for (owner, expected) in [
+        ("inferred._private_1", BinderInfo::Default),
+        ("explicit._private_1", BinderInfo::Implicit),
+    ] {
+        let Some(fln::ConstantInfo::Defn(def)) = private.find(&name(owner)) else {
+            panic!("missing checked private definition {owner}");
+        };
+        let mut ty = &def.base.type_;
+        let mut value = &def.value;
+        for _ in 0..2 {
+            let ExprNode::ForallE {
+                binder_info, body, ..
+            } = ty.node()
+            else {
+                panic!("missing closure parameter in {owner}");
+            };
+            assert_eq!(*binder_info, expected);
+            ty = body;
+            if expected == BinderInfo::Default {
+                let ExprNode::Lam {
+                    binder_info, body, ..
+                } = value.node()
+                else {
+                    panic!("missing closure lambda in {owner}");
+                };
+                assert_eq!(*binder_info, expected);
+                value = body;
+            }
+        }
+        if expected == BinderInfo::Implicit {
+            assert!(matches!(value.node(), ExprNode::Const { .. }));
+        }
+    }
     let receipt = imported(&built);
     assert!(receipt.engine.environment().contains(&name("mkBox")));
     assert!(

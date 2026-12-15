@@ -2560,7 +2560,7 @@ impl Engine {
         let reducibility = fln_elab::source::scope::simp::reducibility(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
-        let macro_inline = fln_elab::source::scope::simp::macro_inline(syntax)
+        let inline_kind = fln_elab::source::scope::simp::inline_kind(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let executable = fln_elab::source::scope::executable::registrations(syntax)
@@ -2729,9 +2729,9 @@ impl Engine {
                         source_records::tag_protected(&admitted.engine, &name)?;
                     admitted.result_logical_root = admitted.engine.logical_root(options);
                 }
-                if macro_inline {
+                if let Some(kind) = inline_kind {
                     admitted.engine.environment =
-                        source_records::tag_macro_inline(&admitted.engine, &admitted.declaration)?;
+                        source_records::tag_inline(&admitted.engine, &admitted.declaration, kind)?;
                     admitted.result_logical_root = admitted.engine.logical_root(options);
                 }
                 if !executable.is_empty() {
@@ -5383,17 +5383,17 @@ impl Engine {
                                 at: Some(original_offset),
                             })?
                             .is_some();
-                    // A `@[macro_inline]` tag is recorded only by the admission path below.
-                    let has_macro_inline = parsed.kind()
-                        == fln_parse::SourceCommandKind::Definition
-                        && fln_elab::source::scope::simp::macro_inline(parsed.syntax())
+                    // Only scoped admission records the final inlining choice.
+                    let has_inlining = parsed.kind() == fln_parse::SourceCommandKind::Definition
+                        && fln_elab::source::scope::simp::inline_kind(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
                             .map_err(EngineExecutionError::Frontend)
                             .map_err(|error| EngineExecutionError::BatchCommand {
                                 index: command_index,
                                 error: Box::new(error),
                                 at: Some(original_offset),
-                            })?;
+                            })?
+                            .is_some();
                     let has_executable = parsed.kind() == fln_parse::SourceCommandKind::Definition
                         && !fln_elab::source::scope::executable::registrations(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
@@ -5424,7 +5424,7 @@ impl Engine {
                         || has_inline_ext
                         || has_inline_grind
                         || has_deriving
-                        || has_macro_inline
+                        || has_inlining
                         || has_executable
                         || has_eliminator
                         || is_noncomputable
@@ -12849,6 +12849,7 @@ pub(crate) fn assert_checked_sets_identical(
 mod tests {
     mod olean_cancellation;
 
+    use super::pretty;
     use super::{
         AxiomVal, BinderInfo, Budget, CheckerAdmissionBudget, CheckerAdmissionGround,
         ClosedVmValue, ClosedVmValueError, ConstantInfo, ConstantVal, ConstructorVal, Declaration,

@@ -506,9 +506,6 @@ impl SourceModuleRecord {
             fln_elab::source::scope::simp::defeq::journal_name(),
             fln_elab::source::scope::simp::equations::journal_name(),
             fln_elab::csimp::journal_name(),
-            fln_elab::macro_inline::journal_name(),
-            fln_elab::macro_inline::always_inline_journal_name(),
-            fln_elab::macro_inline::inline_journal_name(),
             fln_elab::deprecations::journal_name(),
             fln_elab::implemented_by::journal_name(),
             fln_elab::externs::journal_name(),
@@ -518,10 +515,13 @@ impl SourceModuleRecord {
             fln_elab::source::matcher::journal::journal_name(),
             super::super::grammar::journal_name(),
         ]
+        .into_iter()
+        .chain(fln_elab::macro_inline::Kind::ALL.map(fln_elab::macro_inline::Kind::journal_name))
         .map(|name| {
             let bytes = name.to_canonical_bytes();
             (name, bytes)
-        });
+        })
+        .collect::<Vec<_>>();
         let extensions = read_extensions(&mut reader, &journals)?;
         let artifact = reader.bytes64()?.to_vec();
         let module_worlds = if reader.0.is_empty() {
@@ -856,18 +856,17 @@ pub(super) fn readmit(
         if export.require_artifact_support(module).is_err() {
             return refuse(ModuleRecordRefusal::Extension);
         }
-        // Public records with private constructors expose recOn/casesOn as
-        // axioms. Their tags must still validate against actual definitions.
-        // Restore the same witness as admit_public_source_record, only after
-        // both worlds, their roots and the public signatures have checked.
+        // Public interfaces may hide constructor helpers, inlining owners
+        // and implemented_by targets. Restore their checked implementations
+        // only after both worlds, their roots and public signatures agree.
         // Keep logical lookup public and require exact re-encoding below.
         let mut public = public_engine.environment().clone();
         let structures = fln_elab::records::imported::export::journal_name();
-        if record
-            .extensions
-            .iter()
-            .any(|row| row.descriptor.name == structures)
-        {
+        if record.extensions.iter().any(|row| {
+            row.descriptor.name == structures
+                || fln_elab::implemented_by::supports(&row.descriptor)
+                || fln_elab::macro_inline::supports(&row.descriptor)
+        }) {
             let mut limits = crate::IngressLimits::default();
             limits.max_nodes = limits
                 .max_nodes
@@ -1490,7 +1489,18 @@ mod tests {
         let graph = [
             (
                 "Base",
-                "prelude\nnamespace Original\ninductive Token where | mk\ndef identity (x : Token) : Token := x\nend Original\nnamespace Public\nexport Original (Token identity)\nend Public\nstructure Parent where\n  value : Original.Token\nstructure Box extends Parent where\n  extra : Original.Token\n@[macro_inline] def choose (x : Original.Token) : Original.Token := x",
+                concat!(
+                    "prelude\nnamespace Original\ninductive Token where | mk\n",
+                    "def identity (x : Token) : Token := x\nend Original\n",
+                    "namespace Public\nexport Original (Token identity)\nend Public\n",
+                    "structure Parent where\n  value : Original.Token\n",
+                    "structure Box extends Parent where\n  extra : Original.Token\n",
+                    "@[macro_inline] def choose (x : Original.Token) : Original.Token := x\n",
+                    "@[macro_inline, noinline] def strict (x : Original.Token) : Original.Token := x\n",
+                    "@[inline_if_reduce] def conditional (x : Original.Token) : Original.Token := x\n",
+                    "@[always_inline] def eager (x : Original.Token) : Original.Token := x\n",
+                    "@[macro_inline] abbrev short (x : Original.Token) : Original.Token := x",
+                ),
             ),
             (
                 "Main",
@@ -1522,6 +1532,21 @@ mod tests {
             warm.checked.checked.result_logical_root,
             cold.checked.checked.result_logical_root
         );
+
+        use fln_elab::macro_inline::{Kind, read_kind};
+        let env = warm.checked.checked.engine.environment();
+        for (kind, name) in [
+            (Kind::Inline, "short"),
+            (Kind::AlwaysInline, "eager"),
+            (Kind::MacroInline, "choose"),
+            (Kind::NoInline, "strict"),
+            (Kind::InlineIfReduce, "conditional"),
+        ] {
+            assert_eq!(
+                read_kind(env, kind).unwrap(),
+                std::collections::BTreeSet::from([n(name)])
+            );
+        }
 
         // The parent suffix has its own identity. A valid seal cannot opt
         // it into different merge semantics.
@@ -2060,6 +2085,59 @@ with
             assert_eq!(first.server, second.server);
             assert_eq!(first.private, second.private);
         });
+    }
+
+    #[test]
+    fn hidden_inline_owners_replay_without_a_structure_journal() {
+        use fln_elab::macro_inline::{Kind, read_kind};
+        let graph = [(
+            "Main",
+            "module\nprelude\npublic section\naxiom lcAny : Type\naxiom lcErased : Type\n\
+             @[inline] def hidden.{u} {A : Sort u} (x : A) : A := x\n\
+             @[noinline] opaque sealed.{u} {A : Sort u} (x : A) : A := x\n",
+        )];
+        let store = Memory::default();
+        let run = || {
+            compile(
+                &store,
+                checker(b"hidden-inline"),
+                fln_core::mode::Mode::DEFAULT,
+                &graph,
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap()
+        };
+        let cold = run();
+        let warm = run();
+        assert_eq!(cold.elaborated_modules, 1);
+        assert_eq!(warm.modules[0].record, ModuleRecordLookup::Hit);
+        assert_eq!(warm.elaborated_modules, 0);
+        assert_eq!(products(&warm), products(&cold));
+        let first = cold.artifacts[0].companions.as_ref().unwrap();
+        let second = warm.artifacts[0].companions.as_ref().unwrap();
+        assert_eq!(first.server, second.server);
+        assert_eq!(first.private, second.private);
+        for build in [&cold, &warm] {
+            let public = build.checked.public_environment.as_ref().unwrap();
+            let private = build.checked.checked.engine.environment();
+            assert!(
+                public
+                    .extension(&fln_elab::records::imported::export::journal_name())
+                    .is_none()
+            );
+            for (kind, owner) in [(Kind::Inline, n("hidden")), (Kind::NoInline, n("sealed"))] {
+                assert!(matches!(public.find(&owner), Some(ConstantInfo::Axiom(_))));
+                assert!(matches!(
+                    private.find(&owner),
+                    Some(ConstantInfo::Defn(_) | ConstantInfo::Opaque(_))
+                ));
+                for env in [public, private] {
+                    assert!(read_kind(env, kind).unwrap().contains(&owner));
+                    assert!(!fln_elab::macro_inline::read(env).unwrap().contains(&owner));
+                }
+            }
+        }
     }
 
     #[test]

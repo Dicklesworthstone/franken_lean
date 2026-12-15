@@ -4478,7 +4478,10 @@ impl Context {
                                         {
                                             tasks.push(Task::Visit(inner, expected, finish));
                                         } else {
-                                            let state = self.enter_private_decl()?;
+                                            let state = self.enter_private_decl(
+                                                expected.is_none()
+                                                    && matches!(inner, Syntax::Ident { .. }),
+                                            )?;
                                             tasks.push(Task::PrivateDecl(Box::new(state)));
                                             tasks.push(Task::Visit(inner, expected, true));
                                         }

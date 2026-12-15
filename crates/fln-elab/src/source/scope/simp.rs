@@ -3,6 +3,7 @@
 //! This is a versioned source journal, not the Reference's serialized extension.
 //! Entries select existing safe definitions or proposition lemmas; they carry no
 //! proof authority. The ordinary elaborator and both checkers validate all uses.
+use crate::macro_inline::Kind as InlineKind;
 use fln_core::{
     expr::{Expr, ExprNode},
     level::{Level, LevelView},
@@ -235,11 +236,7 @@ pub(super) fn method_specs_simp_attribute(
 /// or `specialize` without arguments (Lean/Compiler/Specialize.lean).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompilerHint {
-    /// `inline`, `noinline`, `always_inline`, `inline_if_reduce` or, with `macro_inline: true`,
-    /// `macro_inline`. The pin's `checkIsDefinition` applies to each.
-    Inlining {
-        macro_inline: bool,
-    },
+    Inlining(InlineKind),
     Specialize,
 }
 
@@ -263,22 +260,14 @@ fn compiler_hint(
             let [Syntax::Ident { val, .. }, argument] = args.as_slice() else {
                 return Ok(None);
             };
-            if ![
-                "inline",
-                "noinline",
-                "always_inline",
-                "inline_if_reduce",
-                "macro_inline",
-            ]
-            .iter()
-            .any(|hint| val == &Name::from_components([*hint]))
-            {
+            let Some(kind) = InlineKind::ALL
+                .into_iter()
+                .find(|hint| val == &Name::from_components([hint.attribute()]))
+            else {
                 return Ok(None);
-            }
+            };
             expect_empty_null(argument, "inlining attribute without arguments")?;
-            CompilerHint::Inlining {
-                macro_inline: val == &Name::from_components(["macro_inline"]),
-            }
+            CompilerHint::Inlining(kind)
         }
         Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Attr", "specialize"]) => {
             let [keyword, arguments] = args.as_slice() else {
@@ -300,17 +289,22 @@ fn compiler_hint(
     Ok(Some(hint))
 }
 
-/// A declaration's inlining attributes in order, `true` for `macro_inline`. Any other command
-/// has none.
-fn inlining_kinds(
-    syntax: &fln_syntax::tree::Syntax,
-) -> Result<Vec<bool>, crate::NatDefinitionElabError> {
+/// The last kind controls code generation. Every explicit macro request still
+/// needs the pin's non-recursion check, including those superseded later.
+#[derive(Default)]
+struct Inlining {
+    effective: Option<InlineKind>,
+    requested_macro: bool,
+}
+
+fn inlining(syntax: &fln_syntax::tree::Syntax) -> Result<Inlining, crate::NatDefinitionElabError> {
     use super::super::*;
+    let mut choice = Inlining::default();
     let Syntax::Node { kind, args, .. } = syntax else {
-        return Ok(Vec::new());
+        return Ok(choice);
     };
     if kind != &parser_kind(&["Command", "declaration"]) || args.len() != 2 {
-        return Ok(Vec::new());
+        return Ok(choice);
     }
     let modifiers = expect_node(
         &args[0],
@@ -318,13 +312,24 @@ fn inlining_kinds(
         7,
         "declaration modifiers",
     )?;
-    let mut kinds = Vec::new();
     for attribute in super::visibility::attributes(&modifiers[1])? {
-        if let Some(CompilerHint::Inlining { macro_inline }) = compiler_hint(attribute)? {
-            kinds.push(macro_inline);
+        if let Some(CompilerHint::Inlining(kind)) = compiler_hint(attribute)? {
+            choice.requested_macro |= kind == InlineKind::MacroInline;
+            choice.effective = Some(kind);
         }
     }
-    Ok(kinds)
+    // Lean/Elab/DefView.lean adds this *after* the explicit modifiers.
+    if args[1].kind() == Some(&parser_kind(&["Command", "abbrev"])) {
+        choice.effective = Some(InlineKind::Inline);
+    }
+    Ok(choice)
+}
+
+/// Final entry for the checked declaration's `inlineAttrs` map.
+pub fn inline_kind(
+    syntax: &fln_syntax::tree::Syntax,
+) -> Result<Option<InlineKind>, crate::NatDefinitionElabError> {
+    Ok(inlining(syntax)?.effective)
 }
 
 /// Whether the declaration's inlining kind is `macro_inline`. The pin keeps one kind per
@@ -334,7 +339,7 @@ fn inlining_kinds(
 pub fn macro_inline(
     syntax: &fln_syntax::tree::Syntax,
 ) -> Result<bool, crate::NatDefinitionElabError> {
-    Ok(inlining_kinds(syntax)?.last() == Some(&true))
+    Ok(inline_kind(syntax)? == Some(InlineKind::MacroInline))
 }
 
 /// Whether any attribute is `macro_inline`. The pin validates each one as it is applied
@@ -342,7 +347,7 @@ pub fn macro_inline(
 pub fn macro_inline_requested(
     syntax: &fln_syntax::tree::Syntax,
 ) -> Result<bool, crate::NatDefinitionElabError> {
-    Ok(inlining_kinds(syntax)?.contains(&true))
+    Ok(inlining(syntax)?.requested_macro)
 }
 
 /// A reducibility attribute: `reducible`, `irreducible`, `semireducible`, `implicit_reducible` or its
@@ -442,10 +447,10 @@ pub(in crate::source) fn local_attributes(
         }
         if let Some(hint) = compiler_hint(attribute)? {
             match hint {
-                CompilerHint::Inlining { macro_inline } => {
+                CompilerHint::Inlining(kind) => {
                     parsed.inlining = true;
-                    parsed.macro_inline = macro_inline;
-                    parsed.macro_inline_requested |= macro_inline;
+                    parsed.macro_inline = kind == InlineKind::MacroInline;
+                    parsed.macro_inline_requested |= parsed.macro_inline;
                 }
                 CompilerHint::Specialize => {}
             }
@@ -605,12 +610,9 @@ pub fn registration(
             continue;
         }
         if let Some(hint) = compiler_hint(attribute)? {
-            if let CompilerHint::Inlining {
-                macro_inline: requested,
-            } = hint
-            {
+            if let CompilerHint::Inlining(kind) = hint {
                 inlining = true;
-                macro_inline |= requested;
+                macro_inline |= kind == InlineKind::MacroInline;
             }
             continue;
         }

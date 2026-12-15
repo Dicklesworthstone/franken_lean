@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":793,"projection_hash":"9bdb3cc7b46ba86d4a44990c582204e7bf526740152a65058f0ad19357734d82"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":799,"projection_hash":"d9dcf936275ffaf646ed4b2494dc1e0163bc62621c30be4741eb530c39007117"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -138,6 +138,8 @@
 {"id":"fln-derived-declaration-frontier-cj7s"}
 {"id":"fln-deriving-repr-ingress-closure-2gdf"}
 {"id":"fln-do-expected-type-not-monad-false-accept-7aub"}
+{"id":"fln-doctor-surface-truth-gasd"}
+{"id":"fln-doctor-surface-truth-test-rfdh"}
 {"id":"fln-door-scope-refusals-not-positioned-3j3k"}
 {"id":"fln-dyfz"}
 {"id":"fln-e44s"}
@@ -344,6 +346,8 @@
 {"id":"fln-parity-freshness-denylist-direction-dy22"}
 {"id":"fln-parity-ledger-freshness-names-the-run-igxr"}
 {"id":"fln-parity-ledger-l2-pinned-source-qydn"}
+{"id":"fln-parity-run-epoch-9en0"}
+{"id":"fln-parity-run-epoch-test-4124"}
 {"id":"fln-parse-before-imports-j8p6"}
 {"id":"fln-parse-error-preceding-whitespace-m39o"}
 {"id":"fln-parse-gaps-reported-as-rejections-9d6n"}
@@ -355,6 +359,8 @@
 {"id":"fln-pp-options-wvin"}
 {"id":"fln-prelude-cdot-tactic-false-accept-3ti6"}
 {"id":"fln-prelude-list-literal-false-accept-uvga"}
+{"id":"fln-prelude-or-branches-k1u2"}
+{"id":"fln-prelude-or-branches-test-uauk"}
 {"id":"fln-prelude-world-missing-pieces-tx8x"}
 {"id":"fln-prelude-zero-import-grammar-beqx"}
 {"id":"fln-print-instance-fun-binder-oh5z"}

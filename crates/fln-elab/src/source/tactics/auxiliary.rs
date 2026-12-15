@@ -226,8 +226,9 @@ impl Context {
     /// (`withoutExporting`) to elaborate `e`.
     pub(in crate::source) fn enter_private_decl(
         &mut self,
+        infer_head_implicits: bool,
     ) -> Result<PrivateDeclState, NatDefinitionElabError> {
-        self.enter_private_decl_inner(false)
+        self.enter_private_decl_inner(false, infer_head_implicits)
     }
 
     /// Exit exporting mode for a `Prop`-valued `by ...` proof tactic inside a public
@@ -236,12 +237,13 @@ impl Context {
     pub(in crate::source) fn enter_private_proof_tactic(
         &mut self,
     ) -> Result<PrivateDeclState, NatDefinitionElabError> {
-        self.enter_private_decl_inner(true)
+        self.enter_private_decl_inner(true, false)
     }
 
     fn enter_private_decl_inner(
         &mut self,
         for_proof_tactic: bool,
+        infer_head_implicits: bool,
     ) -> Result<PrivateDeclState, NatDefinitionElabError> {
         if !self.allow_auxiliary_declarations
             || (self.aux_names.is_none() && self.diagnostic_declaration.is_none())
@@ -299,6 +301,7 @@ impl Context {
         let state = PrivateDeclState {
             aux_name,
             for_proof_tactic,
+            infer_head_implicits,
             aux_start: self.auxiliary_declarations.len(),
             saved_env: std::mem::replace(&mut self.txn.env, priv_with_reducibility),
             saved_instance_scopes: std::mem::replace(
@@ -358,7 +361,53 @@ impl Context {
                 "unresolved expression metavariables in private_decl%",
             )));
         }
-        let orig_type = term.type_.clone();
+        let mut call_type = term.type_.clone();
+        // private_decl% parses at maxPrec. In `private_decl% f x` the
+        // auxiliary closes over f before the outer application sees x.
+        // Lean.Meta.Closure turns inferred metavariables into explicit
+        // parameters. Keep @f, strict implicits and expected types intact.
+        let mut parameters = Vec::new();
+        if state.infer_head_implicits {
+            let mut tail = term.type_.clone();
+            while let ExprNode::ForallE {
+                binder_type,
+                binder_info: BinderInfo::Implicit,
+                body,
+                ..
+            } = tail.node()
+            {
+                self.tick()?;
+                parameters.push(binder_type.clone());
+                tail = body.clone();
+            }
+            if !parameters.is_empty() {
+                if term.value.has_loose_bvars() {
+                    return Err(failure(SourceInferenceError::Scope));
+                }
+                term.type_ = tail;
+                for index in (0..parameters.len()).rev() {
+                    let index = u32::try_from(index)
+                        .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+                    let arg =
+                        Expr::bvar(index).map_err(|_| failure(SourceInferenceError::Scope))?;
+                    term.value = Expr::app(term.value, arg);
+                }
+                for ty in parameters.iter().rev() {
+                    term.value = Expr::lam(
+                        Name::anonymous(),
+                        ty.clone(),
+                        term.value,
+                        BinderInfo::Default,
+                    );
+                    term.type_ = Expr::forall_e(
+                        Name::anonymous(),
+                        ty.clone(),
+                        term.type_,
+                        BinderInfo::Default,
+                    );
+                }
+            }
+        }
         let mut sig_sources = Vec::new();
         for source in decision::level_sources_in_order(&term.type_, || self.tick())? {
             if !sig_sources.contains(&source) {
@@ -531,7 +580,9 @@ impl Context {
             type_: term.type_.clone(),
         };
         let mut computable_data_bridge = false;
-        let full_decl = if is_prop {
+        // A tactic proof is a theorem. Explicit private_decl% uses
+        // mkAuxDefinitionFor even when its result is a proof (BuiltinTerm.lean).
+        let full_decl = if state.for_proof_tactic && is_prop {
             Declaration::Thm(TheoremVal {
                 base: base.clone(),
                 value: term.value,
@@ -540,7 +591,7 @@ impl Context {
         } else {
             // Check computability in the private world before switching back to the
             // public world's `Axiom` interface (`Lean/Elab/BuiltinTerm.lean:477-478`).
-            if !self.declaration_is_noncomputable && !self.noncomputable_definition {
+            if !is_prop && !self.declaration_is_noncomputable && !self.noncomputable_definition {
                 let saved_lctx = std::mem::take(&mut self.txn.lctx);
                 let codegen = self.check_definition_codegen(&Typed {
                     value: term.value.clone(),
@@ -616,12 +667,25 @@ impl Context {
                 decision::LevelSource::MVar(id) => Level::mvar(id),
             })
             .collect();
-        let value = arguments
+        let mut value = arguments
             .into_iter()
             .fold(Expr::const_(state.aux_name, call_levels), Expr::app);
+        // Allocate the application holes after restoring the public world.
+        // Later arguments solve them with the ordinary source unifier.
+        for _ in parameters {
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = call_type.node()
+            else {
+                return Err(failure(SourceInferenceError::Scope));
+            };
+            let argument = self.hole(binder_type.clone())?;
+            call_type = self.substitute(body, &argument)?;
+            value = Expr::app(value, argument);
+        }
         Ok(Typed {
             value,
-            type_: orig_type,
+            type_: call_type,
         })
     }
 
@@ -897,6 +961,7 @@ pub(in crate::source) fn declaration_name(declaration: &Declaration) -> Option<&
 pub(in crate::source) struct PrivateDeclState {
     aux_name: Name,
     for_proof_tactic: bool,
+    infer_head_implicits: bool,
     aux_start: usize,
     saved_env: Environment,
     saved_instance_scopes: crate::instances::scoped::ActiveScopes,

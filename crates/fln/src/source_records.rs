@@ -1251,7 +1251,7 @@ impl Engine {
         let reducibility = fln_elab::source::scope::simp::reducibility(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
-        let macro_inline = fln_elab::source::scope::simp::macro_inline(syntax)
+        let inline_kind = fln_elab::source::scope::simp::inline_kind(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let executable = fln_elab::source::scope::executable::registrations(syntax)
@@ -1403,14 +1403,37 @@ impl Engine {
                     batch.engine.environment = tag_protected(&batch.engine, &name)?;
                     batch.result_logical_root = batch.engine.logical_root(options);
                 }
-                if macro_inline {
+                if let Some(kind) = inline_kind {
                     let [admitted] = batch.admissions.as_slice() else {
                         return Err(EngineExecutionError::NotImplemented {
-                            feature: "macro_inline metadata requires one checked declaration",
+                            feature: "inlining metadata requires one checked declaration",
                         });
                     };
-                    batch.engine.environment =
-                        tag_macro_inline(&batch.engine, &admitted.declaration)?;
+                    batch.engine.environment = match (private, &admitted.declaration) {
+                        (Some((implementation, _)), Declaration::Axiom(interface)) => {
+                            if fln_elab::source::scope::simp::macro_inline_requested(syntax)
+                                .map_err(DefinitionFrontendError::Elaborate)
+                                .map_err(EngineExecutionError::Frontend)?
+                            {
+                                return Err(EngineExecutionError::Frontend(
+                                    DefinitionFrontendError::Elaborate(
+                                        fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                                            expected: "a `macro_inline` attribute on an exposed definition",
+                                        },
+                                    ),
+                                ));
+                            }
+                            let complete = checked_implementations(implementation, limits)?;
+                            fln_elab::macro_inline::register_projected(
+                                batch.engine.environment(),
+                                &complete,
+                                &interface.base.name,
+                                kind,
+                            )
+                            .map_err(inline_error)?
+                        }
+                        _ => tag_inline(&batch.engine, &admitted.declaration, kind)?,
+                    };
                     batch.result_logical_root = batch.engine.logical_root(options);
                 }
                 if !executable.is_empty() {
@@ -2589,25 +2612,32 @@ pub(crate) fn set_reducibility(
     })
 }
 
-/// Tag an admitted definition `@[macro_inline]` (`scope::simp::registration` validated the
-/// attribute and the elaborator a non-recursive body). The pin's `isValidMacroInline` admits only
-/// a definition alone in its group; anything else is the pin's refusal, never a dropped attribute.
-pub(crate) fn tag_macro_inline(
+/// Bind the final inlining choice to the actual admitted name, including
+/// generated instance names. The elaborator has checked each macro request.
+pub(crate) fn tag_inline(
     engine: &Engine,
     declaration: &Declaration,
+    kind: fln_elab::macro_inline::Kind,
 ) -> Result<Environment, EngineExecutionError> {
-    let refused = || {
-        EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
-            fln_elab::NatDefinitionElabError::UnexpectedSyntax {
-                expected: "a `macro_inline` attribute on a non-recursive definition",
-            },
-        ))
-    };
-    let Declaration::Defn(definition) = declaration else {
-        return Err(refused());
-    };
-    fln_elab::macro_inline::register(engine.environment(), &definition.base.name)
-        .map_err(|_| refused())
+    let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
+        detail: "inlining metadata requires one admitted name",
+    })?;
+    fln_elab::macro_inline::register_kind(engine.environment(), name, kind).map_err(inline_error)
+}
+
+fn inline_error(error: fln_elab::macro_inline::MacroInlineError) -> EngineExecutionError {
+    match error {
+        fln_elab::macro_inline::MacroInlineError::Limit => {
+            EngineExecutionError::Ingress(IngressError::MetadataResourceExhausted {
+                kind: "native inlining journal capacity",
+            })
+        }
+        _ => EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::MacroInlineJournal(error),
+            ),
+        )),
+    }
 }
 
 /// Install executable metadata only after the exact declaration has passed
@@ -2649,21 +2679,7 @@ fn tag_public_executable(
     let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
         detail: "public executable metadata requires one checked constant",
     })?;
-    // A prior module's public metadata may name its hidden implementation. Bind
-    // the new exact prefix to the full checked runtime closure, not only this
-    // module's private logical map, so inherited validation remains available.
-    let mut ingress = IngressLimits::default();
-    ingress.max_nodes = ingress
-        .max_nodes
-        .min(usize::try_from(limits.kernel.steps).unwrap_or(usize::MAX));
-    let complete = private
-        .runtime_environment(ingress)
-        .map_err(|error| match error {
-            IngressError::UnsupportedNode { kind } => {
-                EngineExecutionError::NotImplemented { feature: kind }
-            }
-            error => EngineExecutionError::Ingress(error),
-        })?;
+    let complete = checked_implementations(private, limits)?;
     fln_elab::source::scope::executable::apply_with_private_implementations(
         public.environment(),
         scope,
@@ -2671,12 +2687,33 @@ fn tag_public_executable(
         rows,
         fln_elab::source::scope::executable::PrivateImplementations {
             source: private.environment(),
-            complete: &complete.environment,
+            complete: &complete,
             scope: private_scope,
         },
     )
     .map_err(DefinitionFrontendError::Elaborate)
     .map_err(EngineExecutionError::Frontend)
+}
+
+/// Include prior modules' hidden implementations so rebinding an exact
+/// metadata prefix preserves the validation of inherited entries.
+fn checked_implementations(
+    private: &Engine,
+    limits: EngineAdmissionLimits,
+) -> Result<Environment, EngineExecutionError> {
+    let mut ingress = IngressLimits::default();
+    ingress.max_nodes = ingress
+        .max_nodes
+        .min(usize::try_from(limits.kernel.steps).unwrap_or(usize::MAX));
+    private
+        .runtime_environment(ingress)
+        .map(|complete| complete.environment)
+        .map_err(|error| match error {
+            IngressError::UnsupportedNode { kind } => {
+                EngineExecutionError::NotImplemented { feature: kind }
+            }
+            error => EngineExecutionError::Ingress(error),
+        })
 }
 
 /// Compile metadata from the exact admitted type. Keep local registrations in

@@ -1,5 +1,5 @@
-//! Declarations tagged `@[macro_inline]`: the pin's `inlineAttrs` entries of kind
-//! `macroInline` (vendored `src/Lean/Compiler/InlineAttrs.lean`). The pin's compiler unfolds
+//! Inlining attributes from `src/Lean/Compiler/InlineAttrs.lean`. Only one kind
+//! changes evaluation, `@[macro_inline]`. The pin's compiler unfolds
 //! every application of such a definition before it evaluates anything (`macroInline`, vendored
 //! `src/Lean/Compiler/LCNF/ToDecl.lean:22`), so an argument the body does not select is never
 //! evaluated: `true || x`, `false && x`, `cond`, `Option.getD`, the `Decidable` instances of `∧`
@@ -22,10 +22,9 @@ use fln_env::extensions::{
 use std::collections::BTreeSet;
 
 pub mod export;
+mod kind;
+pub use kind::Kind;
 
-const MAGIC: &[u8] = b"FLNMACROINL\x01";
-const ALWAYS_INLINE_MAGIC: &[u8] = b"FLNALWAYSINL\x01";
-const INLINE_MAGIC: &[u8] = b"FLNINLINE\x01";
 /// Native tag journal row capacity.
 pub const MAX_ROWS: usize = 65_536;
 const MAX_ENTRY_BYTES: usize = 65_536;
@@ -75,97 +74,66 @@ fn codec(error: InstanceRegistryError) -> MacroInlineError {
 
 /// The native journal's extension name.
 pub fn journal_name() -> Name {
-    Name::from_components(["FrankenLean", "sourceMacroInline", "v1"])
+    Kind::MacroInline.journal_name()
 }
 
-fn descriptor() -> ExtensionDescriptor {
-    ExtensionDescriptor {
-        name: journal_name(),
-        merge: MergeSemantics::AppendOrdered,
-        checkpoint: CheckpointSemantics::FullJournal,
-        provenance: PayloadProvenance::Understood,
-    }
-}
-
-/// Exact native journal written by [`register`].
+/// Replay only one of the exact native inlining journals.
 pub fn supports(candidate: &ExtensionDescriptor) -> bool {
-    *candidate == descriptor()
+    Kind::ALL.iter().any(|kind| *candidate == kind.descriptor())
 }
 
-/// The native `@[always_inline]` journal's extension name.
-pub fn always_inline_journal_name() -> Name {
-    Name::from_components(["FrankenLean", "sourceAlwaysInline", "v1"])
-}
-
-fn always_inline_descriptor() -> ExtensionDescriptor {
-    ExtensionDescriptor {
-        name: always_inline_journal_name(),
-        merge: MergeSemantics::AppendOrdered,
-        checkpoint: CheckpointSemantics::FullJournal,
-        provenance: PayloadProvenance::Understood,
-    }
-}
-
-/// Exact native journal written by [`register_always_inline`].
-pub fn supports_always_inline(candidate: &ExtensionDescriptor) -> bool {
-    *candidate == always_inline_descriptor()
-}
-
-/// The native `@[inline]` journal's extension name.
-pub fn inline_journal_name() -> Name {
-    Name::from_components(["FrankenLean", "sourceInline", "v1"])
-}
-
-fn inline_descriptor() -> ExtensionDescriptor {
-    ExtensionDescriptor {
-        name: inline_journal_name(),
-        merge: MergeSemantics::AppendOrdered,
-        checkpoint: CheckpointSemantics::FullJournal,
-        provenance: PayloadProvenance::Understood,
-    }
-}
-
-/// Exact native journal written by [`register_inline`].
-pub fn supports_inline(candidate: &ExtensionDescriptor) -> bool {
-    *candidate == inline_descriptor()
-}
-
-fn eligible(env: &Environment, name: &Name) -> Result<(), MacroInlineError> {
-    match env.find(name) {
-        None => Err(MacroInlineError::UnknownDeclaration(name.clone())),
-        Some(ConstantInfo::Defn(definition)) if definition.all.len() == 1 => Ok(()),
-        Some(_) => Err(MacroInlineError::NotADefinition(name.clone())),
-    }
-}
-
-/// `Lean.Compiler.InlineAttrs` (`checkIsDefinition`) allows `@[always_inline]`
-/// on any admitted definition (including recursive/mutual/unsafe) or opaque.
-fn always_inline_eligible(env: &Environment, name: &Name) -> Result<(), MacroInlineError> {
-    match env.find(name) {
-        None => Err(MacroInlineError::UnknownDeclaration(name.clone())),
-        Some(ConstantInfo::Defn(_) | ConstantInfo::Opaque(_)) => Ok(()),
-        Some(_) => Err(MacroInlineError::NotADefinition(name.clone())),
-    }
-}
-
-fn register_into(
+/// Record the final choice against the checked declaration.
+pub fn register_kind(
     env: &Environment,
     name: &Name,
-    magic: &[u8],
-    journal: &Name,
-    desc: ExtensionDescriptor,
-    check: fn(&Environment, &Name) -> Result<(), MacroInlineError>,
+    kind: Kind,
 ) -> Result<Environment, MacroInlineError> {
     if name.is_anonymous() {
         return Err(MacroInlineError::Malformed);
     }
-    check(env, name)?;
-    let mut payload = magic.to_vec();
+    kind.check(env, name)?;
+    append(env, name, kind)
+}
+
+/// An unexposed public definition is an axiom in the public world. Only
+/// ordinary hints may cross this boundary. Bind the exact journal prefix to
+/// its checked implementation without making the private body reducible.
+pub fn register_projected(
+    public: &Environment,
+    complete: &Environment,
+    name: &Name,
+    kind: Kind,
+) -> Result<Environment, MacroInlineError> {
+    use fln_env::constants::DefinitionSafety;
+    let invalid = || MacroInlineError::NotADefinition(name.clone());
+    let Some(ConstantInfo::Axiom(signature)) = public.find(name) else {
+        return Err(invalid());
+    };
+    if kind == Kind::MacroInline {
+        return Err(invalid());
+    }
+    let (base, is_unsafe) = match complete.find(name) {
+        Some(ConstantInfo::Defn(d)) if d.safety != DefinitionSafety::Partial => {
+            (&d.base, d.safety == DefinitionSafety::Unsafe)
+        }
+        Some(ConstantInfo::Opaque(d)) => (&d.base, d.is_unsafe),
+        _ => return Err(invalid()),
+    };
+    if signature.base != *base || signature.is_unsafe != is_unsafe {
+        return Err(invalid());
+    }
+    Ok(append(public, name, kind)?.with_imported_metadata_validation(complete))
+}
+
+fn append(env: &Environment, name: &Name, kind: Kind) -> Result<Environment, MacroInlineError> {
+    let mut payload = kind.magic().to_vec();
     write_name(name, &mut payload).map_err(codec)?;
     if payload.len() > MAX_ENTRY_BYTES {
         return Err(MacroInlineError::Limit);
     }
-    let env = match env.extension(journal) {
+    let desc = kind.descriptor();
+    let journal = desc.name.clone();
+    let env = match env.extension(&journal) {
         Some(state) if state.descriptor != desc => return Err(MacroInlineError::Malformed),
         Some(state) if state.len() >= MAX_ROWS => return Err(MacroInlineError::Limit),
         Some(_) => env.clone(),
@@ -173,40 +141,36 @@ fn register_into(
             .register_extension(desc)
             .map_err(|_| MacroInlineError::Malformed)?,
     };
-    env.push_extension_entry(journal, payload)
+    env.push_extension_entry(&journal, payload)
         .map_err(|_| MacroInlineError::Malformed)
 }
 
-fn read_from(
-    env: &Environment,
-    magic: &[u8],
-    journal: &Name,
-    desc: &ExtensionDescriptor,
-    check: fn(&Environment, &Name) -> Result<(), MacroInlineError>,
-) -> Result<BTreeSet<Name>, MacroInlineError> {
-    let Some(extension) = env.extension(journal) else {
+/// Read a single kind without granting the other kinds macro semantics.
+pub fn read_kind(env: &Environment, kind: Kind) -> Result<BTreeSet<Name>, MacroInlineError> {
+    let desc = kind.descriptor();
+    let Some(extension) = env.extension(&desc.name) else {
         return Ok(BTreeSet::new());
     };
-    if &extension.descriptor != desc {
+    if extension.descriptor != desc {
         return Err(MacroInlineError::Malformed);
     }
     if extension.len() > MAX_ROWS {
         return Err(MacroInlineError::Limit);
     }
     let mut names = BTreeSet::new();
-    for (entry, validation) in env.metadata_validation_entries(journal) {
+    for (entry, validation) in env.metadata_validation_entries(&desc.name) {
         if entry.payload.len() > MAX_ENTRY_BYTES {
             return Err(MacroInlineError::Limit);
         }
         let mut bytes = entry
             .payload
-            .strip_prefix(magic)
+            .strip_prefix(kind.magic())
             .ok_or(MacroInlineError::Malformed)?;
         let name = read_name(&mut bytes).map_err(codec)?;
         if !bytes.is_empty() {
             return Err(MacroInlineError::Malformed);
         }
-        check(validation, &name)?;
+        kind.check(validation, &name)?;
         if !names.insert(name.clone()) {
             return Err(MacroInlineError::Duplicate(name));
         }
@@ -217,7 +181,7 @@ fn read_from(
 
 /// Tag one admitted definition `@[macro_inline]`.
 pub fn register(env: &Environment, name: &Name) -> Result<Environment, MacroInlineError> {
-    register_into(env, name, MAGIC, &journal_name(), descriptor(), eligible)
+    register_kind(env, name, Kind::MacroInline)
 }
 
 /// Tag one admitted definition or opaque `@[always_inline]`.
@@ -225,54 +189,28 @@ pub fn register_always_inline(
     env: &Environment,
     name: &Name,
 ) -> Result<Environment, MacroInlineError> {
-    register_into(
-        env,
-        name,
-        ALWAYS_INLINE_MAGIC,
-        &always_inline_journal_name(),
-        always_inline_descriptor(),
-        always_inline_eligible,
-    )
+    register_kind(env, name, Kind::AlwaysInline)
 }
 
 /// Tag one admitted definition or opaque `@[inline]`.
 pub fn register_inline(env: &Environment, name: &Name) -> Result<Environment, MacroInlineError> {
-    register_into(
-        env,
-        name,
-        INLINE_MAGIC,
-        &inline_journal_name(),
-        inline_descriptor(),
-        always_inline_eligible,
-    )
+    register_kind(env, name, Kind::Inline)
 }
 
 /// Every tagged definition. A name the environment does not hold as a non-mutual definition,
 /// or one tagged twice, is refused, never kept or dropped quietly.
 pub fn read(env: &Environment) -> Result<BTreeSet<Name>, MacroInlineError> {
-    read_from(env, MAGIC, &journal_name(), &descriptor(), eligible)
+    read_kind(env, Kind::MacroInline)
 }
 
 /// Every `@[always_inline]` tagged definition or opaque.
 pub fn read_always_inline(env: &Environment) -> Result<BTreeSet<Name>, MacroInlineError> {
-    read_from(
-        env,
-        ALWAYS_INLINE_MAGIC,
-        &always_inline_journal_name(),
-        &always_inline_descriptor(),
-        always_inline_eligible,
-    )
+    read_kind(env, Kind::AlwaysInline)
 }
 
 /// Every `@[inline]` tagged definition or opaque.
 pub fn read_inline(env: &Environment) -> Result<BTreeSet<Name>, MacroInlineError> {
-    read_from(
-        env,
-        INLINE_MAGIC,
-        &inline_journal_name(),
-        &inline_descriptor(),
-        always_inline_eligible,
-    )
+    read_kind(env, Kind::Inline)
 }
 
 #[cfg(test)]
@@ -320,6 +258,51 @@ mod tests {
     }
 
     #[test]
+    fn projected_hints_bind_only_checked_matching_interfaces() {
+        let complete = environment();
+        let name = n("d");
+        let public = |is_unsafe, type_| {
+            Environment::new()
+                .add_decl(ConstantInfo::Axiom(AxiomVal {
+                    base: ConstantVal {
+                        name: name.clone(),
+                        level_params: Vec::new(),
+                        type_,
+                    },
+                    is_unsafe,
+                }))
+                .unwrap()
+        };
+        let ty = Expr::sort(Level::one());
+        let signature = public(false, ty.clone());
+        let wrong_type = public(false, Expr::sort(Level::zero()));
+        let wrong_safety = public(true, ty);
+        for kind in Kind::ALL {
+            assert!(register_kind(&signature, &name, kind).is_err());
+            assert!(register_projected(&wrong_type, &complete, &name, kind).is_err());
+            assert!(register_projected(&wrong_safety, &complete, &name, kind).is_err());
+            assert!(register_projected(&signature, &signature, &name, kind).is_err());
+            let projected = register_projected(&signature, &complete, &name, kind);
+            if kind == Kind::MacroInline {
+                assert!(projected.is_err());
+                continue;
+            }
+            let projected = projected.unwrap();
+            assert_eq!(projected.find(&name), signature.find(&name));
+            assert!(!projected.contains(&n("m")));
+            assert_eq!(
+                read_kind(&projected, kind).unwrap(),
+                BTreeSet::from([name.clone()])
+            );
+            assert!(read(&projected).unwrap().is_empty());
+            let rows = export::registrations(&Environment::new(), &projected, kind, usize::MAX)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows.declarations, std::slice::from_ref(&name));
+        }
+    }
+
+    #[test]
     fn tags_are_admitted_non_mutual_definitions_recorded_once() {
         let env = environment();
         assert!(read(&env).unwrap().is_empty());
@@ -348,7 +331,7 @@ mod tests {
             .push_extension_entry(&journal_name(), b"broken".to_vec())
             .unwrap();
         assert_eq!(read(&broken), Err(MacroInlineError::Malformed));
-        let mut forged = MAGIC.to_vec();
+        let mut forged = Kind::MacroInline.magic().to_vec();
         write_name(&n("T"), &mut forged).unwrap();
         let forged = env.push_extension_entry(&journal_name(), forged).unwrap();
         assert_eq!(read(&forged), Err(MacroInlineError::NotADefinition(n("T"))));

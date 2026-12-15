@@ -608,118 +608,50 @@ impl ArtifactData {
                     .collect(),
             });
         }
-        let remaining = meter.limits.max_work.saturating_sub(meter.work);
-        let exported = fln_elab::macro_inline::export::registrations(base, checked, remaining)
+        use fln_elab::macro_inline::{Kind, MacroInlineError};
+        use fln_olean::source_extensions::{InlineEntry, InlineKind};
+        let mut tagged = BTreeSet::new();
+        for kind in Kind::ALL {
+            let invalid = |reason| SourceModuleCheckError::Extension {
+                module: name.clone(),
+                extension: kind.journal_name(),
+                reason,
+            };
+            let remaining = meter.limits.max_work.saturating_sub(meter.work);
+            let inline = fln_elab::macro_inline::export::registrations(
+                base, checked, kind, remaining,
+            )
             .map_err(|error| match error {
-                fln_elab::macro_inline::MacroInlineError::Limit => SourceModuleCheckError::Limit {
+                MacroInlineError::Limit => SourceModuleCheckError::Limit {
                     resource: "module work",
                     limit: meter.limits.max_work,
                 },
-                _ => SourceModuleCheckError::Extension {
-                    module: name.clone(),
-                    extension: fln_elab::macro_inline::journal_name(),
-                    reason: "invalid macro-inline metadata export",
-                },
+                _ => invalid("invalid inline metadata export"),
+            })?
+            .ok_or_else(|| {
+                invalid("inlining attributes must belong to declarations defined in this module")
             })?;
-        let inline = exported.ok_or_else(|| SourceModuleCheckError::Extension {
-            module: name.clone(),
-            extension: fln_elab::macro_inline::journal_name(),
-            reason: "inlining attributes must belong to declarations defined in this module",
-        })?;
-        meter.work(inline.work)?;
-        meter.bytes(inline.bytes_examined)?;
-        for declaration in inline.declarations {
-            meter.work(1)?;
-            metadata
-                .inline
-                .push(fln_olean::source_extensions::InlineEntry {
+            meter.work(inline.work)?;
+            meter.bytes(inline.bytes_examined)?;
+            let wire = match kind {
+                Kind::MacroInline => InlineKind::MacroInline,
+                Kind::AlwaysInline => InlineKind::AlwaysInline,
+                Kind::Inline => InlineKind::Inline,
+                Kind::NoInline => InlineKind::NoInline,
+                Kind::InlineIfReduce => InlineKind::InlineIfReduce,
+            };
+            for declaration in inline.declarations {
+                meter.work(1)?;
+                if !tagged.insert(declaration.clone()) {
+                    return Err(invalid(
+                        "conflicting inlining attributes on one declaration",
+                    ));
+                }
+                metadata.inline.push(InlineEntry {
                     declaration,
-                    kind: fln_olean::source_extensions::InlineKind::MacroInline,
-                });
-        }
-        let remaining = meter.limits.max_work.saturating_sub(meter.work);
-        let exported =
-            fln_elab::macro_inline::export::always_inline_registrations(base, checked, remaining)
-                .map_err(|error| match error {
-                fln_elab::macro_inline::MacroInlineError::Limit => SourceModuleCheckError::Limit {
-                    resource: "module work",
-                    limit: meter.limits.max_work,
-                },
-                _ => SourceModuleCheckError::Extension {
-                    module: name.clone(),
-                    extension: fln_elab::macro_inline::always_inline_journal_name(),
-                    reason: "invalid always-inline metadata export",
-                },
-            })?;
-        let always_inline = exported.ok_or_else(|| SourceModuleCheckError::Extension {
-            module: name.clone(),
-            extension: fln_elab::macro_inline::always_inline_journal_name(),
-            reason: "inlining attributes must belong to declarations defined in this module",
-        })?;
-        meter.work(always_inline.work)?;
-        meter.bytes(always_inline.bytes_examined)?;
-        for declaration in always_inline.declarations {
-            meter.work(1)?;
-            if metadata
-                .inline
-                .iter()
-                .any(|row| row.declaration == declaration)
-            {
-                return Err(SourceModuleCheckError::Extension {
-                    module: name.clone(),
-                    extension: fln_elab::macro_inline::always_inline_journal_name(),
-                    reason: "conflicting inlining attributes on one declaration",
+                    kind: wire,
                 });
             }
-            metadata
-                .inline
-                .push(fln_olean::source_extensions::InlineEntry {
-                    declaration,
-                    kind: fln_olean::source_extensions::InlineKind::AlwaysInline,
-                });
-        }
-        let remaining = meter.limits.max_work.saturating_sub(meter.work);
-        let exported =
-            fln_elab::macro_inline::export::inline_registrations(base, checked, remaining)
-                .map_err(|error| match error {
-                    fln_elab::macro_inline::MacroInlineError::Limit => {
-                        SourceModuleCheckError::Limit {
-                            resource: "module work",
-                            limit: meter.limits.max_work,
-                        }
-                    }
-                    _ => SourceModuleCheckError::Extension {
-                        module: name.clone(),
-                        extension: fln_elab::macro_inline::inline_journal_name(),
-                        reason: "invalid inline metadata export",
-                    },
-                })?;
-        let inline_attr = exported.ok_or_else(|| SourceModuleCheckError::Extension {
-            module: name.clone(),
-            extension: fln_elab::macro_inline::inline_journal_name(),
-            reason: "inlining attributes must belong to declarations defined in this module",
-        })?;
-        meter.work(inline_attr.work)?;
-        meter.bytes(inline_attr.bytes_examined)?;
-        for declaration in inline_attr.declarations {
-            meter.work(1)?;
-            if metadata
-                .inline
-                .iter()
-                .any(|row| row.declaration == declaration)
-            {
-                return Err(SourceModuleCheckError::Extension {
-                    module: name.clone(),
-                    extension: fln_elab::macro_inline::inline_journal_name(),
-                    reason: "conflicting inlining attributes on one declaration",
-                });
-            }
-            metadata
-                .inline
-                .push(fln_olean::source_extensions::InlineEntry {
-                    declaration,
-                    kind: fln_olean::source_extensions::InlineKind::Inline,
-                });
         }
         let remaining = meter.limits.max_work.saturating_sub(meter.work);
         let exported = fln_elab::reducibility::export::statuses(base, checked, remaining).map_err(
@@ -2315,25 +2247,18 @@ pub fn extract_native_module_attributes(
         }
     }
 
-    if let Ok(Some(inline)) = fln_elab::macro_inline::export::registrations(base, checked, work) {
-        for decl in inline.declarations {
-            tag(decl, "inline:macro_inline".to_owned());
-        }
-    }
-
-    if let Ok(Some(inline)) =
-        fln_elab::macro_inline::export::always_inline_registrations(base, checked, work)
-    {
-        for decl in inline.declarations {
-            tag(decl, "inline:always_inline".to_owned());
-        }
-    }
-
-    if let Ok(Some(inline)) =
-        fln_elab::macro_inline::export::inline_registrations(base, checked, work)
-    {
-        for decl in inline.declarations {
-            tag(decl, "inline:inline".to_owned());
+    for kind in fln_elab::macro_inline::Kind::ALL {
+        if let Ok(Some(inline)) =
+            fln_elab::macro_inline::export::registrations(base, checked, kind, work)
+        {
+            // The T2 normalizer spells this enum value differently from Lean source.
+            let key = match kind {
+                fln_elab::macro_inline::Kind::NoInline => "no_inline",
+                _ => kind.attribute(),
+            };
+            for decl in inline.declarations {
+                tag(decl, format!("inline:{key}"));
+            }
         }
     }
 

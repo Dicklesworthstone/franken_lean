@@ -1,6 +1,6 @@
-//! Module-owned `macroInline` rows for the pin's `inlineAttrs` enum map.
+//! Module-owned rows for the pin's `inlineAttrs` enum map.
 //!
-//! The native journal contains the final macro-inline decisions after source
+//! The native journals contain the final inlining decisions after source
 //! attributes have been applied in order. Imported entries retain their own
 //! module identity; exporting them again would change the pin's lookup rules.
 use super::*;
@@ -13,68 +13,17 @@ pub struct Registrations {
     pub bytes_examined: usize,
 }
 
-/// Read only the checked module's new `macro_inline` journal suffix, charging before decoding.
+/// Read only the checked module's new suffix for one kind, charging before decoding.
 /// `None` refuses an attribute on an imported declaration, as the pin's enum
 /// attributes do. The imported prefix must be unchanged, including its order.
 pub fn registrations(
     base: &Environment,
     result: &Environment,
+    kind: Kind,
     max_work: usize,
 ) -> Result<Option<Registrations>, MacroInlineError> {
-    registrations_for(
-        base,
-        result,
-        max_work,
-        MAGIC,
-        &journal_name(),
-        &descriptor(),
-        eligible,
-    )
-}
-
-/// Read only the checked module's new `always_inline` journal suffix, charging before decoding.
-pub fn always_inline_registrations(
-    base: &Environment,
-    result: &Environment,
-    max_work: usize,
-) -> Result<Option<Registrations>, MacroInlineError> {
-    registrations_for(
-        base,
-        result,
-        max_work,
-        ALWAYS_INLINE_MAGIC,
-        &always_inline_journal_name(),
-        &always_inline_descriptor(),
-        always_inline_eligible,
-    )
-}
-
-/// Read only the checked module's new `inline` journal suffix, charging before decoding.
-pub fn inline_registrations(
-    base: &Environment,
-    result: &Environment,
-    max_work: usize,
-) -> Result<Option<Registrations>, MacroInlineError> {
-    registrations_for(
-        base,
-        result,
-        max_work,
-        INLINE_MAGIC,
-        &inline_journal_name(),
-        &inline_descriptor(),
-        always_inline_eligible,
-    )
-}
-
-fn registrations_for(
-    base: &Environment,
-    result: &Environment,
-    max_work: usize,
-    magic: &[u8],
-    journal: &Name,
-    desc: &ExtensionDescriptor,
-    check: fn(&Environment, &Name) -> Result<(), MacroInlineError>,
-) -> Result<Option<Registrations>, MacroInlineError> {
+    let desc = kind.descriptor();
+    let journal = &desc.name;
     let empty = || {
         Some(Registrations {
             declarations: Vec::new(),
@@ -89,7 +38,7 @@ fn registrations_for(
             Ok(empty())
         };
     };
-    if &current.descriptor != desc {
+    if current.descriptor != desc {
         return Err(MacroInlineError::Malformed);
     }
     if current.len() > MAX_ROWS {
@@ -97,7 +46,7 @@ fn registrations_for(
     }
     let mut remaining = max_work;
     let mut bytes_examined = 0;
-    let mut entries = current.entries();
+    let mut entries = result.metadata_validation_entries(journal);
     if let Some(prior) = base.extension(journal) {
         if prior.descriptor != current.descriptor || prior.len() > current.len() {
             return Err(MacroInlineError::Malformed);
@@ -107,7 +56,7 @@ fn registrations_for(
         }
         for old in prior.entries() {
             charge(&mut remaining, 1)?;
-            let new = entries.next().ok_or(MacroInlineError::Malformed)?;
+            let (new, _) = entries.next().ok_or(MacroInlineError::Malformed)?;
             if Arc::ptr_eq(&old.payload, &new.payload) {
                 continue;
             }
@@ -121,7 +70,7 @@ fn registrations_for(
         }
     }
     let mut declarations = BTreeSet::new();
-    for entry in entries {
+    for (entry, validation) in entries {
         charge(&mut remaining, 1)?;
         charge(&mut remaining, entry.payload.len())?;
         bytes_examined += entry.payload.len();
@@ -130,13 +79,23 @@ fn registrations_for(
         }
         let mut bytes = entry
             .payload
-            .strip_prefix(magic)
+            .strip_prefix(kind.magic())
             .ok_or(MacroInlineError::Malformed)?;
         let declaration = read_name(&mut bytes).map_err(codec)?;
         if !bytes.is_empty() || declaration.is_anonymous() {
             return Err(MacroInlineError::Malformed);
         }
-        check(result, &declaration)?;
+        if !result.contains(&declaration) {
+            return Err(MacroInlineError::UnknownDeclaration(declaration));
+        }
+        // Macro expansion requires an exposed body even when a complete
+        // checked companion exists for the other compiler hints.
+        let owner = if kind == Kind::MacroInline {
+            result
+        } else {
+            validation
+        };
+        kind.check(owner, &declaration)?;
         if base.contains(&declaration) {
             return Ok(None);
         }
@@ -222,18 +181,22 @@ mod tests {
         let local = with_definition(&with_definition(&base, "Local.a"), "Local.b");
         let result = register(&register(&local, &n("Local.b")).unwrap(), &n("Local.a")).unwrap();
         let root = result.logical_root(&KVMap::new());
-        let rows = registrations(&base, &result, usize::MAX).unwrap().unwrap();
+        let rows = registrations(&base, &result, Kind::MacroInline, usize::MAX)
+            .unwrap()
+            .unwrap();
         assert_eq!(rows.declarations, [n("Local.a"), n("Local.b")]);
         assert_eq!(rows.work, rows.bytes_examined + 3);
         assert_eq!(
-            registrations(&base, &result, rows.work).unwrap(),
+            registrations(&base, &result, Kind::MacroInline, rows.work).unwrap(),
             Some(rows.clone())
         );
         assert_eq!(
-            registrations(&base, &result, rows.work - 1),
+            registrations(&base, &result, Kind::MacroInline, rows.work - 1),
             Err(MacroInlineError::Limit)
         );
-        let untouched = registrations(&base, &base, 0).unwrap().unwrap();
+        let untouched = registrations(&base, &base, Kind::MacroInline, 0)
+            .unwrap()
+            .unwrap();
         assert!(untouched.declarations.is_empty());
         assert_eq!(untouched.work, 0);
         assert_eq!(untouched.bytes_examined, 0);
@@ -243,8 +206,13 @@ mod tests {
     #[test]
     fn imported_tags_cannot_be_reassigned_to_the_exporting_module() {
         let base = with_definition(&Environment::new(), "Imported");
-        let result = register(&base, &n("Imported")).unwrap();
-        assert_eq!(registrations(&base, &result, usize::MAX).unwrap(), None);
+        for kind in Kind::ALL {
+            let result = register_kind(&base, &n("Imported"), kind).unwrap();
+            assert_eq!(
+                registrations(&base, &result, kind, usize::MAX).unwrap(),
+                None
+            );
+        }
     }
 
     #[test]
@@ -254,30 +222,38 @@ mod tests {
         let rewritten = register(&env, &n("b")).unwrap();
         for result in [&env, &rewritten] {
             assert_eq!(
-                registrations(&base, result, usize::MAX),
+                registrations(&base, result, Kind::MacroInline, usize::MAX),
                 Err(MacroInlineError::Malformed)
             );
         }
         let twice = register(&base, &n("a")).unwrap();
         assert_eq!(
-            registrations(&Environment::new(), &twice, usize::MAX),
+            registrations(&Environment::new(), &twice, Kind::MacroInline, usize::MAX),
             Err(MacroInlineError::Duplicate(n("a")))
         );
-        let mut missing = MAGIC.to_vec();
+        let mut missing = Kind::MacroInline.magic().to_vec();
         write_name(&n("Missing"), &mut missing).unwrap();
         for payload in [Vec::new(), missing] {
             let malformed = env
-                .register_extension(descriptor())
+                .register_extension(Kind::MacroInline.descriptor())
                 .unwrap()
                 .push_extension_entry(&journal_name(), payload)
                 .unwrap();
-            assert!(registrations(&Environment::new(), &malformed, usize::MAX).is_err());
+            assert!(
+                registrations(
+                    &Environment::new(),
+                    &malformed,
+                    Kind::MacroInline,
+                    usize::MAX
+                )
+                .is_err()
+            );
         }
-        let mut foreign = descriptor();
+        let mut foreign = Kind::MacroInline.descriptor();
         foreign.provenance = PayloadProvenance::Opaque;
         let foreign = env.register_extension(foreign).unwrap();
         assert_eq!(
-            registrations(&Environment::new(), &foreign, usize::MAX),
+            registrations(&Environment::new(), &foreign, Kind::MacroInline, usize::MAX),
             Err(MacroInlineError::Malformed)
         );
     }
@@ -291,12 +267,12 @@ mod tests {
         .unwrap();
         let local = with_definition(&base, "Local.ctorIdx._impl");
         let result = register_always_inline(&local, &n("Local.ctorIdx._impl")).unwrap();
-        let rows = always_inline_registrations(&base, &result, usize::MAX)
+        let rows = registrations(&base, &result, Kind::AlwaysInline, usize::MAX)
             .unwrap()
             .unwrap();
         assert_eq!(rows.declarations, [n("Local.ctorIdx._impl")]);
         assert!(
-            registrations(&base, &result, usize::MAX)
+            registrations(&base, &result, Kind::MacroInline, usize::MAX)
                 .unwrap()
                 .unwrap()
                 .declarations
@@ -304,7 +280,7 @@ mod tests {
         );
         let imported_tag = register_always_inline(&local, &n("Imported")).unwrap();
         assert_eq!(
-            always_inline_registrations(&base, &imported_tag, usize::MAX).unwrap(),
+            registrations(&base, &imported_tag, Kind::AlwaysInline, usize::MAX).unwrap(),
             None
         );
     }

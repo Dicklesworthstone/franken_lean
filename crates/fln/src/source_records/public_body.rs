@@ -266,6 +266,22 @@ impl Engine {
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
                 public_engine = step.engine;
+                // elabPrivateDecl sets inline on every explicit private_decl%
+                // definition, including proof-valued ones. The public metadata
+                // suffix is replayed once into the checked private successor.
+                // Tactic proof auxiliaries are theorems and get no such tag.
+                if is_private_bridge
+                    && let Declaration::Defn(definition) = &admitted_private.declaration
+                {
+                    let complete = checked_implementations(&private.engine, limits)?;
+                    public_engine.environment = fln_elab::macro_inline::register_projected(
+                        public_engine.environment(),
+                        &complete,
+                        &definition.base.name,
+                        fln_elab::macro_inline::Kind::Inline,
+                    )
+                    .map_err(inline_error)?;
+                }
                 public_admissions.extend(step.admissions);
             }
         }
