@@ -310,7 +310,13 @@ impl Context {
                     if let Some(name) = local.capture_names.get(&declaration.id) {
                         declaration.user_name = name.clone();
                     }
-                    declaration.type_ = substitution.expression(self, &declaration.type_)?;
+                    // MutualDef elaborates the body with cleaned local domains.
+                    // An optParam default belongs to the owner's call site. It
+                    // must neither become a loop parameter nor pull in locals
+                    // used only by the default during capture discovery.
+                    declaration.type_ = operators::cleanup_annotations(
+                        substitution.expression(self, &declaration.type_)?,
+                    );
                     let dependencies = self.elimination_reads(&declaration.type_)?;
                     if dependencies.iter().any(|id| excluded.contains(id)) {
                         return Err(refusal(

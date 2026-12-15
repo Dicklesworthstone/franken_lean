@@ -175,6 +175,42 @@ partial def lexical (input : Nat) : Nat :=
 "#;
 
 #[test]
+fn lifted_partial_captures_the_argument_without_its_call_site_default() {
+    let engine = checked(
+        &seed(),
+        r#"
+universe u
+abbrev optParam (α : Sort u) (default : α) : Sort u := α
+partial def captureDefault (fallback : Nat) (answer : Nat := fallback) : Nat :=
+  let rec loop (i : Nat) : Nat :=
+    if i == 0 then answer else loop (i - 1)
+  loop 2
+"#,
+    );
+    ordinary_owner(&engine, "captureDefault");
+    partial_group(&engine, &["captureDefault.loop"]);
+    explicit_binders(&engine, "captureDefault.loop", &["answer", "i"]);
+    let helper = engine
+        .environment()
+        .find(&name("captureDefault.loop"))
+        .unwrap();
+    let ExprNode::ForallE { binder_type, .. } = helper.constant_val().type_.node() else {
+        panic!("missing captured argument");
+    };
+    assert!(
+        matches!(binder_type.node(), ExprNode::Const { name: ty, levels }
+        if *ty == name("Nat") && levels.is_empty())
+    );
+    assert_eq!(
+        values(
+            &engine,
+            "#eval captureDefault 42\n#eval captureDefault 42 7"
+        ),
+        ["42", "7"]
+    );
+}
+
+#[test]
 fn owner_and_nested_helper_cycles_have_complete_checked_groups() {
     let base = checked(&seed(), CYCLE);
     partial_group(&base, &["cycle", "cycle.loop"]);
