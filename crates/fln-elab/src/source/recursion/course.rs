@@ -25,6 +25,25 @@ pub(in crate::source) struct Build {
 }
 
 impl Context {
+    /// The pin builds the motive and the functional from the value's
+    /// lambdas. Each equation column is an explicit `@fun`, even when its
+    /// declared Pi is implicit. Only equation_function creates a bare
+    /// numeric local with a recorded Pi name. Written parameters and
+    /// hygienically opened lambdas keep their own binder information.
+    fn course_binder_info(&self, local: &LocalDecl) -> BinderInfo {
+        if self.declared_binder_names.contains_key(&local.id)
+            && local.user_name.parent().is_anonymous()
+            && matches!(
+                local.user_name.leaf_view(),
+                fln_core::name::LeafView::Num(_)
+            )
+        {
+            BinderInfo::Default
+        } else {
+            local.binder_info
+        }
+    }
+
     pub(in crate::source) fn course_spine(
         &mut self,
         value: &Expr,
@@ -189,11 +208,16 @@ impl Context {
             return Err(error(RecursionError::NotDecreasing));
         }
         self.recursive_indices(name, parameters, &indices, true)?;
-        let recursion = self
+        let mut recursion = self
             .recursion
             .clone()
             .expect("classified structural candidate");
-        let target = self.recursive_target(&expected)?;
+        // Keep the declared telescope for recursive calls in the source body.
+        for parameter in &mut recursion.parameters {
+            self.tick()?;
+            parameter.binder_info = self.course_binder_info(parameter);
+        }
+        let target = self.recursive_target_for(&expected, &recursion)?;
         let type_ = self
             .known_type(&target)?
             .ok_or_else(|| error(RecursionError::NotDecreasing))?;
@@ -220,7 +244,7 @@ impl Context {
             target
                 .abstract_fvar(&major.id, 0)
                 .map_err(|_| failure(SourceInferenceError::Scope))?,
-            BinderInfo::Default,
+            self.course_binder_info(&major),
         );
         // Family order is not necessarily the source telescope order. Keep
         // each index's real dependent domain, followed by the major premise.
@@ -232,7 +256,7 @@ impl Context {
                 motive
                     .abstract_fvar(&index.id, 0)
                     .map_err(|_| failure(SourceInferenceError::Scope))?,
-                BinderInfo::Default,
+                self.course_binder_info(index),
             );
         }
         let mut universes = if definition.base.level_params.len() == levels.len() {
@@ -389,7 +413,7 @@ impl Context {
             value
                 .abstract_fvar(&major.id, 0)
                 .map_err(|_| failure(SourceInferenceError::Scope))?,
-            BinderInfo::Default,
+            self.course_binder_info(&major),
         );
         for index in indices.iter().rev() {
             self.tick()?;
@@ -399,7 +423,7 @@ impl Context {
                 value
                     .abstract_fvar(&index.id, 0)
                     .map_err(|_| failure(SourceInferenceError::Scope))?,
-                BinderInfo::Default,
+                self.course_binder_info(index),
             );
         }
         self.txn.lctx = saved;
@@ -450,23 +474,36 @@ impl Context {
     fn beta_reduce_functional_codomain(
         &mut self,
         type_: &Expr,
+        value: &Expr,
         prefix_binders: usize,
     ) -> Result<Expr, NatDefinitionElabError> {
         let mut binders = Vec::with_capacity(prefix_binders);
         let mut cursor = type_.clone();
+        let mut lambda = value;
         for _ in 0..prefix_binders {
             self.tick()?;
             let ExprNode::ForallE {
                 binder_name,
                 binder_type,
                 body,
-                binder_info,
+                ..
             } = cursor.node()
             else {
                 return Ok(type_.clone());
             };
+            // inferType fValue uses the actual lambda's style, even when
+            // brecOn itself takes an explicit major premise.
+            let ExprNode::Lam {
+                binder_info,
+                body: rest,
+                ..
+            } = lambda.node()
+            else {
+                return Err(failure(SourceInferenceError::Scope));
+            };
             binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
             cursor = body.clone();
+            lambda = rest;
         }
         let mut head = cursor;
         let mut args = Vec::new();
@@ -536,7 +573,8 @@ impl Context {
         }
         let value_inst = self.instantiate(&value)?;
         let type_inst = self.instantiate(&functional_type)?;
-        let type_inst = self.beta_reduce_functional_codomain(&type_inst, prefix_binders)?;
+        let type_inst =
+            self.beta_reduce_functional_codomain(&type_inst, &value_inst, prefix_binders)?;
         if value_inst.has_expr_mvar() || type_inst.has_expr_mvar() {
             return Ok(fallback());
         }
@@ -580,7 +618,7 @@ impl Context {
                 f_value
                     .abstract_fvar(&local.id, 0)
                     .map_err(|_| failure(SourceInferenceError::Scope))?,
-                local.binder_info,
+                self.course_binder_info(local),
             );
             f_type = Expr::forall_e(
                 local.user_name.clone(),
@@ -588,7 +626,7 @@ impl Context {
                 f_type
                     .abstract_fvar(&local.id, 0)
                     .map_err(|_| failure(SourceInferenceError::Scope))?,
-                local.binder_info,
+                self.course_binder_info(local),
             );
         }
         if f_value.has_fvar()

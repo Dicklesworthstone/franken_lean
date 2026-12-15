@@ -114,6 +114,60 @@ fn reference(source: &str, accepted: bool) {
 }
 
 #[test]
+fn structural_functionals_follow_value_binders_and_keep_the_declared_interface() {
+    use fln_core::expr::{BinderInfo, Expr, ExprNode};
+    use fln_env::constants::ConstantInfo;
+
+    fn binders(mut expr: &Expr) -> Vec<BinderInfo> {
+        let mut result = Vec::new();
+        while let ExprNode::ForallE {
+            binder_info, body, ..
+        }
+        | ExprNode::Lam {
+            binder_info, body, ..
+        } = expr.node()
+        {
+            result.push(*binder_info);
+            expr = body;
+        }
+        result
+    }
+
+    let checked = check(
+        r#"
+def byRows : {n m : Nat} → Nat
+  | .zero, m => m
+  | .succ n, m => @byRows n (Nat.succ m)
+def byHeader {n m : Nat} : Nat :=
+  match n, m with
+  | .zero, m => m
+  | .succ n, m => @byHeader n (Nat.succ m)
+theorem rows_compute : @byRows 2 3 = 5 := rfl
+theorem header_computes : @byHeader 2 3 = 5 := rfl
+"#,
+    );
+    let env = checked.engine.environment();
+    // Lean v4.36.0 expands columns with @fun, whereas the parameters in
+    // byHeader already have implicit binders before the match is opened.
+    for (name, info) in [
+        ("byRows", BinderInfo::Default),
+        ("byHeader", BinderInfo::Implicit),
+    ] {
+        let Some(ConstantInfo::Defn(owner)) = env.find(&Name::from_components([name])) else {
+            panic!("missing {name}");
+        };
+        assert_eq!(binders(&owner.base.type_), [BinderInfo::Implicit; 2]);
+        let Some(ConstantInfo::Defn(helper)) = env.find(&Name::from_components([name, "_f"]))
+        else {
+            panic!("missing {name}._f");
+        };
+        let expected = [info, BinderInfo::Default, info];
+        assert_eq!(binders(&helper.base.type_), expected, "{name} type");
+        assert_eq!(binders(&helper.value), expected, "{name} value");
+    }
+}
+
+#[test]
 fn fibonacci_keeps_definitional_equations_and_checked_ground_values() {
     let checked = check(&format!(
         "{FIB}example : fib 5 = 5 := rfl\ntheorem fib_step (n : Nat) : fib (n+2) = fib n + fib (n+1) := rfl\n"

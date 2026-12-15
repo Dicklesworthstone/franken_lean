@@ -2398,6 +2398,14 @@ impl Context {
             .recursion
             .clone()
             .expect("recursive target specification");
+        self.recursive_target_for(target, &recursion)
+    }
+
+    fn recursive_target_for(
+        &mut self,
+        target: &Expr,
+        recursion: &Recursion,
+    ) -> Result<Expr, NatDefinitionElabError> {
         let mut target = self.instantiate(target)?;
         for position in recursion.varying.iter().rev() {
             let local = &recursion.parameters[*position];
