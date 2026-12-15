@@ -211,7 +211,7 @@ impl Preparation<'_> {
 
     /// Recover each member's index telescope from its own admitted motive.
     /// The primary family and its container auxiliaries may have different
-    /// numbers of indices. Only independent, supported data-index domains
+    /// numbers of indices. Only independent, supported index domains
     /// with the actual index binders in the major premise are executable.
     fn nested_member(&mut self, motive: &Expr) -> Result<Option<NestedMember>, IngressError> {
         let mut cursor = self.type_head(motive)?;
@@ -268,12 +268,10 @@ impl Preparation<'_> {
                 }));
             }
             let domain = self.normalize_type(binder_type)?;
-            // The mutual runtime interface carries scalar indices. Type
-            // indices require erased slots which this lane does not provide.
-            if domain.has_loose_bvars()
-                || domain.has_fvar()
-                || matches!(domain.node(), ExprNode::Sort { .. })
-            {
+            // Preserve the logical domain for the exact index_domains check
+            // above. Only after it validates a Type index may the shared
+            // mutual case and fold paths give that index an inert slot.
+            if domain.has_loose_bvars() || domain.has_fvar() {
                 return Ok(None);
             }
             reserve(&mut domains, self.limits.max_context_depth)?;

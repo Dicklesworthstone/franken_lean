@@ -591,6 +591,39 @@ inductive Colliding : Nat → Type where
 }
 
 #[test]
+fn nested_type_indices_preserve_the_checked_fold_and_replay() {
+    with_fixture(|_, frontier, compiler| {
+        let data = r#"
+inductive TypeTree : Type → Type 1 where
+  | leaf (value : Nat) : TypeTree Nat
+  | node (children : List (TypeTree Nat)) : TypeTree Nat
+"#;
+        let definition = "def typeTotal (A : Type) (tree : TypeTree A) : Nat := @TypeTree.rec (fun (A : Type) (_ : TypeTree A) => Nat) (fun (_ : List (TypeTree Nat)) => Nat) (fun (value : Nat) => value) (fun (_ : List (TypeTree Nat)) (ih : Nat) => ih) 0 (fun (_ : TypeTree Nat) (_ : List (TypeTree Nat)) (head tail : Nat) => head + tail) A tree\n";
+        let application = "typeTotal Nat (TypeTree.node (List.cons (TypeTree.leaf 42) List.nil))";
+        reference(
+            compiler,
+            &format!("{data}noncomputable {definition}#reduce {application}\n"),
+            "42",
+        );
+        let declarations = format!("{data}{definition}");
+        frontier
+            .check_source_files(
+                &[declarations.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(EngineAdmissionLimits::new(limits().kernel)),
+            )
+            .unwrap()
+            .into_complete()
+            .expect("both checkers admit the type-indexed fold");
+        run(
+            frontier,
+            &format!("{declarations}#eval {application}\n"),
+            42,
+        );
+    });
+}
+
+#[test]
 fn unsupported_nested_index_representations_remain_typed_refusals() {
     with_fixture(|sound, frontier, compiler| {
         let dependent = r#"
@@ -599,12 +632,13 @@ inductive Dependent (b : Bool) : Type where
   | node (children : List (Dependent b))
 "#;
         let dependent_value = "def getDependent (tree : Dependent true) : Nat :=\n  match tree with\n  | .value x => x\n  | .node _ => 0\n";
-        let type_index = r#"
-inductive TypeTree : Type → Type 1 where
-  | leaf (value : Nat) : TypeTree Nat
-  | node (children : List (TypeTree Nat)) : TypeTree Nat
+        // Prop does not satisfy the nonzero universe requirement for a Type slot.
+        let prop_index = r#"
+inductive PropTree : Prop → Type where
+  | leaf (value : Nat) : PropTree True
+  | node (children : List (PropTree True)) : PropTree True
 "#;
-        let type_total = "def typeTotal (A : Type) (tree : TypeTree A) : Nat := @TypeTree.rec (fun (A : Type) (_ : TypeTree A) => Nat) (fun (_ : List (TypeTree Nat)) => Nat) (fun (value : Nat) => value) (fun (_ : List (TypeTree Nat)) (ih : Nat) => ih) 0 (fun (_ : TypeTree Nat) (_ : List (TypeTree Nat)) (head tail : Nat) => head + tail) A tree\n";
+        let prop_total = "def propTotal (p : Prop) (tree : PropTree p) : Nat := @PropTree.rec (fun (p : Prop) (_ : PropTree p) => Nat) (fun (_ : List (PropTree True)) => Nat) (fun (value : Nat) => value) (fun (_ : List (PropTree True)) (ih : Nat) => ih) 0 (fun (_ : PropTree True) (_ : List (PropTree True)) (head tail : Nat) => head + tail) p tree\n";
         for (data, definition, application, expected, raw) in [
             (
                 dependent,
@@ -614,9 +648,9 @@ inductive TypeTree : Type → Type 1 where
                 false,
             ),
             (
-                type_index,
-                type_total,
-                "typeTotal Nat (TypeTree.node (List.cons (TypeTree.leaf 42) List.nil))",
+                prop_index,
+                prop_total,
+                "propTotal True (PropTree.node (List.cons (PropTree.leaf 42) List.nil))",
                 "42",
                 true,
             ),

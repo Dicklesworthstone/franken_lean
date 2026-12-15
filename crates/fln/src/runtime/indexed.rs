@@ -185,8 +185,8 @@ impl Preparation<'_> {
         Ok(source)
     }
 
-    /// Index domains are independent scalars, or Type sorts for a single
-    /// family. A domain depending on an earlier index or a value parameter is
+    /// Index domains are independent scalars or Type sorts. A domain
+    /// depending on an earlier index or a value parameter is
     /// not layout evidence. This discovery is deliberately nonrecursive: it
     /// cannot start discovering the family whose layout is being built. The
     /// original domains are retained for checked motive comparisons.

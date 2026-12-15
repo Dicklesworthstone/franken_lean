@@ -441,7 +441,19 @@ theorem preserve (n : Nat) (h : Even n) : Even n :=
         .unwrap_or_else(|error| panic!("mutual predicate source: {error:?}"))
         .into_complete()
         .expect("both checkers admit predicates and their proofs");
-    assert_eq!(checked.theorems, 2);
+    // Recursive predicates also admit a brecOn theorem for each member.
+    // Count all admissions and require both written proofs by name.
+    let theorems = ["evenTwo", "preserve", "Even.brecOn", "Odd.brecOn"];
+    assert_eq!(checked.theorems, theorems.len());
+    for name in theorems {
+        assert!(
+            matches!(
+                checked.engine.environment().find(&n(name)),
+                Some(fln_env::constants::ConstantInfo::Thm(_))
+            ),
+            "missing theorem {name}"
+        );
+    }
     for name in ["Even.rec", "Odd.rec"] {
         let Some(fln_env::constants::ConstantInfo::Rec(rec)) =
             checked.engine.environment().find(&n(name))
