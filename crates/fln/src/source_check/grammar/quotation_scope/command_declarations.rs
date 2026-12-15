@@ -171,8 +171,6 @@ pub(super) fn declaration<'a>(
         None => Vec::new(),
     };
     names.extend(peers.iter().cloned());
-    let (parameters, result) = self::signature(signature, theorem)?;
-
     tasks.push(Task::Restore(scope_depth));
     tasks.push(build(syntax)?);
     tasks.push(build(declaration)?);
@@ -181,9 +179,15 @@ pub(super) fn declaration<'a>(
     }
     tasks.push(Task::DeclarationValue(value));
     tasks.push(Task::Bind(names));
-    tasks.push(build(signature)?);
-    tasks.push(Task::Visit(result));
-    tasks.push(Task::Binders(parameters));
+    if whole_capture(signature, rule) {
+        // The caller's telescope must not capture free names in the body.
+        tasks.push(Task::Copy(signature));
+    } else {
+        let (parameters, result) = self::signature(signature, theorem)?;
+        tasks.push(build(signature)?);
+        tasks.push(Task::Visit(result));
+        tasks.push(Task::Binders(parameters));
+    }
     if let Some(id) = id {
         tasks.push(Task::Copy(id));
     }

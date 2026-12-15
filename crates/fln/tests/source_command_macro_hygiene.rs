@@ -38,6 +38,22 @@ theorem dependent : poly Bool true = true := rfl
 }
 
 #[test]
+fn captured_declaration_signatures_keep_caller_binders_and_template_globals_separate() {
+    let source = r#"
+def answer : Nat := 17
+syntax "declareValue " ident optDeclSig " complete" : command
+macro_rules | `(declareValue $id $sig complete) => `(def $id:ident $sig := answer)
+declareValue constantValue : Nat complete
+declareValue shadowed (answer : Nat) : Nat complete
+theorem constant_ok : constantValue = 17 := rfl
+theorem hygienic : shadowed 42 = 17 := rfl
+"#;
+    assert_eq!(check(source).unwrap().1, 2);
+    assert!(check(&source.replace("shadowed 42 = 17", "shadowed 42 = 42")).is_err());
+    assert!(check(&source.replace("constantValue : Nat", "constantValue : Bool")).is_err());
+}
+
+#[test]
 fn literal_declaration_names_are_fresh_in_the_invocation_namespace() {
     let source = r#"
 namespace DefinitionSite

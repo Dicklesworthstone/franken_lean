@@ -44,6 +44,24 @@ fn checked(source: &str, theorems: usize) {
 }
 
 #[test]
+fn a_whole_sequence_capture_preserves_the_callers_locals_and_shadowing() {
+    let source = r#"
+def value : Nat := 100
+syntax "runBlock " doSeq " finish" : term
+macro_rules | `(runBlock $seq finish) => `(do $seq)
+def caller (value : Nat) : Id Nat := runBlock { let value := Nat.add value 1; return value } finish
+theorem result : caller 41 = 42 := rfl
+"#;
+    checked(source, 1);
+    let wrong = source.replace("41 = 42", "41 = 101");
+    assert!(
+        engine()
+            .check_source_files(&[wrong.as_bytes()], &KVMap::new(), limits())
+            .is_err()
+    );
+}
+
+#[test]
 fn sequential_let_and_bind_shadow_definition_site_globals() {
     checked(
         r#"

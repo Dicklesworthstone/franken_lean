@@ -61,6 +61,13 @@ fn atom(syntax: &Syntax, spellings: &[&str]) -> bool {
     matches!(syntax, Syntax::Atom { val, .. } if spellings.contains(&val.as_str()))
 }
 
+/// The macro compiler checks the category before replacing an antiquotation
+/// with its variable. A whole captured subtree has no template locals to bind.
+fn whole_capture(syntax: &Syntax, rule: &NotationRule) -> bool {
+    matches!(syntax, Syntax::Ident { val, .. }
+        if rule.variables.iter().any(|(_, variable)| variable == val))
+}
+
 fn build(syntax: &Syntax) -> Result<Task<'_>, EngineExecutionError> {
     match syntax {
         Syntax::Node { info, kind, args } => Ok(Task::Build(*info, kind, args.len())),
@@ -797,6 +804,9 @@ pub(super) fn preresolve(
                         });
                     }
                 }
+            }
+            Task::DoSequence(sequence, _) if whole_capture(sequence, rule) => {
+                tasks.push(Task::Copy(sequence));
             }
             Task::DoSequence(sequence, scoped) => {
                 do_notation::sequence(sequence, &mut tasks, scoped.then_some(locals.len()))?;
