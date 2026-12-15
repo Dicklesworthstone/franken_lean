@@ -1590,20 +1590,8 @@ impl Context {
         let Some(local) = self.txn.lctx.find(id).cloned() else {
             return Ok(None);
         };
-        // Only a variable nothing else's type depends on, except the hypotheses.
-        let dependents: Vec<FVarId> = self
-            .txn
-            .lctx
-            .decls()
-            .iter()
-            .filter(|other| other.index > local.index && mentions(&other.type_, id))
-            .map(|other| other.id.clone())
-            .collect();
-        if dependents.iter().any(|other| !hypotheses.contains(other)) {
-            return Ok(None);
-        }
         let type_ = self.whnf(&local.type_)?;
-        let (head, params) = spine(&type_);
+        let (head, arguments) = spine(&type_);
         let ExprNode::Const {
             name: inductive_name,
             levels,
@@ -1615,37 +1603,77 @@ impl Context {
         else {
             return Ok(None);
         };
-        if inductive.num_indices != 0 || params.len() != inductive.num_params as usize {
+        let num_params = inductive.num_params as usize;
+        if arguments.len() != num_params + inductive.num_indices as usize {
             return Ok(None);
         }
+        let (params, indices) = arguments.split_at(num_params);
         let recursor_name = Name::str(inductive_name.clone(), "rec");
         let Some(ConstantInfo::Rec(recursor)) = self.txn.env.find(&recursor_name).cloned() else {
             return Ok(None);
         };
-        if recursor.num_motives != 1 {
+        if recursor.num_motives != 1 || recursor.num_indices != inductive.num_indices {
             return Ok(None);
         }
-        // The motive: `fun y => ∀ hyps[y], lhs[y] = rhs[y]`.
-        let generalized: Vec<LocalDecl> = dependents
-            .iter()
-            .map(|other| self.txn.lctx.find(other).cloned().ok_or_else(scope_error))
-            .collect::<Result<_, _>>()?;
+        // A split on V α n varies n as well as the value. Only distinct
+        // index variables can be abstracted directly. A fixed index or a
+        // parameter depending on an index needs equality transport.
+        let mut varying = Vec::with_capacity(indices.len() + 1);
+        for index in indices {
+            self.tick()?;
+            let Some(index) = as_fvar(index) else {
+                return Ok(None);
+            };
+            if varying.contains(index) || params.iter().any(|p| mentions(p, index)) {
+                return Ok(None);
+            }
+            varying.push(index.clone());
+        }
+        varying.push(id.clone());
+        let motive_arity = varying.len();
+        let context = self.txn.lctx.clone();
+        let mut generalized = Vec::new();
+        for decl in context.decls() {
+            self.tick()?;
+            if let Some(position) = varying.iter().position(|v| *v == decl.id) {
+                if decl.value.is_some()
+                    || varying[position..].iter().any(|v| mentions(&decl.type_, v))
+                {
+                    return Ok(None);
+                }
+            } else if varying.iter().any(|v| mentions(&decl.type_, v)) {
+                // Revert the transitive dependents in telescope order. For
+                // example a bound proof in a Fin pattern can precede the
+                // vector yet must have a new type in each constructor case.
+                if decl.value.is_some() || (indices.is_empty() && !hypotheses.contains(&decl.id)) {
+                    return Ok(None);
+                }
+                varying.push(decl.id.clone());
+                generalized.push(decl.clone());
+            }
+        }
         let mut goal = self.equation_type(lhs, rhs)?;
-        for hypothesis in generalized.iter().rev() {
+        for dependent in generalized.iter().rev() {
             goal = Expr::forall_e(
-                hypothesis.user_name.clone(),
-                hypothesis.type_.clone(),
-                goal.abstract_fvar(&hypothesis.id, 0)
+                dependent.user_name.clone(),
+                dependent.type_.clone(),
+                goal.abstract_fvar(&dependent.id, 0)
                     .map_err(|_| scope_error())?,
-                BinderInfo::Default,
+                dependent.binder_info,
             );
         }
-        let motive = Expr::lam(
-            local.user_name.clone(),
-            local.type_.clone(),
-            goal.abstract_fvar(id, 0).map_err(|_| scope_error())?,
-            BinderInfo::Default,
-        );
+        let mut motive = goal;
+        for variable in varying[..motive_arity].iter().rev() {
+            let binder = self.txn.lctx.find(variable).ok_or_else(scope_error)?;
+            motive = Expr::lam(
+                binder.user_name.clone(),
+                binder.type_.clone(),
+                motive
+                    .abstract_fvar(variable, 0)
+                    .map_err(|_| scope_error())?,
+                binder.binder_info,
+            );
+        }
         // `T.rec.{0, us}`: the motive's universe first, when the recursor has one.
         let mut recursor_levels = levels.clone();
         if recursor.base.level_params.len() == levels.len() + 1 {
@@ -1676,24 +1704,22 @@ impl Context {
                 return Ok(None);
             };
             let (minor_type, body) = (minor_type.clone(), body.clone());
-            let Some(minor) = self.minor_premise(
+            let minor = self.minor_premise(
                 &minor_type,
                 rule.nfields as usize,
-                id,
                 &generalized,
-                lhs,
-                rhs,
                 hypotheses,
                 level_params,
                 depth,
-            )?
-            else {
+            );
+            self.txn.lctx = context.clone();
+            let Some(minor) = minor? else {
                 return Ok(None);
             };
             recursor_type = self.substitute(&body, &minor)?;
             term = Expr::app(term, minor);
         }
-        term = Expr::app(term, Expr::fvar(id.clone()));
+        term = Expr::app(app_n(term, indices.iter().cloned()), Expr::fvar(id.clone()));
         Ok(Some(app_n(
             term,
             generalized
@@ -1702,54 +1728,27 @@ impl Context {
         )))
     }
 
-    /// One recursor minor premise: `fun fields ihs hyps => proof`.
-    #[allow(clippy::too_many_arguments)]
+    /// One recursor minor premise: `fun fields ihs dependents => proof`.
     fn minor_premise(
         &mut self,
         minor_type: &Expr,
         fields: usize,
-        id: &FVarId,
         generalized: &[LocalDecl],
-        lhs: &Expr,
-        rhs: &Expr,
         hypotheses: &[FVarId],
         level_params: &[Name],
         depth: usize,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        let saved = self.txn.lctx.clone();
-        // The generalized hypotheses are replaced in the case by their instances.
+        // Generalized locals are replaced in the case by their instances.
         let mut lctx = LocalContext::new();
-        for local in saved.decls() {
-            if generalized
-                .iter()
-                .any(|hypothesis| hypothesis.id == local.id)
-            {
-                continue;
-            }
-            match &local.value {
-                Some(value) => {
-                    lctx.add_let(
-                        local.id.clone(),
-                        local.user_name.clone(),
-                        local.type_.clone(),
-                        value.clone(),
-                    );
-                }
-                None => {
-                    lctx.add_param(
-                        local.id.clone(),
-                        local.user_name.clone(),
-                        local.type_.clone(),
-                        local.binder_info,
-                    );
-                }
+        for local in self.txn.lctx.decls() {
+            if !generalized.iter().any(|g| g.id == local.id) {
+                tactics::eliminate::add_local(&mut lctx, local);
             }
         }
         self.txn.lctx = lctx;
         let mut type_ = minor_type.clone();
         let mut binders: Vec<LocalDecl> = Vec::new();
-        let mut field_values = Vec::new();
-        let mut inductive_hypotheses = Vec::new();
+        let start = self.txn.lctx.len();
         while let ExprNode::ForallE {
             binder_name,
             binder_type,
@@ -1757,8 +1756,7 @@ impl Context {
             binder_info,
         } = type_.node()
         {
-            let field = field_values.len() < fields;
-            let name = if field {
+            let name = if binders.len() < fields {
                 binder_name.clone()
             } else {
                 Name::from_components(["ih"])
@@ -1774,49 +1772,38 @@ impl Context {
                     .cloned()
                     .ok_or_else(scope_error)?,
             );
-            if field {
-                field_values.push(Expr::fvar(local.clone()));
-            } else {
-                inductive_hypotheses.push(local.clone());
-            }
             type_ = self.substitute(body, &Expr::fvar(local))?;
         }
-        // The proof uses no induction hypothesis: out of the context, nothing depends on them.
-        let kept: Vec<LocalDecl> = self
-            .txn
-            .lctx
-            .decls()
-            .iter()
-            .filter(|local| !inductive_hypotheses.contains(&local.id))
-            .cloned()
-            .collect();
-        let mut lctx = LocalContext::new();
-        for local in kept {
-            lctx.add_param(local.id, local.user_name, local.type_, local.binder_info);
-        }
-        self.txn.lctx = lctx;
-        // `type_` is `motive (C params fields)`: beta it to the goal at the constructor.
-        let (_, args) = spine(&type_);
-        let Some(value) = args.last().cloned() else {
-            self.txn.lctx = saved;
+        if binders.len() < fields {
             return Ok(None);
-        };
-        let lhs = replace(lhs, id, &value)?;
-        let rhs = replace(rhs, id, &value)?;
+        }
+        // This is case analysis. Bind the induction hypotheses in the minor
+        // but keep only the constructor fields in scope for proof search.
+        self.txn.lctx.truncate(start + fields);
+        // The recursor supplies the constructor's actual indices. Reducing
+        // its motive specializes the whole telescope, including earlier
+        // dependent binders used in later domains and both sides of the goal.
+        let mut goal = self.head_beta(type_)?;
         let mut new_hypotheses: Vec<FVarId> = hypotheses
             .iter()
             .filter(|other| !generalized.iter().any(|g| &g.id == *other))
             .cloned()
             .collect();
-        for hypothesis in generalized {
+        for dependent in generalized {
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = goal.node()
+            else {
+                return Ok(None);
+            };
             let local = FVarId(self.fresh_name()?);
-            let type_ = replace(&hypothesis.type_, id, &value)?;
             self.txn.lctx.add_param(
                 local.clone(),
-                hypothesis.user_name.clone(),
-                type_,
-                BinderInfo::Default,
+                dependent.user_name.clone(),
+                binder_type.clone(),
+                dependent.binder_info,
             );
+            goal = self.substitute(body, &Expr::fvar(local.clone()))?;
             binders.push(
                 self.txn
                     .lctx
@@ -1824,27 +1811,32 @@ impl Context {
                     .cloned()
                     .ok_or_else(scope_error)?,
             );
-            new_hypotheses.push(local);
-        }
-        let proof = self.prove(&lhs, &rhs, &new_hypotheses, level_params, depth + 1)?;
-        let result = match proof {
-            Some(mut proof) => {
-                for local in binders.iter().rev() {
-                    proof = Expr::lam(
-                        local.user_name.clone(),
-                        local.type_.clone(),
-                        proof
-                            .abstract_fvar(&local.id, 0)
-                            .map_err(|_| scope_error())?,
-                        local.binder_info,
-                    );
-                }
-                Some(proof)
+            if hypotheses.contains(&dependent.id) {
+                new_hypotheses.push(local);
             }
-            None => None,
+        }
+        let (head, args) = spine(&goal);
+        let (ExprNode::Const { name, .. }, [_, lhs, rhs]) = (head.node(), args.as_slice()) else {
+            return Ok(None);
         };
-        self.txn.lctx = saved;
-        Ok(result)
+        if *name != Name::from_components(["Eq"]) {
+            return Ok(None);
+        }
+        let Some(mut proof) = self.prove(lhs, rhs, &new_hypotheses, level_params, depth + 1)?
+        else {
+            return Ok(None);
+        };
+        for local in binders.iter().rev() {
+            proof = Expr::lam(
+                local.user_name.clone(),
+                local.type_.clone(),
+                proof
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| scope_error())?,
+                local.binder_info,
+            );
+        }
+        Ok(Some(proof))
     }
 
     /// `Bool` cases on a literal comparison `Nat.beq x n` the unfolded left side is stuck on:

@@ -190,6 +190,42 @@ def Chain.depth : Chain → Nat
 }
 
 #[test]
+fn an_equation_can_split_an_indexed_major_behind_a_wildcard() {
+    // The recursive call keeps the flag. Even in the false case reduction
+    // needs the constructor of the indexed argument.
+    let base = check(
+        &engine(),
+        "inductive Steps : Nat → Type where
+  | nil : Steps 0
+  | next : Steps n → Steps (Nat.succ n)
+def countIf : Bool → Steps n → Nat
+  | false, _ => 0
+  | true, .nil => 0
+  | true, .next xs => Nat.succ (countIf true xs)",
+    );
+    let root = base.logical_root(&KVMap::new());
+    let statement = "theorem zero (xs : Steps n) : countIf false xs = 0";
+    assert!(!base.environment().contains(&name("countIf.eq_1")));
+    let refused = reject(&base, &format!("{statement} := rfl"));
+    assert!(refused.starts_with("elaboration"), "{refused}");
+    for proof in ["countIf.eq_1 xs", "by rw [countIf]"] {
+        let after = check(&base, &format!("{statement} := {proof}"));
+        for theorem in ["countIf.eq_1", "countIf.eq_2", "countIf.eq_3", "zero"] {
+            assert!(matches!(
+                after.environment().find(&name(theorem)),
+                Some(ConstantInfo::Thm(_))
+            ));
+        }
+    }
+    let refused = reject(
+        &base,
+        "theorem wrong (xs : Steps n) : countIf false xs = 1 := countIf.eq_1 xs",
+    );
+    assert!(refused.starts_with("elaboration"), "{refused}");
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+}
+
+#[test]
 fn constructor_index_equations_retain_inferred_binders() {
     let _ = check(
         &engine(),

@@ -18,6 +18,26 @@ const MATCHED_HEADER: &str = "prelude\nimport Init.Data.List.Basic\n";
 /// Programs the pin accepts, and its stdout.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        "split_an_indexed_recursive_argument",
+        "inductive Steps : Nat → Type where
+  | nil : Steps 0
+  | next : Steps n → Steps (Nat.succ n)
+def countIf : Bool → Steps n → Nat
+  | false, _ => 0
+  | true, .nil => 0
+  | true, .next xs => Nat.succ (countIf true xs)
+#print sig countIf.eq_1
+#print sig countIf.eq_2
+#print sig countIf.eq_3
+theorem zero (xs : Steps n) : countIf false xs = 0 := countIf.eq_1 xs
+theorem zero2 (xs : Steps n) : countIf false xs = 0 := by rw [countIf]
+",
+        "theorem countIf.eq_1 : ∀ {n : Nat} (x : Steps n), countIf false x = 0
+@[backward_defeq] theorem countIf.eq_2 : countIf true Steps.nil = 0
+@[backward_defeq] theorem countIf.eq_3 : ∀ (n_2 : Nat) (xs : Steps n_2), countIf true xs.next = (countIf true xs).succ
+",
+    ),
+    (
         "an_indexed_family",
         "inductive V : Nat → Type where
   | nil : V 0
