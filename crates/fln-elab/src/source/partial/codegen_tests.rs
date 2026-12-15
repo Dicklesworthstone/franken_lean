@@ -41,6 +41,7 @@ fn fixture() -> (ElaboratedPartial, Environment) {
             declarations,
             noncomputable: BTreeSet::from([n("provider")]),
             irreducible: BTreeSet::new(),
+            structural_matches: Vec::new(),
             scope: SourceScope {
                 noncomputable_section: true,
                 ..SourceScope::default()

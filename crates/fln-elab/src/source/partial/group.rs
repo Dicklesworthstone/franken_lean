@@ -429,6 +429,7 @@ pub(super) fn finish_components(
         declarations,
         noncomputable,
         irreducible: BTreeSet::new(),
+        structural_matches: Vec::new(),
         scope: scope.clone(),
         budget: meter.txn.budget,
         kernel,

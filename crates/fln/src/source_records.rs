@@ -356,7 +356,10 @@ impl Engine {
         };
         // The private successor has already passed both checkers in its entirety.
         // Failed dependency analysis or metadata publication drops it wholesale.
-        match elaboration_outcome(partial.record_codegen(batch.engine.environment()))? {
+        let recorded = partial
+            .record_codegen(batch.engine.environment())
+            .and_then(|env| partial.record_equations(&env));
+        match elaboration_outcome(recorded)? {
             Outcome::Complete(environment) => {
                 batch.engine.environment = environment;
                 // Mutual well-founded members are `@[irreducible]` at the pin

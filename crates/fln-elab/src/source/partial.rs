@@ -27,9 +27,22 @@ pub struct ElaboratedPartial {
     /// `@[irreducible]` after admission (`addPreDefAttributes`,
     /// Lean/Elab/PreDefinition/Mutual.lean). Never the `_mutual` auxiliary.
     irreducible: BTreeSet<Name>,
+    structural_matches: Vec<StructuralMatch>,
     scope: SourceScope,
     budget: ElabBudget,
     kernel: Budget,
+}
+
+/// The source observation from a successful structural compilation. The
+/// wrapper alone contains no branch information. Its peers become available
+/// for reconstruction only in the checked successor of the complete group.
+struct StructuralMatch {
+    name: Name,
+    body: Box<Syntax>,
+    patterns: Option<std::sync::Arc<Vec<Syntax>>>,
+    macros: Option<equation_theorems::macro_replay::Rows>,
+    sections: usize,
+    scope: SourceScope,
 }
 
 impl ElaboratedPartial {
@@ -54,6 +67,47 @@ impl ElaboratedPartial {
     /// These remain candidate effects until the complete batch is admitted.
     pub fn noncomputable(&self) -> &BTreeSet<Name> {
         &self.noncomputable
+    }
+
+    /// Record source matches, never theorems, after both checkers have
+    /// admitted the wrappers and the shared recursor. A later request
+    /// still has to prove each equation against the compiled definition.
+    pub fn record_equations(
+        &self,
+        admitted: &Environment,
+    ) -> Result<Environment, NatDefinitionElabError> {
+        let mut env = admitted.clone();
+        if self.structural_matches.is_empty() {
+            return Ok(env);
+        }
+        let mut budget = self.budget.clone();
+        for declaration in &self.declarations {
+            if let Declaration::Defn(definition) = declaration
+                && !matches!(env.find(&definition.base.name),
+                    Some(ConstantInfo::Defn(checked)) if checked == definition)
+            {
+                return Err(failure(SourceInferenceError::Scope));
+            }
+        }
+        for observed in &self.structural_matches {
+            let Some(ConstantInfo::Defn(definition)) = env.find(&observed.name) else {
+                return Err(failure(SourceInferenceError::Scope));
+            };
+            let mut context = Context::scoped(&env, self.kernel, &observed.scope)?;
+            context.txn.budget = budget;
+            // Rebind the observation to the owned copy. Replay only macro
+            // decisions made while checking this very member's branches.
+            context.equation_pattern_source = Some(std::ptr::from_ref(&*observed.body).addr());
+            context.equation_patterns = observed.patterns.clone();
+            context.equation_macros = observed.macros.clone();
+            let captured =
+                context.capture_equation_info(definition, &observed.body, observed.sections)?;
+            budget = context.txn.budget;
+            if let Some(record) = captured.and_then(|captured| captured.record) {
+                env = equation_theorems::journal::push(&env, &record)?;
+            }
+        }
+        Ok(env)
     }
 
     /// Record supported, section-suppressed compilation failures on the actual
@@ -304,6 +358,7 @@ fn elaborate_in_context(
             declarations: vec![candidate],
             noncomputable,
             irreducible: BTreeSet::new(),
+            structural_matches: Vec::new(),
             scope,
             budget: context.txn.budget,
             kernel,
@@ -343,6 +398,7 @@ fn elaborate_in_context(
         declarations: vec![logical, candidate],
         noncomputable,
         irreducible: BTreeSet::new(),
+        structural_matches: Vec::new(),
         scope,
         budget: inhabitant_context.txn.budget,
         kernel,

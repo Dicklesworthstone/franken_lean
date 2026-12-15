@@ -232,6 +232,35 @@ theorem misuse {n : Nat} (a : Nat) (xs : V n) : hd (V.cons a xs) = a := hd.eq_1 
 /// `Lean.Meta.Match.MatchEqs` and the names `Lean.Meta.Split`'s `unifyEqs` leaves.
 const MATCHED: &[(&str, &str, &str)] = &[
     (
+        "mutual_nested_equations",
+        "inductive RTree (α : Type u) : Type u where
+  | node : α → (Bool → RTree α) → List (RTree α) → RTree α
+mutual
+def RTree.size : RTree α → Nat
+  | .node _ t ts => 1 + (t true).size + (t false).size + aux_size ts
+def RTree.aux_size : List (RTree α) → Nat
+  | [] => 0
+  | t::ts => t.size + aux_size ts
+end
+#print RTree.aux_size.eq_2
+mutual
+def RTree.map (f : α → β) : RTree α → RTree β
+  | .node x t ts => .node (f x) (fun b => (t b).map f) (map_aux f ts)
+def RTree.map_aux (f : α → β) : List (RTree α) → List (RTree β)
+  | [] => []
+  | t::ts => t.map f :: map_aux f ts
+end
+#print RTree.map_aux.eq_2
+",
+        "@[backward_defeq] theorem RTree.aux_size.eq_2.{u_1} : ∀ {α : Type u_1} (t : RTree α) (ts : List (RTree α)),
+  RTree.aux_size (t :: ts) = t.size + RTree.aux_size ts :=
+fun {α} t ts => Eq.refl (RTree.aux_size (t :: ts))
+@[backward_defeq] theorem RTree.map_aux.eq_2.{u_1, u_2} : ∀ {α : Type u_1} {β : Type u_2} (f : α → β) (t : RTree α)
+  (ts : List (RTree α)), RTree.map_aux f (t :: ts) = RTree.map f t :: RTree.map_aux f ts :=
+fun {α} {β} f t ts => Eq.refl (RTree.map_aux f (t :: ts))
+",
+    ),
+    (
         "literal_and_wildcard_alternatives",
         "def isZero : Nat → Bool | 0 => true | _ => false
 #check @isZero.eq_1

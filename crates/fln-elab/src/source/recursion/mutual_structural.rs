@@ -72,6 +72,7 @@ pub(in crate::source) struct StructuralMember {
     captures: Vec<LocalDecl>,
     active: Option<Active>,
     piece: Option<Expr>,
+    equation_body: Option<Box<Syntax>>,
 }
 
 #[derive(Clone)]
@@ -94,11 +95,12 @@ impl StructuralMember {
             captures,
             active: None,
             piece: None,
+            equation_body: None,
         }
     }
 
-    pub(in crate::source) fn piece(&self) -> Option<&Expr> {
-        self.piece.as_ref()
+    pub(in crate::source) fn into_piece(self) -> Option<(Expr, Option<Box<Syntax>>)> {
+        Some((self.piece?, self.equation_body))
     }
 
     pub(in crate::source) fn target(&self, name: &Name) -> Option<&Typed> {
@@ -1052,10 +1054,20 @@ impl Context {
             .ok_or_else(scope)?
             .active = None;
         self.txn.lctx = saved;
-        self.mutual_structural_member
-            .as_mut()
-            .ok_or_else(scope)?
-            .piece = Some(result?);
+        let piece = result?;
+        // The generated match for equation-style definitions is owned by
+        // definition_in_context. Keep just that observed root while it is
+        // alive, before the wrapper replaces it with a projection.
+        let root = equation_theorems::capture::under_lambdas(syntax);
+        let equation_body = if self.equation_pattern_source == Some(std::ptr::from_ref(root).addr())
+        {
+            Some(Box::new(self.copy_pattern_syntax(root)?))
+        } else {
+            None
+        };
+        let member = self.mutual_structural_member.as_mut().ok_or_else(scope)?;
+        member.piece = Some(piece);
+        member.equation_body = equation_body;
         let levels = plan
             .level_params
             .iter()

@@ -586,6 +586,7 @@ fn elaborate_with_meter(
     let mut remaining = vec![true; names.len()];
     let mut declarations = Vec::new();
     let mut irreducible = BTreeSet::new();
+    let mut structural_matches = Vec::new();
     while remaining.iter().any(|pending| *pending) {
         let mut next = None;
         for (index, pending) in remaining.iter().enumerate() {
@@ -637,6 +638,7 @@ fn elaborate_with_meter(
                     (environment, kernel, scope),
                     &parts,
                     &component,
+                    &mut structural_matches,
                 ) {
                     Ok(compiled) => Some(compiled),
                     // An automatic attempt that cannot establish structural descent retains
@@ -732,6 +734,7 @@ fn elaborate_with_meter(
         declarations,
         noncomputable: BTreeSet::new(),
         irreducible,
+        structural_matches,
         scope: scope.clone(),
         budget: meter.txn.budget,
         kernel,
@@ -756,6 +759,7 @@ fn mutual_structural(
     (environment, kernel, scope): (&Environment, Budget, &SourceScope),
     parts: &Parts<'_>,
     component: &[usize],
+    structural_matches: &mut Vec<StructuralMatch>,
 ) -> Result<(DefinitionVal, Vec<DefinitionVal>, Vec<DefinitionVal>), NatDefinitionElabError> {
     let unsupported = |shape| {
         failure(SourceInferenceError::Recursion(
@@ -842,6 +846,7 @@ fn mutual_structural(
             let plan = std::sync::Arc::new(planned?);
             let mut wrappers = Vec::new();
             let mut pieces = Vec::new();
+            let mut observations = Vec::new();
             for (position, &index) in component.iter().enumerate() {
                 let mut context =
                     fork_scoped_with_caches(meter, environment, kernel, &parts.scopes[index])?;
@@ -867,12 +872,20 @@ fn mutual_structural(
                 if context.noncomputable_definition {
                     return Err(refusal("computable ordinary mutual definition"));
                 }
-                let piece = context
+                let (piece, equation_body) = context
                     .mutual_structural_member
-                    .as_ref()
-                    .and_then(recursion::StructuralMember::piece)
-                    .cloned()
+                    .and_then(recursion::StructuralMember::into_piece)
                     .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                if let Some(body) = equation_body {
+                    observations.push(StructuralMatch {
+                        name: wrapper.base.name.clone(),
+                        body,
+                        patterns: context.equation_patterns,
+                        macros: context.equation_macros,
+                        sections: captures.len(),
+                        scope: parts.scopes[index].clone(),
+                    });
+                }
                 wrapper.safety = DefinitionSafety::Safe;
                 if !matches!(wrapper.hints, ReducibilityHints::Abbrev) {
                     wrapper.hints = ReducibilityHints::Regular(1);
@@ -897,6 +910,9 @@ fn mutual_structural(
             absorb_child_caches(meter, &assembler);
             let mutual = assembled?;
             let implementations = mutual_implementations(meter, parts.bodies, component, &names)?;
+            // No observation from a failed major-argument trial may survive
+            // into the next trial or the well-founded fallback.
+            structural_matches.extend(observations);
             Ok((mutual, wrappers, implementations))
         })();
         match attempt {

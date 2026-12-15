@@ -114,6 +114,62 @@ example : roseSize (.node (.cons (.node .nil) .nil)) = 2 := rfl
 }
 
 #[test]
+fn mutual_structural_equations_are_lazy_and_prove_the_source_branches() {
+    let source = format!(
+        r#"{NESTED_ROSE}
+mutual
+ def roseSize (value : Rose) : Nat := match value with
+  | .node children => childrenSize children + 1
+ def childrenSize : Children Rose → Nat
+  | .nil => 0
+  | .cons child rest => roseSize child + childrenSize rest
+end
+"#
+    );
+    let base = check_below(&source);
+    let before = base.logical_root(&KVMap::new());
+    let (_, limits) = engine();
+    let check_next = |text: &str| {
+        base.check_source_files(
+            &[text.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+    };
+    for (proof, expected, absent) in [
+        (
+            "theorem step (x : Rose) (xs : Children Rose) :
+ childrenSize (.cons x xs) = roseSize x + childrenSize xs := childrenSize.eq_2 x xs",
+            "childrenSize.eq_2",
+            "roseSize.eq_1",
+        ),
+        (
+            "theorem step (xs : Children Rose) :
+ roseSize (.node xs) = childrenSize xs + 1 := by rw [roseSize]",
+            "roseSize.eq_1",
+            "childrenSize.eq_1",
+        ),
+    ] {
+        oracle(&format!("{source}{proof}"), true);
+        let after = check_next(proof).unwrap().into_complete().unwrap().engine;
+        for label in [expected, "step"] {
+            assert!(matches!(
+                after.environment().find(&name(label)),
+                Some(fln_env::constants::ConstantInfo::Thm(_))
+            ));
+        }
+        assert!(!after.environment().contains(&name(absent)));
+        assert!(!base.environment().contains(&name(expected)));
+    }
+    let bad = "theorem bad (x : Rose) (xs : Children Rose) :
+ childrenSize (.cons x xs) = roseSize x := childrenSize.eq_2 x xs";
+    oracle(&format!("{source}{bad}"), false);
+    let error = check_next(bad).expect_err("a different right-hand side");
+    assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
+    assert_eq!(base.logical_root(&KVMap::new()), before);
+}
+
+#[test]
 fn mutual_structural_nested_and_function_valued_children_share_the_dictionary() {
     check_below(
         r#"
@@ -1041,7 +1097,8 @@ fn mutual_structural_single_member_remains_reducible_and_executable() {
          termination_by structural n => n\n\
          end\n\
          example : half 8 = 4 := rfl\n\
-         example (n : Nat) : half (n+2) = half n + 1 := rfl\n",
+         example (n : Nat) : half (n+2) = half n + 1 := rfl\n\
+         example (n : Nat) : half (n+2) = half n + 1 := half.eq_3 n\n",
     );
     run(&base, "#eval half 8", "4");
 }

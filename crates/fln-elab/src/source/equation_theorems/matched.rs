@@ -698,7 +698,15 @@ impl Context {
             let proof = self.prove(&lhs, &rhs, &hypotheses_in_scope, &level_params, 0)?;
             let Some(proof) = proof else {
                 self.txn.lctx = saved;
-                return Err(refuse(Unsupported::Unproved));
+                // A recorded local matcher can sometimes be proved by
+                // reduction. If that fails, report the same nested match
+                // boundary as for a branch compiled directly to a recursor.
+                let reason = if super::applies_local_matcher(&self.txn.env, &rhs) {
+                    Unsupported::MatchInStatement
+                } else {
+                    Unsupported::Unproved
+                };
+                return Err(refuse(reason));
             };
             let type_ = self.close_context(statement, true)?;
             let value = self.close_context(proof, false)?;

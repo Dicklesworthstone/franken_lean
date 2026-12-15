@@ -56,8 +56,8 @@ fn safe_definition(env: &Environment, name: &Name) -> bool {
     )
 }
 
-/// Structural recursion leaves its obligation `let` (`recursion::structural_obligation_name`)
-/// directly under the definition's lambdas: the pin's `Structural.eqnInfoExt` entry.
+/// Standalone structural recursion leaves the obligation under the definition's
+/// lambdas. A mutual wrapper instead points to a shared checked recursor.
 pub(in crate::source) fn structurally_recursive(env: &Environment, name: &Name) -> bool {
     let Some(ConstantInfo::Defn(definition)) = env.find(name) else {
         return false;
@@ -66,11 +66,34 @@ pub(in crate::source) fn structurally_recursive(env: &Environment, name: &Name) 
     while let ExprNode::Lam { body: inner, .. } = body.node() {
         body = inner;
     }
-    matches!(
+    if matches!(
         body.node(),
         ExprNode::LetE { decl_name, .. }
             if super::super::recursion::structural_obligation_parameters(decl_name).is_some()
-    )
+    ) {
+        return true;
+    }
+    // A wrapper may project first the family, then the component of
+    // the result. A singleton component inside a mutual block has no
+    // projections and still calls the shared auxiliary.
+    while let ExprNode::App { f, .. } | ExprNode::Proj { expr: f, .. } = body.node() {
+        body = f;
+    }
+    let ExprNode::Const { name: head, .. } = body.node() else {
+        return false;
+    };
+    if !matches!(head.leaf_view(), LeafView::Str("_mutual"))
+        || definition.safety != DefinitionSafety::Safe
+        || definition.all.first() != Some(&head.parent())
+        || !definition.all.contains(name)
+    {
+        return false;
+    }
+    // Structural compilation closes the original bodies as anonymous
+    // let obligations. Well-founded groups use a fixpoint instead.
+    matches!(env.find(head), Some(ConstantInfo::Defn(aux))
+        if aux.safety == DefinitionSafety::Safe
+            && matches!(aux.value.node(), ExprNode::LetE { decl_name, .. } if decl_name.is_anonymous()))
 }
 
 /// The constant at the head of a definition's value under leading lambdas, if any.
@@ -128,19 +151,6 @@ fn mutual_recursive_first<'a>(env: &'a Environment, name: &Name) -> Option<&'a N
     }
     let first = &definition.all[0];
     safe_definition(env, &Name::str(first.clone(), "_mutual")).then_some(first)
-}
-
-/// Whether `name` belongs to a mutual structural recursion block (`partial/group/ordinary.rs`):
-/// `<first>._mutual` is assembled with checked body obligations (`LetE`), whereas mutual
-/// well-founded `<first>._mutual` is headed by `WellFounded.fix` / `WellFounded.Nat.fix`.
-fn mutual_structurally_recursive(env: &Environment, name: &Name) -> bool {
-    let Some(first) = mutual_recursive_first(env, name) else {
-        return false;
-    };
-    let Some(ConstantInfo::Defn(mutual)) = env.find(&Name::str(first.clone(), "_mutual")) else {
-        return false;
-    };
-    matches!(mutual.value.node(), ExprNode::LetE { .. })
 }
 
 /// `isReservedName` over the ported predicates. The caller asks for each form of the name, as
@@ -207,7 +217,7 @@ pub(super) fn is_declared_auxiliary(env: &Environment, name: &Name) -> bool {
     let parent = name.parent();
     matches!(suffix, "_f" | "_sunfold" | "_unsafe_rec")
         && safe_definition(env, &parent)
-        && (structurally_recursive(env, &parent) || mutual_structurally_recursive(env, &parent))
+        && structurally_recursive(env, &parent)
 }
 
 impl super::SourceScope {
