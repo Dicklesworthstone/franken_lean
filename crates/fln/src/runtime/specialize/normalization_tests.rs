@@ -444,3 +444,226 @@ fn cached_closure_and_projection_normalization_survives_later_layout_rollback() 
     );
     assert_eq!(engine.logical_root(&KVMap::new()), root);
 }
+
+#[test]
+fn indexed_motive_equates_unnormalized_universe_levels_on_record_recursors() {
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = Engine::with_source_seed(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .check_source_files(
+            &[br#"
+structure Subtype {alpha : Sort u} (p : alpha -> Prop) where
+  val : alpha
+  property : p val
+"#],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine;
+    let mut preparation = Preparation::new(&engine.environment, IngressLimits::default());
+    let pred = Expr::lam(
+        name("n"),
+        c("Nat"),
+        Expr::const_(name("True"), vec![]),
+        BinderInfo::Default,
+    );
+    let max_one = Level::max(Level::one(), Level::one()).unwrap();
+    assert_ne!(max_one, Level::one());
+    let unnormalized = Expr::app(
+        Expr::app(
+            Expr::const_(name("Subtype"), vec![max_one.clone()]),
+            c("Nat"),
+        ),
+        pred.clone(),
+    );
+    let canonical = Expr::app(
+        Expr::app(Expr::const_(name("Subtype"), vec![Level::one()]), c("Nat")),
+        pred.clone(),
+    );
+    assert!(
+        preparation
+            .same_type_up_to_level_norm(&unnormalized, &canonical)
+            .unwrap()
+    );
+    assert!(
+        preparation
+            .same_type_up_to_level_norm(&Expr::sort(max_one), &Expr::sort(Level::one()))
+            .unwrap()
+    );
+    assert!(
+        !preparation
+            .same_type_up_to_level_norm(&Expr::sort(Level::zero()), &Expr::sort(Level::one()))
+            .unwrap()
+    );
+    // `Subtype.rec` with a motive whose binder carries `Subtype.{max 1 1}` must
+    // match `recursor_shape`'s level-normalized `Subtype.{1}` family.
+    let motive = Expr::lam(name("x"), unnormalized, c("Nat"), BinderInfo::Default);
+    let minor = Expr::lam(
+        name("val"),
+        c("Nat"),
+        Expr::lam(
+            name("h"),
+            Expr::const_(name("True"), vec![]),
+            Expr::bvar(1).unwrap(),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let major = Expr::app(
+        Expr::app(
+            Expr::app(
+                Expr::app(
+                    Expr::const_(name("Subtype.mk"), vec![Level::one()]),
+                    c("Nat"),
+                ),
+                pred.clone(),
+            ),
+            nat::literal(7),
+        ),
+        Expr::const_(name("True.intro"), vec![]),
+    );
+    let reduced = preparation
+        .record_recursor(
+            &name("Subtype.rec"),
+            &[Level::one(), Level::one()],
+            &[c("Nat"), pred.clone(), motive, minor.clone(), major.clone()],
+        )
+        .unwrap();
+    assert!(reduced.is_some());
+
+    // A genuinely mismatched motive domain must still be refused.
+    let bad_motive = Expr::lam(name("x"), c("Bool"), c("Nat"), BinderInfo::Default);
+    assert!(matches!(
+        preparation.record_recursor(
+            &name("Subtype.rec"),
+            &[Level::one(), Level::one()],
+            &[c("Nat"), pred, bad_motive, minor, major],
+        ),
+        Err(IngressError::UnsupportedNode {
+            kind: "dependent record recursor result"
+        })
+    ));
+}
+
+#[test]
+fn opaque_subtype_identity_projection_reduces_only_safe_non_extern_verified_identities() {
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = Engine::with_source_seed(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .check_source_files(
+            &[br#"
+structure Subtype {alpha : Sort u} (p : alpha -> Prop) where
+  val : alpha
+  property : p val
+opaque safeIdOpaque {A : Sort u} : Subtype (fun f : A -> A => Eq f (fun x => x)) :=
+  Subtype.mk (fun x => x) (Eq.refl (fun x => x))
+def altIdOpaque {A : Sort u} : Subtype (fun f : A -> A => Eq f (fun x => x)) :=
+  Subtype.mk (fun x => x) (Eq.refl (fun x => x))
+opaque constNatOpaque : Subtype (fun f : Type -> Type => Eq f (fun _ => Nat)) :=
+  Subtype.mk (fun _ => Nat) (Eq.refl (fun _ => Nat))
+def TestShrink (A : Type) : Type := (safeIdOpaque (A := Type)).val A
+def TestShrink.inflate (A : Type) (x : TestShrink A) : A :=
+  Eq.rec (motive := fun g _ => g A) x (safeIdOpaque (A := Type)).property
+def TestShrink.deflate (A : Type) (x : A) : TestShrink A :=
+  Eq.rec (motive := fun g _ => g A -> TestShrink A) (fun a => a)
+    (safeIdOpaque (A := Type)).property x
+"#],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine;
+    let shrink_nat = Expr::app(c("TestShrink"), c("Nat"));
+    let mut preparation = Preparation::new(&engine.environment, IngressLimits::default());
+    assert_eq!(preparation.normalize_type(&shrink_nat).unwrap(), c("Nat"));
+
+    // End-to-end execution through `Eq.rec` deflate/inflate transport works cleanly.
+    let options = KVMap::new();
+    let completed = engine
+        .execute_source_definitions(
+            &[b"#eval TestShrink.inflate Nat (TestShrink.deflate Nat 42)"],
+            &options,
+            EngineExecutionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(completed.executions.len(), 1);
+    assert_eq!(
+        closed_vm_value(&completed.executions[0].exit).unwrap(),
+        Some(ClosedVmValue::Scalar(42))
+    );
+
+    // Negative 1: a non-identity subtype opaque (`fun _ => Nat`) does NOT reduce.
+    let const_proj = Expr::app(
+        Expr::proj(
+            name("Subtype"),
+            0,
+            Expr::const_(name("constNatOpaque"), vec![]),
+        ),
+        c("Bool"),
+    );
+    assert_ne!(preparation.normalize_type(&const_proj).unwrap(), c("Nat"));
+
+    // Negative 2: an `@[extern]` opaque refuses reduction with a typed error.
+    let with_extern = fln_elab::externs::register(
+        &engine.environment,
+        &name("safeIdOpaque"),
+        vec![fln_elab::externs::ExternEntry::Opaque],
+    )
+    .unwrap();
+    let mut ext_prep = Preparation::new(&with_extern, IngressLimits::default());
+    assert!(matches!(
+        ext_prep.normalize_type(&shrink_nat),
+        Err(IngressError::UnsupportedNode { .. })
+    ));
+
+    // Negative 3: an `implemented_by`-overridden opaque refuses reduction.
+    let with_impl = fln_elab::implemented_by::register(
+        &engine.environment,
+        &name("safeIdOpaque"),
+        &name("altIdOpaque"),
+    )
+    .unwrap();
+    let mut impl_prep = Preparation::new(&with_impl, IngressLimits::default());
+    assert_ne!(impl_prep.normalize_type(&shrink_nat).unwrap(), c("Nat"));
+
+    // Negative 4: an unsafe opaque refuses reduction.
+    let Some(ConstantInfo::Opaque(mut unsafe_op)) =
+        engine.environment.find(&name("safeIdOpaque")).cloned()
+    else {
+        panic!("expected safeIdOpaque");
+    };
+    unsafe_op.is_unsafe = true;
+    unsafe_op.base.name = name("unsafeIdOpaque");
+    unsafe_op.all = vec![name("unsafeIdOpaque")];
+    let with_unsafe = engine
+        .environment
+        .add_decl(ConstantInfo::Opaque(unsafe_op))
+        .unwrap();
+    let unsafe_proj = Expr::app(
+        Expr::proj(
+            name("Subtype"),
+            0,
+            Expr::app(
+                Expr::const_(
+                    name("unsafeIdOpaque"),
+                    vec![Level::succ(Level::one()).unwrap()],
+                ),
+                Expr::sort(Level::one()),
+            ),
+        ),
+        c("Nat"),
+    );
+    let mut unsafe_prep = Preparation::new(&with_unsafe, IngressLimits::default());
+    assert_ne!(unsafe_prep.normalize_type(&unsafe_proj).unwrap(), c("Nat"));
+}

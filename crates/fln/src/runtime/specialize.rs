@@ -447,15 +447,25 @@ impl Preparation<'_> {
                         )?;
                         continue;
                     }
-                    let Some(field) = projections
+                    if let Some(field) = projections
                         .last()
                         .and_then(|(projection, _)| self.projected_field(projection, &head, &args))
-                    else {
-                        break;
-                    };
-                    let (_, outer) = projections.pop().expect("pending projection");
-                    head = field;
-                    args = outer;
+                    {
+                        let (_, outer) = projections.pop().expect("pending projection");
+                        head = field;
+                        args = outer;
+                        continue;
+                    }
+                    if let Some((projection, _)) = projections.last()
+                        && let Some(identity) = self
+                            .opaque_subtype_identity_projection(projection, name, levels, &args)?
+                    {
+                        let (_, outer) = projections.pop().expect("pending projection");
+                        head = identity;
+                        args = outer;
+                        continue;
+                    }
+                    break;
                 }
                 _ => break,
             }
@@ -493,6 +503,191 @@ impl Preparation<'_> {
         }
         // `args` holds the application in reverse order.
         args.get(args.len() - 1 - (parameters + index)).cloned()
+    }
+
+    /// Reduce a `.1` projection out of a safe, non-extern, non-overridden
+    /// `ConstantInfo::Opaque` whose kernel-admitted `Subtype` type carries a
+    /// canonical equality proof `f = id` (for example `Std.Internal.idOpaque`
+    /// backing `Std.Shrink α`). Because the kernel already verified `f = id`
+    /// and the projection only participates in type-head normalization,
+    /// `f X` has the exact runtime representation of `X`.
+    fn opaque_subtype_identity_projection(
+        &mut self,
+        projection: &Expr,
+        opaque_name: &Name,
+        levels: &[Level],
+        reversed_args: &[Expr],
+    ) -> Result<Option<Expr>, IngressError> {
+        let ExprNode::Proj {
+            struct_name,
+            idx: 0,
+            ..
+        } = projection.node()
+        else {
+            return Ok(None);
+        };
+        let is_subtype_proj = *struct_name == super::name("Subtype")
+            || self.data_shapes.values().any(|shape| {
+                shape.name == *struct_name
+                    && shape.constructors.len() == 1
+                    && shape.constructors[0].original == super::name("Subtype.mk")
+            });
+        if !is_subtype_proj {
+            return Ok(None);
+        }
+        let Some(ConstantInfo::Opaque(opaque)) = self.environment.find(opaque_name).cloned() else {
+            return Ok(None);
+        };
+        if opaque.is_unsafe || opaque.base.level_params.len() != levels.len() {
+            return Ok(None);
+        }
+        let Some(ConstantInfo::Induct(subtype_ind)) =
+            self.environment.find(&super::name("Subtype"))
+        else {
+            return Ok(None);
+        };
+        if subtype_ind.is_unsafe
+            || subtype_ind.num_params != 2
+            || subtype_ind.num_indices != 0
+            || subtype_ind.ctors.as_slice() != [super::name("Subtype.mk")]
+        {
+            return Ok(None);
+        }
+        let Some(ConstantInfo::Ctor(subtype_ctor)) =
+            self.environment.find(&super::name("Subtype.mk"))
+        else {
+            return Ok(None);
+        };
+        if subtype_ctor.is_unsafe || subtype_ctor.num_params != 2 || subtype_ctor.num_fields != 2 {
+            return Ok(None);
+        }
+        // Verify `Subtype.mk` really binds `val : α` at field 0 and
+        // `property : p val` at field 1 (never a counterfeit with swapped fields).
+        let mut ctor_type = &subtype_ctor.base.type_;
+        for _ in 0..2 {
+            self.tick()?;
+            let ExprNode::ForallE { body, .. } = ctor_type.node() else {
+                return Ok(None);
+            };
+            ctor_type = body;
+        }
+        let ExprNode::ForallE {
+            binder_type: field0_type,
+            body: after_field0,
+            ..
+        } = ctor_type.node()
+        else {
+            return Ok(None);
+        };
+        let ExprNode::ForallE {
+            binder_type: field1_type,
+            ..
+        } = after_field0.node()
+        else {
+            return Ok(None);
+        };
+        if !matches!(field0_type.node(), ExprNode::BVar { idx: 1 })
+            || !matches!(
+                field1_type.node(),
+                ExprNode::App { f, a }
+                    if matches!(f.node(), ExprNode::BVar { idx: 1 })
+                        && matches!(a.node(), ExprNode::BVar { idx: 0 })
+            )
+        {
+            return Ok(None);
+        }
+        if self.executable_replacement(opaque_name)?.is_some() {
+            return Ok(None);
+        }
+        source_intrinsics::check_selected_extern_attribute(
+            self.environment,
+            opaque_name,
+            &mut self.externs,
+            &mut self.visited,
+            self.limits,
+        )?;
+        if self.has_extern_attribute(opaque_name)? {
+            return Ok(None);
+        }
+        let mut type_ =
+            self.universe_instance(&opaque.base.type_, &opaque.base.level_params, levels)?;
+        let mut forward_args = Vec::new();
+        for arg in reversed_args.iter().rev() {
+            self.tick()?;
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                if !forward_args.is_empty() {
+                    type_ = self.substitutions(&type_, &forward_args)?;
+                    forward_args.clear();
+                }
+                type_ = self.type_head(&type_)?;
+            }
+            let ExprNode::ForallE { body, .. } = type_.node() else {
+                return Ok(None);
+            };
+            reserve(&mut forward_args, self.limits.max_application_args)?;
+            forward_args.push(arg.clone());
+            type_ = body.clone();
+        }
+        if !forward_args.is_empty() {
+            type_ = self.substitutions(&type_, &forward_args)?;
+        }
+        let (head, sub_args) = self.spine(&type_)?;
+        let ExprNode::Const {
+            name: head_name, ..
+        } = head.node()
+        else {
+            return Ok(None);
+        };
+        if head_name != &super::name("Subtype") || sub_args.len() != 2 {
+            return Ok(None);
+        }
+        let pred = self.type_head(&sub_args[1])?;
+        let ExprNode::Lam { body: eq_expr, .. } = pred.node() else {
+            return Ok(None);
+        };
+        let (eq_head, eq_args) = self.spine(eq_expr)?;
+        let ExprNode::Const { name: eq_name, .. } = eq_head.node() else {
+            return Ok(None);
+        };
+        if eq_name != &super::name("Eq") || eq_args.len() != 3 {
+            return Ok(None);
+        }
+        let mut lhs = &eq_args[1];
+        while let ExprNode::MData { expr, .. } = lhs.node() {
+            self.tick()?;
+            lhs = expr;
+        }
+        let mut rhs = &eq_args[2];
+        while let ExprNode::MData { expr, .. } = rhs.node() {
+            self.tick()?;
+            rhs = expr;
+        }
+        let witness = if matches!(lhs.node(), ExprNode::BVar { idx: 0 }) {
+            rhs
+        } else if matches!(rhs.node(), ExprNode::BVar { idx: 0 }) {
+            lhs
+        } else {
+            return Ok(None);
+        };
+        if witness.has_loose_bvar(0) {
+            return Ok(None);
+        }
+        self.check_equality_family()?;
+        // Unshift `witness` past the `Subtype` predicate's binder (unused).
+        let target = self.substitution(witness, &erased_proposition())?;
+        let reduced = self.type_head(&target)?;
+        let ExprNode::Lam { body, .. } = reduced.node() else {
+            return Ok(None);
+        };
+        let mut inner = body;
+        while let ExprNode::MData { expr, .. } = inner.node() {
+            self.tick()?;
+            inner = expr;
+        }
+        if !matches!(inner.node(), ExprNode::BVar { idx: 0 }) {
+            return Ok(None);
+        }
+        Ok(Some(reduced))
     }
     pub(super) fn type_parameter(&mut self, type_: &Expr) -> Result<bool, IngressError> {
         Ok(self.type_parameter_sort(type_)?.is_some())

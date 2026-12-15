@@ -11,7 +11,7 @@ fn application(head: Expr, args: impl IntoIterator<Item = Expr>) -> Expr {
 }
 
 impl Preparation<'_> {
-    fn check_equality_family(&mut self) -> Result<(), IngressError> {
+    pub(super) fn check_equality_family(&mut self) -> Result<(), IngressError> {
         if self.equality_family_checked {
             return Ok(());
         }
@@ -204,15 +204,17 @@ impl Preparation<'_> {
             };
             after = type_;
         }
-        let boxed_refinement =
-            before != after && static_endpoints && self.boxed_result_refinement(&before, &after)?;
-        if before != after && !boxed_refinement {
+        let same_representation = self.same_type_up_to_level_norm(&before, &after)?;
+        let boxed_refinement = !same_representation
+            && static_endpoints
+            && self.boxed_result_refinement(&before, &after)?;
+        if !same_representation && !boxed_refinement {
             return Err(unsupported("representation-dependent equality transport"));
         }
         let result = self
             .value_type(&after)?
             .ok_or_else(|| unsupported("equality transport result representation"))?;
-        let payload_type = if before == after {
+        let payload_type = if same_representation {
             result
         } else {
             self.value_type(&before)?
@@ -233,7 +235,7 @@ impl Preparation<'_> {
                 .ok_or_else(|| unsupported("transport arity"))?;
             codomain = body;
         }
-        if before == after
+        if same_representation
             && matches!(args[3].node(), ExprNode::Lam { .. })
             && args.len() - 6 >= arity
         {

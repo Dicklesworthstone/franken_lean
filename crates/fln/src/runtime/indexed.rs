@@ -532,6 +532,166 @@ impl Preparation<'_> {
         Ok(None)
     }
 
+    /// Compare two normalized runtime types structurally while equating
+    /// definitionally equal universe levels (for example `max 1 1` and `1`).
+    /// Metered, heap-iterative, and keyed by exact syntax (FL-INV-01/07).
+    pub(super) fn same_type_up_to_level_norm(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, IngressError> {
+        if left == right {
+            return Ok(true);
+        }
+        let mut work = vec![(left.clone(), right.clone())];
+        let mut seen = HashSet::new();
+        while let Some((a, b)) = work.pop() {
+            self.tick()?;
+            if a == b {
+                continue;
+            }
+            let key = (a.clone(), b.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            let observed = seen.len().saturating_add(1);
+            if observed > self.limits.max_nodes {
+                return Err(IngressError::ResourceLimit {
+                    resource: IngressResource::Nodes,
+                    limit: self.limits.max_nodes,
+                    observed,
+                });
+            }
+            seen.try_reserve(1)
+                .map_err(|_| IngressError::AllocationFailure {
+                    resource: IngressResource::Nodes,
+                    requested: observed,
+                })?;
+            seen.insert(key);
+            let mut push = |x: &Expr, y: &Expr| -> Result<(), IngressError> {
+                reserve(&mut work, self.limits.max_nodes)?;
+                work.push((x.clone(), y.clone()));
+                Ok(())
+            };
+            match (a.node(), b.node()) {
+                (ExprNode::Sort { level: x }, ExprNode::Sort { level: y }) => {
+                    if x.normalize_fixpoint() != y.normalize_fixpoint() {
+                        return Ok(false);
+                    }
+                }
+                (
+                    ExprNode::Const {
+                        name: xn,
+                        levels: xl,
+                    },
+                    ExprNode::Const {
+                        name: yn,
+                        levels: yl,
+                    },
+                ) => {
+                    if xn != yn || xl.len() != yl.len() {
+                        return Ok(false);
+                    }
+                    for (x, y) in xl.iter().zip(yl) {
+                        self.tick()?;
+                        if x != y && x.normalize_fixpoint() != y.normalize_fixpoint() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                (ExprNode::App { f: xf, a: xa }, ExprNode::App { f: yf, a: ya }) => {
+                    push(xa, ya)?;
+                    push(xf, yf)?;
+                }
+                (
+                    ExprNode::Lam {
+                        binder_type: xt,
+                        body: xb,
+                        binder_info: xi,
+                        ..
+                    },
+                    ExprNode::Lam {
+                        binder_type: yt,
+                        body: yb,
+                        binder_info: yi,
+                        ..
+                    },
+                )
+                | (
+                    ExprNode::ForallE {
+                        binder_type: xt,
+                        body: xb,
+                        binder_info: xi,
+                        ..
+                    },
+                    ExprNode::ForallE {
+                        binder_type: yt,
+                        body: yb,
+                        binder_info: yi,
+                        ..
+                    },
+                ) => {
+                    if xi != yi {
+                        return Ok(false);
+                    }
+                    push(xb, yb)?;
+                    push(xt, yt)?;
+                }
+                (
+                    ExprNode::LetE {
+                        type_: xt,
+                        value: xv,
+                        body: xb,
+                        non_dep: xn,
+                        ..
+                    },
+                    ExprNode::LetE {
+                        type_: yt,
+                        value: yv,
+                        body: yb,
+                        non_dep: yn,
+                        ..
+                    },
+                ) => {
+                    if xn != yn {
+                        return Ok(false);
+                    }
+                    push(xb, yb)?;
+                    push(xv, yv)?;
+                    push(xt, yt)?;
+                }
+                (
+                    ExprNode::Proj {
+                        struct_name: xs,
+                        idx: xi,
+                        expr: xe,
+                    },
+                    ExprNode::Proj {
+                        struct_name: ys,
+                        idx: yi,
+                        expr: ye,
+                    },
+                ) => {
+                    if xs != ys || xi != yi {
+                        return Ok(false);
+                    }
+                    push(xe, ye)?;
+                }
+                (
+                    ExprNode::MData { data: xd, expr: xe },
+                    ExprNode::MData { data: yd, expr: ye },
+                ) => {
+                    if xd != yd {
+                        return Ok(false);
+                    }
+                    push(xe, ye)?;
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     /// A motive may return a checked Type index directly through the private
     /// boxed carrier. Other index dependencies must disappear after runtime
     /// erasure; a type computation over an index cannot select a layout here.
@@ -552,7 +712,8 @@ impl Preparation<'_> {
             else {
                 return Ok(None);
             };
-            if self.erase_runtime_type(binder_type)? != *domain {
+            let erased_domain = self.erase_runtime_type(binder_type)?;
+            if !self.same_type_up_to_level_norm(&erased_domain, domain)? {
                 return Ok(None);
             }
             result = body.clone();
