@@ -240,12 +240,8 @@ impl Engine {
                     detail: "matcher information requires the exact admitted matcher",
                 });
             }
-            let status = if declaration
-                .base
-                .name
-                .to_display_string()
-                .starts_with("_private")
-            {
+            let name = &declaration.base.name;
+            let status = if fln_elab::source::scope::SourceScope::is_private_name(name) {
                 // Lean's `mkMatcherAuxDefinition` (Match.lean:1111-1123) gives every matcher
                 // kernel `.abbrev` hints but skips `setReducibilityStatus` for private ones,
                 // leaving their Meta status `.semireducible` rather than `.reducible`.
@@ -253,18 +249,7 @@ impl Engine {
             } else {
                 fln_elab::reducibility::Reducibility::InstanceReducible
             };
-            batch.engine.environment = fln_elab::reducibility::register(
-                batch.engine.environment(),
-                &declaration.base.name,
-                status,
-            )
-            .map_err(|error| {
-                elaborate(fln_elab::NatDefinitionElabError::Inference(
-                    fln_elab::source::SourceInferenceError::Unification(Box::new(
-                        fln_elab::constraint::unify::UnificationError::Reducibility(error),
-                    )),
-                ))
-            })?;
+            batch.engine.environment = set_reducibility(&batch.engine, name, status)?;
             batch.engine.environment =
                 fln_elab::source::matcher::journal::push(batch.engine.environment(), &matcher.info)
                     .map_err(elaborate)?;

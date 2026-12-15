@@ -210,6 +210,23 @@ pub(super) fn is_declared_auxiliary(env: &Environment, name: &Name) -> bool {
         && (structurally_recursive(env, &parent) || mutual_structurally_recursive(env, &parent))
 }
 
+impl super::SourceScope {
+    /// Recognize a smart-unfolding helper in a freshly elaborated source
+    /// batch. Its parent must carry the structural recursion evidence and
+    /// the checked helper must have the same telescope as that parent.
+    pub fn is_smart_unfolding_helper(env: &Environment, name: &Name) -> bool {
+        matches!(name.leaf_view(), LeafView::Str("_sunfold"))
+            && is_declared_auxiliary(env, name)
+            && matches!(
+                (env.find(name), env.find(&name.parent())),
+                (Some(ConstantInfo::Defn(helper)), Some(ConstantInfo::Defn(owner)))
+                    if helper.safety == DefinitionSafety::Safe
+                        && helper.base.level_params == owner.base.level_params
+                        && helper.base.type_ == owner.base.type_
+            )
+    }
+}
+
 /// `ensureEqnReservedNamesAvailable`: the first equation name already declared, if any. The pin
 /// checks only `eq_1` of the indexed ones.
 pub(super) fn taken_equation_name(env: &Environment, declaration: &Name) -> Option<Name> {

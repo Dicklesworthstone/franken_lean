@@ -984,7 +984,17 @@ impl SourceModuleArtifact {
                 // the selected implementation. It is scheduled independently.
                 continue;
             }
-            if noncomputable.contains(constant.name()) {
+            // A generated unfolding equation has no inherited modifier,
+            // but cannot provide a runtime entry for a noncomputable owner.
+            if noncomputable.contains(constant.name())
+                || (!is_extern
+                    && noncomputable.contains(&constant.name().parent())
+                    && local_names.contains(&constant.name().parent())
+                    && fln_elab::source::scope::SourceScope::is_smart_unfolding_helper(
+                        input.engine.environment(),
+                        constant.name(),
+                    ))
+            {
                 continue;
             }
             if !is_extern

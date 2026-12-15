@@ -4,6 +4,72 @@ use super::*;
 use fln_elab::reducibility::{Reducibility, known_status, table};
 use fln_olean::source_extensions::ReducibilityStatus;
 
+#[test]
+fn private_matchers_keep_the_default_without_publishing_a_status() {
+    let source = br#"module
+prelude
+public axiom lcAny : Type
+public axiom lcErased : Type
+public inductive PUnit where | unit
+public inductive Unit where | unit
+public inductive Token where | left | right
+private def flip (t : Token) : Token := match t with
+  | .left => .right
+  | .right => .left
+@[expose] public def _privateLabel (t : Token) : Token := match t with
+  | .left => .left
+  | .right => .right
+"#;
+    let mut session = SourceModuleSession::new(
+        Engine::builder().build_empty(),
+        KVMap::new(),
+        limits(),
+        SourceModuleCacheLimits::default(),
+    );
+    let module = name("Main");
+    let inputs = [SourceModuleInput {
+        name: &module,
+        source,
+    }];
+    let mut compile = || {
+        session
+            .compile(&inputs, &module, OleanWriteBudget::default())
+            .unwrap()
+            .into_complete()
+            .unwrap()
+    };
+    let cold = compile();
+    let warm = compile();
+    assert_eq!((warm.reused_modules, warm.elaborated_modules), (1, 0));
+    let hidden = Name::num(name("_private.Main"), 0).append_core(&name("flip.match_1"));
+    let visible = name("_privateLabel.match_1");
+    for build in [&cold, &warm] {
+        let env = build.checked.checked.engine.environment();
+        assert!(env.contains(&hidden));
+        assert_eq!(
+            known_status(env, &hidden).unwrap(),
+            Some(Reducibility::Semireducible)
+        );
+        let artifact = &build.artifacts[0];
+        let parts = artifact.companions.as_ref().unwrap();
+        for bytes in [&artifact.bytes, &parts.private] {
+            let rows = metadata(bytes);
+            assert!(
+                !rows
+                    .reducibility
+                    .iter()
+                    .any(|row| row.declaration == hidden)
+            );
+            assert!(
+                rows.reducibility
+                    .iter()
+                    .any(|row| row.declaration == visible
+                        && row.status == ReducibilityStatus::InstanceReducible)
+            );
+        }
+    }
+}
+
 const SOURCE: &str = r#"prelude
 axiom lcAny : Type
 axiom lcErased : Type

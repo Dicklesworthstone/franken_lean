@@ -242,7 +242,9 @@ impl Engine {
         // Keep the generated declaration admissions contiguous. Their source
         // compilation/auxiliary attributes become durable only after the last
         // override has passed both checking engines.
-        for name in &logical_names {
+        // Only the field getters carry the source modifier. Their logical
+        // auxiliaries still participate in visibility and signature checks.
+        for name in &computed.fields {
             noncomputable(&mut batch.engine, name)?;
         }
         for name in logical.irreducible() {
@@ -379,7 +381,7 @@ impl Engine {
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
-        for name in &private.logical {
+        for name in &computed.fields {
             noncomputable(&mut public.engine, name)?;
         }
         for name in &private.irreducible {
@@ -510,7 +512,11 @@ mod tests {
             ).unwrap().into_complete().unwrap();
             let public = checked.public_environment.as_ref().expect("module public predecessor");
             let private = checked.checked.engine.environment();
-            assert!(fln_elab::noncomputable::read(private).unwrap().contains(&name("VisibilityCache.total")));
+            for env in [public, private] {
+                let tags = fln_elab::noncomputable::read(env).unwrap();
+                assert!(tags.contains(&name("VisibilityCache.total")));
+                assert!(!tags.contains(&name("VisibilityCache.total._sunfold")));
+            }
             for getter in ["VisibilityCache.total", "VisibilityCache.total._sunfold"] {
                 assert!(matches!(public.find(&name(getter)), Some(ConstantInfo::Axiom(header)) if !header.is_unsafe), "{getter} must expose only its signature");
                 assert!(matches!(private.find(&name(getter)), Some(ConstantInfo::Defn(definition)) if definition.safety == DefinitionSafety::Safe), "{getter} must retain its checked private body");

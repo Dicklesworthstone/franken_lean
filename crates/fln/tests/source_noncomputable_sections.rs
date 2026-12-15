@@ -40,6 +40,33 @@ fn source(body: &str) -> String {
 }
 
 #[test]
+fn smart_unfolding_does_not_inherit_the_owners_modifier() {
+    let result = check(
+        &seed(),
+        "noncomputable def tally : Nat → Nat\n  | 0 => 0\n  | n + 1 => tally n\n\
+         noncomputable def outer (x : Nat) : Nat :=\n  let rec go : Nat → Nat\n    | 0 => x\n    | n + 1 => go n\n  go x\n\
+         noncomputable def ordinary._sunfold (x : Nat) : Nat := x\n",
+    );
+    let tagged = tags(&result);
+    for owner in ["tally", "outer.go"] {
+        assert!(tagged.contains(&n(owner)), "{owner}");
+        let smart = n(&format!("{owner}._sunfold"));
+        assert!(result.environment().contains(&smart), "{owner}");
+        assert!(!tagged.contains(&smart), "{owner}");
+    }
+    assert!(tagged.contains(&n("ordinary._sunfold")));
+    assert!(
+        result
+            .check_source_files(
+                &[b"def leak : Nat := tally 3"],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn sections_suppress_declaration_codegen_only_after_the_body_checks() {
     let engine = check(
         &seed(),

@@ -135,7 +135,12 @@ impl Engine {
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
-            if noncomputable {
+            // addSmartUnfoldingDefAux resets the predefinition's modifiers.
+            // The owner and executable companions keep their original policy.
+            let smart = matches!(&admitted.declaration, Declaration::Defn(definition)
+                if fln_elab::source::scope::SourceScope::is_smart_unfolding_helper(
+                    admitted.engine.environment(), &definition.base.name));
+            if noncomputable && !smart {
                 // Recursive executable companions are admitted as a mutual
                 // declaration, even for a singleton. The whole group has
                 // already passed both checkers; carry the owner's suppressed
