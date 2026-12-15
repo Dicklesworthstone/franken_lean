@@ -528,6 +528,19 @@ impl Context {
                 self.tick()?;
                 let lhs = apply(self, &lhs, &substitution)?;
                 let rhs = apply(self, &rhs, &substitution)?;
+                // Peeling a constructor index can leave a reducible expression
+                // such as k + 0. When that denotes a pattern field, unify it
+                // as a variable to retain the older parameter's binder info.
+                let rhs = if as_fvar(&lhs).is_some()
+                    && rhs.has_fvar()
+                    && as_fvar(&rhs).is_none()
+                    && let reduced = self.whnf(&rhs)?
+                    && as_fvar(&reduced).is_some_and(|id| fields.contains(id))
+                {
+                    reduced
+                } else {
+                    rhs
+                };
                 match (as_fvar(&lhs).cloned(), as_fvar(&rhs).cloned()) {
                     (Some(a), Some(b)) => {
                         if a == b {

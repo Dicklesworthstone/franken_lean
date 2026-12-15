@@ -11,6 +11,7 @@ use fln_elab::records::RecordBudget;
 use fln_elab::records::defaults::RecordDefaults;
 use fln_elab::records::imported::ImportedStructures;
 use fln_elab::reducibility::{Reducibility, ReducibilityTable};
+use fln_elab::source::scope::simp::defeq;
 
 /// Whether `value` shows how this engine compiles a `match` or a recursive definition, which
 /// the pin's value does not: its matchers, `brecOn` and `WellFounded.fix` print as `match`
@@ -86,10 +87,13 @@ impl<'a> Printer<'a> {
                 self.print_def_like(name, "def", safety, &v.value, signature_only)?
             }
             ConstantInfo::Thm(v) => {
-                // Generated equation theorems carry `defeq`/`backward_defeq` at the pin
-                // (`inferDefEqAttr`), which this door does not record.
-                if generated_equation(name) {
-                    return Err(Unsupported("a generated equation theorem's attributes"));
+                // The pin and this engine can prove the same equation by different
+                // case splits or extensionality terms. Only show a shared proof form.
+                if !signature_only
+                    && fln_elab::source::equation_theorems::target(self.env, name).is_some()
+                    && !equation_refl(&v.value)
+                {
+                    return Err(Unsupported("a generated equation theorem's proof"));
                 }
                 self.print_def_like(name, "theorem", "", &v.value, signature_only)?
             }
@@ -519,8 +523,8 @@ impl<'a> Printer<'a> {
 
     /// `mkHeader` (vendored `Lean/Elab/Print.lean:26-68`) for a constant this source declared:
     /// its reducibility attribute, `unsafe` or `partial`, `private`, `protected`, then
-    /// `kind name.{u, …} : type`. The `expose`, `defeq`, `backward_defeq` and `meta` markers
-    /// never arise: this door admits no source declaration that carries them.
+    /// `kind name.{u, …} : type`. Read the checked source tags: `rfl` and `(rfl)` can
+    /// elaborate to the same proof and still have different attributes.
     fn print_header(&mut self, name: &Name, kind: &str, safety: &str, signature: bool) -> Doc {
         let mut attributes = Vec::new();
         let mut status = ReducibilityTable::effective(self.env)
@@ -541,8 +545,17 @@ impl<'a> Printer<'a> {
             Some(Reducibility::InstanceReducible) => attributes.push("instance_reducible"),
             Some(Reducibility::Semireducible) | None => {}
         }
-        if self.env.find(name).is_some_and(rfl_bodied) {
-            attributes.push("defeq");
+        if matches!(
+            self.env.find(name),
+            Some(ConstantInfo::Defn(_) | ConstantInfo::Thm(_))
+        ) {
+            let (strict, backward) = defeq::read_tags(self.env, || Ok(()))
+                .map_err(|_| Unsupported("an unreadable definitional equality journal"))?;
+            if strict.contains(name) {
+                attributes.push("defeq");
+            } else if backward.contains(name) {
+                attributes.push("backward_defeq");
+            }
         }
         let mut head = String::new();
         if !attributes.is_empty() {
@@ -683,17 +696,8 @@ fn structure_has_field(
         .any(|parent| structure_has_field(structures, &parent.name, field, depth + 1))
 }
 
-/// Whether a definition or theorem's value is `rfl` under its binders. The pin tags a
-/// declaration whose body is the syntax `:= rfl` with `@[defeq]` (`elabMutualDef`, vendored
-/// `Lean/Elab/MutualDef.lean:1531`); the syntax is gone here, and `@rfl _ _` is what it
-/// elaborates to. A body written `:= (rfl)` or `:= @rfl _ _` elaborates the same and is not
-/// tagged by the pin, so it is mis-shown as `@[defeq]`.
-fn rfl_bodied(info: &ConstantInfo) -> bool {
-    let mut value = match info {
-        ConstantInfo::Defn(v) => &v.value,
-        ConstantInfo::Thm(v) => &v.value,
-        _ => return false,
-    };
+/// Generated reflexivity proofs have the form `fun xs => @Eq.refl _ (f xs)`.
+fn equation_refl(mut value: &Expr) -> bool {
     while let ExprNode::Lam { body, .. } = value.node() {
         value = body;
     }
@@ -703,26 +707,11 @@ fn rfl_bodied(info: &ConstantInfo) -> bool {
     let ExprNode::App { f, .. } = f.node() else {
         return false;
     };
-    matches!(f.node(), ExprNode::Const { name, .. } if name.to_display_string() == "rfl")
+    matches!(f.node(), ExprNode::Const { name, .. } if name == &Name::from_components(["Eq", "refl"]))
 }
 
 fn unsafe_word(is_unsafe: bool) -> &'static str {
     if is_unsafe { "unsafe " } else { "" }
-}
-
-/// The names the pin's equation generators give the theorems `inferDefEqAttr` tags:
-/// `f.eq_1`, `f.eq_def`, `f.eq_unfold`.
-fn generated_equation(name: &Name) -> bool {
-    match name.leaf_view() {
-        LeafView::Str(leaf) => {
-            leaf == "eq_def"
-                || leaf == "eq_unfold"
-                || leaf
-                    .strip_prefix("eq_")
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        }
-        _ => false,
-    }
 }
 
 /// The pin's `Name.cmp` (vendored `Lean/Data/Name.lean:67-80`): the anonymous name least, a

@@ -190,6 +190,19 @@ def Chain.depth : Chain → Nat
 }
 
 #[test]
+fn constructor_index_equations_retain_inferred_binders() {
+    let _ = check(
+        &engine(),
+        "inductive V : Nat → Type where
+  | nil : V 0
+  | cons : Nat → V n → V (n+1)
+def hd : V (n+1) → Nat
+  | .cons a _ => a
+theorem get {n : Nat} (a : Nat) (xs : V n) : hd (V.cons a xs) = a := hd.eq_1 a xs",
+    );
+}
+
+#[test]
 fn previously_realized_pattern_equations_keep_source_simp_fallback() {
     use fln_elab::source::scope::simp;
 

@@ -2572,6 +2572,30 @@ impl Context {
                     !matches!(rule, SimpRule::Global(entry) if &entry.declaration == name
                         && (entry.reverse != reverse || entry.post == post))
                 });
+                // The source request pass already realized these equations.
+                // Keep them under the argument's origin for erasure and put
+                // them before the fallback that expands the matcher itself.
+                if !dsimp
+                    && !reverse
+                    && matches!(self.txn.env.find(name), Some(ConstantInfo::Defn(_)))
+                {
+                    for declaration in
+                        scope::simp::equations::admitted_patterns(&self.txn.env, name, self.kernel)?
+                    {
+                        self.tick()?;
+                        rules.push((
+                            origin.clone(),
+                            SimpRule::Global(scope::simp::SimpEntry {
+                                declaration,
+                                proof: None,
+                                priority: 1000,
+                                reverse,
+                                post,
+                                order: 0,
+                            }),
+                        ));
+                    }
+                }
                 // `elabDeclToUnfoldOrTheorem` (`Lean/Elab/Tactic/Simp.lean:270-284`):
                 // a non-Prop constant other than a definition (`False`, `Nat`, `Nat.zero`, ...)
                 // enters `.toUnfold` rather than the theorem set when not reversed, so it never
@@ -3463,6 +3487,17 @@ impl Context {
             let rule = &rules[idx];
             if self.simp_definition_absent(rule, target_index) {
                 continue;
+            }
+            // Expanding a definition can hide the left side of a higher
+            // priority rewrite under a stuck recursor. Use the ordered
+            // traversal when an earlier theorem targets this same head.
+            if let Some(entry) = simp_rule_entry(rule)
+                && post_index
+                    .by_head
+                    .get(&entry.declaration)
+                    .is_some_and(|theorems| theorems.iter().any(|(i, _)| *i < idx))
+            {
+                return Ok(NodeFirstStep::FallbackFull);
             }
             if !self.simp_rule_may_rewrite(rule, target)? {
                 continue;

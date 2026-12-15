@@ -673,6 +673,39 @@ pub fn prepare_pattern_owned(
     origin: &Name,
     kernel: Budget,
 ) -> Result<Vec<(Declaration, bool)>, NatDefinitionElabError> {
+    Ok(checked_patterns(env, origin, kernel)?
+        .into_iter()
+        .map(|(theorem, existing)| (Declaration::Thm(theorem), existing))
+        .collect())
+}
+
+/// An explicit simp argument can use a complete, already admitted set.
+/// Never infer source ownership or fill gaps from the names alone.
+pub(in crate::source) fn admitted_patterns(
+    env: &Environment,
+    origin: &Name,
+    kernel: Budget,
+) -> Result<Vec<Name>, NatDefinitionElabError> {
+    if !crate::source::equation_theorems::equations_generated(env, origin)
+        || ignores_equations(env, origin)?
+    {
+        return Ok(Vec::new());
+    }
+    let equations = checked_patterns(env, origin, kernel)?;
+    if equations.iter().any(|(_, existing)| !existing) {
+        return Ok(Vec::new());
+    }
+    Ok(equations
+        .into_iter()
+        .map(|(theorem, _)| theorem.base.name)
+        .collect())
+}
+
+fn checked_patterns(
+    env: &Environment,
+    origin: &Name,
+    kernel: Budget,
+) -> Result<Vec<(TheoremVal, bool)>, NatDefinitionElabError> {
     let mut meter = super::export::Meter {
         remaining: MAX_WORK,
         bytes: 0,
@@ -704,7 +737,7 @@ pub fn prepare_pattern_owned(
     let mut prepared = Vec::new();
     for candidate in candidates {
         charge(&mut meter.remaining, 1).map_err(failure_set)?;
-        let Declaration::Thm(theorem) = &candidate else {
+        let Declaration::Thm(theorem) = candidate else {
             return Err(failure_set(SimpSetError::Malformed));
         };
         let existing = match env.find(&theorem.base.name) {
@@ -716,7 +749,7 @@ pub fn prepare_pattern_owned(
                 )));
             }
         };
-        prepared.push((candidate, existing));
+        prepared.push((theorem, existing));
     }
     Ok(prepared)
 }

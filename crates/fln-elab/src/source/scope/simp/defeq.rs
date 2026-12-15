@@ -134,7 +134,10 @@ pub fn read_backward(
     Ok(backward)
 }
 
-fn read_tags(
+/// Validated explicit `defeq` and `backward_defeq` tags, respectively.
+/// A printer needs the recorded attributes before the implication from
+/// strict to backward equality that [`read_backward`] adds for rewriting.
+pub fn read_tags(
     environment: &Environment,
     mut tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
 ) -> Result<(BTreeSet<Name>, BTreeSet<Name>), NatDefinitionElabError> {

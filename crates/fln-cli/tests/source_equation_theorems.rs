@@ -3,9 +3,8 @@
 //! `withRWRulesSeq`, vendored `Lean/Meta/Eqns.lean`, `Lean/Elab/Tactic/Rewrite.lean`).
 //!
 //! Through the installed `lean` over `prelude` with `Init.Core` (definitions by pattern matching
-//! over `Init.Data.List.Basic`). Every program was run through the pinned `lean` v4.32.0 first
-//! (2026-10-24): the expected output below is the pin's stdout, and each program is compared
-//! with the pinned binary again when it is present. A program the pin accepts and this engine
+//! over `Init.Data.List.Basic`). The expected output below is the pin's stdout. Each program
+//! is compared with the pinned binary when it is present. A program the pin accepts and this engine
 //! does not generate the equations for is refused with the capability exit, never accepted
 //! with other statements.
 #![forbid(unsafe_code)]
@@ -19,15 +18,72 @@ const MATCHED_HEADER: &str = "prelude\nimport Init.Data.List.Basic\n";
 /// Programs the pin accepts, and its stdout.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        "an_indexed_family",
+        "inductive V : Nat → Type where
+  | nil : V 0
+  | cons : Nat → V n → V (n+1)
+def hd : V (n+1) → Nat
+  | .cons a _ => a
+#check hd.eq_1
+#check @hd.eq_1
+theorem get {n : Nat} (a : Nat) (xs : V n) : hd (V.cons a xs) = a := hd.eq_1 a xs
+",
+        "hd.eq_1 {n : Nat} (a : Nat) (a_1 : V n) : hd (V.cons a a_1) = a
+@hd.eq_1 : ∀ {n : Nat} (a : Nat) (a_1 : V n), hd (V.cons a a_1) = a
+",
+    ),
+    (
         "recursive_field_on_function_child",
         "inductive RTree (α : Type u) : Type u
  | node : α → (Bool → RTree α) → List (RTree α) → RTree α
 def RTree.simple_size : RTree α → Nat
   | .node _x t _ts => 1 + (t true).simple_size + (t false).simple_size
 #check @RTree.simple_size.eq_1
+#print RTree.simple_size.eq_1
 ",
         "@RTree.simple_size.eq_1 : ∀ {α : Type u_1} (_x : α) (t : Bool → RTree α) (_ts : List (RTree α)),
   (RTree.node _x t _ts).simple_size = 1 + (t true).simple_size + (t false).simple_size
+@[backward_defeq] theorem RTree.simple_size.eq_1.{u_1} : ∀ {α : Type u_1} (_x : α) (t : Bool → RTree α)
+  (_ts : List (RTree α)), (RTree.node _x t _ts).simple_size = 1 + (t true).simple_size + (t false).simple_size :=
+fun {α} _x t _ts => Eq.refl (RTree.node _x t _ts).simple_size
+",
+    ),
+    (
+        "checked_equation_attributes",
+        "def bump (n : Nat) := n + 1
+#print sig bump.eq_1
+#print bump.eq_1
+#print bump.eq_def
+#print bump.eq_unfold
+theorem direct (n : Nat) : n = n := rfl
+theorem indirect (n : Nat) : n = n := (rfl)
+#print direct
+#print indirect
+",
+        "@[backward_defeq] theorem bump.eq_1 : ∀ (n : Nat), bump n = n + 1
+@[backward_defeq] theorem bump.eq_1 : ∀ (n : Nat), bump n = n + 1 :=
+fun n => Eq.refl (bump n)
+@[backward_defeq] theorem bump.eq_def : ∀ (n : Nat), bump n = n + 1 :=
+fun n => Eq.refl (bump n)
+@[backward_defeq] theorem bump.eq_unfold : bump = fun n => n + 1 :=
+Eq.refl bump
+@[defeq] theorem direct : ∀ (n : Nat), n = n :=
+fun n => rfl
+theorem indirect : ∀ (n : Nat), n = n :=
+fun n => rfl
+",
+    ),
+    (
+        "equation_suffix_without_parent_definition",
+        "theorem User.eq_1 (n : Nat) : n = n := rfl
+theorem User.eq_def (n : Nat) : n = n := (rfl)
+#print User.eq_1
+#print User.eq_def
+",
+        "@[defeq] theorem User.eq_1 : ∀ (n : Nat), n = n :=
+fun n => rfl
+theorem User.eq_def : ∀ (n : Nat), n = n :=
+fun n => rfl
 ",
     ),
     (
@@ -139,6 +195,17 @@ id = fun x => x : Prop
 /// Programs the pin refuses, and a line of this engine's refusal.
 const REFUSED: &[(&str, &str, &str)] = &[
     (
+        "an_inferred_index_is_not_a_positional_argument",
+        "inductive V : Nat → Type where
+  | nil : V 0
+  | cons : Nat → V n → V (n+1)
+def hd : V (n+1) → Nat
+  | .cons a _ => a
+theorem misuse {n : Nat} (a : Nat) (xs : V n) : hd (V.cons a xs) = a := hd.eq_1 n a xs
+",
+        "expected to have type",
+    ),
+    (
         "beyond_the_equations",
         "def dist (n m : Nat) := n - m + (m - n)\n#check dist.eq_2\n",
         "Unknown identifier `dist.eq_2`",
@@ -170,6 +237,7 @@ const MATCHED: &[(&str, &str, &str)] = &[
 #check @isZero.eq_1
 #check @isZero.eq_2
 #check isZero.eq_2
+#print sig isZero.eq_2
 def bool2 : Bool → Bool → Bool
   | true, true => true
   | _, _ => false
@@ -179,6 +247,7 @@ def bool2 : Bool → Bool → Bool
         "isZero.eq_1 : isZero 0 = true
 isZero.eq_2 : ∀ (x : Nat), (x = 0 → False) → isZero x = false
 isZero.eq_2 (x✝ : Nat) (x_2 : x✝ = 0 → False) : isZero x✝ = false
+theorem isZero.eq_2 : ∀ (x : Nat), (x = 0 → False) → isZero x = false
 bool2.eq_2 (x✝ x✝¹ : Bool) (x_4 : x✝ = true → x✝¹ = true → False) : bool2 x✝ x✝¹ = false
 bool2.eq_2 : ∀ (x x_1 : Bool), (x = true → x_1 = true → False) → bool2 x x_1 = false
 ",
@@ -481,18 +550,6 @@ const NOT_GENERATED: &[(&str, &str, &str)] = &[
 ",
         "the equation theorem `nested.eq_1` of `nested` is not generated here: the statement \
          contains a `match`",
-    ),
-    (
-        "an_indexed_family",
-        "inductive V : Nat → Type where
-  | nil : V 0
-  | cons : Nat → V n → V (n+1)
-def hd : V (n+1) → Nat
-  | .cons a _ => a
-#check hd.eq_1
-",
-        "the equation theorem `hd.eq_1` of `hd` is not generated here: its `match` is not one \
-         whose alternatives this engine records",
     ),
     (
         "well_founded_recursion",
