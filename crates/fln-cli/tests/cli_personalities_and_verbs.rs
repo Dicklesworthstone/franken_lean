@@ -75,6 +75,74 @@ fn doctor_runs_the_real_pipeline_and_checks_the_checkout_pins() {
 }
 
 #[test]
+fn doctor_separates_registered_commands_from_health_and_missing_features() {
+    use fastmcp_protocol::serde_json::{self, Value};
+
+    let outside = TempDir::new("doctor-commands");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fln"))
+            .current_dir(&outside.0)
+            .env("ELAN_HOME", &outside.0)
+            .env("PATH", &outside.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let json = run(&["doctor", "--json"]);
+    let human = run(&["doctor"]);
+    assert!(json.status.success() && human.status.success());
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert_eq!(report["status"], "ok");
+    for tool in ["cc", "git"] {
+        assert!(report["checks"].as_array().unwrap().iter().any(|check| {
+            check["name"] == tool && check["required"] == false && check["status"] == "missing"
+        }));
+    }
+    let registered = report["registered_commands"].as_array().unwrap();
+    for invocation in [
+        "fln serve-mcp",
+        "fln docs --format both FILE.lean",
+        "fln goals --tui FILE.lean",
+        "fln cache stats",
+        "fln replay PATH",
+        "fln search --pattern QUERY FILE.lean",
+    ] {
+        assert!(
+            registered.iter().any(|row| row["invocation"] == invocation),
+            "{invocation} missing from {report}"
+        );
+    }
+    for row in registered {
+        assert!(text.contains(row["invocation"].as_str().unwrap()));
+        assert!(text.contains(row["detail"].as_str().unwrap()));
+    }
+    let missing = report["not_implemented"].as_array().unwrap();
+    for row in missing {
+        let feature = row["subsystem"].as_str().unwrap();
+        assert!(text.contains(feature));
+        assert!(!matches!(
+            feature,
+            "Envoy MCP server" | "Folio native documentation facet" | "Terminal InfoView TUI"
+        ));
+    }
+    for feature in [
+        "serve-mcp --listen",
+        "doctor --sql",
+        "Lake-integrated Folio",
+    ] {
+        assert!(
+            missing
+                .iter()
+                .any(|row| row["subsystem"].as_str().unwrap().contains(feature))
+        );
+    }
+    assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
+    assert_eq!(run(&["serve-mcp", "--listen"]).status.code(), Some(2));
+    assert_eq!(run(&["doctor", "--sql"]).status.code(), Some(5));
+}
+
+#[test]
 fn doctor_fails_when_run_in_a_checkout_pinned_to_another_reference() {
     let dir = TempDir::new("doctor-pins");
     let real_lock = std::fs::read_to_string(fln_core::checked_workspace_root!().join("SUITE.lock"))

@@ -68,7 +68,8 @@ pub(crate) const SERVE_MCP_USAGE: &str = concat!(
     "2024-11-05 (opened by initialize) and the current revision (per-request\n",
     "protocol metadata).\n",
     "The session ends when stdin closes. Logs go to stderr.\n",
-    "Write-to-file tools are disabled unless --allow-write-tools is given (§16.3).\n",
+    "There is no network listener (--listen). File writes are denied by default.\n",
+    "Even with --allow-write-tools the patch transport is unavailable.\n",
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]

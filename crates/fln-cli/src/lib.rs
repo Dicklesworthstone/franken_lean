@@ -290,8 +290,10 @@ const USAGE: &str = concat!(
     "`docs` elaborates and kernel-checks Lean source files and publishes receipt-bound Folio HTML/PDF documentation.\n",
     "`doctor` probes the local toolchain environment (pinned Reference toolchain,\n",
     "pin agreement, census shards, optional D2 tools, a live kernel admission) and\n",
-    "names the planned subsystems that are not implemented yet.\n",
-    "`serve-mcp` runs the Envoy stdio JSON-RPC 2.0 MCP server (write tools default-off).\n",
+    "lists registered commands separately from missing features. The SQL view\n",
+    "(`doctor --sql`) is unavailable and exits 5.\n",
+    "`serve-mcp` runs Envoy over stdin/stdout pipes. Network listening (--listen)\n",
+    "and writing files through MCP are unavailable.\n",
     "`replay` verifies SHA-256 Palimpsest replay bundles (FLNRPLY1) / trace streams (FLNTRCE1)\n",
     "and rebuilds the Welding-Law CausalProofGraph for blame/impact/trust queries.\n",
     "`cache` manages the FL-INV-05 crash-safe DiskCasStore (stats, inspect, put, verify, clear).\n",
@@ -11717,29 +11719,72 @@ struct DoctorCheck {
     detail: String,
 }
 
-/// Planned subsystems `fln doctor` names instead of claiming, with owning beads.
+/// Parse representative invocations with the installed command dispatcher.
+/// A help response or capability notice does not establish availability.
+/// No command runs here. Only the separate health checks affect the exit code.
+fn doctor_commands() -> Vec<(&'static str, &'static str)> {
+    [
+        "serve-mcp",
+        "docs --format both FILE.lean",
+        "goals --tui FILE.lean",
+        "search --text QUERY FILE.lean",
+        "search --pattern QUERY FILE.lean",
+        "cache stats",
+        "replay PATH",
+        "diff --source LEFT.lean RIGHT.lean",
+        "serve-lsp",
+    ]
+    .into_iter()
+    .filter_map(|args| {
+        let command = parse_command(args.split_ascii_whitespace().map(OsString::from)).ok()?;
+        let detail = match command {
+            MultiplexerCommand::ServeMcp(_) => "Envoy MCP over stdin and stdout pipes",
+            MultiplexerCommand::Docs(_) => "Folio HTML and PDF from checked source",
+            MultiplexerCommand::Goals {
+                output_mode: source_check::GoalsOutputMode::Tui { .. },
+                ..
+            } => "terminal InfoView for a source position",
+            MultiplexerCommand::Search(_) => "Bloodhound lexical and type-pattern search",
+            MultiplexerCommand::Cache(_) => "local content-addressed cache statistics",
+            MultiplexerCommand::Replay(_) => "Palimpsest replay bundles and trace streams",
+            MultiplexerCommand::SemanticDiff(_) => "semantic diff of checked sources",
+            MultiplexerCommand::ServeLsp => "language server over stdio",
+            _ => return None,
+        };
+        Some((args, detail))
+    })
+    .collect()
+}
+
+/// Missing portions of the registered commands and their owning beads.
 const DOCTOR_NOT_IMPLEMENTED: &[(&str, &str)] = &[
-    ("native Mirror facade implementations", "franken_lean-epx"),
+    ("complete Native Mirror API coverage", "franken_lean-epx"),
     (
         "Lantern multi-client daemon with cross-process shared import heap",
         "franken_lean-v2p",
     ),
-    ("Ledger content-addressed build store", "franken_lean-xy6"),
+    (
+        "Ledger declaration-level build invalidation",
+        "franken_lean-xy6",
+    ),
     (
         "atp CAS cache federation and cross-epoch reuse",
         "franken_lean-kna",
     ),
     (
-        "Palimpsest event journal and causal proof graph",
+        "Palimpsest re-elaboration from a source position",
         "franken_lean-0tn",
     ),
-    ("Envoy MCP server", "franken_lean-87av"),
     (
-        "Bloodhound hybrid semantic search and premise retrieval",
-        "franken_lean-xqb",
+        "serve-mcp --listen and MCP file writes",
+        "franken_lean-87av",
     ),
-    ("Folio native documentation facet", "franken_lean-8de"),
-    ("Terminal InfoView TUI", "fln-in1"),
+    ("Bloodhound semantic premise ranking", "franken_lean-xqb"),
+    (
+        "Lake-integrated Folio documentation facet",
+        "franken_lean-8de",
+    ),
+    ("live daemon-backed terminal InfoView", "fln-in1"),
     ("Iron native codegen and JIT backend", "fln-o0j"),
     ("doctor --sql build database", "franken_lean-05g"),
 ];
@@ -11805,6 +11850,7 @@ fn render_doctor(json: bool) -> MultiplexerOutput {
         .any(|check| check.required && check.status != "ok");
     let status = if failed { "failed" } else { "ok" };
     let exit_code = u8::from(failed);
+    let commands = doctor_commands();
 
     let stdout = if json {
         let rows: Vec<String> = checks
@@ -11819,6 +11865,16 @@ fn render_doctor(json: bool) -> MultiplexerOutput {
                 )
             })
             .collect();
+        let registered: Vec<String> = commands
+            .iter()
+            .map(|(args, detail)| {
+                format!(
+                    "{{\"invocation\":{},\"detail\":{}}}",
+                    json_string(&format!("fln {args}")),
+                    json_string(detail)
+                )
+            })
+            .collect();
         let planned: Vec<String> = doctor_not_implemented()
             .iter()
             .map(|(subsystem, bead)| {
@@ -11830,13 +11886,14 @@ fn render_doctor(json: bool) -> MultiplexerOutput {
             })
             .collect();
         format!(
-            "{{\"schema\":{},\"status\":{},\"version\":{},\"reference\":{{\"tag\":{},\"commit\":{}}},\"checks\":[{}],\"not_implemented\":[{}]}}\n",
+            "{{\"schema\":{},\"status\":{},\"version\":{},\"reference\":{{\"tag\":{},\"commit\":{}}},\"checks\":[{}],\"registered_commands\":[{}],\"not_implemented\":[{}]}}\n",
             json_string(DOCTOR_SCHEMA),
             json_string(status),
             json_string(env!("CARGO_PKG_VERSION")),
             json_string(reference_tag),
             json_string(reference_commit),
             rows.join(","),
+            registered.join(","),
             planned.join(","),
         )
     } else {
@@ -11850,6 +11907,10 @@ fn render_doctor(json: bool) -> MultiplexerOutput {
                 "[{}] {} ({kind}): {}\n",
                 check.status, check.name, check.detail
             ));
+        }
+        text.push_str("registered commands (examples only)\n");
+        for (args, detail) in commands {
+            text.push_str(&format!("  fln {args}  —  {detail}\n"));
         }
         text.push_str("not implemented yet:\n");
         for (subsystem, bead) in doctor_not_implemented() {
