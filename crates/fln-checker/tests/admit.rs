@@ -2549,13 +2549,17 @@ fn init_punit_entries() -> Vec<ConstantEntry> {
 }
 
 fn init_unit_entries() -> Vec<ConstantEntry> {
-    let unit = checker_name("Unit");
-    let unit_ctor = checker_qualified(&["Unit", "unit"]);
-    let rec = checker_qualified(&["Unit", "rec"]);
+    singleton_entries("Unit", "unit")
+}
+
+fn singleton_entries(family: &str, constructor: &str) -> Vec<ConstantEntry> {
+    let unit = checker_name(family);
+    let unit_ctor = checker_qualified(&[family, constructor]);
+    let rec = checker_qualified(&[family, "rec"]);
     let v_name = checker_name("v");
     let v = Level::param(primary_name("v"));
-    let unit_expr = || Expr::const_(primary_name("Unit"), Vec::new());
-    let unit_ctor_expr = || Expr::const_(Name::from_components(["Unit", "unit"]), Vec::new());
+    let unit_expr = || Expr::const_(primary_name(family), Vec::new());
+    let unit_ctor_expr = || Expr::const_(Name::from_components([family, constructor]), Vec::new());
     let bv = |index| Expr::bvar(index).expect("packs");
     let motive = || primary_pi("t", BinderInfo::Default, unit_expr(), Expr::sort(v.clone()));
     let minor = || Expr::app(bv(0), unit_ctor_expr());
@@ -2564,7 +2568,7 @@ fn init_unit_entries() -> Vec<ConstantEntry> {
         BinderInfo::Implicit,
         motive(),
         primary_pi(
-            "unit",
+            constructor,
             BinderInfo::Default,
             minor(),
             primary_pi(
@@ -2578,7 +2582,12 @@ fn init_unit_entries() -> Vec<ConstantEntry> {
     let rhs = Expr::lam(
         primary_name("motive"),
         motive(),
-        Expr::lam(primary_name("unit"), minor(), bv(0), BinderInfo::Default),
+        Expr::lam(
+            primary_name(constructor),
+            minor(),
+            bv(0),
+            BinderInfo::Default,
+        ),
         BinderInfo::Default,
     );
     vec![
@@ -10362,6 +10371,33 @@ fn generic_empty_families_check_their_recursor_and_preserve_resource_stops() {
             fln_checker::admit::InductiveVerdict::Rejected(_)
                 | fln_checker::admit::InductiveVerdict::Deferred(_)
         ));
+    }
+}
+
+#[test]
+fn inhabited_empty_uses_its_own_constructor_and_eliminator() {
+    use fln_checker::admit::InductiveVerdict;
+    let check = |entries: &[ConstantEntry]| {
+        admit_inductive(
+            &ConstantEnvironment::empty(),
+            entries,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        )
+    };
+    // A module without the implicit Init import can declare either structure.
+    // The spelling must not replace an inhabited family's recursor with the
+    // eliminator of the constructor-free Init declaration of the same name.
+    for family in ["Badge", "Empty"] {
+        let mut entries = singleton_entries(family, "mk");
+        let verdict = check(&entries);
+        assert!(verdict.is_admitted(), "{family}: {verdict:?}");
+        entries[2] = empty_entries(family, false).remove(1);
+        let forged = check(&entries);
+        assert!(
+            matches!(forged, InductiveVerdict::Rejected(_)),
+            "{family}: {forged:?}"
+        );
     }
 }
 

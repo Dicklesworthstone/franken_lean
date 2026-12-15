@@ -8011,9 +8011,12 @@ pub fn admit_inductive_with(
             &mut cancelled,
         );
     }
+    // A prelude module may define an inhabited family named Empty. Its
+    // constructors and recursor must go through ordinary reconstruction.
     if name == &checker_atom("Empty")
         && declaration.level_parameters().is_empty()
         && metadata.num_parameters() == 0
+        && metadata.constructors().is_empty()
     {
         return admit_init_empty(
             environment,
