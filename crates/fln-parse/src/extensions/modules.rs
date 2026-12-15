@@ -136,17 +136,39 @@ impl FileGrammar {
                 return Err("an imported syntax category has no string name");
             }
         }
+        // A source import can itself be a module in the grammar census.
+        // In own_syntax_only mode an unscoped census parser reserves its
+        // name for command parsing, but has not been entered as source
+        // syntax. Only its exact owner and description can supply it.
+        let mut reserved = BTreeMap::new();
         for decl in &module.declarations {
-            if self.constants.contains(&decl.decl)
-                || self.artifact_macro_keys.contains_key(&decl.decl)
-                || !names.insert(decl.decl.clone())
+            if self.artifact_macro_keys.contains_key(&decl.decl) || !names.insert(decl.decl.clone())
             {
                 return Err("an imported syntax declaration is already declared");
+            }
+            if self.constants.contains(&decl.decl) {
+                if self.imports_entered || self.interpolation_kinds.contains(&decl.decl) {
+                    return Err("an imported syntax declaration is already declared");
+                }
+                reserved.insert(&decl.decl, decl);
             }
             if decl.category.as_ref().is_some_and(|category| {
                 !self.categories.contains_key(category) && !module.categories.contains_key(category)
             }) {
                 return Err("an imported syntax declaration names an unavailable category");
+            }
+        }
+        let replace_census = !reserved.is_empty();
+        if replace_census {
+            for known in &self.imported {
+                if let Some(requested) = reserved.remove(&known.decl)
+                    && requested != known
+                {
+                    return Err("an imported syntax declaration is already declared");
+                }
+            }
+            if !reserved.is_empty() {
+                return Err("an imported syntax declaration is already declared");
             }
         }
         // Logical parser declarations retain constant references to syntax
@@ -261,6 +283,12 @@ impl FileGrammar {
                 module.rule_scopes.get(kind),
             )?;
             merged_rules.push((kind.clone(), Arc::new(head), total - own, depths, scopes));
+        }
+        // All fallible checks have completed. Move the matching entries
+        // into the native list so command quotations also see them once,
+        // and a second import finds an occupied name with no reservation.
+        if replace_census {
+            self.imported.retain(|decl| !names.contains(&decl.decl));
         }
         for (name, behavior) in &module.categories {
             self.categories.insert(name.clone(), *behavior);
@@ -442,6 +470,50 @@ mod tests {
             .import_native(&library.export_native().unwrap())
             .unwrap();
         assert!(!parses(&consumer, "def x := ⟪1⟫"));
+    }
+
+    #[test]
+    fn checked_source_can_supply_its_own_dormant_census_syntax_once() {
+        let coe = Name::from_components(["Init", "Coe"]);
+        let mut source = FileGrammar::new(
+            true,
+            &[Name::from_components(["Init", "Prelude"])],
+            Some(coe.clone()),
+        )
+        .unwrap()
+        .own_syntax_only();
+        for command in [
+            r#"syntax:1024 (name := coeNotation) "↑" term:1024 : term"#,
+            r#"syntax:1024 (name := coeFunNotation) "⇑" term:1024 : term"#,
+            r#"syntax:1024 (name := coeSortNotation) "↥" term:1024 : term"#,
+        ] {
+            declare(&mut source, command);
+        }
+        let exported = source.export_native().unwrap();
+        let header =
+            FileGrammar::new(true, &[coe], Some(Name::from_components(["Consumer"]))).unwrap();
+        let mut consumer = header.clone().own_syntax_only();
+        let first = &exported.declarations[0];
+        assert_eq!(
+            consumer.imported.iter().find(|d| d.decl == first.decl),
+            Some(first)
+        );
+        let mut impostor = exported.clone();
+        Arc::make_mut(&mut impostor.declarations[1]).module = Name::from_components(["Other"]);
+        assert!(consumer.import_native(&impostor).is_err());
+        let mut changed = exported.clone();
+        Arc::make_mut(&mut changed.declarations[1]).priority += 1;
+        assert!(consumer.import_native(&changed).is_err());
+        assert!(header.clone().import_native(&exported).is_err());
+        consumer.import_native(&exported).unwrap();
+        assert!(consumer.import_native(&exported).is_err());
+        let grammar = consumer.grammar();
+        for parser in &exported.declarations {
+            for view in [&grammar.decls, grammar.command_decls.as_ref().unwrap()] {
+                assert_eq!(view.iter().filter(|d| d.decl == parser.decl).count(), 1);
+            }
+        }
+        assert!(consumer.export_native().unwrap().is_empty());
     }
 
     #[test]
