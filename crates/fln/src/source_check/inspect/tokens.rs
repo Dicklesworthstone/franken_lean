@@ -1,7 +1,7 @@
 //! Syntax-based semantic highlighting from the pin's original parser trees.
 //! Identifier spellings never stand in for elaborator resolution. In particular,
 //! global constants and unresolved locals do not become guessed variable tokens.
-use super::super::grammar::{Resolution, SourceGrammar};
+use super::super::grammar::SourceGrammar;
 use super::symbols::{observe_scope, source_closure, source_error};
 use super::*;
 use fln_parse::command_scope::ScopeCommand;
@@ -217,7 +217,7 @@ impl SourceModuleSession {
                 collector.collect(parsed.syntax(), parsed.source_view(), start.0)?;
             }
             grammar
-                .declare(command, |_| Resolution::Unchecked, |_| false)
+                .preflight_declaration(command)
                 .map_err(|error| source_error(entry, index, start.0, error.to_string()))?;
         }
         collector

@@ -171,6 +171,9 @@ pub(crate) struct SourceGrammar {
     declared_category: Option<Name>,
     /// The current exported macro command, before its ordinary admission.
     pending_macros: Vec<SourceMacroDefinition>,
+    /// Syntax-only passes have no declaration world. Keep their earlier
+    /// registrations for exact rule-chain checks, separate from producers.
+    preflight_macros: Vec<SourceMacroDefinition>,
     /// Scalar TSyntax conversions erased by this command's template compiler.
     pending_coercions: Vec<(Name, Name)>,
     /// Category literals coerced by generated TSyntax.mk/raw applications.
@@ -220,6 +223,7 @@ impl SourceGrammar {
             declared_parser: None,
             declared_category: None,
             pending_macros: Vec::new(),
+            preflight_macros: Vec::new(),
             pending_coercions: Vec::new(),
             pending_kind_literals: Vec::new(),
             pending_raw_results: Vec::new(),
@@ -483,6 +487,7 @@ impl SourceGrammar {
             declared_parser: None,
             declared_category: None,
             pending_macros: Vec::new(),
+            preflight_macros: Vec::new(),
             pending_coercions: Vec::new(),
             pending_kind_literals: Vec::new(),
             pending_raw_results: Vec::new(),
@@ -562,7 +567,12 @@ impl SourceGrammar {
             } else {
                 self.pending_macros.as_slice()
             };
-            for definition in self.own_macros.iter().chain(pending) {
+            for definition in self
+                .own_macros
+                .iter()
+                .chain(&self.preflight_macros)
+                .chain(pending)
+            {
                 expected
                     .entry(&definition.key)
                     .or_default()
@@ -887,6 +897,11 @@ impl SourceGrammar {
         private: &Environment,
         public: Option<&Environment>,
     ) -> Result<(), EngineExecutionError> {
+        if !self.preflight_macros.is_empty() {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a syntax-only macro registration has no checked producer",
+            });
+        }
         if self.own_macros.is_empty() {
             return Ok(());
         }
@@ -1096,6 +1111,17 @@ impl SourceGrammar {
         self.meta_parsers = snapshot.meta_parsers;
         self.declared_syntax = snapshot.declared_syntax;
         self.complete_parser_data = snapshot.complete_parser_data;
+    }
+
+    /// Parse without admitting a parser or a MacroM producer. Each later
+    /// command still validates the whole grammar, including earlier clauses.
+    pub(crate) fn preflight_declaration(
+        &mut self,
+        command: &[u8],
+    ) -> Result<bool, EngineExecutionError> {
+        let declared = self.declare(command, |_| Resolution::Unchecked, |_| false)?;
+        self.preflight_macros.append(&mut self.pending_macros);
+        Ok(declared)
     }
 
     /// Recheck executable primitive evidence after preceding source attributes.

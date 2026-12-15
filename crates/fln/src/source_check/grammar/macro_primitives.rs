@@ -2,6 +2,31 @@
 use super::*;
 
 #[test]
+fn preflight_keeps_distinct_quoted_rules_without_authorizing_publication() {
+    let module = Name::from_components(["Init", "Notation"]);
+    let imports = [Name::from_components(["Init", "Coe"])];
+    let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+    for command in [
+        r#"macro "max" : prec => `(prec| 1024)"#,
+        r#"macro "arg" : prec => `(prec| 1023)"#,
+    ] {
+        assert!(grammar.preflight_declaration(command.as_bytes()).unwrap());
+        assert!(grammar.export_native().unwrap().rules.is_empty());
+    }
+    assert_eq!(grammar.preflight_macros.len(), 2);
+    assert_ne!(
+        grammar.preflight_macros[0].key,
+        grammar.preflight_macros[1].key
+    );
+    assert!(grammar.own_macros.is_empty());
+    let engine = Engine::builder().build_empty();
+    assert!(matches!(
+        grammar.validate_macros(engine.environment(), None),
+        Err(EngineExecutionError::UnexpectedPublication { .. })
+    ));
+}
+
+#[test]
 fn unused_primitive_errors_are_deferred_and_requested_errors_restore_registrations() {
     let mut grammar = SourceGrammar::implicit_init();
     grammar.has_macro_throw_unsupported = Err(EngineExecutionError::SourceScopeLimit {

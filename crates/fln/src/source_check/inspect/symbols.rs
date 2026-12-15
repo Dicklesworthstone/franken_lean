@@ -1,6 +1,6 @@
 //! Document outlines join explicit parser names to the checked source snapshot.
 //! Generated helpers and anonymous instances have no invented source name.
-use super::super::grammar::{Resolution, SourceGrammar};
+use super::super::grammar::SourceGrammar;
 use super::*;
 use fln_elab::records::imported::ImportedStructures;
 use fln_env::constants::ConstantInfo;
@@ -362,7 +362,7 @@ impl SourceModuleSession {
             // admission is performed here. The checked pass already resolved
             // and validated these templates in their exact definition worlds.
             if grammar
-                .declare(command, |_| Resolution::Unchecked, |_| false)
+                .preflight_declaration(command)
                 .map_err(|error| source_error(entry, index, base, error.to_string()))?
             {
                 index += 1;

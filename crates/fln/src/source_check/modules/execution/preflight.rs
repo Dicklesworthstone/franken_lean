@@ -3,7 +3,7 @@
 //! module's admitted declaration world, and no preflight result is published.
 use super::*;
 use crate::imported_parsers::SourceParserProjection;
-use crate::source_check::grammar::{PreludeWorld, Resolution, SourceGrammar};
+use crate::source_check::grammar::{PreludeWorld, SourceGrammar};
 use fln_parse::command_scope::ScopeCommand;
 use fln_parse::extensions::NativeSyntaxModule;
 use std::collections::BTreeSet;
@@ -310,19 +310,16 @@ fn check_command(
             }
             continue;
         }
-        if grammar
-            .declare(source, |_| Resolution::Unchecked, |_| false)
-            .map_err(|error| {
-                source_error(
-                    module,
-                    EngineExecutionError::BatchCommand {
-                        index,
-                        at: Some(at),
-                        error: Box::new(error),
-                    },
-                )
-            })?
-        {
+        if grammar.preflight_declaration(source).map_err(|error| {
+            source_error(
+                module,
+                EngineExecutionError::BatchCommand {
+                    index,
+                    at: Some(at),
+                    error: Box::new(error),
+                },
+            )
+        })? {
             continue;
         }
         if mode == Mode::Library {
@@ -365,6 +362,42 @@ mod tests {
             SourceModuleCheckLimits::new(SourceCheckLimits::new(admission)),
             implicit_init,
         )
+    }
+
+    #[test]
+    fn consecutive_module_macros_survive_program_and_library_preflight() {
+        let source = r#"module
+prelude
+public import Init.Coe
+macro "max" : prec => `(prec| 1024)
+macro "arg" : prec => `(prec| 1023)
+macro "lead" : prec => `(prec| 1022)
+def tail (P : Prop) : Prop := P
+"#;
+        for implicit_init in [false, true] {
+            preflight(source, implicit_init).unwrap();
+            let malformed = format!("{source}def broken (P : Prop) := (\n");
+            let error = preflight(&malformed, implicit_init).unwrap_err();
+            assert!(matches!(
+                error,
+                SourceModuleCheckError::Source {
+                    error: SourceCheckError::Command { command: 4, .. },
+                    ..
+                }
+            ));
+        }
+        let name = Name::from_components(["Main"]);
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            crate::EngineAdmissionLimits::new(crate::Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ));
+        preflight_source_library(
+            &[SourceModuleInput {
+                name: &name,
+                source: source.as_bytes(),
+            }],
+            limits,
+        )
+        .unwrap();
     }
 
     #[test]
