@@ -148,9 +148,45 @@ fn false_generic_proofs_and_late_failures_never_publish_a_prefix() {
 
 #[test]
 fn generic_collection_example_proves_composition_associativity_and_involution() {
+    use fln_env::constants::ConstantInfo;
+    use std::collections::BTreeSet;
+
     let result = check(include_str!(
         "../../../examples/native_parameterized_recursion.lean"
     ));
     assert_eq!(result.commands, 14);
-    assert_eq!(result.theorems, 7);
+    // The admission count includes the branch equations demanded by simp only.
+    // Require all seven written proofs, and exactly the equations for the three
+    // simplified functions. Computing length by rfl must not force its equations.
+    let written = [
+        "map_identity",
+        "map_composition",
+        "append_right_nil",
+        "append_associative",
+        "length_ok",
+        "append_computes",
+        "mirror_involutive",
+    ];
+    let equations = [
+        "map.eq_1",
+        "map.eq_2",
+        "append.eq_1",
+        "append.eq_2",
+        "mirror.eq_1",
+        "mirror.eq_2",
+    ];
+    let actual: BTreeSet<_> = result
+        .engine
+        .environment()
+        .constants_added_since(engine().environment())
+        .filter(|(_, info)| matches!(info, ConstantInfo::Thm(_)))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let expected = written
+        .into_iter()
+        .chain(equations)
+        .map(|name| Name::from_components(name.split('.')))
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(result.theorems, written.len() + equations.len());
 }

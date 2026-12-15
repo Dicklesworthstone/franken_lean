@@ -74,20 +74,20 @@ fn staged_owned_values_survive_collection_storage_and_recursive_consumers() {
 }
 
 #[test]
-fn unused_completed_prefix_is_strict_and_repeated_calls_share_its_work() {
+fn unused_prefix_is_eliminated_and_repeated_calls_share_the_live_prefix() {
     let prefix = "def expensive (n : Nat) : Nat := Nat.rec (motive := fun _ => Nat) 0 (fun k ih => ih) n\ndef use (cost : Nat) : Nat := let f : Nat -> Nat -> Nat := (fun n => by let y := expensive n; exact fun k => y + k); let g := f cost; 42\n";
     let cheap = run(&format!("{prefix}#eval use 0"), "42");
     let costly = run(&format!("{prefix}#eval use 100"), "42");
-    assert!(
-        costly > cheap + 100,
-        "discarding the callback discarded its strict prefix"
-    );
+    // The pin removes the unused pure binding of g before executing the
+    // prefix. Measure strict work and native sharing with a live g below.
+    assert_eq!(costly, cheap, "the dead callback evaluated its prefix");
     let once = "def expensive (n : Nat) : Nat := Nat.rec (motive := fun _ => Nat) 0 (fun k ih => ih) n\ndef use (cost : Nat) : Nat := let f : Nat -> Nat -> Nat := (fun n => by let y := expensive n; exact fun k => y + k); let g := f cost; g 42\n";
     let twice = once.replace("g 42", "g 20 + g 22");
     let once_delta =
         run(&format!("{once}#eval use 100"), "42") - run(&format!("{once}#eval use 0"), "42");
     let twice_delta =
         run(&format!("{twice}#eval use 100"), "42") - run(&format!("{twice}#eval use 0"), "42");
+    assert!(once_delta > 100, "the live callback lost its strict prefix");
     assert_eq!(
         once_delta, twice_delta,
         "each callback invocation recomputed its prefix"
@@ -198,11 +198,12 @@ fn each_completed_stage_keeps_its_own_strict_work_and_sharing() {
     assert_eq!(steps(20, 0, 0, &twice) - zero, deltas[0]);
     assert_eq!(steps(0, 20, 0, &twice) - zero, deltas[1]);
     assert_eq!(steps(0, 0, 20, &twice) - zero, 2 * deltas[2]);
-    // The third stage is never called: discard the completed second stage.
+    // With h unused, g is transitively dead too. The live and twice-called
+    // cases above must still pay for both prefixes exactly once.
     let unused = definitions.replace("h 12", "42");
     let zero = steps(0, 0, 0, &unused);
-    assert_eq!(steps(20, 0, 0, &unused) - zero, deltas[0]);
-    assert_eq!(steps(0, 20, 0, &unused) - zero, deltas[1]);
+    assert_eq!(steps(20, 0, 0, &unused), zero);
+    assert_eq!(steps(0, 20, 0, &unused), zero);
     assert_eq!(steps(0, 0, 10000, &unused), zero);
 }
 

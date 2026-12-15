@@ -183,8 +183,13 @@ end
         let high = run(&format!("{defs}#eval total 60 0 ({make})"), "42");
         growth.push(high - low);
     }
-    let low = run(&format!("{data}#eval let x : Nat := work 0; 42"), "42");
-    let high = run(&format!("{data}#eval let x : Nat := work 60; 42"), "42");
+    // The unused let is eliminated, so only the live control can calibrate
+    // the cost of computing one index.
+    let idle = run(&format!("{data}#eval let x : Nat := work 0; 42"), "42");
+    let unused = run(&format!("{data}#eval let x : Nat := work 60; 42"), "42");
+    assert_eq!(unused, idle, "an unused index computation executed");
+    let low = run(&format!("{data}#eval let x : Nat := work 0; x"), "0");
+    let high = run(&format!("{data}#eval let x : Nat := work 60; x"), "60");
     assert!(high > low);
     // Constructing a closure does not select a child. Each IH invocation
     // computes both the peer-call index and the constructor's index, exactly
