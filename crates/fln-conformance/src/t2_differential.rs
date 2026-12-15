@@ -322,7 +322,12 @@ impl ModuleSnapshot {
                     .map_err(|error| SnapshotError::Decode {
                         detail: error.to_string(),
                     })?,
-                _ => fln::decode_olean_artifact(bytes, limits).map_err(|error| {
+                (None, Some(_)) => {
+                    return Err(SnapshotError::Decode {
+                        detail: "private olean requires its server companion".to_owned(),
+                    });
+                }
+                (_, None) => fln::decode_olean_artifact(bytes, limits).map_err(|error| {
                     SnapshotError::Decode {
                         detail: error.to_string(),
                     }
@@ -334,38 +339,28 @@ impl ModuleSnapshot {
         }
 
         let mut attributes = BTreeMap::new();
-        let view = OleanView::parse(bytes).map_err(|error| SnapshotError::Decode {
-            detail: error.to_string(),
-        })?;
-        let blocks = view
-            .extension_payloads(limits.module, limits.max_bytes)
-            .map_err(|error| SnapshotError::ExtensionDecode {
-                detail: error.to_string(),
-            })?;
-        let extensions = decode_source_extensions(&blocks, ExtensionDecodeLimits::default())
-            .map_err(|error| SnapshotError::ExtensionDecode {
-                detail: error.to_string(),
-            })?;
-        merge_olean_attributes(&mut attributes, &extensions);
-
-        if let Some(server_bytes) = server {
-            let server_view =
-                OleanView::parse_with_dependencies(server_bytes, &[bytes]).map_err(|error| {
+        // Follow the same region chain as the constants. An implementation
+        // can add attributes for private helpers without changing either of
+        // the preceding regions. Repeated tags merge in each owner's set.
+        let mut predecessors = Vec::with_capacity(3);
+        for region in std::iter::once(bytes).chain(server).chain(private) {
+            let view =
+                OleanView::parse_with_dependencies(region, &predecessors).map_err(|error| {
                     SnapshotError::Decode {
                         detail: error.to_string(),
                     }
                 })?;
-            let server_blocks = server_view
+            let blocks = view
                 .extension_payloads(limits.module, limits.max_bytes)
                 .map_err(|error| SnapshotError::ExtensionDecode {
                     detail: error.to_string(),
                 })?;
-            let server_ext =
-                decode_source_extensions(&server_blocks, ExtensionDecodeLimits::default())
-                    .map_err(|error| SnapshotError::ExtensionDecode {
-                        detail: error.to_string(),
-                    })?;
-            merge_olean_attributes(&mut attributes, &server_ext);
+            let extensions = decode_source_extensions(&blocks, ExtensionDecodeLimits::default())
+                .map_err(|error| SnapshotError::ExtensionDecode {
+                    detail: error.to_string(),
+                })?;
+            merge_olean_attributes(&mut attributes, &extensions);
+            predecessors.push(region);
         }
 
         Ok(Self {

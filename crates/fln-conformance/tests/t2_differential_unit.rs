@@ -301,6 +301,74 @@ fn auxiliary_name_set_and_attribute_mismatches_fail_t2() {
 }
 
 #[test]
+fn private_attribute_change_is_visible_only_with_the_implementation() {
+    let module = n("PrivateAttr");
+    let limits = OleanDecodeLimits::new(16 * 1024 * 1024);
+    let snapshots = |hint: &str| {
+        let source = format!(
+            "module\nprelude\npublic axiom lcAny : Type\npublic axiom lcErased : Type\n\
+             @[{hint}] private def helper.{{u}} {{A : Sort u}} (x : A) := x\n"
+        );
+        let built = fln::Engine::builder()
+            .build_empty()
+            .compile_source_modules(
+                &[fln::SourceModuleInput {
+                    name: &module,
+                    source: source.as_bytes(),
+                }],
+                &module,
+                &KVMap::new(),
+                fln::source_check::modules::SourceModuleCheckLimits::new(
+                    fln::SourceCheckLimits::new(fln::EngineAdmissionLimits::new(
+                        fln::Budget::for_stack_bytes(2 * 1024 * 1024),
+                    )),
+                ),
+                fln::OleanWriteBudget::default(),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let artifact = &built.artifacts[0];
+        let parts = artifact.companions.as_ref().unwrap();
+        assert!(matches!(
+            ModuleSnapshot::from_olean_bytes(
+                module.clone(),
+                &artifact.bytes,
+                None,
+                Some(&parts.private),
+                limits,
+            ),
+            Err(SnapshotError::Decode { .. })
+        ));
+        let read = |private| {
+            ModuleSnapshot::from_olean_bytes(
+                module.clone(),
+                &artifact.bytes,
+                Some(&parts.server),
+                private,
+                limits,
+            )
+            .unwrap()
+        };
+        (read(None), read(Some(&parts.private)))
+    };
+    let (public, complete) = snapshots("inline");
+    let (other_public, other_complete) = snapshots("noinline");
+    let interface = compare_modules(&public, &other_public, T2NormalizerId::V1).unwrap();
+    assert!(interface.full_t2_identical && interface.t3_identical);
+    assert_eq!(complete.constants.len(), public.constants.len() + 1);
+    let diff = compare_modules(&complete, &other_complete, T2NormalizerId::V1).unwrap();
+    assert!(diff.primary_t2_identical && diff.t3_diffs.is_empty());
+    assert!(!diff.full_t2_identical && !diff.t3_identical);
+    assert_eq!(diff.t2_diffs.len(), 1);
+    let owner = &diff.t2_diffs[0].name;
+    assert!(owner.to_display_string().ends_with(".helper"));
+    assert!(!public.attributes.contains_key(owner));
+    assert!(complete.attributes[owner].contains("inline:inline"));
+    assert!(other_complete.attributes[owner].contains("inline:no_inline"));
+}
+
+#[test]
 fn missing_and_corrupted_olean_artifacts_refuse_typed_and_pristine_recovers() {
     let dir = scratch_root("artifact-recovery").unwrap();
     let limits = OleanDecodeLimits::new(16 * 1024 * 1024);
