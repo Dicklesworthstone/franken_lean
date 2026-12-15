@@ -465,8 +465,9 @@ fn both_front_doors_complete_locals_and_keep_shadowed_globals_distinct() {
 fn both_front_doors_rebuild_local_contexts_after_edits_and_invalidated_overlays() {
     let uri = "file:///tmp/fln-local-completion-edits.lean";
     let good = "prelude\ndef local_global : Nat := 1\ndef pending (local_old : Nat) : Nat := loc";
-    let bad =
+    let implicit =
         "prelude\ndef local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc";
+    let bad = "prelude\nset_option autoImplicit false\ndef local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc";
     let recovered = "prelude\ndef pending (local_new : Nat) : Nat := loc";
     for (binary, arg) in front_doors() {
         let messages = run(
@@ -486,12 +487,20 @@ fn both_front_doors_rebuild_local_contexts_after_edits_and_invalidated_overlays(
                 request(73, uri, recovered, recovered.len()),
                 change(uri, 5, recovered),
                 request(74, uri, recovered, recovered.len()),
+                change(uri, 6, implicit),
+                request(75, uri, implicit, implicit.len()),
+                change(uri, 7, bad),
+                request(76, uri, bad, bad.len()),
             ],
         );
         assert!(has_item(&messages, 70, "local_old"));
-        assert!(!has_item(&messages, 71, "local_old"));
-        assert!(!has_item(&messages, 71, "local_bad"));
-        assert!(has_item(&messages, 71, "local_global"));
+        // The same binder is legal with Lean's default autoImplicit setting.
+        assert!(has_item(&messages, 75, "local_bad"));
+        for id in [71, 76] {
+            assert!(!has_item(&messages, id, "local_old"));
+            assert!(!has_item(&messages, id, "local_bad"));
+            assert!(has_item(&messages, id, "local_global"));
+        }
         for id in [72, 74] {
             assert!(
                 has_item(&messages, id, "local_new"),

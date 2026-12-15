@@ -464,23 +464,36 @@ impl SourceModuleSession {
                 Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
                 Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
                 Err(error) => {
-                    if error.disposition().2 != 1 {
+                    // The command prefix has already checked. A partial
+                    // binder may stop the optional local inspection at the
+                    // seed grammar boundary, even for a scope command such
+                    // as `variable`. Never infer a local from that stop.
+                    let parse_error = match &error {
+                        SourceModuleCheckError::Header { module, error } if module == entry => {
+                            Some(error)
+                        }
+                        SourceModuleCheckError::Source {
+                            module,
+                            error: SourceCheckError::Command { error, .. },
+                        } if module == entry => match error.as_ref() {
+                            EngineExecutionError::Frontend(DefinitionFrontendError::Parse(
+                                error,
+                            )) => Some(error),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if error.disposition().2 != 1
+                        && !matches!(
+                            parse_error,
+                            Some(fln_parse::NatDefinitionParseError::OutsideSeedGrammar { .. })
+                        )
+                    {
                         return Err(error);
                     }
                     // Only a parse refusal may need the unedited suffix. A
                     // failed semantic prefix cannot be rescued by later text.
-                    let parse_refusal = match &error {
-                        SourceModuleCheckError::Header { .. } => true,
-                        SourceModuleCheckError::Source {
-                            error: SourceCheckError::Command { error, .. },
-                            ..
-                        } => matches!(
-                            error.as_ref(),
-                            EngineExecutionError::Frontend(DefinitionFrontendError::Parse(_))
-                        ),
-                        _ => false,
-                    };
-                    if !parse_refusal {
+                    if parse_error.is_none() || end == source.len() {
                         break;
                     }
                 }

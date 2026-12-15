@@ -382,6 +382,37 @@ fn nearest_shadowed_local_is_offered_once_and_global_keeps_its_qualification() {
 }
 
 #[test]
+fn unfinished_variable_only_suggests_checked_globals_and_never_admits_the_binder() {
+    run(|session| {
+        let source = "prelude\ndef local_global : Nat := 1\nvariable (local_pending : loc";
+        let completion = complete(session, source, source.len());
+        assert!(
+            completion.items.iter().any(|item| {
+                item.kind == SourceCompletionKind::Global
+                    && item.replacement == "_root_.local_global"
+            }),
+            "{completion:?}"
+        );
+        assert!(
+            completion
+                .items
+                .iter()
+                .all(|item| item.kind != SourceCompletionKind::Local)
+        );
+        let entry = Name::from_components(["Main"]);
+        let inputs = [SourceModuleInput {
+            name: &entry,
+            source: source.as_bytes(),
+        }];
+        let error = session
+            .check(&inputs, &entry)
+            .expect_err("completion cannot admit the unfinished variable");
+        assert_eq!(error.disposition(), ("capability", false, 5), "{error}");
+        assert!(error.to_string().contains("ClosingParenthesis"), "{error}");
+    });
+}
+
+#[test]
 fn local_completion_does_not_leak_scopes_or_reuse_invalid_contexts() {
     run(|session| {
         let good =
@@ -392,8 +423,20 @@ fn local_completion_does_not_leak_scopes_or_reuse_invalid_contexts() {
                 .iter()
                 .any(|item| item.label == "local_old")
         );
+        // Lean auto-binds MissingType by default. Keep that very input as a
+        // positive control, then disable auto-binding for the invalid header.
+        let implicit = "prelude\ndef local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc";
+        assert!(
+            complete(session, implicit, implicit.len())
+                .items
+                .iter()
+                .any(|item| {
+                    item.kind == SourceCompletionKind::Local && item.label == "local_bad"
+                })
+        );
         for source in [
-            "prelude\ndef local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc",
+            "prelude\nset_option autoImplicit false\ndef local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc",
+            "prelude\ndef local_global : Nat := 1\ndef pending (local_bad : Missing.Type) : Nat := loc",
             "prelude\ndef local_global : Nat := 1\ndef pending (local_bad : Nat) : Nat := let broken : Nat := true; loc",
             "prelude\ndef local_global : Nat := 1\ndef prior (local_escaped : Nat) : Nat := local_escaped\ndef pending : Nat := loc",
         ] {
