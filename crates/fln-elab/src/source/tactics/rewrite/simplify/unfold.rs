@@ -622,48 +622,52 @@ impl Context {
             .iter()
             .map(|item| (item.call.allocation_identity(), item.call.clone()))
             .collect();
-        let (scoped, closed): (Vec<_>, Vec<_>) = calls
-            .into_iter()
-            .partition(|item| item.call.has_loose_bvars());
-        for item in closed.into_iter().chain(scoped) {
+        for item in calls {
             self.tick()?;
             let StructuralExpansion {
                 call,
                 expanded,
                 equation,
             } = item;
-            let (next, step) = if call.has_loose_bvars() {
-                // Binder congruence can cover several calls in one step.
-                if self.coercion_kernel_eq(current.clone(), result.clone())? {
-                    break;
-                }
-                let term = self.structural_unfold_rule(name)?.ok_or_else(stuck)?;
-                self.unfold_binder_step(syntax, &current, term)?
-                    .ok_or_else(stuck)?
-            } else {
-                if slots.len() > 1 && self.coercion_kernel_eq(call.clone(), expanded.clone())? {
-                    continue;
-                }
-                let evidence = match equation {
-                    Some(evidence) => evidence,
-                    None => self.unfold_call_equation(name, &call)?,
-                };
-                let marker = FVarId(self.fresh_name()?);
-                let key = call.allocation_identity();
-                slots.insert(key, Expr::fvar(marker.clone()));
-                let (template, _) = self.transform_subterms(target, |_, term| {
-                    Ok(slots.get(&term.allocation_identity()).cloned())
-                })?;
-                slots.insert(key, expanded);
-                self.conv_congr_arg_step_with_template(
-                    &current,
-                    evidence,
-                    &call,
-                    false,
-                    true,
-                    Some((marker, template)),
-                )?
+            let key = call.allocation_identity();
+            if slots[&key].allocation_identity() != key {
+                // The same open term can occur in more than one scope.
+                continue;
+            }
+            if !call.has_loose_bvars()
+                && slots.len() > 1
+                && self.coercion_kernel_eq(call.clone(), expanded.clone())?
+            {
+                continue;
+            }
+            let evidence = match equation {
+                Some(evidence) => evidence,
+                None => self.unfold_call_equation(name, &call)?,
             };
+            let marker = FVarId(self.fresh_name()?);
+            let variable = Expr::fvar(marker.clone());
+            // Abstract only the selected head under a binder. The motive
+            // keeps its original arguments, including every bound index.
+            // Searching for another redex here could enter a new match.
+            let (pattern, hole) = if call.has_loose_bvars() {
+                let (head, args) = simp_key_spine(&call);
+                (head, args.into_iter().cloned().fold(variable, Expr::app))
+            } else {
+                (&call, variable)
+            };
+            slots.insert(key, hole);
+            let (template, _) = self.transform_subterms(target, |_, term| {
+                Ok(slots.get(&term.allocation_identity()).cloned())
+            })?;
+            slots.insert(key, expanded);
+            let (next, step) = self.conv_congr_arg_step_with_template(
+                &current,
+                evidence,
+                pattern,
+                false,
+                true,
+                Some((marker, template)),
+            )?;
             proof = Some(match proof {
                 None => step,
                 Some(previous) => self.conv_eq_trans(
@@ -702,10 +706,14 @@ impl Context {
             // after unfolding only the opposite side of an equality.
             Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
                 TacticError::UnfoldStuckMatch(name),
-            ))) if name == definition.base.name && !call.has_loose_bvars() => {
+            ))) if name == definition.base.name => {
                 let proof = self.unfold_call_equation(&name, call)?;
-                let (_, _, _, rhs) = equality_target(&self.whnf(&proof.type_)?)
+                let (_, _, _, mut rhs) = equality_target(&proof.type_)
                     .ok_or_else(|| error(TacticError::UnfoldStuckMatch(name)))?;
+                if call.has_loose_bvars() {
+                    let (_, arguments) = simp_key_spine(call);
+                    rhs = arguments.into_iter().cloned().fold(rhs, Expr::app);
+                }
                 (self.instantiate(&rhs)?, Some(proof))
             }
             Err(problem) => return Err(problem),
@@ -723,40 +731,25 @@ impl Context {
         call: &Expr,
     ) -> Result<Typed, NatDefinitionElabError> {
         let stuck = || error(TacticError::UnfoldStuckMatch(name.clone()));
-        let rule = self.structural_unfold_rule(name)?.ok_or_else(stuck)?;
-        let matched = self
-            .instantiate_rewrite_rule_occs(rule, call, false, false, &[], &RewriteOccs::All)?
-            .ok_or_else(stuck)?;
-        if !matched.premises.is_empty() || !self.rewrite_same(&matched.occurrence, call)? {
+        let mut rule = self.structural_unfold_rule(call)?.ok_or_else(stuck)?;
+        let (head, arguments) = simp_key_spine(call);
+        let pattern = if call.has_loose_bvars() {
+            head
+        } else {
+            for argument in arguments {
+                let ExprNode::ForallE { body, .. } = rule.type_.node() else {
+                    return Err(stuck());
+                };
+                rule.type_ = self.substitute(body, argument)?;
+                rule.value = Expr::app(rule.value, argument.clone());
+            }
+            call
+        };
+        let (_, _, lhs, _) = equality_target(&rule.type_).ok_or_else(stuck)?;
+        if !self.rewrite_same(&lhs, pattern)? {
             return Err(stuck());
         }
-        Ok(matched.rule)
-    }
-
-    // Open the binder with fresh locals and lift the pointwise equation
-    // through the simplifier's existing forall_congr and funext proofs.
-    fn unfold_binder_step(
-        &mut self,
-        syntax: &Syntax,
-        current: &Expr,
-        term: Typed,
-    ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
-        let rule = SimpRule::Explicit(RewriteRule {
-            syntax,
-            reverse: false,
-            post: true,
-            global: None,
-            occs: RewriteOccs::All,
-            preelaborated: Some(Arc::new(PreelaboratedSimpRule {
-                fvars: collect_expr_fvars(&[&term.value, &term.type_]),
-                keys: [None, None],
-                term,
-            })),
-        });
-        let Some(step) = self.simp_binder_rule(current, &rule, &[])? else {
-            return Ok(None);
-        };
-        Ok(equality_target(&step.type_).map(|(_, _, _, next)| (next, step.value)))
+        Ok(rule)
     }
 
     fn unfold_selected_recording(

@@ -187,13 +187,22 @@ fn raw_nat(value: u64) -> Expr {
 }
 
 impl Context {
-    /// The pointwise unfolding equation as a rewrite rule. Use an admitted
-    /// theorem only after checking its statement against the recorded matcher.
-    /// Otherwise inline the proof so the enclosing declaration checks it.
+    /// Use a pointwise equation for a closed application. Under binders we
+    /// need equality of the functions so the arguments stay in their scope.
+    /// Reuse an admitted equation only after checking its statement against
+    /// the recorded matcher. Inline any unpublished proof for kernel checking.
     pub(in crate::source) fn structural_unfold_rule(
         &mut self,
-        name: &Name,
+        call: &Expr,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let mut head = call;
+        while let ExprNode::App { f, .. } = head.node() {
+            self.tick()?;
+            head = f;
+        }
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
         let env = self.txn.env.clone();
         let Some(definition) = super::safe_definition(&env, name) else {
             return Ok(None);
@@ -201,25 +210,55 @@ impl Context {
         let Some(companion) = super::structural_matcher(&env, definition)? else {
             return Ok(None);
         };
+        let suffix = if call.has_loose_bvars() {
+            super::Suffix::Unfold
+        } else {
+            super::Suffix::Def
+        };
         let saved = std::mem::take(&mut self.txn.lctx);
-        let result = self.structural_unfold(definition, companion, super::Suffix::Def);
+        let result = self.structural_unfold(definition, companion, suffix);
         self.txn.lctx = saved;
         let declarations = result?;
-        match declarations.as_slice() {
-            [] => self.constant(&Name::str(name.clone(), "eq_def")).map(Some),
-            [Declaration::Thm(theorem)] => {
-                let params = &theorem.base.level_params;
-                let levels = params
-                    .iter()
-                    .map(|_| self.level())
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Some(Typed {
-                    value: self.instantiate_params(&theorem.value, params, &levels)?,
-                    type_: self.instantiate_params(&theorem.base.type_, params, &levels)?,
-                }))
+        let params = &definition.base.level_params;
+        let (value, ty) = match declarations.as_slice() {
+            [] => {
+                let lemma = Name::str(name.clone(), "eq_def");
+                let Some(ConstantInfo::Thm(theorem)) = env.find(&lemma) else {
+                    return Err(scope_error());
+                };
+                (Expr::const_(lemma, levels.to_vec()), &theorem.base.type_)
             }
-            _ => Err(scope_error()),
-        }
+            [Declaration::Thm(theorem)] => {
+                let proof = self.instantiate_params(&theorem.value, params, levels)?;
+                (proof, &theorem.base.type_)
+            }
+            [Declaration::Thm(pointwise), Declaration::Thm(function)] => {
+                // const_unfold refers to eq_def by name. Here neither
+                // theorem has been published, so close that reference.
+                let (proof, replaced) = self.transform_subterms(&function.value, |cx, term| {
+                    let ExprNode::Const { name, levels } = term.node() else {
+                        return Ok(None);
+                    };
+                    if name != &pointwise.base.name {
+                        return Ok(None);
+                    }
+                    cx.instantiate_params(&pointwise.value, params, levels)
+                        .map(Some)
+                })?;
+                if !replaced {
+                    return Err(scope_error());
+                }
+                (
+                    self.instantiate_params(&proof, params, levels)?,
+                    &function.base.type_,
+                )
+            }
+            _ => return Err(scope_error()),
+        };
+        Ok(Some(Typed {
+            value,
+            type_: self.instantiate_params(ty, params, levels)?,
+        }))
     }
 
     fn head(&self, expr: &Expr) -> Head {

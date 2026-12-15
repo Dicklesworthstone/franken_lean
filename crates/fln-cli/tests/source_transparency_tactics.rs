@@ -101,6 +101,7 @@ theorem inContext (n x y : Nat) (h : down n x = y) : down n x = y := by
   unfold down at h ⊢
   exact h
 theorem under : ∀ y : Nat, down 0 y = y := by unfold down; intro y; rfl
+theorem underTwo : ∀ x y : Nat, down x y = down x y := by unfold down; intro x y; rfl
 theorem decl (x : Nat) : (fun a : Nat => down 0 a) x = x := by unfold down; rfl
 theorem overlap (y : Nat) : down 0 (down 0 y) = down 0 y := by unfold down; unfold down; rfl
 theorem twoLocal (x y z : Nat) (h : down 0 x = y) (k : down 0 y = z) : x = z := by
@@ -260,6 +261,24 @@ fn transparency_scopes_unfold_what_the_pin_unfolds() {
 
 /// `(file, program, this engine's reason)`: programs the pin rejects.
 const REFUSED: &[(&str, &str, &str)] = &[
+    // The written match contains two calls under a branch binder. Unfold
+    // both, leaving the recursive calls in the newly exposed match alone.
+    // Refusing an unsupported tactic here is different from failing rfl.
+    (
+        "NestedStructuralUnfold.lean",
+        r#"prelude
+import Init.Data.List.Basic
+def fib : Nat → Nat
+  | 0 => 0
+  | 1 => 1
+  | n+2 => fib n + fib (n+1)
+theorem matches (n : Nat) : fib n = (match n with
+  | 0 => 0
+  | 1 => 1
+  | x+2 => fib x + fib (x+1)) := by unfold fib; rfl
+"#,
+        "elaboration refused source: source conversion refused: terms are not definitionally equal (not_def_eq)",
+    ),
     (
         r#"OffsetUnderflow.lean"#,
         r#"prelude

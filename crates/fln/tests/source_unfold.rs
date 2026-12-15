@@ -241,6 +241,26 @@ fn unfold_exposes_the_equation_when_the_match_does_not_reduce() {
     );
     let recorded = check(&prelude, source);
     reject(&recorded, invalid);
+    check(
+        &recorded,
+        "theorem under : ∀ n : Nat, fib n = fib n := by unfold fib; intro n; rfl
+theorem useMatch (g : Nat → Nat)
+    (h : ∀ n : Nat, (match n with | 0 => 0 | 1 => 1 | k+2 => fib k + fib (k+1)) = g n) :
+    ∀ n : Nat, fib n = g n := by
+  unfold fib
+  exact h
+theorem lam : (fun n => fib n) = (fun n => fib n) := by unfold fib; rfl",
+    );
+    reject(
+        &recorded,
+        "theorem bad (g : Nat → Nat)
+    (h : ∀ n : Nat, (match n with | 0 => 0 | 1 => 1 | k+2 => fib k + fib (k+1)) = g n) :
+    ∀ n : Nat, fib n = g n := by exact h",
+    );
+    reject(
+        &recorded,
+        "theorem bad : ∀ n : Nat, fib n = n := by unfold fib; intro n; rfl",
+    );
     // The written match must generalize h, which depends on n. Its
     // motive differs from the equation matcher produced in h's type.
     reject(
