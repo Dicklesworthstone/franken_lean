@@ -43,7 +43,13 @@ pub struct NamedSimpEntry {
 /// - `method_specs_simp` (`Lean/Meta/MethodSpecs.lean`)
 /// - `bitvec_to_nat` (`Lean/Elab/Tactic/Omega/Frontend.lean:712`)
 /// - `bool_to_prop` (`Lean/Elab/Tactic/BoolToPropSimps.lean:16`)
-const BUILTIN_NAMED_SIMP_SETS: [&str; 3] = ["method_specs_simp", "bitvec_to_nat", "bool_to_prop"];
+/// - `push_cast` (`Lean/Meta/Tactic/NormCast.lean:98`)
+const BUILTIN_NAMED_SIMP_SETS: [&str; 4] = [
+    "method_specs_simp",
+    "bitvec_to_nat",
+    "bool_to_prop",
+    "push_cast",
+];
 
 /// Only names whose builtin attribute has an implemented native meaning are
 /// exposed. A spelling which has not been registered is not an empty simp set.
@@ -55,9 +61,19 @@ pub fn is_set(name: &Name) -> bool {
         )
 }
 
+/// Whether `name` is permitted inside the named-simp journal, including the
+/// internal `norm_cast` simp sets (`_norm_cast_up`, `_norm_cast_down`, `_norm_cast_squash`)
+/// which are not exposed as user-facing `simp [...]` attribute names.
+pub fn is_journal_set(name: &Name) -> bool {
+    is_set(name) || super::norm_cast::is_internal_journal_set(name)
+}
+
 pub(super) fn attribute(
     syntax: &Syntax,
 ) -> Result<Option<Registration>, crate::NatDefinitionElabError> {
+    if let Some(norm_cast) = super::norm_cast::parse_norm_cast_registration(syntax)? {
+        return Ok(Some(norm_cast));
+    }
     use crate::source::*;
     let instance = expect_node(
         syntax,
@@ -279,7 +295,7 @@ fn decode(payload: &[u8]) -> Result<Row<'_>, SimpSetError> {
         return Err(SimpSetError::Malformed);
     }
     let set = crate::instances::read_name(&mut bytes).map_err(codec)?;
-    if !is_set(&set) {
+    if !is_journal_set(&set) {
         return Err(SimpSetError::Malformed);
     }
     let namespace = match take(&mut bytes, 1)?[0] {
@@ -374,7 +390,7 @@ pub fn capture(
     registration: &Registration,
     namespace: &Name,
 ) -> Result<(Environment, Vec<LocalRegistration>), SimpSetError> {
-    if !is_set(&registration.set) {
+    if !is_journal_set(&registration.set) {
         return Err(SimpSetError::Malformed);
     }
     if registration.scope == AttributeScope::Scoped && namespace.is_anonymous() {
@@ -514,7 +530,7 @@ impl ActiveScopes {
         env: &Environment,
         registration: LocalRegistration,
     ) -> Result<(), SimpSetError> {
-        if !is_set(&registration.set) {
+        if !is_journal_set(&registration.set) {
             return Err(SimpSetError::Malformed);
         }
         validate_journal(env)?;
@@ -566,7 +582,7 @@ impl ActiveScopes {
         set: &Name,
         declaration: &Name,
     ) -> Result<(), SimpSetError> {
-        if !is_set(set) {
+        if !is_journal_set(set) {
             return Err(SimpSetError::Malformed);
         }
         validate_journal(env)?;
@@ -816,7 +832,7 @@ pub fn read_with_erased(
     scope: &SourceScope,
     set: &Name,
 ) -> Result<(Vec<NamedSimpEntry>, BTreeSet<Name>), SimpSetError> {
-    if !is_set(set) {
+    if !is_journal_set(set) {
         return Err(SimpSetError::Malformed);
     }
     scope.named_simp.validate_prefix(env)?;

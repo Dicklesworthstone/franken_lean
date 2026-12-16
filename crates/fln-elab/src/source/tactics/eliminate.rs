@@ -28,6 +28,7 @@ struct Alternative<'a> {
     whole: Option<Name>,
     nat_offset: bool,
     nat_lit_zero: bool,
+    int_nat_cast: bool,
 }
 #[derive(Clone, Copy)]
 pub(super) enum PreTacticBody<'a> {
@@ -516,6 +517,45 @@ impl Context {
         )
     }
 
+    /// Build `@Nat.cast.{0} Int instNatCastInt n` for an `Int.ofNat n` constructor
+    /// value when the written match pattern was `(n : Nat)` or `Nat.cast n`.
+    pub(in crate::source) fn int_nat_cast_expr(&self, ctor: &Expr) -> Option<Expr> {
+        let ExprNode::App { f, a: field } = ctor.node() else {
+            return None;
+        };
+        if !matches!(
+            f.node(),
+            ExprNode::Const { name, levels }
+                if *name == Name::from_components(["Int", "ofNat"]) && levels.is_empty()
+        ) {
+            return None;
+        }
+        let int_name = Name::from_components(["Int"]);
+        let nat_cast_name = Name::from_components(["Nat", "cast"]);
+        let inst_nat_cast_int_name = Name::from_components(["instNatCastInt"]);
+        if !matches!(self.txn.env.find(&int_name), Some(ConstantInfo::Induct(_)))
+            || self
+                .txn
+                .env
+                .find(&nat_cast_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 1)
+            || self
+                .txn
+                .env
+                .find(&inst_nat_cast_int_name)
+                .is_none_or(|c| !c.constant_val().level_params.is_empty())
+        {
+            return None;
+        }
+        let int = Expr::const_(int_name, Vec::new());
+        let inst = Expr::const_(inst_nat_cast_int_name, Vec::new());
+        Some(
+            [int, inst, field.clone()]
+                .into_iter()
+                .fold(Expr::const_(nat_cast_name, vec![Level::zero()]), Expr::app),
+        )
+    }
+
     fn elimination_branch(
         &mut self,
         mut branch: ProofGoal,
@@ -637,6 +677,11 @@ impl Context {
             && constructor.base.name == Name::from_components(["Nat", "zero"])
         {
             self.nat_zero_expr().unwrap_or_else(|| ctor.clone())
+        } else if alternative.is_some_and(|alt| alt.int_nat_cast)
+            && constructor.base.name == Name::from_components(["Int", "ofNat"])
+        {
+            self.int_nat_cast_expr(&ctor)
+                .unwrap_or_else(|| ctor.clone())
         } else {
             ctor.clone()
         };
@@ -1863,9 +1908,11 @@ impl Context {
             match_positions = Some((positions, fallback_position));
             let nat_succ_name = Name::from_components(["Nat", "succ"]);
             let nat_zero_name = Name::from_components(["Nat", "zero"]);
+            let int_of_nat_name = Name::from_components(["Int", "ofNat"]);
             for (ctor, (fields, body)) in patterns.constructors {
                 let nat_offset = patterns.nat_offset_succ && ctor == nat_succ_name;
                 let nat_lit_zero = patterns.nat_lit_zero && ctor == nat_zero_name;
+                let int_nat_cast = patterns.int_nat_cast && ctor == int_of_nat_name;
                 scripts.insert(
                     ctor,
                     Alternative {
@@ -1890,6 +1937,7 @@ impl Context {
                         whole: None,
                         nat_offset,
                         nat_lit_zero,
+                        int_nat_cast,
                     },
                 );
             }
@@ -1901,6 +1949,7 @@ impl Context {
                 whole,
                 nat_offset: false,
                 nat_lit_zero: false,
+                int_nat_cast: false,
             });
         }
         for row in rows {
@@ -1976,6 +2025,7 @@ impl Context {
                         whole: None,
                         nat_offset: false,
                         nat_lit_zero: false,
+                        int_nat_cast: false,
                     });
                     continue;
                 }
@@ -2030,6 +2080,7 @@ impl Context {
                             whole: None,
                             nat_offset: false,
                             nat_lit_zero: false,
+                            int_nat_cast: false,
                         },
                     )
                     .is_some()

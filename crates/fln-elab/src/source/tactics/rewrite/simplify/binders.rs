@@ -47,7 +47,7 @@ impl Context {
         target_index: Option<&SimpTargetIndex>,
         binder_only: bool,
     ) -> Result<Option<(Typed, Expr, bool, SimpPlace)>, NatDefinitionElabError> {
-        if matches!(rule, SimpRule::Discharger(_)) {
+        if matches!(rule, SimpRule::Discharger(_) | SimpRule::LocalAssumption) {
             return Ok(None);
         }
         // A rewrite at a node is already chosen: one beneath a binder or by `+arith` comes later.
@@ -1089,6 +1089,7 @@ impl Context {
                                 rule,
                                 SimpRule::SetBoundary(_)
                                     | SimpRule::Discharger(_)
+                                    | SimpRule::LocalAssumption
                                     | SimpRule::AutoUnfold(_)
                                     | SimpRule::Simprocs(_)
                                     | SimpRule::Conditional { .. }

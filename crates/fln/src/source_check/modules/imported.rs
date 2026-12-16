@@ -258,6 +258,10 @@ pub struct SourceMetadataReport {
     pub deferred_simps: usize,
     /// Validated named method-specification entries, retaining dormant scopes.
     pub method_specs_simps: usize,
+    pub norm_cast_up_simps: usize,
+    pub norm_cast_down_simps: usize,
+    pub norm_cast_squash_simps: usize,
+    pub push_cast_simps: usize,
     pub uninterpreted: Vec<Name>,
 }
 
@@ -1307,6 +1311,10 @@ fn prepare_source_metadata_view<'artifact>(
             Name::from_components(metadata::EXT_EXTENSION.split('.')),
             metadata::original_const_kind_extension_name(),
             Name::from_components(metadata::CONGR_EXTENSION.split('.')),
+            Name::from_components(metadata::NORM_CAST_UP_EXTENSION.split('.')),
+            Name::from_components(metadata::NORM_CAST_DOWN_EXTENSION.split('.')),
+            Name::from_components(metadata::NORM_CAST_SQUASH_EXTENSION.split('.')),
+            Name::from_components(metadata::PUSH_CAST_EXTENSION.split('.')),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1408,6 +1416,10 @@ fn prepare_source_metadata_view<'artifact>(
             activated_simps: 0,
             deferred_simps: 0,
             method_specs_simps: 0,
+            norm_cast_up_simps: 0,
+            norm_cast_down_simps: 0,
+            norm_cast_squash_simps: 0,
+            push_cast_simps: 0,
             pp_anonymous_constructor: 0,
             pp_nodot: 0,
             app_unexpanders: 0,
@@ -1530,6 +1542,10 @@ fn prepare_source_metadata_view<'artifact>(
                     38 => report.custom_eliminators = entries.len(),
                     39 => report.exts = entries.len(),
                     41 => report.congrs = entries.len(),
+                    42 => report.norm_cast_up_simps = entries.len(),
+                    43 => report.norm_cast_down_simps = entries.len(),
+                    44 => report.norm_cast_squash_simps = entries.len(),
+                    45 => report.push_cast_simps = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1723,7 +1739,13 @@ impl Engine {
             structures::Scopes::new(&checked, &decoded.structures, limits.metadata.max_objects)?;
         let simp_rows = decoded.simps;
         let meta_rows = decoded.meta;
-        let named_simp_rows = decoded.method_specs_simps;
+        let named_simp_rows = simp::NamedSimpRows {
+            method_specs_simps: decoded.method_specs_simps,
+            norm_cast_up_simps: decoded.norm_cast_up_simps,
+            norm_cast_down_simps: decoded.norm_cast_down_simps,
+            norm_cast_squash_simps: decoded.norm_cast_squash_simps,
+            push_cast_simps: decoded.push_cast_simps,
+        };
         let mut structure_rows = decoded.structures.into_iter();
         let mut classes = decoded.classes.into_iter();
         let mut instances = decoded.instances.into_iter();

@@ -55,6 +55,7 @@ impl Context {
             rule,
             SimpRule::Local(_)
                 | SimpRule::Discharger(_)
+                | SimpRule::LocalAssumption
                 | SimpRule::Ac
                 | SimpRule::Arith
                 | SimpRule::Decide

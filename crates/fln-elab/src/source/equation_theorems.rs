@@ -192,6 +192,110 @@ fn local_matcher(env: &Environment, name: &Name) -> bool {
     matches!(super::matcher::journal::find(env, name), Ok(Some(_)))
 }
 
+/// Whether `value` applies a matcher whose discriminants include a top-level
+/// definition parameter, matching Lean 4's `findMatchToSplit?`
+/// (`Lean/Elab/PreDefinition/Eqns.lean:250-259`). A definition whose `match`
+/// scrutinizes only a computed expression (e.g. `Int.subNatNat` matching on
+/// `n - m`) is not split by `mkEqns`; its sole equation is `f.eq_1 = eq_def`.
+fn applies_splittable_matcher(env: &Environment, value: &Expr) -> bool {
+    let mut body = value;
+    let mut param_depth = 0u32;
+    loop {
+        match body.node() {
+            ExprNode::Lam { body: inner, .. } => {
+                param_depth = param_depth.saturating_add(1);
+                body = inner;
+            }
+            ExprNode::MData { expr: inner, .. } => body = inner,
+            _ => break,
+        }
+    }
+    let mut pending: Vec<(&Expr, u32)> = vec![(body, 0)];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((expr, depth)) = pending.pop() {
+        if !seen.insert((expr.allocation_identity(), depth)) {
+            continue;
+        }
+        match expr.node() {
+            ExprNode::Const { name, .. } if is_matcher_name(name) && local_matcher(env, name) => {
+                // Unapplied local matcher: stay conservative and require split metadata.
+                return true;
+            }
+            ExprNode::App { .. } => {
+                let mut head = expr;
+                let mut args = Vec::new();
+                while let ExprNode::App { f, a } = head.node() {
+                    args.push(a);
+                    head = f;
+                }
+                args.reverse();
+                let mut peeled_head = head;
+                while let ExprNode::MData { expr: inner, .. } = peeled_head.node() {
+                    peeled_head = inner;
+                }
+                if let ExprNode::Const { name, .. } = peeled_head.node()
+                    && is_matcher_name(name)
+                    && local_matcher(env, name)
+                {
+                    let splittable = match super::matcher::journal::find(env, name) {
+                        Ok(Some(row)) => {
+                            let first_discr = row.num_params + 1;
+                            let end_discr = first_discr.saturating_add(row.num_discrs);
+                            if args.len() < end_discr {
+                                true
+                            } else {
+                                args[first_discr..end_discr].iter().any(|discr| {
+                                    let mut d = *discr;
+                                    while let ExprNode::MData { expr: inner, .. } = d.node() {
+                                        d = inner;
+                                    }
+                                    matches!(d.node(), ExprNode::BVar { idx }
+                                        if *idx >= depth && *idx < depth.saturating_add(param_depth))
+                                })
+                            }
+                        }
+                        _ => true,
+                    };
+                    if splittable {
+                        return true;
+                    }
+                    // Even when this matcher's discriminants are non-parameters, still
+                    // inspect its arguments in case an inner matcher splits a parameter.
+                    for arg in args {
+                        pending.push((arg, depth));
+                    }
+                } else {
+                    pending.push((head, depth));
+                    for arg in args {
+                        pending.push((arg, depth));
+                    }
+                }
+            }
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => {
+                pending.push((binder_type, depth));
+                pending.push((body, depth.saturating_add(1)));
+            }
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => {
+                pending.push((type_, depth));
+                pending.push((value, depth));
+                pending.push((body, depth.saturating_add(1)));
+            }
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                pending.push((expr, depth));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether `value` applies a matcher this engine declared.
 fn applies_local_matcher(env: &Environment, value: &Expr) -> bool {
     let mut pending = vec![value];
@@ -373,9 +477,6 @@ fn unsupported_reason(env: &Environment, declaration: &Name, value: &Expr) -> Op
                 if text.starts_with("WellFounded.") {
                     return Some(Unsupported::Recursive);
                 }
-                if matches!(env.find(name), Some(ConstantInfo::Rec(_))) {
-                    return Some(Unsupported::CompiledMatch);
-                }
                 // A matcher this engine declared is the pin's: its statements cite it.
                 let auxiliary = is_matcher_name(name) && !local_matcher(env, name)
                     || matches!(
@@ -439,7 +540,15 @@ fn unsupported_reason(env: &Environment, declaration: &Name, value: &Expr) -> Op
                 }
                 pending.extend([type_, value, body]);
             }
-            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            ExprNode::MData { data, expr } => {
+                if data.contains(&matching::split_info::key())
+                    || data.contains(&matching::split_info::compiled_match_key())
+                {
+                    return Some(Unsupported::CompiledMatch);
+                }
+                pending.push(expr);
+            }
+            ExprNode::Proj { expr, .. } => pending.push(expr),
             _ => {}
         }
     }
@@ -459,7 +568,6 @@ pub(super) fn compiled_match(env: &Environment, expr: &Expr) -> bool {
         match expr.node() {
             ExprNode::Const { name, .. } => {
                 if internal(name)
-                    || matches!(env.find(name), Some(ConstantInfo::Rec(_)))
                     || (is_matcher_name(name) && !local_matcher(env, name))
                     || matches!(
                         name.leaf_view(),
@@ -505,7 +613,15 @@ pub(super) fn compiled_match(env: &Environment, expr: &Expr) -> bool {
                 }
                 pending.extend([type_, value, body]);
             }
-            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            ExprNode::MData { data, expr } => {
+                if data.contains(&matching::split_info::key())
+                    || data.contains(&matching::split_info::compiled_match_key())
+                {
+                    return true;
+                }
+                pending.push(expr);
+            }
+            ExprNode::Proj { expr, .. } => pending.push(expr),
             _ => {}
         }
     }
@@ -2197,9 +2313,10 @@ pub fn realize(
             },
         ))));
     }
-    // A definition applying its matcher: its equations split the recorded `match`, while
-    // `eq_def` and `eq_unfold` state the value, matcher and all, as the pin's do.
-    if suffix == Suffix::Equation && applies_local_matcher(env, &definition.value) {
+    // A definition applying its matcher on a parameter discriminant: its equations split
+    // the recorded `match`, while `eq_def`, `eq_unfold`, and non-parameter matches (e.g.
+    // `Int.subNatNat`) state the unsplit value, matcher and all, as the pin's `mkEqns` does.
+    if suffix == Suffix::Equation && applies_splittable_matcher(env, &definition.value) {
         return match journal::find(env, &declaration)? {
             Some(record) => context.matched_equations(&definition, &record),
             None => Err(failure(SourceInferenceError::EquationTheorem(Box::new(

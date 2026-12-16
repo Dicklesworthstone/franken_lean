@@ -197,7 +197,7 @@ impl Context {
     // Reserve the cloned context only when a column actually needs a trial.
     // Ordinary identifier lookup runs inside do/match lowering on small stacks.
     // Keep the work charge even when the speculative result is discarded.
-    fn pattern_column_trial(
+    pub(in crate::source) fn pattern_column_trial(
         &mut self,
         probe: impl FnOnce(&mut Self) -> Result<Expr, NatDefinitionElabError>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
@@ -646,6 +646,12 @@ impl Context {
                 continue;
             }
             if let Syntax::Node { kind, args, .. } = syntax {
+                if kind == &parser_kind(&["Term", "flnIntNatCast"])
+                    && let [inner] = args.as_slice()
+                {
+                    pending.push((inner, Some(Name::from_components(["Nat"]))));
+                    continue;
+                }
                 let propagate = kind == &parser_kind(&["Term", "paren"])
                     || kind == &parser_kind(&["Term", "typeAscription"])
                     || kind == &parser_kind(&["Term", "namedPattern"]);
@@ -667,8 +673,7 @@ impl Context {
     ) -> Result<Option<Syntax>, NatDefinitionElabError> {
         let tags = crate::match_pattern::read(&self.txn.env)
             .map_err(scope::executable::match_pattern_error)?;
-        let try_coercions =
-            syntax_has_type_ascription(syntax) && self.has_coercion_class("CoeT")?;
+        let try_coercions = self.has_coercion_class("CoeT")?;
         if tags.is_empty() && !try_coercions {
             return Ok(None);
         }
@@ -733,21 +738,21 @@ impl Context {
                         Some(name) => Some(name),
                         None => self.pattern_dot_constant(head, family.as_ref(), &tags)?,
                     };
-                    if let Some(name) = resolved
-                        && let Some(definition) = self.pattern_definition_in(&name, &tags)?
+                    if let Some(name) = resolved.as_ref()
+                        && let Some(definition) = self.pattern_definition_in(name, &tags)?
                     {
                         let expanded = self.expand_definition_pattern(
                             &definition,
                             &arguments,
                             explicit,
+                            family.as_ref(),
                             &tags,
                         )?;
                         changed = true;
-                        pending.push(Task::Visit(expanded, true, None));
+                        pending.push(Task::Visit(expanded, true, family));
                         continue;
                     }
                     if try_coercions
-                        && syntax.kind() == Some(&parser_kind(&["Term", "typeAscription"]))
                         && let Some(target_family) = family.as_ref()
                         && let Some(ConstantInfo::Induct(induct)) =
                             self.txn.env.find(target_family).cloned()
@@ -756,9 +761,31 @@ impl Context {
                         && induct.base.level_params.is_empty()
                     {
                         let target_ty = Expr::const_(target_family.clone(), Vec::new());
-                        if let Some(expanded) =
-                            self.expand_coercion_pattern(&syntax, &target_ty, target_family, &tags)?
+                        let expanded = if syntax.kind()
+                            == Some(&parser_kind(&["Term", "typeAscription"]))
                         {
+                            self.expand_coercion_pattern(&syntax, &target_ty, target_family, &tags)?
+                        } else if let Some(name) = resolved.as_ref()
+                            && let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(name).cloned()
+                            && ctor.induct != *target_family
+                            && let Some(ConstantInfo::Induct(src_induct)) =
+                                self.txn.env.find(&ctor.induct)
+                            && src_induct.num_params == 0
+                            && src_induct.num_indices == 0
+                            && src_induct.base.level_params.is_empty()
+                        {
+                            let source_ty = Expr::const_(ctor.induct, Vec::new());
+                            self.expand_coercion_pattern_of_type(
+                                &syntax,
+                                &source_ty,
+                                &target_ty,
+                                target_family,
+                                &tags,
+                            )?
+                        } else {
+                            None
+                        };
+                        if let Some(expanded) = expanded {
                             changed = true;
                             pending.push(Task::Visit(expanded, true, Some(target_family.clone())));
                             continue;
@@ -801,13 +828,16 @@ impl Context {
                             pending.push(Task::Visit(head_owned, false, None));
                             continue;
                         }
+                        let int_nat_cast_kind = parser_kind(&["Term", "flnIntNatCast"]);
                         let propagate = kind == parser_kind(&["Term", "paren"])
                             || kind == parser_kind(&["Term", "typeAscription"])
                             || kind == parser_kind(&["Term", "namedPattern"]);
                         pending.push(Task::Build(info, kind.clone(), values.len()));
                         pending.extend(args.into_iter().enumerate().rev().map(|(i, arg)| {
                             let visit = child_is_pattern(&kind, i);
-                            let fam = if visit && propagate {
+                            let fam = if visit && kind == int_nat_cast_kind {
+                                Some(Name::from_components(["Nat"]))
+                            } else if visit && propagate {
                                 family.clone()
                             } else {
                                 None
@@ -873,10 +903,44 @@ impl Context {
         definition: &DefinitionVal,
         arguments: &[&Syntax],
         explicit: bool,
+        family: Option<&Name>,
         tags: &BTreeSet<Name>,
     ) -> Result<Syntax, NatDefinitionElabError> {
         let arguments =
             arguments::normalize_telescope(self, arguments, &definition.base.type_, explicit)?;
+        let has_inst_implicit = {
+            let mut cursor = &definition.base.type_;
+            let mut found = false;
+            for _ in 0..arguments.len() {
+                let ExprNode::ForallE {
+                    binder_info, body, ..
+                } = cursor.node()
+                else {
+                    break;
+                };
+                if *binder_info == BinderInfo::InstImplicit {
+                    found = true;
+                    break;
+                }
+                cursor = body;
+            }
+            found
+        };
+        if has_inst_implicit
+            && let Some(target_family) = family
+            && let Some(ConstantInfo::Induct(induct)) = self.txn.env.find(target_family).cloned()
+            && induct.num_params == 0
+            && induct.num_indices == 0
+            && induct.base.level_params.is_empty()
+            && let Some(rebuilt) = self.expand_polymorphic_definition_pattern(
+                definition,
+                &arguments,
+                target_family,
+                tags,
+            )?
+        {
+            return Ok(rebuilt);
+        }
         let mut symbols = HashMap::new();
         let mut type_ = definition.base.type_.clone();
         let mut value = definition.value.clone();
@@ -936,6 +1000,130 @@ impl Context {
         self.rebuild_constructor_pattern(value, &mut symbols, tags)
     }
 
+    /// Expand a typeclass-polymorphic `@[match_pattern]` definition (e.g.
+    /// `Nat.cast m` against `Int`) by unifying its result type with the target
+    /// inductive family and synthesizing its `[...]` instance arguments before
+    /// reducing to a constructor pattern tree.
+    fn expand_polymorphic_definition_pattern(
+        &mut self,
+        definition: &DefinitionVal,
+        arguments: &[Option<&Syntax>],
+        target_family: &Name,
+        tags: &BTreeSet<Name>,
+    ) -> Result<Option<Syntax>, NatDefinitionElabError> {
+        let target_ty = Expr::const_(target_family.clone(), Vec::new());
+        let mut symbols = HashMap::new();
+        let mut trial = self.clone();
+        let resolved = (|| -> Result<Option<Expr>, NatDefinitionElabError> {
+            let mut levels = Vec::with_capacity(definition.base.level_params.len());
+            for _ in &definition.base.level_params {
+                levels.push(trial.level()?);
+            }
+            let mut type_ = trial.instantiate_params(
+                &definition.base.type_,
+                &definition.base.level_params,
+                &levels,
+            )?;
+            let mut value = trial.instantiate_params(
+                &definition.value,
+                &definition.base.level_params,
+                &levels,
+            )?;
+            for argument in arguments {
+                trial.tick()?;
+                let ExprNode::ForallE {
+                    binder_info,
+                    binder_type,
+                    body,
+                    ..
+                } = type_.node()
+                else {
+                    return Ok(None);
+                };
+                let (binder_info, binder_type, body) =
+                    (*binder_info, binder_type.clone(), body.clone());
+                let expression = if argument.is_none() && binder_info == BinderInfo::InstImplicit {
+                    trial.instance_hole(binder_type)?
+                } else if argument.is_none() && binder_info != BinderInfo::Default {
+                    trial.hole(binder_type)?
+                } else {
+                    let natural = argument.and_then(|syntax| {
+                        if syntax.kind() != Some(&Name::from_components(["num"])) {
+                            return None;
+                        }
+                        let Syntax::Node { args, .. } = syntax else {
+                            return None;
+                        };
+                        let [Syntax::Atom { val, .. }] = args.as_slice() else {
+                            return None;
+                        };
+                        decode_natural(val).ok()
+                    });
+                    let natural = if natural.is_some()
+                        && trial.definition_pattern_whnf(&binder_type, tags)? == nat_const()
+                    {
+                        natural
+                    } else {
+                        None
+                    };
+                    if let Some(natural) = natural {
+                        Expr::lit(natural)
+                    } else {
+                        let id = FVarId(trial.fresh_name()?);
+                        trial.txn.lctx.add_param(
+                            id.clone(),
+                            Name::from_components(["_fln_def_pat"]),
+                            binder_type,
+                            binder_info,
+                        );
+                        symbols.insert(
+                            id.clone(),
+                            Symbol {
+                                source: argument
+                                    .map(|syntax| trial.copy_pattern_syntax(syntax))
+                                    .transpose()?,
+                                accessible: binder_info == BinderInfo::Default,
+                                used: false,
+                            },
+                        );
+                        Expr::fvar(id)
+                    }
+                };
+                type_ = trial.substitute(&body, &expression)?;
+                value = Expr::app(value, expression);
+            }
+            trial.constrain_type(&type_, &target_ty)?;
+            trial.resolve_instances(false)?;
+            trial.flush(false)?;
+            let value = trial.instantiate(&value)?;
+            if value.has_expr_mvar() || value.has_level_mvar() {
+                return Ok(None);
+            }
+            Ok(Some(value))
+        })();
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        let value = match resolved {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(None),
+            Err(problem) if tactics::backtrack::recoverable(&problem) => return Ok(None),
+            Err(problem) => return Err(problem),
+        };
+        let rebuilt = self.rebuild_constructor_pattern(value, &mut symbols, tags)?;
+        let rebuilt = if definition.base.name == Name::from_components(["Nat", "cast"])
+            && target_family == &Name::from_components(["Int"])
+            && self
+                .txn
+                .env
+                .find(&Name::from_components(["instNatCastInt"]))
+                .is_some()
+        {
+            wrap_int_nat_cast_pattern(rebuilt)
+        } else {
+            rebuilt
+        };
+        Ok(Some(rebuilt))
+    }
+
     /// Expand a type-ascribed pattern `(p : S)` against an expected target type
     /// `target_ty` (with inductive family `target_family`) when `S` differs from
     /// `target_family` and a registered `CoeT` coercion `S → target_ty` reduces
@@ -957,7 +1145,18 @@ impl Context {
         let Some(ascribed_ty) = self.pattern_column_trial(|trial| trial.type_term(ty_stx))? else {
             return Ok(None);
         };
-        if self.inductive_family_of_type(&ascribed_ty)? == Some(target_family.clone()) {
+        self.expand_coercion_pattern_of_type(syntax, &ascribed_ty, target_ty, target_family, tags)
+    }
+
+    pub(in crate::source) fn expand_coercion_pattern_of_type(
+        &mut self,
+        syntax: &Syntax,
+        source_ty: &Expr,
+        target_ty: &Expr,
+        target_family: &Name,
+        tags: &BTreeSet<Name>,
+    ) -> Result<Option<Syntax>, NatDefinitionElabError> {
+        if self.inductive_family_of_type(source_ty)? == Some(target_family.clone()) {
             return Ok(None);
         }
         let id = FVarId(self.fresh_name()?);
@@ -965,14 +1164,14 @@ impl Context {
             trial.txn.lctx.add_param(
                 id.clone(),
                 Name::from_components(["_fln_coe_pat"]),
-                ascribed_ty.clone(),
+                source_ty.clone(),
                 BinderInfo::Default,
             );
             let var = Expr::fvar(id.clone());
             let typed = trial.coerce_expected(
                 Typed {
                     value: var,
-                    type_: ascribed_ty.clone(),
+                    type_: source_ty.clone(),
                 },
                 target_ty,
             )?;
@@ -989,6 +1188,13 @@ impl Context {
         {
             return Ok(None);
         }
+        let wrap_int_nat_cast = target_family == &Name::from_components(["Int"])
+            && is_nat_cast_to_int(&value)
+            && self
+                .txn
+                .env
+                .find(&Name::from_components(["instNatCastInt"]))
+                .is_some();
         let mut symbols = HashMap::new();
         symbols.insert(
             id.clone(),
@@ -999,7 +1205,13 @@ impl Context {
             },
         );
         match self.rebuild_constructor_pattern(value, &mut symbols, tags) {
-            Ok(rebuilt) if symbols.get(&id).is_some_and(|s| s.used) => Ok(Some(rebuilt)),
+            Ok(rebuilt) if symbols.get(&id).is_some_and(|s| s.used) => {
+                Ok(Some(if wrap_int_nat_cast {
+                    wrap_int_nat_cast_pattern(rebuilt)
+                } else {
+                    rebuilt
+                }))
+            }
             Ok(_) => Ok(None),
             Err(NatDefinitionElabError::Inference(SourceInferenceError::Match(
                 matching::MatchError::UnsupportedDefinitionPattern(_)
@@ -1201,6 +1413,43 @@ impl Context {
         }
         values.pop().ok_or_else(invalid)
     }
+}
+
+fn is_nat_cast_to_int(expr: &Expr) -> bool {
+    let (head, args) = operators::spine(expr);
+    matches!(
+        head.node(),
+        ExprNode::Const { name, .. } if *name == Name::from_components(["Nat", "cast"])
+    ) && args.len() == 3
+        && matches!(
+            args[0].node(),
+            ExprNode::Const { name, .. } if *name == Name::from_components(["Int"])
+        )
+        && matches!(
+            args[1].node(),
+            ExprNode::Const { name, .. } if *name == Name::from_components(["instNatCastInt"])
+        )
+}
+
+fn wrap_int_nat_cast_pattern(rebuilt: Syntax) -> Syntax {
+    if let Syntax::Node { kind, args, .. } = &rebuilt
+        && *kind == parser_kind(&["Term", "app"])
+        && let [
+            Syntax::Ident { val, .. },
+            Syntax::Node {
+                kind: args_kind,
+                args: app_args,
+                ..
+            },
+        ] = args.as_slice()
+        && *val == Name::from_components(["_root_", "Int", "ofNat"])
+        && *args_kind == Name::from_components(["null"])
+        && let [arg] = app_args.as_slice()
+        && arg.kind() != Some(&parser_kind(&["Term", "namedArgument"]))
+    {
+        return Syntax::node(parser_kind(&["Term", "flnIntNatCast"]), vec![arg.clone()]);
+    }
+    rebuilt
 }
 
 fn syntax_has_type_ascription(syntax: &Syntax) -> bool {

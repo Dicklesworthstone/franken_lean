@@ -37,7 +37,7 @@ pub fn import_rules(
             }
             _ => {}
         }
-        if !is_set(&imported.set) {
+        if !is_journal_set(&imported.set) {
             return Err(SimpSetError::Malformed);
         }
         let row = LocalRegistration {

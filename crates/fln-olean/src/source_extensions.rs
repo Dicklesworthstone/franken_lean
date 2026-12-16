@@ -54,6 +54,11 @@ pub use parser_attributes::{
 mod simp;
 pub use simp::{SimpEntry, SimpKind, SimpTheorem};
 
+pub const NORM_CAST_UP_EXTENSION: &str = "Lean.Meta.NormCast.normCastExt.up";
+pub const NORM_CAST_DOWN_EXTENSION: &str = "Lean.Meta.NormCast.normCastExt.down";
+pub const NORM_CAST_SQUASH_EXTENSION: &str = "Lean.Meta.NormCast.normCastExt.squash";
+pub const PUSH_CAST_EXTENSION: &str = "Lean.Meta.NormCast.pushCastExt";
+
 /// The pin's module-private simp-extension identity. The registration initializer
 /// in `stage0/stdlib/Lean/Meta/MethodSpecs.c` passes its `closed__4` name to
 /// `registerSimpAttr`: the private module prefix, a numeric zero, then
@@ -323,6 +328,14 @@ pub struct SourceExtensions {
     /// Named method-specification rules, kept separate from the default set.
     /// Decoding records metadata; it does not activate or admit these rules.
     pub method_specs_simps: Vec<SimpEntry>,
+    /// `norm_cast` upward/elim rules (`Lean.Meta.NormCast.normCastExt.up`).
+    pub norm_cast_up_simps: Vec<SimpEntry>,
+    /// `norm_cast` downward rules (`Lean.Meta.NormCast.normCastExt.down`).
+    pub norm_cast_down_simps: Vec<SimpEntry>,
+    /// `norm_cast` squash rules (`Lean.Meta.NormCast.normCastExt.squash`).
+    pub norm_cast_squash_simps: Vec<SimpEntry>,
+    /// `push_cast` simp attribute rules (`Lean.Meta.NormCast.pushCastExt`).
+    pub push_cast_simps: Vec<SimpEntry>,
     pub aliases: Vec<AliasEntry>,
     /// `protected` declarations (the pin's `protectedExt`): each entry names one
     /// declaration its own module tagged. A name tagged twice is refused.
@@ -1032,6 +1045,10 @@ fn decode_batch(
         name(NO_CONFUSION_EXTENSION),
         name(format::EXT_EXTENSION),
         name(format::CONGR_EXTENSION),
+        name(NORM_CAST_UP_EXTENSION),
+        name(NORM_CAST_DOWN_EXTENSION),
+        name(NORM_CAST_SQUASH_EXTENSION),
+        name(PUSH_CAST_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -1338,6 +1355,10 @@ fn decode_batch(
                 }
                 43 => out.exts.push(reader.ext(&obj)?),
                 44 => out.congrs.push(reader.congr(&obj)?),
+                45 => out.norm_cast_up_simps.push(reader.simp(&obj)?),
+                46 => out.norm_cast_down_simps.push(reader.simp(&obj)?),
+                47 => out.norm_cast_squash_simps.push(reader.simp(&obj)?),
+                48 => out.push_cast_simps.push(reader.simp(&obj)?),
                 _ => unreachable!("unknown selected extension family"),
             }
         }

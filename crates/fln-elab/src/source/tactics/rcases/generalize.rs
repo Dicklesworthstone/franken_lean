@@ -35,7 +35,7 @@ impl Context {
             }
             let marker = FVarId(self.fresh_name()?);
             let (body, _) =
-                self.rewrite_template(&target, &term.value, &Expr::fvar(marker.clone()))?;
+                self.kabstract_template(&target, &term.value, &Expr::fvar(marker.clone()))?;
             target = Expr::forall_e(
                 name.clone(),
                 term.type_.clone(),

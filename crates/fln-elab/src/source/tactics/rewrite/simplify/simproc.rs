@@ -39,7 +39,9 @@ use super::arith::{
 };
 use super::*;
 use crate::source::instances::nonmatch;
+use fln_bignum::int::BigInt;
 use fln_bignum::nat::BigNat;
+use std::cmp::Ordering;
 
 /// `exponentiation.threshold`'s default, read by `Nat.reducePow`'s `checkExponent`.
 const EXPONENT_THRESHOLD: u64 = 256;
@@ -84,10 +86,38 @@ pub(super) enum NatSimproc {
     UInt32ToNat,
     UInt64ToNat,
     FinIsValue,
+    IntNeg,
+    IntAdd,
+    IntMul,
+    IntSub,
+    IntDiv,
+    IntMod,
+    IntTDiv,
+    IntTMod,
+    IntFDiv,
+    IntFMod,
+    IntBdiv,
+    IntBmod,
+    IntPow,
+    IntLt,
+    IntLe,
+    IntGt,
+    IntGe,
+    IntEq,
+    IntNe,
+    IntBEq,
+    IntBNe,
+    IntAbs,
+    IntToNat,
+    IntNegSucc,
+    IntOfNat,
+    IntDvd,
+    IntNatCast,
+    IntNatCastPrime,
 }
 
 /// Each procedure with its declaration name, in the enumeration's order.
-const PROCEDURES: [(NatSimproc, &str); 37] = [
+const PROCEDURES: [(NatSimproc, &str); 65] = [
     (NatSimproc::Succ, "Nat.reduceSucc"),
     (NatSimproc::Add, "Nat.reduceAdd"),
     (NatSimproc::Mul, "Nat.reduceMul"),
@@ -125,6 +155,34 @@ const PROCEDURES: [(NatSimproc, &str); 37] = [
     (NatSimproc::UInt32ToNat, "UInt32.reduceToNat"),
     (NatSimproc::UInt64ToNat, "UInt64.reduceToNat"),
     (NatSimproc::FinIsValue, "Fin.isValue"),
+    (NatSimproc::IntNeg, "Int.reduceNeg"),
+    (NatSimproc::IntAdd, "Int.reduceAdd"),
+    (NatSimproc::IntMul, "Int.reduceMul"),
+    (NatSimproc::IntSub, "Int.reduceSub"),
+    (NatSimproc::IntDiv, "Int.reduceDiv"),
+    (NatSimproc::IntMod, "Int.reduceMod"),
+    (NatSimproc::IntTDiv, "Int.reduceTDiv"),
+    (NatSimproc::IntTMod, "Int.reduceTMod"),
+    (NatSimproc::IntFDiv, "Int.reduceFDiv"),
+    (NatSimproc::IntFMod, "Int.reduceFMod"),
+    (NatSimproc::IntBdiv, "Int.reduceBdiv"),
+    (NatSimproc::IntBmod, "Int.reduceBmod"),
+    (NatSimproc::IntPow, "Int.reducePow"),
+    (NatSimproc::IntLt, "Int.reduceLT"),
+    (NatSimproc::IntLe, "Int.reduceLE"),
+    (NatSimproc::IntGt, "Int.reduceGT"),
+    (NatSimproc::IntGe, "Int.reduceGE"),
+    (NatSimproc::IntEq, "Int.reduceEq"),
+    (NatSimproc::IntNe, "Int.reduceNe"),
+    (NatSimproc::IntBEq, "Int.reduceBEq"),
+    (NatSimproc::IntBNe, "Int.reduceBNe"),
+    (NatSimproc::IntAbs, "Int.reduceAbs"),
+    (NatSimproc::IntToNat, "Int.reduceToNat"),
+    (NatSimproc::IntNegSucc, "Int.reduceNegSucc"),
+    (NatSimproc::IntOfNat, "Int.reduceOfNat"),
+    (NatSimproc::IntDvd, "Int.reduceDvd"),
+    (NatSimproc::IntNatCast, "Int.reduceNatCast"),
+    (NatSimproc::IntNatCastPrime, "Int.reduceNatCast'"),
 ];
 
 /// The candidate list for an equality keyed on a fixed-width unsigned carrier.
@@ -171,8 +229,8 @@ const BUILDING_BLOCKS: &[&str] = &[
 ];
 
 impl NatSimproc {
-    fn bit(self) -> u64 {
-        1 << self as u32
+    fn bit(self) -> u128 {
+        1u128 << self as u32
     }
 
     /// The procedure the declaration `declaration` names.
@@ -207,13 +265,20 @@ impl NatSimproc {
                 | Self::UInt16Eq
                 | Self::UInt32Eq
                 | Self::UInt64Eq
+                | Self::IntLt
+                | Self::IntLe
+                | Self::IntGt
+                | Self::IntGe
+                | Self::IntEq
+                | Self::IntNe
+                | Self::IntDvd
         )
     }
 }
 
 /// The procedures one call runs, as its `SimprocsArray` holds them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::source) struct NatSimprocs(u64);
+pub(in crate::source) struct NatSimprocs(u128);
 
 impl NatSimprocs {
     /// The default set: every procedure (`Simp.getSimprocs`).
@@ -405,6 +470,38 @@ fn nat_step(value: BigNat) -> ProcedureStep {
         replacement: literal(value),
         proof: Proof::Definitional,
         carrier: nat_type(),
+    }
+}
+
+fn int_type() -> Expr {
+    constant("Int")
+}
+
+/// Floor division/remainder (`Int.fdiv`/`Int.fmod`, `Init/Data/Int/DivMod/Basic.lean:242-279`).
+fn int_fdiv_fmod(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) {
+    if b.is_zero() {
+        return (BigInt::zero(), a.clone());
+    }
+    let (q, r) = a.as_view().div_rem(b.as_view());
+    if !r.is_zero() && (a.is_negative() != b.is_negative()) {
+        (q.sub(&BigInt::from_i64(1)), r.add(b))
+    } else {
+        (q, r)
+    }
+}
+
+/// Balanced division/remainder (`Int.bdiv`/`Int.bmod`, `Init/Data/Int/DivMod/Basic.lean:318-353`).
+fn int_bdiv_bmod(a: &BigInt, m: &BigNat) -> (BigInt, BigInt) {
+    if m.is_zero() {
+        return (BigInt::zero(), a.clone());
+    }
+    let mi = BigInt::from_sign_magnitude(false, m.clone());
+    let (q, r) = a.as_view().ediv_rem(mi.as_view());
+    let half = m.add(&BigNat::from_u64(1)).div(&BigNat::from_u64(2));
+    if r.magnitude() < &half {
+        (q, r)
+    } else {
+        (q.add(&BigInt::from_i64(1)), r.sub(&mi))
     }
 }
 
@@ -799,13 +896,26 @@ impl Context {
         let ExprNode::Const { name: head, .. } = head.node() else {
             return Ok(None);
         };
-        // The keys' type arguments: `Nat`, read as the discrimination tree reads them.
+        // The keys' type arguments: `Nat` / `Int`, read as the discrimination tree reads them.
         let nat = |count: usize| {
             args.len() > count && args[..count].iter().all(|a| is_constant(a, "Nat"))
+        };
+        let int = |count: usize| {
+            args.len() > count && args[..count].iter().all(|a| is_constant(a, "Int"))
         };
         let candidates: &[NatSimproc] = match (head.to_display_string().as_str(), args.len()) {
             ("Nat.succ", 1) => &[Succ],
             ("Nat.gcd", 2) => &[Gcd],
+            ("Int.tdiv", 2) => &[IntTDiv],
+            ("Int.tmod", 2) => &[IntTMod],
+            ("Int.fdiv", 2) => &[IntFDiv],
+            ("Int.fmod", 2) => &[IntFMod],
+            ("Int.bdiv", 2) => &[IntBdiv],
+            ("Int.bmod", 2) => &[IntBmod],
+            ("Int.natAbs", 1) => &[IntAbs],
+            ("Int.toNat", 1) => &[IntToNat],
+            ("Int.negSucc", 1) => &[IntNegSucc],
+            ("Int.ofNat", 1) => &[IntOfNat],
             ("UInt8.ofNat", 1) => &[UInt8OfNat],
             ("UInt16.ofNat", 1) => &[UInt16OfNat],
             ("UInt32.ofNat", 1) => &[UInt32OfNat],
@@ -815,22 +925,42 @@ impl Context {
             ("UInt32.toNat", 1) => &[UInt32ToNat],
             ("UInt64.toNat", 1) => &[UInt64ToNat],
             ("OfNat.ofNat", 3) => &[FinIsValue],
+            ("Neg.neg", 3) if int(1) => &[IntNeg],
             ("HAdd.hAdd", 6) if nat(3) => &[Add],
+            ("HAdd.hAdd", 6) if int(3) => &[IntAdd],
             ("HMul.hMul", 6) if nat(3) => &[Mul],
+            ("HMul.hMul", 6) if int(3) => &[IntMul],
             ("HSub.hSub", 6) if nat(3) => &[Sub, SubDiff],
+            ("HSub.hSub", 6) if int(3) => &[IntSub],
             ("HDiv.hDiv", 6) if nat(3) => &[Div],
+            ("HDiv.hDiv", 6) if int(3) => &[IntDiv],
             ("HMod.hMod", 6) if nat(3) => &[Mod],
+            ("HMod.hMod", 6) if int(3) => &[IntMod],
             ("HPow.hPow", 6) if nat(3) => &[Pow],
+            ("HPow.hPow", 6)
+                if is_constant(args[0], "Int")
+                    && is_constant(args[1], "Nat")
+                    && is_constant(args[2], "Int") =>
+            {
+                &[IntPow]
+            }
             ("HAnd.hAnd", 6) if nat(3) => &[And],
             ("HXor.hXor", 6) if nat(3) => &[Xor],
             ("HOr.hOr", 6) if nat(3) => &[Or],
             ("HShiftLeft.hShiftLeft", 6) if nat(3) => &[ShiftLeft],
             ("HShiftRight.hShiftRight", 6) if nat(3) => &[ShiftRight],
             ("LT.lt", 4) if nat(1) => &[Lt],
+            ("LT.lt", 4) if int(1) => &[IntLt],
             ("GT.gt", 4) if nat(1) => &[Gt],
+            ("GT.gt", 4) if int(1) => &[IntGt],
+            ("GE.ge", 4) if int(1) => &[IntGe],
             ("BEq.beq", 4) if nat(1) => &[BEq, BeqDiff],
+            ("BEq.beq", 4) if int(1) => &[IntBEq],
             ("bne", 4) if nat(1) => &[BNe, BneDiff],
+            ("bne", 4) if int(1) => &[IntBNe],
             ("Eq", 3) if nat(1) => &[EqDiff, CtorEq],
+            ("Eq", 3) if int(1) => &[IntEq, CtorEq],
+            ("Ne", 3) if int(1) => &[IntNe],
             ("Eq", 3) => match uint_eq_candidates(args[0]) {
                 Some(candidates) => candidates,
                 None if visit == Visit::Simp
@@ -855,7 +985,11 @@ impl Context {
                 None => &[CtorEq],
             },
             ("LE.le", 4) if nat(1) => &[LeDiff],
+            ("LE.le", 4) if int(1) => &[IntLe],
             ("Dvd.dvd", 4) if nat(1) => &[Dvd],
+            ("Dvd.dvd", 4) if int(1) => &[IntDvd],
+            ("NatCast.natCast", 3) if int(1) => &[IntNatCast],
+            ("Nat.cast", 3) if int(1) => &[IntNatCastPrime],
             _ => &[],
         };
         for &procedure in candidates {
@@ -1104,6 +1238,200 @@ impl Context {
                 }))
             }
             CtorEq => self.simp_procedure_ctor_eq(node, args[1], args[2]),
+            // Built-in `Int` simprocs (`Lean/Meta/Tactic/Simp/BuiltinSimprocs/Int.lean`).
+            IntNeg => {
+                let arg = without_metadata(args[2]);
+                if let Some(of_nat_args) = application(arg, "OfNat.ofNat", 3) {
+                    if let ExprNode::Lit {
+                        literal: Literal::Nat(n),
+                    } = without_metadata(of_nat_args[1]).node()
+                        && big(n).is_zero()
+                    {
+                        return Ok(Some(ProcedureStep {
+                            replacement: arg.clone(),
+                            proof: Proof::Definitional,
+                            carrier: int_type(),
+                        }));
+                    }
+                    // `-n` for `n > 0` is already in normal form.
+                    return Ok(None);
+                }
+                let Some(v) = self.simp_procedure_int_literal(arg)? else {
+                    return Ok(None);
+                };
+                Ok(self.int_step(v.as_view().neg()))
+            }
+            IntAdd | IntMul | IntSub | IntDiv | IntMod | IntTDiv | IntTMod | IntFDiv | IntFMod => {
+                let (left, right) = if matches!(procedure, IntTDiv | IntTMod | IntFDiv | IntFMod) {
+                    (args[0], args[1])
+                } else {
+                    (args[4], args[5])
+                };
+                let Some(v1) = self.simp_procedure_int_literal(left)? else {
+                    return Ok(None);
+                };
+                let Some(v2) = self.simp_procedure_int_literal(right)? else {
+                    return Ok(None);
+                };
+                let value = match procedure {
+                    IntAdd => v1.as_view().add(v2.as_view()),
+                    IntMul => v1.as_view().mul(v2.as_view()),
+                    IntSub => v1.as_view().sub(v2.as_view()),
+                    IntDiv => v1.as_view().ediv(v2.as_view()),
+                    IntMod => v1.as_view().emod(v2.as_view()),
+                    IntTDiv => v1.as_view().div(v2.as_view()),
+                    IntTMod => v1.as_view().rem(v2.as_view()),
+                    IntFDiv => int_fdiv_fmod(&v1, &v2).0,
+                    IntFMod => int_fdiv_fmod(&v1, &v2).1,
+                    _ => unreachable!(),
+                };
+                Ok(self.int_step(value))
+            }
+            IntBdiv | IntBmod => {
+                let Some(v1) = self.simp_procedure_int_literal(args[0])? else {
+                    return Ok(None);
+                };
+                let Some(v2) = self.simp_procedure_literal(args[1])? else {
+                    return Ok(None);
+                };
+                let (q, r) = int_bdiv_bmod(&v1, &v2);
+                Ok(self.int_step(if procedure == IntBdiv { q } else { r }))
+            }
+            IntPow => {
+                let Some(v1) = self.simp_procedure_int_literal(args[4])? else {
+                    return Ok(None);
+                };
+                let Some(v2) = self.simp_procedure_literal(args[5])? else {
+                    return Ok(None);
+                };
+                if v2 > BigNat::from_u64(EXPONENT_THRESHOLD) {
+                    return Err(error(TacticError::SimprocUnsupported(
+                        "`Int.reducePow` at an exponent above `exponentiation.threshold`, where the pin warns",
+                    )));
+                }
+                let resource = || failure(SourceInferenceError::ResourceLimit);
+                let exponent = v2
+                    .to_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(resource)?;
+                let mag = v1
+                    .magnitude()
+                    .to_owned()
+                    .checked_pow(exponent)
+                    .ok_or_else(resource)?;
+                let negative = v1.is_negative() && (exponent % 2 == 1);
+                Ok(self.int_step(BigInt::from_sign_magnitude(negative, mag)))
+            }
+            IntLt | IntLe | IntGt | IntGe | IntEq | IntNe => {
+                let required = match procedure {
+                    IntLt | IntGt => "Int.decLt",
+                    IntLe | IntGe => "Int.decLe",
+                    IntEq | IntNe => "Int.decEq",
+                    _ => unreachable!(),
+                };
+                if !self.txn.env.contains(&name(required)) {
+                    return Ok(None);
+                }
+                let (left, right) = if matches!(procedure, IntEq | IntNe) {
+                    (args[1], args[2])
+                } else {
+                    (args[2], args[3])
+                };
+                let Some(v1) = self.simp_procedure_int_literal(left)? else {
+                    return Ok(None);
+                };
+                let Some(v2) = self.simp_procedure_int_literal(right)? else {
+                    return Ok(None);
+                };
+                let ord = v1.as_view().cmp(v2.as_view());
+                let value = match procedure {
+                    IntLt => ord == Ordering::Less,
+                    IntLe => ord != Ordering::Greater,
+                    IntGt => ord == Ordering::Greater,
+                    IntGe => ord != Ordering::Less,
+                    IntEq => ord == Ordering::Equal,
+                    IntNe => ord != Ordering::Equal,
+                    _ => unreachable!(),
+                };
+                Ok(Some(ProcedureStep {
+                    replacement: truth(value),
+                    proof: Proof::Decide {
+                        proposition: node.clone(),
+                        value,
+                    },
+                    carrier: proposition(),
+                }))
+            }
+            IntBEq | IntBNe => {
+                let Some(v1) = self.simp_procedure_int_literal(args[2])? else {
+                    return Ok(None);
+                };
+                let Some(v2) = self.simp_procedure_int_literal(args[3])? else {
+                    return Ok(None);
+                };
+                Ok(Some(ProcedureStep {
+                    replacement: boolean((v1 == v2) != (procedure == IntBNe)),
+                    proof: Proof::Definitional,
+                    carrier: constant("Bool"),
+                }))
+            }
+            IntAbs => Ok(self
+                .simp_procedure_int_literal(args[0])?
+                .map(|v| nat_step(v.magnitude().to_owned()))),
+            IntToNat => Ok(self.simp_procedure_int_literal(args[0])?.map(|v| {
+                nat_step(if v.is_negative() {
+                    BigNat::zero()
+                } else {
+                    v.magnitude().to_owned()
+                })
+            })),
+            IntNegSucc => Ok(self.simp_procedure_literal(args[0])?.and_then(|a| {
+                self.int_step(BigInt::from_sign_magnitude(
+                    true,
+                    a.add(&BigNat::from_u64(1)),
+                ))
+            })),
+            IntOfNat => Ok(self
+                .simp_procedure_literal(args[0])?
+                .and_then(|a| self.int_step(BigInt::from_sign_magnitude(false, a)))),
+            IntDvd => {
+                let instance = Expr::const_(name("Int.instDvd"), Vec::new());
+                if !self.simp_procedure_instance(args[1], &instance)? {
+                    return Ok(None);
+                }
+                let Some(a) = self.simp_procedure_int_literal(args[2])? else {
+                    return Ok(None);
+                };
+                let Some(b) = self.simp_procedure_int_literal(args[3])? else {
+                    return Ok(None);
+                };
+                let divides = b.as_view().emod(a.as_view()).is_zero();
+                let lemma_name = if divides {
+                    "Int.dvd_eq_true_of_mod_eq_zero"
+                } else {
+                    "Int.dvd_eq_false_of_mod_ne_zero"
+                };
+                Ok(Some(ProcedureStep {
+                    replacement: truth(divides),
+                    proof: lemma(
+                        lemma_name,
+                        vec![
+                            term(args[2]),
+                            term(args[3]),
+                            Argument::Term(eager_refl_bool_true()),
+                        ],
+                    ),
+                    carrier: proposition(),
+                }))
+            }
+            IntNatCast | IntNatCastPrime => {
+                if !is_constant(without_metadata(args[1]), "instNatCastInt") {
+                    return Ok(None);
+                }
+                Ok(self
+                    .simp_procedure_literal(args[2])?
+                    .and_then(|a| self.int_step(BigInt::from_sign_magnitude(false, a))))
+            }
         }
     }
 
@@ -1343,6 +1671,64 @@ impl Context {
         Ok(self
             .simp_procedure_numeral(arg, type_name)?
             .map(|value| nat_step(BigNat::from_u64(uint_low_bits(&value, mask)))))
+    }
+
+    /// Canonical `ToExpr Int` (`Lean/ToExpr.lean:39-51`): `OfNat.ofNat Int n (instOfNat n)`
+    /// for `n ≥ 0`, or `Neg.neg Int Int.instNegInt (OfNat.ofNat Int |v| (instOfNat |v|))` for `v < 0`.
+    fn int_step(&self, value: BigInt) -> Option<ProcedureStep> {
+        if !self.txn.env.contains(&name("Int")) || !self.txn.env.contains(&name("instOfNat")) {
+            return None;
+        }
+        if value.is_negative()
+            && (!self.txn.env.contains(&name("Neg.neg"))
+                || !self.txn.env.contains(&name("Int.instNegInt")))
+        {
+            return None;
+        }
+        let raw = Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_limbs_le(
+            value.magnitude().limbs_le().to_vec(),
+        )));
+        let carrier = int_type();
+        let pos = apply(
+            Expr::const_(name("OfNat.ofNat"), vec![Level::zero()]),
+            [
+                carrier.clone(),
+                raw.clone(),
+                Expr::app(constant("instOfNat"), raw),
+            ],
+        );
+        let replacement = if value.is_negative() {
+            apply(
+                Expr::const_(name("Neg.neg"), vec![Level::zero()]),
+                [carrier.clone(), constant("Int.instNegInt"), pos],
+            )
+        } else {
+            pos
+        };
+        Some(ProcedureStep {
+            replacement,
+            proof: Proof::Definitional,
+            carrier,
+        })
+    }
+
+    /// `Int.fromExpr?` (`getIntValue?`, `Lean/Meta/LitValues.lean:46-51`): an `OfNat.ofNat Int n _`
+    /// numeral, or `Neg.neg _ _ (OfNat.ofNat Int n _)`.
+    fn simp_procedure_int_literal(
+        &mut self,
+        e: &Expr,
+    ) -> Result<Option<BigInt>, NatDefinitionElabError> {
+        let e = without_metadata(e);
+        if let Some(n) = self.simp_procedure_numeral(e, "Int")? {
+            return Ok(Some(BigInt::from_sign_magnitude(false, n)));
+        }
+        let Some(args) = application(e, "Neg.neg", 3) else {
+            return Ok(None);
+        };
+        let Some(n) = self.simp_procedure_numeral(without_metadata(args[2]), "Int")? else {
+            return Ok(None);
+        };
+        Ok(Some(BigInt::from_sign_magnitude(true, n)))
     }
 
     /// `Nat.fromExpr?` (`getNatValue?`, `src/Lean/Meta/LitValues.lean:36-41`): a raw numeral, or

@@ -216,7 +216,7 @@ fn inline_local_simp_scoping_and_norm_cast_attribute() {
     check_ok(
         &base,
         r#"
-def myTag (n : Nat) : Nat := n
+@[coe] def myTag (n : Nat) : Nat := n
 
 @[norm_cast]
 theorem myTag_eq (n : Nat) : myTag n = n := rfl

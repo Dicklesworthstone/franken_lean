@@ -15,6 +15,7 @@ mod decide;
 mod dsimp;
 mod index_config;
 mod locations;
+mod norm_cast;
 mod simpa;
 mod simproc;
 mod suggest;
@@ -120,6 +121,9 @@ pub(in crate::source) enum SimpRule<'a> {
     /// A per-call proof procedure, never a rewrite candidate. The pin replaces
     /// its default discharger when this syntax is present.
     Discharger(&'a Syntax),
+    /// Discharger-only rule for `norm_cast`: searches local assumptions by defeq
+    /// without rewriting with them (`Lean.Elab.Tactic.NormCast.prove`).
+    LocalAssumption,
     /// The AC tactic's class-directed normalization. It is never part of the
     /// ordinary simp set and selects no user or registered simp theorems.
     Ac,
@@ -170,6 +174,7 @@ impl SimpRule<'_> {
             Self::Local(_)
             | Self::SetBoundary(_)
             | Self::Discharger(_)
+            | Self::LocalAssumption
             | Self::Ac
             | Self::Arith
             | Self::Decide
@@ -754,17 +759,26 @@ impl Context {
                 .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
         }
         let elaborated = (|| -> Result<Option<(Expr, Typed)>, NatDefinitionElabError> {
+            let tactic_start = trial.postponed_tactics.len();
             let term = trial.term(syntax, None)?;
             trial.resolve_instances(false)?;
             trial.resume_postponed_eliminators(false)?;
             trial.flush(false)?;
+            if trial.resume_postponed_tactics_from(tactic_start, false)? {
+                trial.resolve_instances(false)?;
+                trial.flush(false)?;
+            }
             // Mirror Lean 4's `elabSimpTheorem` (`Lean/Elab/Tactic/Simp.lean:241`),
             // which runs default instances (`synthesizeSyntheticMVarsUsingDefault`)
-            // so numeral-polymorphic terms like `congrArg (2^·) j_def` resolve
-            // their default `Nat` instances once instead of staying unindexed.
+            // and postponed synthetic tactics (`postpone := .no`) so numeral-polymorphic
+            // terms and `‹_›` / `by ...` subterms resolve once instead of staying unindexed.
             trial.resolve_instances_with_defaults()?;
             trial.resume_postponed_eliminators(false)?;
             trial.flush(false)?;
+            if trial.resume_postponed_tactics_from(tactic_start, true)? {
+                trial.resolve_instances_with_defaults()?;
+                trial.flush(false)?;
+            }
             let value = trial.instantiate(&term.value)?;
             let type_ = trial.instantiate(&term.type_)?;
             let Some(sort) = trial.known_type(&type_)? else {
@@ -919,7 +933,10 @@ impl Context {
         rule: &SimpRule<'_>,
         target: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
-        if matches!(rule, SimpRule::Discharger(_) | SimpRule::SetBoundary(_)) {
+        if matches!(
+            rule,
+            SimpRule::Discharger(_) | SimpRule::LocalAssumption | SimpRule::SetBoundary(_)
+        ) {
             return Ok(false);
         }
         let Some(type_) = self.registered_simp_type(rule)? else {
@@ -945,7 +962,10 @@ impl Context {
         rule: &SimpRule<'_>,
         target: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
-        if matches!(rule, SimpRule::Discharger(_) | SimpRule::SetBoundary(_)) {
+        if matches!(
+            rule,
+            SimpRule::Discharger(_) | SimpRule::LocalAssumption | SimpRule::SetBoundary(_)
+        ) {
             return Ok(false);
         }
         let SimpRule::Global(entry) = rule else {
@@ -1025,7 +1045,10 @@ impl Context {
         index: Option<&SimpTargetIndex>,
         side: SimpKeySide,
     ) -> bool {
-        if matches!(rule, SimpRule::Discharger(_) | SimpRule::SetBoundary(_)) {
+        if matches!(
+            rule,
+            SimpRule::Discharger(_) | SimpRule::LocalAssumption | SimpRule::SetBoundary(_)
+        ) {
             return false;
         }
         if matches!(
@@ -2083,6 +2106,7 @@ impl Context {
             SimpRule::Arith
             | SimpRule::SetBoundary(_)
             | SimpRule::Discharger(_)
+            | SimpRule::LocalAssumption
             | SimpRule::Ac
             | SimpRule::Decide
             | SimpRule::Conditional { .. }
@@ -3191,6 +3215,13 @@ impl Context {
             return self.simp_tactic_discharge(body, target);
         }
         let target = self.simp_premise_target(target, rules)?;
+        if rules
+            .iter()
+            .any(|rule| matches!(rule, SimpRule::LocalAssumption))
+            && let Some(value) = self.find_local_assumption_proof(&target)?
+        {
+            return Ok(Some(value));
+        }
         if let Some(value) = self.simp_selected_proof(&target, rules)? {
             return Ok(Some(value));
         }
@@ -3380,7 +3411,7 @@ impl Context {
                 group += 1;
                 continue;
             }
-            if matches!(rule, SimpRule::Discharger(_)) {
+            if matches!(rule, SimpRule::Discharger(_) | SimpRule::LocalAssumption) {
                 continue;
             }
             if let SimpRule::Conditional { ite, dite, .. } = rule {

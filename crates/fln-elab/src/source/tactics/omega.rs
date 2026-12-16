@@ -35,6 +35,10 @@ struct Facts {
     fins: HashSet<Expr>,
     /// `min`/`max`/`ite` atoms over `Nat`/`Int` whose branch dichotomy is already queued.
     conditionals: HashSet<Expr>,
+    /// `Int.natAbs a` atoms whose bounds and dichotomy are already queued.
+    nat_abs: HashSet<Expr>,
+    /// `Int.toNat a` atoms whose `max a 0` equality is already queued.
+    to_nats: HashSet<Expr>,
     linear: Vec<(Expr, Expr)>,
     checked_linear_len: usize,
 }
@@ -47,6 +51,8 @@ impl Facts {
             subtractions: HashSet::new(),
             fins: HashSet::new(),
             conditionals: HashSet::new(),
+            nat_abs: HashSet::new(),
+            to_nats: HashSet::new(),
             linear: Vec::new(),
             checked_linear_len: 0,
         }
@@ -1298,6 +1304,93 @@ impl Context {
                     [cond, motive, is_false_proof, is_true_proof, dec],
                 );
                 facts.push(dichotomy, proof)?;
+            }
+            // The pin's `analyzeAtom` (`OmegaM.lean:175-177`) + `Int.natAbs_dichotomy`
+            // (`Init/Omega/Int.lean:133`): emit non-branching `a ≤ ↑a.natAbs` and
+            // `-a ≤ ↑a.natAbs` bounds plus the deferred sign dichotomy.
+            if !value.has_loose_bvars()
+                && let Some(a) = unary(&value, "Int.natAbs")
+                && facts.nat_abs.insert(a.clone())
+            {
+                let cast_abs = apply(constant("Int.ofNat"), [value.clone()]);
+                if self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Int", "le_natAbs"]))
+                {
+                    facts.push(
+                        apply(constant("Int.le"), [a.clone(), cast_abs.clone()]),
+                        apply(constant("Int.le_natAbs"), [a.clone()]),
+                    )?;
+                }
+                if self.txn.env.contains(&Name::from_components([
+                    "Lean",
+                    "Omega",
+                    "Int",
+                    "neg_le_natAbs",
+                ])) {
+                    facts.push(
+                        apply(
+                            constant("Int.le"),
+                            [apply(constant("Int.neg"), [a.clone()]), cast_abs.clone()],
+                        ),
+                        apply(constant("Lean.Omega.Int.neg_le_natAbs"), [a.clone()]),
+                    )?;
+                }
+                if self.txn.env.contains(&Name::from_components([
+                    "Lean",
+                    "Omega",
+                    "Int",
+                    "natAbs_dichotomy",
+                ])) {
+                    let zero = integer(&BigInt::zero());
+                    let eq = |x, y| replay::equation(constant("Int"), x, y);
+                    let proposition = or(
+                        and(
+                            apply(constant("Int.le"), [zero.clone(), a.clone()]),
+                            eq(cast_abs.clone(), a.clone()),
+                        ),
+                        and(
+                            apply(constant("Int.lt"), [a.clone(), zero]),
+                            eq(cast_abs, apply(constant("Int.neg"), [a.clone()])),
+                        ),
+                    );
+                    deferred_subtractions.push((
+                        proposition,
+                        apply(constant("Lean.Omega.Int.natAbs_dichotomy"), [a]),
+                    ));
+                }
+            }
+            // The pin's `Frontend.lean:289`: `(a.toNat : Int) = max a 0` via `Int.toNat_eq_max`,
+            // then scan `max a 0` so `omega_conditional_parts` emits both its non-branching
+            // bounds and its branch dichotomy.
+            if !value.has_loose_bvars()
+                && let Some(a) = unary(&value, "Int.toNat")
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Int", "toNat_eq_max"]))
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Int", "instMax"]))
+                && facts.to_nats.insert(a.clone())
+            {
+                let max_a_0 = apply(
+                    Expr::const_(Name::from_components(["Max", "max"]), vec![Level::zero()]),
+                    [
+                        constant("Int"),
+                        constant("Int.instMax"),
+                        a.clone(),
+                        integer(&BigInt::zero()),
+                    ],
+                );
+                let cast_to_nat = apply(constant("Int.ofNat"), [value.clone()]);
+                facts.push(
+                    replay::equation(constant("Int"), cast_to_nat, max_a_0.clone()),
+                    apply(constant("Int.toNat_eq_max"), [a]),
+                )?;
+                pending.push(max_a_0);
             }
             // The pin's `analyzeAtom` (vendored `Lean/Elab/Tactic/Omega/OmegaM.lean:178-179`): a
             // `Fin.val n i` atom brings its bound `↑i < n`, `Fin.isLt n i`.

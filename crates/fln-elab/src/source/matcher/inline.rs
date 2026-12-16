@@ -517,6 +517,14 @@ impl Context {
                 self.flush(false)?;
                 return Ok(());
             }
+            if pat.kind() == Some(&parser_kind(&["Term", "flnIntNatCast"])) {
+                let int_name = Name::from_components(["Int"]);
+                if let Some(ConstantInfo::Induct(_)) = self.txn.env.find(&int_name) {
+                    self.constrain_type(discriminant_type, &Expr::const_(int_name, Vec::new()))?;
+                    self.flush(false)?;
+                    return Ok(());
+                }
+            }
             let ctor_head = match pat {
                 Syntax::Node { kind, args, .. }
                     if kind == &parser_kind(&["Term", "app"]) && args.len() == 2 =>

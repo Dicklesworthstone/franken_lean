@@ -23,6 +23,14 @@ struct Head {
     relative: bool,
     name: Name,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternForm {
+    Plain,
+    /// Lowered from a `Nat` offset pattern `p + k` or literal `0`.
+    NatOffset,
+    /// Expanded from `(p : Nat)` coercion or `Nat.cast p` on `Int`.
+    IntNatCast,
+}
 struct Constructor<'a> {
     head: Head,
     syntax: Cow<'a, Syntax>,
@@ -32,8 +40,7 @@ struct Constructor<'a> {
     /// Written with a trailing `..`: `fields` is a prefix, the rest are `_`.
     ellipsis: bool,
     record: bool,
-    /// Lowered from a `Nat` offset pattern `p + k` (so branch substitution uses `p + 1`).
-    offset: bool,
+    form: PatternForm,
 }
 enum Pattern<'a> {
     Bind(Option<Name>),
@@ -958,7 +965,7 @@ impl Context {
                 Vec<Option<Name>>,
                 bool,
                 bool,
-                bool,
+                PatternForm,
             ),
             Named(Name),
             Typed(&'a Syntax),
@@ -978,7 +985,7 @@ impl Context {
                     values.push(arena.len());
                     arena.push(Pattern::Typed { type_, pattern });
                 }
-                Task::Constructor(head, syntax, start, labels, ellipsis, record, offset) => {
+                Task::Constructor(head, syntax, start, labels, ellipsis, record, form) => {
                     let fields = values.split_off(start);
                     values.push(arena.len());
                     arena.push(Pattern::Constructor(Constructor {
@@ -988,7 +995,7 @@ impl Context {
                         labels,
                         ellipsis,
                         record,
-                        offset,
+                        form,
                     }));
                 }
                 Task::Visit(syntax) => {
@@ -1023,7 +1030,7 @@ impl Context {
                                 .collect(),
                             record.ellipsis,
                             true,
-                            false,
+                            PatternForm::Plain,
                         ));
                         pending.extend(
                             record
@@ -1048,7 +1055,7 @@ impl Context {
                             vec![None; elements.len()],
                             false,
                             false,
-                            false,
+                            PatternForm::Plain,
                         ));
                         pending.extend(elements.into_iter().rev().map(Task::Visit));
                         continue;
@@ -1071,7 +1078,7 @@ impl Context {
                             fields: Vec::new(),
                             ellipsis: false,
                             record: false,
-                            offset: true,
+                            form: PatternForm::NatOffset,
                         }));
                         continue;
                     }
@@ -1092,7 +1099,29 @@ impl Context {
                             vec![None],
                             false,
                             false,
-                            true,
+                            PatternForm::NatOffset,
+                        ));
+                        pending.push(Task::Visit(inner));
+                        continue;
+                    }
+                    if let Syntax::Node { kind, args, .. } = syntax
+                        && kind == &parser_kind(&["Term", "flnIntNatCast"])
+                        && let [inner] = args.as_slice()
+                    {
+                        let of_nat_name = Name::from_components(["Int", "ofNat"]);
+                        pending.push(Task::Constructor(
+                            Head {
+                                relative: false,
+                                name: of_nat_name,
+                            },
+                            Cow::Owned(identifier(Name::from_components([
+                                "_root_", "Int", "ofNat",
+                            ]))),
+                            values.len(),
+                            vec![None],
+                            false,
+                            false,
+                            PatternForm::IntNatCast,
                         ));
                         pending.push(Task::Visit(inner));
                         continue;
@@ -1184,7 +1213,7 @@ impl Context {
                             labels,
                             ellipsis,
                             false,
-                            false,
+                            PatternForm::Plain,
                         ));
                         pending.extend(fields.into_iter().rev().map(Task::Visit));
                     } else {
@@ -1907,6 +1936,7 @@ impl Context {
                         let all_offset = !named
                             && exact == Some(1)
                             && fields.len() == 1
+                            && resolved.name == Name::from_components(["Nat", "succ"])
                             && matrix.rows.iter().any(|row| {
                                 matches!(&arena[row.patterns[0]], Pattern::Constructor(other)
                                     if canonical[&other.head] == canonical[&constructor.head])
@@ -1915,7 +1945,7 @@ impl Context {
                                 Pattern::Constructor(other)
                                     if canonical[&other.head] == canonical[&constructor.head] =>
                                 {
-                                    other.offset
+                                    other.form == PatternForm::NatOffset
                                 }
                                 _ => true,
                             });
@@ -1931,7 +1961,23 @@ impl Context {
                                 Pattern::Constructor(other)
                                     if canonical[&other.head] == canonical[&constructor.head] =>
                                 {
-                                    other.offset
+                                    other.form == PatternForm::NatOffset
+                                }
+                                _ => true,
+                            });
+                        let all_int_nat_cast = !named
+                            && exact == Some(1)
+                            && fields.len() == 1
+                            && resolved.name == Name::from_components(["Int", "ofNat"])
+                            && matrix.rows.iter().any(|row| {
+                                matches!(&arena[row.patterns[0]], Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head])
+                            })
+                            && matrix.rows.iter().all(|row| match &arena[row.patterns[0]] {
+                                Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head] =>
+                                {
+                                    other.form == PatternForm::IntNatCast
                                 }
                                 _ => true,
                             });
@@ -1942,6 +1988,11 @@ impl Context {
                             )
                         } else if all_offset_zero {
                             Syntax::node(parser_kind(&["Term", "flnLitZero"]), Vec::new())
+                        } else if all_int_nat_cast {
+                            Syntax::node(
+                                parser_kind(&["Term", "flnIntNatCast"]),
+                                vec![identifier(fields[0].clone())],
+                            )
                         } else if named {
                             // Each row retains its argument layout. Only the ordinary typed
                             // matcher can resolve `.mk`, validate labels, and identify columns
@@ -2378,6 +2429,8 @@ impl Context {
                     let mut required = Vec::new();
                     let node = if local_roots.contains(&std::ptr::from_ref(original))
                         && self.complex_pattern_match(&node)?
+                        && !self.has_unresolved_dot_definition_pattern(&node)?
+                        && !self.has_unresolved_coercion_pattern(&node)?
                     {
                         // Keep all bodies inside this owned syntax tree. The
                         // term driver can borrow and retry them on its heap

@@ -555,22 +555,36 @@ impl Engine {
                 },
             )?;
             for registration in registrations {
-                let checked = match batch.engine.apply_checked_source_named_simp(
+                let expanded = source_simp::norm_cast::expand_registrations(
+                    batch.engine.environment(),
                     &name,
                     registration,
-                    &scope.namespace,
-                    true,
-                    options,
-                    limits,
-                )? {
-                    Outcome::Complete(checked) => checked,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                };
-                batch.engine = checked.engine;
-                batch.admissions.extend(checked.admissions);
-                batch.local_named_simp.extend(checked.local_named_simp);
-                batch.congr_theorems.extend(checked.congr_theorems);
+                )
+                .map_err(|error| {
+                    EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                        fln_elab::NatDefinitionElabError::InvalidModifier {
+                            reason: error.message(),
+                        },
+                    ))
+                })?;
+                for concrete in &expanded {
+                    let checked = match batch.engine.apply_checked_source_named_simp(
+                        &name,
+                        concrete,
+                        &scope.namespace,
+                        true,
+                        options,
+                        limits,
+                    )? {
+                        Outcome::Complete(checked) => checked,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    batch.engine = checked.engine;
+                    batch.admissions.extend(checked.admissions);
+                    batch.local_named_simp.extend(checked.local_named_simp);
+                    batch.congr_theorems.extend(checked.congr_theorems);
+                }
             }
         }
         batch.result_logical_root = batch.engine.logical_root(options);

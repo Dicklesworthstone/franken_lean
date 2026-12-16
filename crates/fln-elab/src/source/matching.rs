@@ -256,6 +256,8 @@ pub(super) struct MatchPatterns<'a> {
     pub(super) nat_offset_succ: bool,
     /// Whether the `Nat.zero` alternative came from a written literal `0` pattern.
     pub(super) nat_lit_zero: bool,
+    /// Whether the `Int.ofNat` alternative came from `(p : Nat)` or `Nat.cast p`.
+    pub(super) int_nat_cast: bool,
 }
 pub(super) enum MatchStart<'a> {
     Conditional(Box<ConditionalBuild<'a>>),
@@ -271,6 +273,7 @@ struct Branch<'a> {
     minor_type: Expr,
     nat_offset: bool,
     nat_lit_zero: bool,
+    int_nat_cast: bool,
 }
 struct DirectMatch<'a> {
     body: Option<BranchBody<'a>>,
@@ -1455,6 +1458,7 @@ impl Context {
             split_info,
             nat_offset_succ,
             nat_lit_zero,
+            int_nat_cast: int_nat_cast_of_nat,
         } = self.match_patterns(parts, name, &family.ctors, &family_type)?;
         let split_info = split_info.filter(|_| !recursive && rec.num_motives == 1);
         let fallback_position = order.len();
@@ -1508,6 +1512,8 @@ impl Context {
                 .unwrap_or(fallback_position);
             let nat_offset = nat_offset_succ && rule.ctor == Name::from_components(["Nat", "succ"]);
             let nat_lit_zero = nat_lit_zero && rule.ctor == Name::from_components(["Nat", "zero"]);
+            let int_nat_cast =
+                int_nat_cast_of_nat && rule.ctor == Name::from_components(["Int", "ofNat"]);
             branches.push((
                 position,
                 Branch {
@@ -1519,6 +1525,7 @@ impl Context {
                     minor_type: minor.type_,
                     nat_offset,
                     nat_lit_zero,
+                    int_nat_cast,
                 },
             ));
         }
@@ -1749,6 +1756,7 @@ impl Context {
                 split_info: None,
                 nat_offset_succ: false,
                 nat_lit_zero: false,
+                int_nat_cast: false,
             });
         }
         if let Some(nested) = parts.nested_anonymous {
@@ -1788,15 +1796,19 @@ impl Context {
                 split_info: None,
                 nat_offset_succ: false,
                 nat_lit_zero: false,
+                int_nat_cast: false,
             });
         }
         let mut fallback = None;
         let mut order = Vec::new();
         let mut nat_offset_succ = false;
         let mut nat_lit_zero = false;
+        let mut int_nat_cast = false;
         let offset_succ_head =
             patterns::identifier(Name::from_components(["_root_", "Nat", "succ"]));
         let lit_zero_head = patterns::identifier(Name::from_components(["_root_", "Nat", "zero"]));
+        let int_of_nat_head =
+            patterns::identifier(Name::from_components(["_root_", "Int", "ofNat"]));
         for (index, syntax) in parts.alternatives.iter().enumerate() {
             self.tick()?;
             let alt = expect_node(
@@ -1827,6 +1839,12 @@ impl Context {
             {
                 nat_lit_zero = true;
                 (&lit_zero_head, &[][..], None)
+            } else if let Syntax::Node { kind, args, .. } = pattern
+                && kind == &parser_kind(&["Term", "flnIntNatCast"])
+                && args.len() == 1
+            {
+                int_nat_cast = true;
+                (&int_of_nat_head, &args[..1], None)
             } else if let Syntax::Node { kind, args, .. } = pattern
                 && kind == &parser_kind(&["Term", "matrixCtorPattern"])
             {
@@ -2122,6 +2140,7 @@ impl Context {
             split_info,
             nat_offset_succ,
             nat_lit_zero,
+            int_nat_cast,
         })
     }
 
@@ -2351,6 +2370,13 @@ impl Context {
             }
             if let Some(info) = &state.split_info {
                 result.value = Expr::mdata(info.clone(), result.value);
+            } else {
+                let mut data = KVMap::new();
+                data.insert(
+                    split_info::compiled_match_key(),
+                    fln_core::options::DataValue::OfBool(true),
+                );
+                result.value = Expr::mdata(data, result.value);
             }
             if let Some(obligation) = &state.motive_obligation {
                 result.value = Expr::let_e(
@@ -2412,9 +2438,10 @@ impl Context {
             if recursive_field {
                 recursive_fields.push(id.clone());
             }
+            let field_type = self.head_beta(binder_type.clone())?;
             self.txn
                 .lctx
-                .add_param(id.clone(), name, binder_type.clone(), *binder_info);
+                .add_param(id.clone(), name, field_type, *binder_info);
             locals.push(self.txn.lctx.find(&id).expect("branch binder").clone());
             let argument = Expr::fvar(id);
             constructor = Expr::app(constructor, argument.clone());
@@ -2496,6 +2523,8 @@ impl Context {
             self.nat_add_one_expr(&constructor)
         } else if branch.nat_lit_zero {
             self.nat_zero_expr()
+        } else if branch.int_nat_cast {
+            self.int_nat_cast_expr(&constructor)
         } else {
             None
         };

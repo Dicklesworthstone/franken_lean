@@ -1659,6 +1659,33 @@ impl Model<'_> {
             }
             break;
         }
+        if let Some((inner, Some(ty_stx))) = patterns::named::typed_pattern_parts(syntax)? {
+            let Some(expected) = self.inst(expected, 0)? else {
+                return Ok(Err(Stop::Unknown));
+            };
+            let expected = self.reduce_head(&expected)?;
+            let (head, _) = spine(&expected);
+            if let Some(target_family) = const_name(head)
+                && self.inductive(target_family).is_some()
+            {
+                let tags = crate::match_pattern::read(&self.cx.txn.env)
+                    .map_err(scope::executable::match_pattern_error)?;
+                if let Some(coerced) =
+                    self.cx
+                        .expand_coercion_pattern(syntax, &expected, target_family, &tags)?
+                {
+                    return self.pattern(&coerced, &expected, ensure, variables, depth + 1);
+                }
+            }
+            if let Some(ascribed_ty) = self
+                .cx
+                .pattern_column_trial(|trial| trial.type_term(ty_stx))?
+                && self.def_eq(&ascribed_ty, &expected)? == Answer::Yes
+            {
+                return self.pattern(inner, &expected, ensure, variables, depth + 1);
+            }
+            return Ok(Err(Stop::Unknown));
+        }
         let hole = parser_kind(&["Term", "hole"]);
         let synthetic = parser_kind(&["Term", "syntheticHole"]);
         if matches!(syntax.kind(), Some(kind) if kind == &hole || kind == &synthetic) {
@@ -1783,6 +1810,19 @@ impl Model<'_> {
                 depth,
             );
         }
+        if let Syntax::Node { kind, args, .. } = syntax
+            && kind == &parser_kind(&["Term", "flnIntNatCast"])
+            && let [inner] = args.as_slice()
+        {
+            return self.application(
+                (&Name::from_components(["Int", "ofNat"]), false),
+                &[inner],
+                expected,
+                ensure,
+                variables,
+                depth,
+            );
+        }
         let (head, arguments, explicit) = patterns::definitions::application_parts(syntax)?;
         let constructor = match head {
             Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Term", "dotIdent"]) => {
@@ -1848,6 +1888,37 @@ impl Model<'_> {
             }
             _ => return Ok(Err(Stop::Unknown)),
         };
+        if let Some(ctor_info) = self.constructor(&constructor)
+            && let Some(expected_inst) = self.inst(expected, 0)?
+        {
+            let expected_red = self.reduce_head(&expected_inst)?;
+            let (exp_head, _) = spine(&expected_red);
+            if let Some(target_family) = const_name(exp_head)
+                && *target_family != ctor_info.induct
+                && let Some(target_induct) = self.inductive(target_family)
+                && target_induct.num_params == 0
+                && target_induct.num_indices == 0
+                && target_induct.base.level_params.is_empty()
+                && let Some(src_induct) = self.inductive(&ctor_info.induct)
+                && src_induct.num_params == 0
+                && src_induct.num_indices == 0
+                && src_induct.base.level_params.is_empty()
+                && self.cx.has_coercion_class("CoeT")?
+            {
+                let tags = crate::match_pattern::read(&self.cx.txn.env)
+                    .map_err(scope::executable::match_pattern_error)?;
+                let source_ty = Expr::const_(ctor_info.induct.clone(), Vec::new());
+                if let Some(coerced) = self.cx.expand_coercion_pattern_of_type(
+                    syntax,
+                    &source_ty,
+                    &expected_red,
+                    target_family,
+                    &tags,
+                )? {
+                    return self.pattern(&coerced, &expected_red, ensure, variables, depth + 1);
+                }
+            }
+        }
         self.application(
             (&constructor, explicit),
             &arguments,

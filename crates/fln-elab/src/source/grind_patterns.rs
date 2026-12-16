@@ -138,8 +138,9 @@ pub fn compile_command(
     kernel: Budget,
     request: &Request<'_>,
 ) -> Result<Option<GrindPattern>, NatDefinitionElabError> {
-    let row = compile_inner(env, scope, kernel, request)?;
-    if request.constraints.is_empty() {
+    let constrained = !request.constraints.is_empty();
+    let row = compile_inner(env, scope, kernel, request, constrained)?;
+    if !constrained {
         Ok(Some(row))
     } else {
         Ok(None)
@@ -156,7 +157,7 @@ pub fn compile(
     if !request.constraints.is_empty() {
         return Err(unsupported("where constraints"));
     }
-    compile_inner(env, scope, kernel, request)
+    compile_inner(env, scope, kernel, request, false)
 }
 
 fn compile_inner(
@@ -164,6 +165,7 @@ fn compile_inner(
     scope: &SourceScope,
     kernel: Budget,
     request: &Request<'_>,
+    constrained: bool,
 ) -> Result<GrindPattern, NatDefinitionElabError> {
     let Syntax::Ident { val, .. } = request.declaration else {
         return Err(unsupported("a theorem name"));
@@ -209,6 +211,7 @@ fn compile_inner(
     let mut locals = Vec::new();
     let mut data_params = 0u32;
     let mut proof_suffix = false;
+    let mut contiguous_data_prefix = true;
     // Match forallTelescope, not forallTelescopeReducing: binder names come from
     // the declaration's actual telescope, not an unfolded result-type alias.
     while let ExprNode::ForallE {
@@ -226,11 +229,15 @@ fn compile_inner(
         if proof && !body.has_loose_bvar(0) {
             proof_suffix = true;
         } else if proof_suffix {
-            return Err(unsupported(if proof {
-                "a dependent proof parameter"
+            if constrained {
+                contiguous_data_prefix = false;
             } else {
-                "a data parameter following a proof parameter"
-            }));
+                return Err(unsupported(if proof {
+                    "a dependent proof parameter"
+                } else {
+                    "a data parameter following a proof parameter"
+                }));
+            }
         } else {
             data_params += 1;
         }
@@ -288,9 +295,9 @@ fn compile_inner(
         }
         patterns.push(expression);
     }
-    let (captured, found) = context.capture_grind_patterns(&patterns)?;
-    context.check_grind_coverage(&locals, data_params, &found)?;
-    if !request.constraints.is_empty() {
+    let (captured, found) = context.capture_grind_patterns(&patterns, constrained)?;
+    context.check_grind_coverage(&locals, data_params, contiguous_data_prefix, &found)?;
+    if constrained {
         validate_grind_constraints(&mut context, &locals, &request.constraints)?;
     }
     let row = GrindPattern {
@@ -300,7 +307,9 @@ fn compile_inner(
         patterns,
         captured: Some(captured),
     };
-    registry::validate(env, &row).map_err(registry_error)?;
+    if !constrained {
+        registry::validate(env, &row).map_err(registry_error)?;
+    }
     Ok(row)
 }
 

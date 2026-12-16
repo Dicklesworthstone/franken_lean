@@ -50,6 +50,7 @@ impl Context {
             SimpRule::AutoUnfold(_) => true,
             SimpRule::Local(_)
             | SimpRule::Discharger(_)
+            | SimpRule::LocalAssumption
             | SimpRule::Ac
             | SimpRule::Arith
             | SimpRule::Decide
@@ -84,6 +85,7 @@ impl Context {
             }
             SimpRule::Local(_)
             | SimpRule::Discharger(_)
+            | SimpRule::LocalAssumption
             | SimpRule::Ac
             | SimpRule::Arith
             | SimpRule::Decide

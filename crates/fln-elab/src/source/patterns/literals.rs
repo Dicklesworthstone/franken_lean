@@ -1080,7 +1080,11 @@ impl Context {
                     fields,
                     ellipsis: false,
                     record: false,
-                    offset: zero,
+                    form: if zero {
+                        PatternForm::NatOffset
+                    } else {
+                        PatternForm::Plain
+                    },
                 }));
                 expanded.insert(pattern, index);
                 row.patterns[0] = index;

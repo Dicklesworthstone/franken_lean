@@ -319,6 +319,7 @@ impl Context {
                 SimpRule::Arith
                 | SimpRule::SetBoundary(_)
                 | SimpRule::Discharger(_)
+                | SimpRule::LocalAssumption
                 | SimpRule::Ac
                 | SimpRule::Decide
                 | SimpRule::Conditional { .. }

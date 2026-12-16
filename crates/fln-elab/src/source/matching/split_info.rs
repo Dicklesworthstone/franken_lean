@@ -13,6 +13,10 @@ pub(in crate::source) fn key() -> Name {
     Name::from_components(["FrankenLean", "splitMatch", "v1"])
 }
 
+pub(in crate::source) fn compiled_match_key() -> Name {
+    Name::from_components(["FrankenLean", "compiledMatch", "v1"])
+}
+
 fn constructor_key(index: usize) -> Name {
     Name::num(Name::str(key(), "constructor"), index as u64)
 }

@@ -78,11 +78,18 @@ impl Context {
     pub(super) fn capture_grind_patterns(
         &mut self,
         patterns: &[Expr],
+        allow_interpreted_roots: bool,
     ) -> Result<(CapturedPatterns, HashSet<u32>), NatDefinitionElabError> {
         let mut capture = Capture::default();
         let mut normalized = Vec::with_capacity(patterns.len());
         for pattern in patterns {
-            normalized.push(self.capture_grind_pattern(pattern, false, &mut capture, 0)?);
+            normalized.push(self.capture_grind_pattern(
+                pattern,
+                false,
+                allow_interpreted_roots,
+                &mut capture,
+                0,
+            )?);
         }
         Ok((
             CapturedPatterns {
@@ -102,13 +109,14 @@ impl Context {
         &mut self,
         locals: &[FVarId],
         data_params: u32,
+        contiguous_data_prefix: bool,
         found: &HashSet<u32>,
     ) -> Result<(), NatDefinitionElabError> {
         let known: Vec<_> = (0..locals.len() as u32)
             .rev()
             .map(|idx| found.contains(&idx))
             .collect();
-        if known.iter().take(data_params as usize).all(|&b| b)
+        if (contiguous_data_prefix && known.iter().take(data_params as usize).all(|&b| b))
             || self.grind_coverage_possible(locals, known)?
         {
             return Ok(());
@@ -348,6 +356,7 @@ impl Context {
         &mut self,
         expression: &Expr,
         in_support: bool,
+        allow_interpreted_roots: bool,
         capture: &mut Capture,
         depth: usize,
     ) -> Result<Expr, NatDefinitionElabError> {
@@ -389,11 +398,16 @@ impl Context {
             // (`Lean/Meta/Tactic/Grind/EMatchTheorem.lean:604,703-707`):
             // below the root, an interpreted/forbidden sub-pattern (e.g.
             // `no_index (n + m)` in `grind_pattern val_castAdd`) normalizes
-            // to `[grind_dontcare]`.
+            // to `[grind_dontcare]`. For constrained `where` commands that
+            // stay out of the unconstrained native journal, arithmetic heads
+            // (e.g. `c * b` in `Init.Data.Nat.Dvd`) remain valid roots for
+            // coverage extraction.
             if depth > 0 {
                 return Ok(registry::wildcard());
             }
-            return Err(unsupported("an interpreted captured pattern or gadget"));
+            if !allow_interpreted_roots {
+                return Err(unsupported("an interpreted captured pattern or gadget"));
+            }
         }
         capture.symbol(name)?;
         let kinds = self.grind_pattern_arg_kinds(head, arguments.len())?;
@@ -426,7 +440,13 @@ impl Context {
                     argument.clone()
                 }
             } else {
-                self.capture_grind_pattern(argument, support, capture, depth + 1)?
+                self.capture_grind_pattern(
+                    argument,
+                    support,
+                    allow_interpreted_roots,
+                    capture,
+                    depth + 1,
+                )?
             };
             result = Expr::app(result, argument);
         }

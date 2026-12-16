@@ -1204,6 +1204,24 @@ impl Context {
                 value,
             )));
         }
+        if let Some([inner]) = node_args(syntax, &parser_kind(&["Term", "flnIntNatCast"])) {
+            let expected = self.whnf(expected)?;
+            if !matches!(
+                expected.node(),
+                ExprNode::Const { name, levels }
+                    if *name == Name::from_components(["Int"]) && levels.is_empty()
+            ) {
+                return Ok(None);
+            }
+            let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+            let Some(value) = self.pattern(builder, inner, &nat, name)? else {
+                return Ok(None);
+            };
+            return Ok(Some(Expr::app(
+                Expr::const_(Name::from_components(["Int", "ofNat"]), Vec::new()),
+                value,
+            )));
+        }
         let app = parser_kind(&["Term", "app"]);
         if let Some([head, arguments]) = node_args(syntax, &app) {
             let Some(arguments) = null_args(arguments) else {
@@ -2381,6 +2399,10 @@ impl Context {
                         Some([_, _, k]) if numeral(k) == Some(1));
                 if offset && body.has_loose_bvars() {
                     for_domain = self.nat_add_one_expr(&field);
+                } else if is_kind(argument, &parser_kind(&["Term", "flnIntNatCast"]))
+                    && body.has_loose_bvars()
+                {
+                    for_domain = self.int_nat_cast_expr(&field);
                 }
                 field
             } else {
@@ -2565,6 +2587,7 @@ impl PatternBuilder {
         } else {
             name.clone()
         };
+        let type_ = cx.head_beta(type_)?;
         cx.txn
             .lctx
             .add_param(id.clone(), user_name, type_, BinderInfo::Default);

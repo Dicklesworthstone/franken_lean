@@ -5,6 +5,7 @@ use super::*;
 use fln_elab::source::scope::simp::{self as native, ImportedSimpRule, SimpSetError};
 
 mod named;
+pub(super) use named::NamedSimpRows;
 
 pub(super) struct Replay<'a> {
     pub checked: &'a CheckedOleanSet,

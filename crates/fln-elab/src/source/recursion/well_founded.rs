@@ -119,6 +119,14 @@ pub(in crate::source) struct State {
     mutual: Option<mutual::Targets>,
 }
 
+impl State {
+    pub(in crate::source) fn remove_transports(&self, holes: &mut HashSet<MVarId>) {
+        for obligation in &self.goals {
+            holes.remove(&obligation.transport);
+        }
+    }
+}
+
 /// The source branch closes before `decreasing_by` runs. Its term therefore
 /// contains a closed metavariable applied to explicit captures, while the
 /// tactic goal retains the original branch context and user names.

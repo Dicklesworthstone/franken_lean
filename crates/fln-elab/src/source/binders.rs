@@ -742,7 +742,7 @@ impl Context {
                 if group.style == BinderInfo::InstImplicit {
                     self.fresh_inaccessible(&Name::from_components(["inst"]))?
                 } else {
-                    self.fresh_name()?
+                    self.fresh_inaccessible(&Name::from_components(["x"]))?
                 }
             } else {
                 name.clone()

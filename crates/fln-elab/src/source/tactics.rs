@@ -3039,6 +3039,8 @@ impl Context {
             };
             expect_atom(keyword, "trivial", "trivial tactic")?;
             self.trivial_proof_goal(goal)?;
+        } else if kind == &parser_kind(&["Tactic", "tacticNorm_cast__"]) {
+            self.norm_cast_proof_goal(proof, goal, args)?;
         } else if kind == &Name::from_components(["Lean", "calcTactic"]) {
             // The tactic's steps are read as the term's (`start_calculation`).
             return Ok(Some(ProofAction::Term {
@@ -3276,8 +3278,13 @@ impl Context {
             type_: self.instantiate(&value.type_)?,
         };
         // Expression holes only: universe variables may still be settled later.
-        let mut holes = std::collections::HashSet::new();
-        holes.extend(self.txn.mvars.collect_mvars(&value.value));
+        // Active well-founded recursion obligations in the value are discharged by
+        // `decreasing_by` after the body completes, never prematurely refused here.
+        let mut value_holes = self.txn.mvars.collect_mvars(&value.value);
+        if let Some(wf) = &self.well_founded {
+            wf.remove_transports(&mut value_holes);
+        }
+        let mut holes = value_holes;
         holes.extend(self.txn.mvars.collect_mvars(&value.type_));
         if !holes.is_empty() {
             return Err(failure(SourceInferenceError::UnresolvedHoles {
@@ -3687,6 +3694,16 @@ impl Context {
                     no_implicit_lambda: false,
                 });
             }
+        }
+        // Mirror `result.forM (·.headBetaType)` (`Lean/Meta/Tactic/Apply.lean:232`):
+        // head-beta-reduce each newly exposed subgoal target after unification.
+        for subgoal in &mut arguments {
+            let instantiated = self.instantiate(&subgoal.target)?;
+            subgoal.target = self.head_beta(instantiated)?;
+        }
+        for subgoal in &mut extra_goals {
+            let instantiated = self.instantiate(&subgoal.target)?;
+            subgoal.target = self.head_beta(instantiated)?;
         }
         proof.work.push(Work::Close(goal, term.value));
         if order == ApplyGoalOrder::Telescope {

@@ -378,10 +378,45 @@ fn rebuild(expr: &Expr, mut parts: Vec<Expr>) -> Expr {
     }
 }
 
+/// Whether a recursor or `casesOn` application has a closed major premise (no loose bvars).
+pub(super) fn is_match_recursor_major_closed(
+    env: &fln_env::environment::Environment,
+    expr: &Expr,
+) -> bool {
+    let (head, args) = spine(expr);
+    let ExprNode::Const { name: head, .. } = head.node() else {
+        return false;
+    };
+    let last = match head.leaf_view() {
+        LeafView::Str(last) => last,
+        _ => return false,
+    };
+    let major = match env.find(head) {
+        Some(ConstantInfo::Rec(rec)) => {
+            u64::from(rec.num_params)
+                + u64::from(rec.num_motives)
+                + u64::from(rec.num_minors)
+                + u64::from(rec.num_indices)
+        }
+        _ if last == "casesOn" => match env.find(&head.parent()) {
+            Some(ConstantInfo::Induct(family)) => {
+                u64::from(family.num_params) + 1 + u64::from(family.num_indices)
+            }
+            _ => return false,
+        },
+        _ => return false,
+    };
+    usize::try_from(major)
+        .ok()
+        .and_then(|major| args.get(major))
+        .is_none_or(|major| !major.has_loose_bvars())
+}
+
 /// Whether `expr` is a `match` the pin's `split` splits (`isMatcherAppCore?`): an auxiliary
-/// matcher's application, or what this engine compiles a source `match` to, a recursor or
-/// `casesOn` application or a `let` naming a column, whose discriminant reads no variable bound
-/// inside the goal. A matcher's discriminants are not located, so it always counts.
+/// matcher's application, or what this engine compiles a source `match` to — a recursor
+/// tagged with `compiledMatch` metadata (not a raw user-written `Bool.rec`/`Nat.rec`), a
+/// `casesOn` application, or a `let` naming a column — whose discriminant reads no variable
+/// bound inside the goal. A matcher's discriminants are not located, so it always counts.
 fn is_match(env: &fln_env::environment::Environment, expr: &Expr) -> bool {
     if let ExprNode::LetE {
         decl_name, value, ..
@@ -389,6 +424,11 @@ fn is_match(env: &fln_env::environment::Environment, expr: &Expr) -> bool {
         && is_match_column(decl_name)
     {
         return !value.has_loose_bvars();
+    }
+    if let ExprNode::MData { data, expr } = expr.node()
+        && data.contains(&crate::source::matching::split_info::compiled_match_key())
+    {
+        return is_match_recursor_major_closed(env, expr);
     }
     let (head, args) = spine(expr);
     let ExprNode::Const { name: head, .. } = head.node() else {
@@ -410,25 +450,10 @@ fn is_match(env: &fln_env::environment::Environment, expr: &Expr) -> bool {
         }
         return true;
     }
-    let major = match env.find(head) {
-        Some(ConstantInfo::Rec(rec)) => {
-            u64::from(rec.num_params)
-                + u64::from(rec.num_motives)
-                + u64::from(rec.num_minors)
-                + u64::from(rec.num_indices)
-        }
-        _ if last == "casesOn" => match env.find(&head.parent()) {
-            Some(ConstantInfo::Induct(family)) => {
-                u64::from(family.num_params) + 1 + u64::from(family.num_indices)
-            }
-            _ => return false,
-        },
-        _ => return false,
-    };
-    usize::try_from(major)
-        .ok()
-        .and_then(|major| args.get(major))
-        .is_none_or(|major| !major.has_loose_bvars())
+    if last == "casesOn" {
+        return is_match_recursor_major_closed(env, expr);
+    }
+    false
 }
 
 /// A conditional whose condition changed must have its dictionary, and the evidence its

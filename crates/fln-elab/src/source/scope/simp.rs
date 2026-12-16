@@ -21,6 +21,7 @@ pub mod export;
 mod imports;
 pub mod lint;
 pub mod named;
+pub mod norm_cast;
 pub use imports::{
     ImportedSimpRule, import_rules, register_imported_proof, register_unfold_theorems,
 };
@@ -558,12 +559,12 @@ fn registration_with_scope(
         {
             continue;
         }
-        if method_specs_simp_attribute(attribute)? {
-            method_specs_simp = true;
-            continue;
-        }
         if norm_cast_attribute(attribute)? {
             norm_cast = true;
+            continue;
+        }
+        if method_specs_simp_attribute(attribute)? {
+            method_specs_simp = true;
             continue;
         }
         if let Some(hint) = compiler_hint(attribute)? {

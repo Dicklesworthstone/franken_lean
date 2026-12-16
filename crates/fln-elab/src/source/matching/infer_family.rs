@@ -105,6 +105,17 @@ impl Context {
                     return Ok(());
                 }
             }
+            if let Syntax::Node { kind, args, .. } = pattern
+                && kind == &parser_kind(&["Term", "flnIntNatCast"])
+                && args.len() == 1
+            {
+                let int_name = Name::from_components(["Int"]);
+                if let Some(ConstantInfo::Induct(_)) = self.txn.env.find(&int_name) {
+                    self.constrain_type(discriminant_type, &Expr::const_(int_name, Vec::new()))?;
+                    self.flush(false)?;
+                    return Ok(());
+                }
+            }
             let head = match pattern {
                 Syntax::Node { kind, args, .. }
                     if kind == &parser_kind(&["Term", "app"])

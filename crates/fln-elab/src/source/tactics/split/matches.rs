@@ -32,7 +32,7 @@ pub(super) fn has_annotation(env: &fln_env::environment::Environment, expr: &Exp
     };
     split_info::matches_schema_size(data, recursor)
         && data.contains(&split_info::key())
-        && is_match(env, expr)
+        && is_match_recursor_major_closed(env, expr)
 }
 
 fn unsupported() -> NatDefinitionElabError {

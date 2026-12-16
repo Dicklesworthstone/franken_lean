@@ -508,6 +508,16 @@ impl Context {
         self.txn.lctx = goal.lctx.clone();
         if let Some(selected) = goal.lctx.find_by_user_name(name).cloned() {
             if selected.value.is_some() {
+                // If `selected` is a compiler-generated pattern-matrix alias (`let h := 53`),
+                // it stands for a pattern-bound parameter rather than a user-written `let`:
+                // zeta-reduce the alias wrapper, then continue substituting the underlying local.
+                let matrix_target =
+                    self.matrix_aliases
+                        .get(&selected.id)
+                        .and_then(|expr| match expr.node() {
+                            ExprNode::FVar { id } => Some(id.clone()),
+                            _ => None,
+                        });
                 // evalSubst reverts the let and its dependents, zeta-reduces
                 // the leading binder, then introduces the dependent suffix.
                 let (mut child, reverted) =
@@ -520,6 +530,27 @@ impl Context {
                     self.introduce_proof_binder(&mut child, local.user_name)?;
                 }
                 child.lctx = self.txn.lctx.clone();
+                if let Some(underlying_id) = matrix_target
+                    && let Some(underlying) = child.lctx.find(&underlying_id).cloned()
+                    && underlying.value.is_none()
+                {
+                    let type_ = self.whnf(&underlying.type_)?;
+                    if equality_target(&type_).is_some() || heterogeneous_target(&type_).is_some() {
+                        return self
+                            .substitute_equality_local(proof, child, &underlying)
+                            .map(|_| ());
+                    }
+                    return self
+                        .substitute_homogeneous_proof_goal(
+                            proof,
+                            child,
+                            &underlying,
+                            None,
+                            false,
+                            false,
+                        )
+                        .map(|_| ());
+                }
                 proof.work.push(Work::Goal(child));
                 return Ok(());
             }
@@ -539,7 +570,7 @@ impl Context {
     pub(super) fn substitute_rcases_equality(
         &mut self,
         proof: &mut ProofState<'_>,
-        mut goal: ProofGoal,
+        goal: ProofGoal,
         id: &FVarId,
     ) -> Result<Vec<(FVarId, Expr)>, NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
@@ -559,10 +590,20 @@ impl Context {
         {
             return Err(error(TacticError::SubstitutionLocal));
         }
+        self.substitute_equality_local(proof, goal, &selected)
+    }
+
+    fn substitute_equality_local(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        mut goal: ProofGoal,
+        selected: &LocalDecl,
+    ) -> Result<Vec<(FVarId, Expr)>, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
         let type_ = self.whnf(&selected.type_)?;
         let evidence = self
             .homogeneous_equality_evidence(&Typed {
-                value: Expr::fvar(id.clone()),
+                value: Expr::fvar(selected.id.clone()),
                 type_: type_.clone(),
             })?
             .ok_or_else(|| {

@@ -11338,10 +11338,8 @@ fn definition_elaboration(
         && matches!(termination, Syntax::Node { args, .. }
             if args.iter().all(|part| matches!(part, Syntax::Node { args, .. } if args.is_empty())))
         && matches!(where_clause, Syntax::Node { args, .. } if args.is_empty());
-    let termination = recursion::termination_hint(
-        termination,
-        !is_theorem && !is_instance && !is_abbrev && !is_opaque,
-    )?;
+    let termination =
+        recursion::termination_hint(termination, !is_instance && !is_abbrev && !is_opaque)?;
     // An ordinary mutual group judges its members' hints once its recursive
     // components are known (`partial::group::ordinary`).
     if context
@@ -11465,9 +11463,12 @@ fn definition_elaboration(
         Ok(term) => term,
     };
     // `shouldGenCodeFor` does not emit recursive executable companions for
-    // explicitly noncomputable declarations.
-    if is_noncomputable {
+    // explicitly noncomputable declarations or theorems (which are erased proofs).
+    if is_noncomputable || is_theorem {
         context.well_founded_executable = None;
+    }
+    if is_theorem {
+        context.well_founded_definition = false;
     }
     // The pin's `isValidMacroInline` (vendored `Lean/Compiler/InlineAttrs.lean:31`): a
     // recursive definition does not take `[macro_inline]`.

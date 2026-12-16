@@ -1670,6 +1670,164 @@ impl Context {
         })
     }
 
+    /// Key-matched definitional abstraction (`Lean.Meta.kabstract`, vendored
+    /// `Lean/Meta/KAbstract.lean`): match closed subterms sharing `pattern`'s
+    /// head index and argument count up to `isDefEq` (ignoring `MData` wrappers
+    /// such as `@&` `borrowed` parameter annotations). Fast syntactic equality
+    /// runs first, and outer metavariables are never mutated.
+    pub(super) fn kabstract_template(
+        &mut self,
+        target: &Expr,
+        pattern: &Expr,
+        replacement: &Expr,
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        if pattern.has_loose_bvars() {
+            return self.rewrite_template(target, pattern, replacement);
+        }
+        let pattern_key = kabstract_head_key(pattern);
+        let pattern_closed = !pattern.has_expr_mvar() && !pattern.has_level_mvar();
+        self.transform_subterms(target, |context, term| {
+            if term.has_loose_bvars() {
+                return Ok(None);
+            }
+            if context.rewrite_same(term, pattern)? {
+                return Ok(Some(replacement.clone()));
+            }
+            if kabstract_head_key(term) != pattern_key {
+                return Ok(None);
+            }
+            if context.rewrite_same_ignoring_mdata(term, pattern)? {
+                return Ok(Some(replacement.clone()));
+            }
+            if !pattern_closed || term.has_expr_mvar() || term.has_level_mvar() {
+                return Ok(None);
+            }
+            let mut trial = context.rewrite_trial();
+            let mut budget = UnificationBudget::new(trial.kernel);
+            budget.transparency = UnificationTransparency::Default;
+            let matched = trial.proof_types_match_with_budget(term, pattern, budget);
+            context.charge_rewrite_trial(&trial);
+            match matched {
+                Ok(true) => Ok(Some(replacement.clone())),
+                Ok(false) => Ok(None),
+                Err(problem) if super::super::instances::nonmatch(&problem) => Ok(None),
+                Err(problem) => Err(problem),
+            }
+        })
+    }
+
+    /// Like [`Self::rewrite_same`], but strips `MData` wrappers on either side
+    /// so `@&` (`borrowed`) and other metadata annotations do not split matches.
+    fn rewrite_same_ignoring_mdata(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        fn strip(mut e: &Expr) -> &Expr {
+            while let ExprNode::MData { expr, .. } = e.node() {
+                e = expr;
+            }
+            e
+        }
+        let mut work = vec![(strip(left), strip(right))];
+        let mut seen = HashSet::new();
+        while let Some((a, b)) = work.pop() {
+            let a = strip(a);
+            let b = strip(b);
+            if !seen.insert((a.allocation_identity(), b.allocation_identity())) {
+                continue;
+            }
+            self.tick()?;
+            if a.allocation_identity() == b.allocation_identity() {
+                continue;
+            }
+            match (a.node(), b.node()) {
+                (ExprNode::BVar { idx: a }, ExprNode::BVar { idx: b }) if a == b => {}
+                (ExprNode::FVar { id: a }, ExprNode::FVar { id: b }) if a == b => {}
+                (ExprNode::MVar { id: a }, ExprNode::MVar { id: b }) if a == b => {}
+                (ExprNode::Lit { literal: a }, ExprNode::Lit { literal: b }) if a == b => {}
+                (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => {
+                    if !self.rewrite_levels_same(a, b)? {
+                        return Ok(false);
+                    }
+                }
+                (
+                    ExprNode::Const { name: a, levels: x },
+                    ExprNode::Const { name: b, levels: y },
+                ) if a == b && x.len() == y.len() => {
+                    for (a, b) in x.iter().zip(y) {
+                        if !self.rewrite_levels_same(a, b)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                (ExprNode::App { f: a, a: b }, ExprNode::App { f: c, a: d }) => {
+                    work.push((a, c));
+                    work.push((b, d));
+                }
+                (
+                    ExprNode::Lam {
+                        binder_type: a,
+                        body: b,
+                        ..
+                    },
+                    ExprNode::Lam {
+                        binder_type: c,
+                        body: d,
+                        ..
+                    },
+                )
+                | (
+                    ExprNode::ForallE {
+                        binder_type: a,
+                        body: b,
+                        ..
+                    },
+                    ExprNode::ForallE {
+                        binder_type: c,
+                        body: d,
+                        ..
+                    },
+                ) => {
+                    work.push((a, c));
+                    work.push((b, d));
+                }
+                (
+                    ExprNode::LetE {
+                        type_: a,
+                        value: b,
+                        body: c,
+                        ..
+                    },
+                    ExprNode::LetE {
+                        type_: d,
+                        value: e,
+                        body: f,
+                        ..
+                    },
+                ) => {
+                    work.push((a, d));
+                    work.push((b, e));
+                    work.push((c, f));
+                }
+                (
+                    ExprNode::Proj {
+                        struct_name: a,
+                        idx: i,
+                        expr: x,
+                    },
+                    ExprNode::Proj {
+                        struct_name: b,
+                        idx: j,
+                        expr: y,
+                    },
+                ) if a == b && i == j => work.push((x, y)),
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     /// Replace matching subterms outside-in, without revisiting a replacement.
     /// The rule must be independent of binder depth. Unchanged subgraphs are shared.
     pub(in crate::source) fn transform_subterms(
@@ -2278,6 +2436,54 @@ pub(super) fn rebuild_from_children(term: &Expr, kids: &mut impl Iterator<Item =
         }
         _ => term.clone(),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KAbstractHead {
+    Const(Name),
+    FVar(FVarId),
+    MVar(MVarId),
+    Lit(Literal),
+    Sort,
+    Lam,
+    ForallE,
+    Proj(Name, u64),
+    Let,
+    BVar(u32),
+}
+
+/// Key-match signature `(e.toHeadIndex, e.headNumArgs)` (`Lean/Meta/KAbstract.lean`),
+/// stripping `MData` wrappers along the application spine.
+fn kabstract_head_key(mut expr: &Expr) -> (KAbstractHead, usize) {
+    let mut args = 0usize;
+    loop {
+        match expr.node() {
+            ExprNode::MData { expr: inner, .. } => expr = inner,
+            ExprNode::App { f, .. } => {
+                args += 1;
+                expr = f;
+            }
+            _ => break,
+        }
+    }
+    let head = match expr.node() {
+        ExprNode::Const { name, .. } => KAbstractHead::Const(name.clone()),
+        ExprNode::FVar { id } => KAbstractHead::FVar(id.clone()),
+        ExprNode::MVar { id } => KAbstractHead::MVar(id.clone()),
+        ExprNode::Lit { literal } => KAbstractHead::Lit(literal.clone()),
+        ExprNode::Sort { .. } => KAbstractHead::Sort,
+        ExprNode::Lam { .. } => KAbstractHead::Lam,
+        ExprNode::ForallE { .. } => KAbstractHead::ForallE,
+        ExprNode::Proj {
+            struct_name, idx, ..
+        } => KAbstractHead::Proj(struct_name.clone(), *idx),
+        ExprNode::LetE { .. } => KAbstractHead::Let,
+        ExprNode::BVar { idx } => KAbstractHead::BVar(*idx),
+        ExprNode::MData { .. } | ExprNode::App { .. } => {
+            unreachable!("MData and App peeled in loop above")
+        }
+    };
+    (head, args)
 }
 
 /// `term` with each child replaced by `child(it)`.

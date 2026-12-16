@@ -90,6 +90,7 @@ impl Context {
                 rule,
                 SimpRule::SetBoundary(_)
                     | SimpRule::Discharger(_)
+                    | SimpRule::LocalAssumption
                     | SimpRule::Ac
                     | SimpRule::Arith
                     | SimpRule::Decide

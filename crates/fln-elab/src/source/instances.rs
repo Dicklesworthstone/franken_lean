@@ -789,7 +789,10 @@ impl Context {
         }
     }
 
-    pub(super) fn instance_hole(&mut self, type_: Expr) -> Result<Expr, NatDefinitionElabError> {
+    pub(in crate::source) fn instance_hole(
+        &mut self,
+        type_: Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
         self.instance_hole_with_origin(type_, InstanceGoalOrigin::default())
     }
 

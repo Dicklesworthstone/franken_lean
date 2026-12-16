@@ -84,7 +84,7 @@ impl Context {
                 .ok_or_else(|| error(TacticError::InvalidGeneralization))?;
             let ty = self.instantiate(&ty.type_)?;
             for (_, _, term) in &targets {
-                if self.rewrite_template(&ty, &term.value, &term.value)?.1 {
+                if self.kabstract_template(&ty, &term.value, &term.value)?.1 {
                     removed.insert(id);
                     break;
                 }
@@ -133,7 +133,7 @@ impl Context {
             term,
             |context, target, expression, marker| {
                 context
-                    .rewrite_template(target, expression, marker)
+                    .kabstract_template(target, expression, marker)
                     .map(|(target, _)| target)
             },
         )
@@ -311,7 +311,8 @@ impl Context {
                 binder_info,
             } => {
                 self.trace_introduced_name(&id, &name, binder_name);
-                goal.target = self.substitute(body, &Expr::fvar(id.clone()))?;
+                let next_target = self.substitute(body, &Expr::fvar(id.clone()))?;
+                goal.target = self.head_beta(next_target)?;
                 self.txn
                     .lctx
                     .add_param(id.clone(), name, binder_type.clone(), *binder_info);
@@ -324,7 +325,8 @@ impl Context {
                 ..
             } => {
                 self.trace_introduced_name(&id, &name, binder_name);
-                goal.target = self.substitute(body, &Expr::fvar(id.clone()))?;
+                let next_target = self.substitute(body, &Expr::fvar(id.clone()))?;
+                goal.target = self.head_beta(next_target)?;
                 self.txn
                     .lctx
                     .add_let(id.clone(), name, type_.clone(), value.clone());
