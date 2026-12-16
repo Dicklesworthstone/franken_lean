@@ -28,6 +28,9 @@ pub(crate) use explain::explain;
 
 const MAX_MODULES: usize = 256;
 const MAX_IMPORTS: usize = 4096;
+// Also bound walks of deep empty directories and unrelated files, which
+// never consume the source-module or source-byte allowances.
+const MAX_GLOB_ENTRIES: usize = MAX_MODULES * 128;
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 /// Ordinary source records and rebuild explanations do not bind macro code,
 /// its census policy or selected syntax. Preserve that distinction durably.
@@ -110,6 +113,80 @@ struct Library {
 impl Library {
     fn contains(&self, module: &Name) -> bool {
         library_module_is_buildable(module, &self.roots, self.globs.as_deref())
+    }
+
+    /// Lean.forEachModuleInDir visits each subtree at the point where its
+    /// directory entry occurs. That order is observable in `:modules`. Keep
+    /// the filesystem order local to this query, out of artifact identity.
+    fn visit_descendants(
+        &self,
+        package: &Path,
+        prefix: &Name,
+        remaining: &mut usize,
+        cancellation: Option<&dyn fln::CancellationProbe>,
+        select: &mut impl FnMut(&Name) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let relative = source_import_relative_path(prefix)?.with_extension("");
+        let prefix_depth = relative.components().count();
+        let directory = self.directory.join(relative);
+        check_path(package, &directory, false)?;
+        let open = |path: PathBuf, module: Name| {
+            let entries = std::fs::read_dir(&path).map_err(|error| Failure::io(&path, error))?;
+            Ok::<_, Failure>((path, module, entries))
+        };
+        let mut stack = vec![open(directory, prefix.clone())?];
+        while let Some((parent, module, entries)) = stack.last_mut() {
+            if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
+                return Err(Failure::new("cancelled", "module query cancelled"));
+            }
+            let Some(entry) = entries.next() else {
+                stack.pop();
+                continue;
+            };
+            *remaining = remaining.checked_sub(1).ok_or_else(|| {
+                Failure::new("resource", "library glob directory entry limit exceeded")
+            })?;
+            let entry = entry.map_err(|error| Failure::io(parent, error))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|error| Failure::io(&path, error))?;
+            if kind.is_symlink() {
+                return Err(Failure::input(format!(
+                    "refusing symlink {}",
+                    path.display()
+                )));
+            }
+            let component = if kind.is_dir() {
+                path.file_name()
+            } else if path.extension() == Some(std::ffi::OsStr::new("lean")) {
+                if !kind.is_file() {
+                    return Err(Failure::input(format!(
+                        "expected a file at {}",
+                        path.display()
+                    )));
+                }
+                path.file_stem()
+            } else {
+                continue;
+            };
+            let component = component.and_then(std::ffi::OsStr::to_str).ok_or_else(|| {
+                Failure::unsupported(format!("invalid module path {}", path.display()))
+            })?;
+            let child = Name::str(module.clone(), component);
+            if prefix_depth + stack.len() > 128 {
+                return Err(Failure::new(
+                    "resource",
+                    "library glob exceeds 128 components",
+                ));
+            }
+            if kind.is_dir() {
+                stack.push(open(path, child)?);
+            } else {
+                select(&child)?;
+            }
+        }
+        Ok(())
     }
 }
 struct Module {
@@ -605,6 +682,7 @@ struct SourceInputs {
     bytes: usize,
     count: usize,
     imports: usize,
+    glob_entries_left: usize,
     queried: BTreeMap<(Name, PathBuf), Module>,
 }
 
@@ -615,6 +693,7 @@ impl SourceInputs {
             bytes: 0,
             count: 0,
             imports: 0,
+            glob_entries_left: MAX_GLOB_ENTRIES,
             queried: BTreeMap::new(),
         }
     }
@@ -747,7 +826,14 @@ impl SourceInputs {
             )
         };
         let mut roots = Vec::new();
+        let mut selected = BTreeSet::new();
         let mut select = |module: &Name| -> Result<(), Failure> {
+            if !selected.insert(module.clone()) {
+                return Ok(());
+            }
+            if selected.len() > MAX_MODULES {
+                return Err(Failure::new("resource", "source module count exceeds 256"));
+            }
             let location = resolve(module)?.ok_or_else(|| {
                 Failure::new("internal-fault", "library selection lost its source")
             })?;
@@ -756,12 +842,18 @@ impl SourceInputs {
         };
         if let Some(globs) = &library.globs {
             for glob in globs {
-                let ModuleGlob::One(module) = glob else {
-                    return Err(Failure::unsupported(
-                        "library module queries with directory globs are unavailable",
-                    ));
-                };
-                select(module)?;
+                if let ModuleGlob::One(module) | ModuleGlob::AndSubmodules(module) = glob {
+                    select(module)?;
+                }
+                if let ModuleGlob::Submodules(prefix) | ModuleGlob::AndSubmodules(prefix) = glob {
+                    library.visit_descendants(
+                        &owner.root,
+                        prefix,
+                        &mut self.glob_entries_left,
+                        cancellation,
+                        &mut select,
+                    )?;
+                }
             }
         } else {
             for module in &library.roots {

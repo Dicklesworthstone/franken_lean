@@ -121,6 +121,90 @@ fn library_queries_follow_the_pinned_root_and_import_order() {
 }
 
 #[test]
+fn directory_glob_queries_match_lake_on_the_same_directory_entries() {
+    let ws = Workspace::new();
+    ws.write(
+        "root/lakefile.toml",
+        concat!(
+            "name = \"demo\"\nsrcDir = \"src\"\n",
+            "[[lean_lib]]\nname = \"Bundle\"\nsrcDir = \"lib\"\nroots = []\n",
+            "globs = [\"Lib.*\", \"Lib.+\", \"Lib.A\", \"Deep.Nested.+\", \"Empty.+\"]\n",
+        ),
+    );
+    ws.write("root/src/lib/Lib.lean", "import Lib.Z\n#broken\n");
+    ws.write("root/src/lib/Lib/Z.lean", "import Lib.Sub.B\n");
+    ws.write("root/src/lib/Lib/Sub/B.lean", "prelude\n");
+    ws.write("root/src/lib/Lib/Sub/C.lean", "prelude\n");
+    ws.write("root/src/lib/Lib/A.lean", "prelude\n");
+    ws.write("root/src/lib/Lib/ignore.lean.bak", "import Lib.Missing\n");
+    ws.write("root/src/lib/Library/Other.lean", "prelude\n");
+    ws.write("root/src/lib/Deep/Nested.lean", "import Lib.Missing\n");
+    ws.write("root/src/lib/Deep/Nested/Leaf.lean", "prelude\n");
+    ws.write("root/src/lib/Empty/README", "ignored");
+    let args = ["query", "@demo/Bundle:modules", "Bundle:modules"];
+    let output = build_success(ws.run(&args, None));
+    let lines: Vec<_> = output.lines().collect();
+    assert_eq!(lines.len(), 12, "{output}");
+    assert_eq!(&lines[..6], &lines[6..]);
+    assert_eq!(&lines[..3], ["Lib.Sub.B", "Lib.Z", "Lib"]);
+    assert!(lines[3..5].contains(&"Lib.Sub.C"));
+    assert!(lines[3..5].contains(&"Lib.A"));
+    assert_eq!(lines[5], "Deep.Nested.Leaf");
+    let json = ["query", "--json", "Bundle:modules"];
+    let encoded = build_success(ws.run(&json, None));
+    assert_eq!(encoded, format!("[\"{}\"]\n", lines[..6].join("\",\"")));
+    ws.no_products();
+    ws.no_manifests();
+    let Some((lake, _)) = reference() else { return };
+    // readDir order can differ between two independently created trees.
+    for (arguments, native) in [(args, output), (json, encoded)] {
+        let pin = Command::new(&lake)
+            .arg("--dir")
+            .arg(ws.0.join("root"))
+            .args(arguments)
+            .current_dir(&ws.0)
+            .env_remove("LEAN_PATH")
+            .output()
+            .unwrap();
+        assert!(pin.status.success(), "{pin:?}");
+        assert_eq!(native.as_bytes(), pin.stdout);
+    }
+}
+
+#[test]
+fn directory_glob_failures_precede_mixed_query_publication() {
+    let ws = Workspace::new();
+    ws.write(
+        "root/lakefile.toml",
+        concat!(
+            "name = \"demo\"\n[[lean_lib]]\nname = \"Lib\"\n",
+            "globs = [\"Lib\", \"Extras.+\"]\n",
+        ),
+    );
+    ws.write("root/Lib.lean", "prelude\n");
+    let refused = |fragment: &str| {
+        let output = ws.run(&["query", "+Lib:olean", "Lib:modules"], None);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(fragment),
+            "{output:?}"
+        );
+        ws.no_products();
+        ws.no_manifests();
+    };
+    refused("Extras");
+    ws.write("root/Extras/Loop.lean", "import Extras.Loop\n");
+    refused("cyclic import");
+    #[cfg(unix)]
+    {
+        ws.write("outside/Escape.lean", "prelude\n");
+        std::os::unix::fs::symlink(ws.0.join("outside"), ws.0.join("root/Extras/Link")).unwrap();
+        refused("refusing symlink");
+    }
+}
+
+#[test]
 fn mixed_query_publishes_only_checked_targets_after_all_headers_succeed() {
     let ws = artifact_workspace();
     let args = [
