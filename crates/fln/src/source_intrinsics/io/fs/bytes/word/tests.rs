@@ -163,10 +163,7 @@ fn fixture() -> Option<&'static Fixture> {
                     constants.entry(info.name().clone()).or_insert(info);
                 }
             }
-            let mut decoded = Environment::new();
-            for info in constants.into_values() {
-                decoded = decoded.add_decl(info).unwrap();
-            }
+            let decoded = environment_from_constants(constants.into_values());
             let mut retained = super::super::actual_dependencies(
                 &decoded,
                 &["Fin.isLt", "BitVec.toFin", "USize.size_pos", "Array.rec"],
@@ -283,6 +280,14 @@ fn matches_word(environment: &Environment, label: &str) -> Result<bool, IngressE
         &mut 0,
         IngressLimits::default(),
     )
+}
+
+fn environment_from_constants(constants: impl IntoIterator<Item = ConstantInfo>) -> Environment {
+    let mut environment = Environment::new();
+    for info in constants {
+        environment = environment.add_decl(info).unwrap();
+    }
+    environment
 }
 
 fn rebuild(fixture: &Fixture, missing: Option<&Name>, omit_extern: Option<&Name>) -> Environment {

@@ -9415,7 +9415,7 @@ fn platform_and_runtime_phase_intrinsics_execute_from_canonical_flbc_without_lea
     let program = validated(vec![function(
         0,
         0,
-        7,
+        8,
         vec![
             Instruction::Nat {
                 dst: r(0),
@@ -9424,13 +9424,14 @@ fn platform_and_runtime_phase_intrinsics_execute_from_canonical_flbc_without_lea
             intrinsic(r(1), "extern:System.Platform.getNumBits", vec![r(0)]),
             intrinsic(r(2), "extern:System.Platform.getIsWindows", vec![r(0)]),
             intrinsic(r(3), "extern:System.Platform.getIsOSX", vec![r(0)]),
-            intrinsic(r(4), "extern:System.Platform.getIsEmscripten", vec![r(0)]),
-            intrinsic(r(5), "extern:IO.initializing", Vec::new()),
+            intrinsic(r(4), "extern:System.Platform.getIsLinux", vec![r(0)]),
+            intrinsic(r(5), "extern:System.Platform.getIsEmscripten", vec![r(0)]),
+            intrinsic(r(6), "extern:IO.initializing", Vec::new()),
             Instruction::Array {
-                dst: r(6),
-                items: vec![r(1), r(2), r(3), r(4), r(5)],
+                dst: r(7),
+                items: vec![r(1), r(2), r(3), r(4), r(5), r(6)],
             },
-            Instruction::Return { src: r(6) },
+            Instruction::Return { src: r(7) },
         ],
     )]);
     let bytes = encode_canonical(&program, CodecLimits::default()).expect("encode platform FLBC");
@@ -9438,8 +9439,8 @@ fn platform_and_runtime_phase_intrinsics_execute_from_canonical_flbc_without_lea
 
     shadow::enable();
     let completed = returned(execute(&decoded, ExecutionLimits::default(), None));
-    assert_eq!(completed.usage.steps, 8);
-    assert_eq!(completed.usage.system_polls, 8);
+    assert_eq!(completed.usage.steps, 9);
+    assert_eq!(completed.usage.system_polls, 9);
     assert_eq!(completed.value.array_child(0).unbox(), 64);
     assert_eq!(
         completed.value.array_child(1).unbox(),
@@ -9451,10 +9452,14 @@ fn platform_and_runtime_phase_intrinsics_execute_from_canonical_flbc_without_lea
     );
     assert_eq!(
         completed.value.array_child(3).unbox(),
-        usize::from(cfg!(target_os = "emscripten"))
+        usize::from(cfg!(target_os = "linux"))
     );
     assert_eq!(
         completed.value.array_child(4).unbox(),
+        usize::from(cfg!(target_os = "emscripten"))
+    );
+    assert_eq!(
+        completed.value.array_child(5).unbox(),
         0,
         "definition execution is post-initialization"
     );

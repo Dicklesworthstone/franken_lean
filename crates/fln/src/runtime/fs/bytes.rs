@@ -70,6 +70,10 @@ enum Helper {
     WordRepr,
     PlatformNumBits,
     BoundedWordOfNat,
+    PlatformIsWindows,
+    PlatformIsOsx,
+    PlatformIsLinux,
+    PlatformIsEmscripten,
 }
 
 impl Helper {
@@ -122,6 +126,34 @@ impl Helper {
             Self::WordRepr => ("USize.repr", "defn", 0, 1, "abi((value) -> owned_res)"),
             Self::PlatformNumBits => (
                 "System.Platform.getNumBits",
+                "opaque",
+                0,
+                1,
+                "rule(borrowed-args,owned-result)",
+            ),
+            Self::PlatformIsWindows => (
+                "System.Platform.getIsWindows",
+                "opaque",
+                0,
+                1,
+                "rule(borrowed-args,owned-result)",
+            ),
+            Self::PlatformIsOsx => (
+                "System.Platform.getIsOSX",
+                "opaque",
+                0,
+                1,
+                "rule(borrowed-args,owned-result)",
+            ),
+            Self::PlatformIsLinux => (
+                "System.Platform.getIsLinux",
+                "opaque",
+                0,
+                1,
+                "rule(borrowed-args,owned-result)",
+            ),
+            Self::PlatformIsEmscripten => (
+                "System.Platform.getIsEmscripten",
                 "opaque",
                 0,
                 1,
@@ -454,6 +486,68 @@ impl Preparation<'_> {
         Ok(Some(apply(wrapper, arguments.iter().cloned())))
     }
 
+    fn fs_platform_predicate_call(
+        &mut self,
+        predicate: fs::PlatformPredicate,
+        arguments: &[Expr],
+    ) -> Result<Option<Expr>, IngressError> {
+        let requested = predicate.source_name();
+        if self
+            .runtime_initializers
+            .is_some_and(|names| names.contains(&requested))
+        {
+            return Err(unsupported(
+                "native platform predicate cannot bypass a runtime initializer",
+            ));
+        }
+        if !self.fs.platform_predicates_checked[predicate.index()]
+            && !fs::platform_predicate_matches(
+                self.environment,
+                predicate,
+                self.runtime_initializers,
+                &mut self.externs,
+                &mut self.visited,
+                self.limits,
+            )?
+        {
+            return Ok(None);
+        }
+        self.tick()?;
+        if self.value_type(&c("Bool"))? != Some(ValueType::Bool) {
+            return Err(unsupported("checked platform predicate Bool layout"));
+        }
+        let unit = self.io_checked_shape(c("Unit"))?;
+        if unit.constructors.len() != 1
+            || unit.constructors[0].tag != 0
+            || !unit.constructors[0].fields.is_empty()
+        {
+            return Err(unsupported("checked platform predicate unit argument"));
+        }
+        let helper = match predicate {
+            fs::PlatformPredicate::Windows => Helper::PlatformIsWindows,
+            fs::PlatformPredicate::Osx => Helper::PlatformIsOsx,
+            fs::PlatformPredicate::Linux => Helper::PlatformIsLinux,
+            fs::PlatformPredicate::Emscripten => Helper::PlatformIsEmscripten,
+        };
+        let producer = self.fs_bytes_helper(
+            helper,
+            vec![unit.source.clone()],
+            vec![ValueType::Constructor],
+            c("Bool"),
+            ValueType::Bool,
+        )?;
+        let value = Expr::app(Expr::const_(producer, Vec::new()), b(0)?);
+        let wrapper = Expr::let_e(
+            self.fs_adapter_name()?,
+            function(std::slice::from_ref(&unit.source), c("Bool")),
+            lambda(unit.source, value),
+            b(0)?,
+            false,
+        );
+        self.fs.platform_predicates_checked[predicate.index()] = true;
+        Ok(Some(apply(wrapper, arguments.iter().cloned())))
+    }
+
     pub(in crate::runtime) fn bounded_word_contract(
         &mut self,
         requested: &Name,
@@ -554,14 +648,16 @@ impl Preparation<'_> {
         else {
             return Ok(None);
         };
-        if ![
-            name("USize.ofNat"),
-            name("USize.ofNatLT"),
-            name("USize.toNat"),
-            name("USize.repr"),
-            name("System.Platform.getNumBits"),
-        ]
-        .contains(requested)
+        let predicate = fs::PlatformPredicate::from_name(requested);
+        if predicate.is_none()
+            && ![
+                name("USize.ofNat"),
+                name("USize.ofNatLT"),
+                name("USize.toNat"),
+                name("USize.repr"),
+                name("System.Platform.getNumBits"),
+            ]
+            .contains(requested)
             || !levels.is_empty()
             || arguments.len()
                 > if requested == &name("USize.ofNatLT") {
@@ -577,6 +673,9 @@ impl Preparation<'_> {
         // replacement before selecting the root's native word contract.
         if let Some(replacement) = self.implemented_by_call(head, arguments)? {
             return Ok(Some(replacement));
+        }
+        if let Some(predicate) = predicate {
+            return self.fs_platform_predicate_call(predicate, arguments);
         }
         if requested == &name("USize.ofNatLT") {
             return self.bounded_word_call(requested, arguments);

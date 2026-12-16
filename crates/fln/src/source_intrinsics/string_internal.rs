@@ -209,7 +209,7 @@ pub(super) fn scalar_records() -> Vec<ConstantInfo> {
     string.into_iter().chain(bytes).collect()
 }
 
-fn support() -> Vec<Declaration> {
+pub(in crate::source_intrinsics) fn inhabited_function_support() -> [Declaration; 3] {
     let mut default = fln_elab::seed::inhabited::default_seed_declaration(true);
     let Declaration::Defn(value) = &mut default else {
         unreachable!("fixed Inhabited projection")
@@ -223,6 +223,14 @@ fn support() -> Vec<Declaration> {
     // The generated projection keeps its type parameter implicit in the type,
     // but its actual value lambda is explicit at the pin.
     value.value = lambda(binder_type.clone(), body.clone());
+    [
+        fln_elab::seed::inhabited::inhabited_seed_declaration(),
+        default,
+        pi_inhabited(),
+    ]
+}
+
+fn support() -> Vec<Declaration> {
     let mut natural = fln_elab::seed::inhabited::scalar_inhabited_seed_declaration("Nat");
     let Declaration::Defn(value) = &mut natural else {
         unreachable!("fixed Nat instance")
@@ -234,17 +242,18 @@ fn support() -> Vec<Declaration> {
         Expr::const_(name("Inhabited.mk"), vec![Level::one()]),
         [constant("Nat"), constant("Nat.zero")],
     );
+    let [inhabited, default, pi] = inhabited_function_support();
     vec![
         fln_elab::seed::nat_inductive_seed_declaration(),
-        fln_elab::seed::inhabited::inhabited_seed_declaration(),
+        inhabited,
         default,
-        pi_inhabited(),
+        pi,
         natural,
         fln_elab::seed::inhabited::scalar_inhabited_seed_declaration("String"),
     ]
 }
 
-fn boolean_support() -> [Declaration; 3] {
+pub(in crate::source_intrinsics) fn boolean_support() -> [Declaration; 3] {
     [
         fln_elab::seed::bool_seed_declaration(),
         Declaration::Defn(DefinitionVal {

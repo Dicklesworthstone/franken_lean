@@ -903,6 +903,7 @@ enum IntrinsicImplementation {
     PlatformNumBits,
     PlatformIsWindows,
     PlatformIsOsx,
+    PlatformIsLinux,
     PlatformIsEmscripten,
     IoCancel,
     IoCheckCancelled,
@@ -1328,6 +1329,7 @@ impl IntrinsicImplementation {
             "extern:System.Platform.getNumBits" => Self::PlatformNumBits,
             "extern:System.Platform.getIsWindows" => Self::PlatformIsWindows,
             "extern:System.Platform.getIsOSX" => Self::PlatformIsOsx,
+            "extern:System.Platform.getIsLinux" => Self::PlatformIsLinux,
             "extern:System.Platform.getIsEmscripten" => Self::PlatformIsEmscripten,
             "extern:IO.cancel" => Self::IoCancel,
             "extern:IO.checkCanceled" => Self::IoCheckCancelled,
@@ -8319,6 +8321,12 @@ fn dispatch_intrinsic(
                 target_os = "macos"
             )))))
         }
+        IntrinsicImplementation::PlatformIsLinux => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(usize::from(cfg!(
+                target_os = "linux"
+            )))))
+        }
         IntrinsicImplementation::PlatformIsEmscripten => {
             expect_arity(row, args, 1)?;
             Ok(IntrinsicResult::owned(Obj::mk_nat(usize::from(cfg!(
@@ -9198,6 +9206,7 @@ fn closure_intrinsic_application(
         | IntrinsicImplementation::PlatformNumBits
         | IntrinsicImplementation::PlatformIsWindows
         | IntrinsicImplementation::PlatformIsOsx
+        | IntrinsicImplementation::PlatformIsLinux
         | IntrinsicImplementation::PlatformIsEmscripten
         | IntrinsicImplementation::IoCancel
         | IntrinsicImplementation::IoCheckCancelled
