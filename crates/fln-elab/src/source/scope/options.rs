@@ -751,13 +751,14 @@ pub const ROWS: &[Row] = &[
         "Lean/PrettyPrinter/Delaborator/TopDownAnalyze.lean:32",
         DefaultOnly,
     ),
+    row("pp.raw", Bool(false), "Lean/Util/PPExt.lean:15", Honored),
     row(
         "pp.raw.maxDepth",
         Nat(32),
         "Lean/Util/PPExt.lean:23",
         Inert(
-            "it bounds the raw syntax printer (`formatRawTerm`), which prints only under \
-             `pp.raw`, and `pp.raw` has no row here",
+            "it bounds syntax trees (`formatRawTerm`), not the checked expressions \
+             and signatures this printer receives",
         ),
     ),
     row(
@@ -1096,15 +1097,15 @@ mod tests {
                 Ok(Effect::Honored)
             );
         }
-        // `pp.raw.maxDepth` bounds a printer that never runs here.
+        // `pp.raw.maxDepth` affects Syntax, not Expr.
         assert_eq!(
             admitted("pp.raw.maxDepth", DataValue::OfNat(1000)),
             Ok(Effect::NoChange)
         );
-        assert!(matches!(
+        assert_eq!(
             admitted("pp.raw", DataValue::OfBool(true)),
-            Err(OptionRefusal::Unknown { .. })
-        ));
+            Ok(Effect::Honored)
+        );
         assert_eq!(
             admitted("pp.mvars", DataValue::OfBool(false)),
             Ok(Effect::Honored)
@@ -1304,6 +1305,7 @@ mod tests {
         // `pp.instanceTypes` in `Printer::explicit_application`; `pp.match` in
         // `Printer::builtin_unreproduced`. Applications and matches share `should_show_motive`
         // for `pp.motives.*`. `bound_name_avoiding` reads `pp.safeShadowing`.
+        // `Printer::raw_expr` bypasses delaboration under `pp.raw`.
         // `Printer::finish_doc` applies `pp.oneline` at `format.width`. The printer selects
         // syntax tokens under `pp.unicode` and `pp.unicode.fun` before layout.
         // `fln-cli`'s `source_check_pp_options` tests these
@@ -1382,6 +1384,7 @@ mod tests {
                 "pp.tagAppFns",
                 "pp.instances",
                 "pp.instanceTypes",
+                "pp.raw",
                 "pp.mvars.anonymous",
                 "pp.mvars.levels",
                 "pp.mvars",

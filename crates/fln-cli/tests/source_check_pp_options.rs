@@ -4,7 +4,7 @@
 //! each holds only in its command's scope. An option combination the printer does not
 //! reproduce is refused, typed, rather than printed another way.
 //!
-//! Earlier examples record Lean v4.32.0. The one-line, Unicode and universal binder
+//! Earlier examples record Lean v4.32.0. The one-line, Unicode, universal binder and raw
 //! examples use v4.36.0. Each program is compared with the pinned binary when present.
 #![forbid(unsafe_code)]
 use std::path::{Path, PathBuf};
@@ -321,7 +321,7 @@ set_option pp.analyze true in
 #check Nat.succ
 ";
 
-/// `pp.raw`: the pin's raw printer is not implemented here, and the option has no row.
+/// The same minimal raw query that used to stop at the option.
 const RAW: &str = "prelude
 import Init.Core
 set_option pp.raw true in
@@ -363,7 +363,8 @@ fn pinned_lib() -> Option<PathBuf> {
                     .join("lib/lean")
             })
         })
-        .filter(|lib| lib.join("Init/Core.olean").is_file());
+        .filter(|lib| lib.join("Init/Core.olean").is_file())
+        .map(|lib| std::path::absolute(lib).expect("resolve the Reference library"));
     assert!(
         lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
         "the pinned Reference library is required"
@@ -389,8 +390,17 @@ fn workspace() -> PathBuf {
 
 /// The pinned `lean`'s stdout and exit code on `root/name.lean`, when the binary is present.
 fn pinned(lib: &Path, root: &Path, name: &str) -> Option<(i32, String)> {
-    let lean = lib.parent()?.parent()?.join("bin/lean");
+    let lean = lib
+        .parent()
+        .and_then(Path::parent)
+        .expect("toolchain root")
+        .join("bin/lean");
     if !lean.is_file() {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "the pinned Reference binary is required at {}",
+            lean.display()
+        );
         return None;
     }
     let output = Command::new(lean)
@@ -709,6 +719,89 @@ fun x => x : ?m.1 → ?m.1
 }
 
 #[test]
+fn raw_signatures_and_expressions_keep_declared_and_inferred_universes_distinct() {
+    prints_as_the_pin("Raw", RAW, "Nat.succ : Nat -> Nat\n");
+    prints_as_the_pin(
+        "RawSignature",
+        concat!(
+            "prelude\nimport Init.Core\n",
+            include_str!("../../../vendor/lean4-src/tests/elab/6090.lean"),
+            "\n#check Nat.succ\n",
+        ),
+        "Nat.succ (n : Nat) : Nat\n",
+    );
+}
+
+#[test]
+fn imported_definition_headers_keep_checked_attributes_in_both_printers() {
+    prints_as_the_pin(
+        "ImportedHeaders",
+        "prelude
+import Init.NotationExtra
+#print id
+#print sig Nat.add
+#print sig Lean.expandExplicitBinders
+set_option pp.raw true
+#print id
+#print sig Nat.add
+#print sig Lean.expandExplicitBinders
+",
+        "@[implicit_reducible] def id.{u} : {α : Sort u} → α → α :=
+fun {α} a => a
+@[instance_reducible] protected def Nat.add : Nat → Nat → Nat
+meta def Lean.expandExplicitBinders : Lean.Name → Lean.Syntax → Lean.Syntax → Lean.MacroM Lean.Syntax
+@[implicit_reducible] def id.{u} : forall {α : Sort.{u}}, α -> α :=
+fun {α : Sort.{u}} (a : α) => a
+@[instance_reducible] protected def Nat.add : ([mdata borrowed:1 Nat]) -> ([mdata borrowed:1 Nat]) -> Nat
+meta def Lean.expandExplicitBinders : Lean.Name -> Lean.Syntax -> Lean.Syntax -> (Lean.MacroM Lean.Syntax)
+",
+    );
+}
+
+#[test]
+fn raw_terms_bypass_notation_and_width_without_changing_the_next_query() {
+    prints_as_the_pin(
+        "RawTerms",
+        "prelude
+import Init.Core
+set_option linter.unusedVariables false
+section
+set_option pp.raw true
+set_option pp.raw.maxDepth 1
+set_option pp.oneline true
+set_option format.width 4
+universe u v w
+#check Sort (max u v w)
+#check (α : Sort u) → (β : Sort v) → Sort w
+#check Nat.add
+#check fun (Nat : Nat) => _root_.Nat.zero
+#check (n : Nat) → n = n
+#check fun x : Nat => let y := x; y
+#check fun x : Nat => have y := x; y
+#check (fun x : Nat => x) 2
+#check fun ⦃x : Nat⦄ => x
+#check (Nat → Nat) → Nat
+#check @List.map
+end
+#check Nat.succ
+",
+        "Sort.{max u v w} : Type.{max u v w}
+Sort.{u} -> Sort.{v} -> Sort.{w} : Sort.{max (max (succ u) (succ v)) (succ w)}
+Nat.add : ([mdata borrowed:1 Nat]) -> ([mdata borrowed:1 Nat]) -> Nat
+fun (Nat_1 : Nat) => Nat.zero : Nat -> Nat
+forall (n : Nat), Eq.{1} Nat n n : Prop
+fun (x : Nat) => let y : Nat := x; y : Nat -> Nat
+fun (x : Nat) => have y : Nat := x; y : Nat -> Nat
+(fun (x : Nat) => x) (OfNat.ofNat.{0} Nat 2 (instOfNatNat 2)) : Nat
+fun {{x : Nat}} => x : forall {{x : Nat}}, Nat
+(Nat -> Nat) -> Nat : Type
+List.map.{u_1, u_2} : forall {α : Type.{u_1}} {β : Type.{u_2}}, (α -> β) -> (List.{u_1} α) -> (List.{u_2} β)
+Nat.succ (n : Nat) : Nat
+",
+    );
+}
+
+#[test]
 fn upstream_oneline_guards_keep_whole_tokens_at_the_width_boundary() {
     prints_as_the_pin(
         "Oneline",
@@ -974,7 +1067,16 @@ fn an_option_this_door_does_not_reproduce_is_refused() {
             "a private name under `pp.privateNames`",
         ),
         ("Analyze", ANALYZE, "only the pin's default is admitted"),
-        ("Raw", RAW, "set_option `pp.raw`: no option row"),
+        (
+            "RawModule",
+            "module\nprelude\npublic import Init.Core\n#print id\n",
+            "an imported definition's module exposure",
+        ),
+        (
+            "RawHole",
+            "prelude\nset_option pp.raw true in\n#check _\n",
+            "a raw identifier local to the elaborator",
+        ),
     ] {
         let (code, stdout, stderr) = ours(&lib, &root, name, program);
         assert_eq!(code, Some(5), "{name}: stdout: {stdout}\nstderr: {stderr}");

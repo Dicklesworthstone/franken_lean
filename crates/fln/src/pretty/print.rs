@@ -1,10 +1,8 @@
 //! `#print` (vendored `Lean/Elab/Print.lean`): the header, value and inductive forms, and
 //! `#print axioms` (vendored `Lean/Util/CollectAxioms.lean`).
 //!
-//! Only constants this source declared get a header. An imported constant may carry tags this
-//! door does not decode from its `.olean` (`defeq`, `backward_defeq` and `meta` mark thousands
-//! of `Init` constants), and a header without them would be text the pin does not print. A
-//! structure, a recursor and anything the term printer refuses are refused here too.
+//! Legacy imports retain definition bodies and the checked attribute journals used by
+//! `mkHeader`. Module exports also need a view of the public environment to decide `expose`.
 use super::*;
 use fln_elab::instances::InstanceRegistry;
 use fln_elab::records::RecordBudget;
@@ -71,8 +69,23 @@ fn inspect_value(env: &Environment, value: &Expr, recursors: bool) -> Result<boo
 }
 
 impl<'a> Printer<'a> {
-    /// `#print c` (`signature_only` false) or `#print sig c` (true) for a constant this
-    /// source declared (`printIdCore`, vendored `Lean/Elab/Print.lean:198-217`).
+    /// Render imported definitions from the command's environment. Other kinds can have
+    /// omitted proofs, hidden implementations or additional inductive metadata.
+    pub fn print_imported_definition(&mut self, name: &Name, signature_only: bool) -> Printed {
+        if self
+            .scope
+            .is_some_and(|scope| scope.private_module.is_some())
+        {
+            return Err(Unsupported("an imported definition's module exposure"));
+        }
+        if !matches!(self.env.find(name), Some(ConstantInfo::Defn(_))) {
+            return Err(Unsupported("an imported non-definition"));
+        }
+        self.print_constant(name, signature_only)
+    }
+
+    /// `#print c` (`signature_only` false) or `#print sig c` (true)
+    /// (`printIdCore`, vendored `Lean/Elab/Print.lean:198-217`).
     pub fn print_constant(&mut self, name: &Name, signature_only: bool) -> Printed {
         let Some(info) = self.env.find(name) else {
             return Err(Unsupported("a name that is not a constant"));
@@ -605,6 +618,16 @@ impl<'a> Printer<'a> {
             .map_err(|_| Unsupported("an unreadable protected-names journal"))?;
         if protected.contains(name) {
             head.push_str("protected ");
+        }
+        let limits = IngressLimits::default();
+        let meta = crate::source_check::modules::imported_meta_annotations(
+            self.env,
+            limits.max_nodes,
+            limits.max_literal_bytes,
+        )
+        .map_err(|_| Unsupported("an unreadable meta annotation journal"))?;
+        if meta.names.contains(name) {
+            head.push_str("meta ");
         }
         head.push_str(kind);
         if !signature {

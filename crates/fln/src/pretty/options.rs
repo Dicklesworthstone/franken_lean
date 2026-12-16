@@ -9,6 +9,8 @@ use fln_core::options::KVMap;
 /// The options the printer reads, each named for its `getPP*` reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PpOptions {
+    /// Use the raw expression printer instead of the delaborator.
+    pub raw: bool,
     /// Width used by `OneLine.pretty` before assembling the enclosing message.
     pub width: usize,
     /// Keep only the first formatted line of each term or signature.
@@ -106,6 +108,7 @@ impl PpOptions {
         let numeric_types = get("pp.numericTypes", false);
         let width = options.get_nat(&Name::from_components(["format", "width"]), 120);
         Self {
+            raw: get("pp.raw", false),
             width: usize::try_from(width).unwrap_or(usize::MAX),
             oneline: get("pp.oneline", false),
             unicode: get("pp.unicode", true),
@@ -176,6 +179,7 @@ mod tests {
         assert!(!all.coercions && !all.notation && !all.field_notation);
         assert!(!all.structure_instances && all.structure_instance_types && !all.match_);
         for pp in [default, all] {
+            assert!(!pp.raw);
             assert_eq!(pp.width, 120);
             assert!(!pp.oneline && pp.unicode && !pp.unicode_fun && pp.pi_binder_types);
             assert!(pp.motives_pi && !pp.motives_non_const && !pp.motives_all);

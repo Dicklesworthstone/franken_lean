@@ -27,6 +27,7 @@ mod matcher;
 mod notations;
 mod options;
 mod print;
+mod raw;
 mod structures;
 use format::Format;
 pub use options::PpOptions;
@@ -1418,6 +1419,18 @@ impl<'a> Printer<'a> {
             term = inner;
             result = body;
         }
+        // `inferForallType` normalizes its final universe. Raw messages still
+        // preserve the original nesting of levels written in the term itself.
+        if self.pp.raw
+            && matches!(strip_mdata(term).node(), ExprNode::ForallE { .. })
+            && let ExprNode::Sort { level } = result.node()
+        {
+            let mut normalized = Expr::sort(level.normalize());
+            for (name, domain, info) in binders.into_iter().rev() {
+                normalized = Expr::forall_e(name.clone(), domain.clone(), normalized, *info);
+            }
+            return Ok(normalized);
+        }
         let (head, args) = spine(result);
         if args.is_empty() || !matches!(strip_mdata(&head).node(), ExprNode::Lam { .. }) {
             return Ok(ty.clone());
@@ -1477,6 +1490,9 @@ impl<'a> Printer<'a> {
 
     /// The same with the term as written in the source.
     pub fn typed_text(&mut self, term: &str, type_: &Expr) -> Printed {
+        if self.pp.raw {
+            return Err(Unsupported("raw output without an elaborated term"));
+        }
         let type_ = self.doc(type_, 0)?;
         Ok(Format::text(format!("{term} : ")).then(type_).pretty(WIDTH))
     }
@@ -1500,6 +1516,9 @@ impl<'a> Printer<'a> {
     /// `doc` with the root's proof status given when the printed term is not the delaborator's
     /// root, or computed from the term when it is.
     fn doc_rooted(&mut self, e: &Expr, outer: u32, root_is_proof: Option<bool>) -> Doc {
+        if self.pp.raw {
+            return self.raw_expr(e).map(Format::text);
+        }
         if self.nested {
             if !self.proofs && !atomic(strip_mdata(e)) && self.is_proof(e) {
                 return Ok(Format::text("⋯"));
@@ -3643,6 +3662,23 @@ impl<'a> Printer<'a> {
     /// `#check c` for a constant: `c binders : type` (`delabConstWithSignature`), the
     /// leading binders with accessible names shown before the colon, grouped.
     pub fn signature(&mut self, name: &Name, type_: &Expr) -> Printed {
+        if self.pp.raw {
+            // ppSignature uses the declaration's universe parameters. A term
+            // such as `@id` instead reaches `typed` with the inferred levels.
+            let info = self
+                .env
+                .find(name)
+                .ok_or(Unsupported("a missing constant"))?;
+            let levels = info
+                .constant_val()
+                .level_params
+                .iter()
+                .cloned()
+                .map(Level::param)
+                .collect();
+            let head = self.raw_expr(&Expr::const_(name.clone(), levels))?;
+            return Ok(format!("{head} : {}", self.raw_expr(type_)?));
+        }
         // ppSignature wraps the name, binders and result in one formatter call.
         let oneline = std::mem::take(&mut self.pp.oneline);
         let doc = self.signature_doc(name, type_);

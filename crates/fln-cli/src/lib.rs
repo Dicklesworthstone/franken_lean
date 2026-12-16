@@ -14531,9 +14531,8 @@ fn render_lean_source_check_line(
 }
 
 /// `#print` (vendored `Lean/Elab/Print.lean`). `#print "text"` prints the text. `#print c` and
-/// `#print sig c` print a constant this source declared; an imported one is refused, because
-/// the `defeq`, `backward_defeq` and `meta` tags its header may carry are not decoded from its
-/// `.olean`. `#print axioms c` prints the axioms `c` reaches. `#print equations` is refused.
+/// `#print sig c` handle local constants and imported definitions in legacy files.
+/// `#print axioms c` prints the axioms `c` reaches. `#print equations` is refused.
 fn render_lean_print(
     form: &str,
     checked: &fln::SourceCheck,
@@ -14581,11 +14580,10 @@ fn render_lean_print(
     };
     let printed = if form == "printAxioms" {
         printer.print_axioms(name)
-    } else {
-        if !observations.is_local_constant(name) {
-            return refuse("an imported constant, whose `defeq` and `meta` tags are not decoded,");
-        }
+    } else if observations.is_local_constant(name) {
         printer.print_constant(name, form == "printSig")
+    } else {
+        printer.print_imported_definition(name, form == "printSig")
     };
     match printed {
         Ok(text) => Ok(format!("{text}\n")),
