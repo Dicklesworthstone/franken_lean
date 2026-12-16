@@ -136,8 +136,10 @@ explicitly refused. All configured directories must remain within the package.
 Bad types, invalid later declarations, unsafe execution, or failed evaluation
 prevent artifact publication.
 
-External imports are read from `LEAN_PATH`, or the pinned toolchain's `lib/lean`
-when that variable does not supply a search path. How their `.olean` closure
+External imports are read from `LEAN_PATH` first, then the installed
+`lib/lean` directory under `LEAN_SYSROOT` or the prefix containing `bin/lake`.
+Without either search location, development builds look under the pinned
+toolchain in `ELAN_HOME` or `~/.elan`. How their `.olean` closure
 reaches the environment is the import posture (bead `fln-uyuz`), and every
 report names it per closure (`import_posture`, and `imports[]` with `trust`,
 `admission`, `closureKey`, `record`, `recordWrite`):
@@ -382,7 +384,36 @@ requiring default build facets, and builtin environment linting remain
 explicitly unsupported. Test and lint configuration does not weaken the
 requirements for checked imports or executable source.
 
-### Querying module artifacts
+### Querying module sources and artifacts
+
+Use the source facets to inspect a workspace before compiling it.
+
+```sh
+lake query +Proofs:lean
+lake query --json +Proofs:imports +Proofs:transImports
+lake query --json Proofs:modules
+```
+
+`:lean` returns the selected source file's absolute path. `:imports` lists
+direct workspace imports in source order, keeping the first occurrence of
+each. `:transImports` visits dependencies first, emits shared dependencies
+once, and fails on cycles and missing local sources. External imports such as
+the toolchain's `Init` are outside these lists. In text mode each name occupies
+one line and an empty list produces a blank line. JSON mode emits one array per
+import request. These queries read headers without elaborating the body.
+They can be mixed with artifact requests. The compiler uses the captured
+source bytes and only the artifact requests become build roots.
+
+`Library:modules` lists the selected library's modules in dependency order.
+It follows imports belonging to that library from its configured roots or
+explicitly named modules. Imports from other libraries and unreachable files
+are omitted. Directory globs such as `Lib.*` and `Lib.+` are unsupported for
+this query.
+
+`lake build +Proofs:lean` checks the source file exists. A bare build with
+no configured default targets succeeds with a warning unless `--allow-empty`
+is supplied. Neither operation compiles modules or replaces the last checked
+build snapshot. A configured default still needs its complete build facets.
 
 `lake query` builds the same checked module facets as `lake build` and prints
 their actual output paths. For example:
@@ -393,12 +424,12 @@ lake query --json @dependency/+Support:olean +Proofs:olean
 ```
 
 Results follow the requested target order, including duplicate requests.
-`--json` (or `-J`) emits one JSON path string per line, and `--text` selects
-plain paths; the last format option takes effect. Package-qualified selections
+`--json` (or `-J`) emits one JSON string per path, and `--text` selects
+plain paths. The last format option takes effect. Package-qualified selections
 retain the selected package's source and output directories. Dependencies are
 built as needed but do not add result lines unless explicitly requested.
 Supported queries include `:olean`, checked editor metadata through `:ilean`,
-and the executable `:ir` facet described below. Each query uses the checked module records and writes build provenance
+and the executable `:ir` facet described below. Each artifact query uses the checked module records and writes build provenance
 for `fln build explain`. A failed target or compilation emits no result paths
 and does not replace the previous module products or successful snapshot.
 
@@ -490,8 +521,21 @@ and never publishes that alias or changes the declaration's logical
 transparency. Downstream execution consumes the emitted `.ir`; logical
 consumers still cannot unfold the opaque body with `rfl`.
 
-This remains a bounded compiler facet. Legacy modules require IR embedded in
-their `.olean` and are refused here. Unsafe or partial exports, definitions
+For legacy files without the initial `module` keyword, request `+Module:olean`.
+Lake uses the same compiler as `lean -o` to embed executable declarations and
+signatures in that single file. This lets downstream Lean programs call supported
+definitions without access to the original source. The standalone `:ir` facet
+still requires the module system.
+
+The legacy `:olean` facet guarantees logical admission. If the compiler reports
+an unsupported capability, Lake publishes the checked logical file alone and
+reports the reason in the build summary. In `lake --json build`, legacy module
+rows carry `embeddedIr` and, when false, `embeddedIrReason`. Check every legacy
+dependency before relying on execution. Use `lean -o` for a single-file build
+that must fail on unsupported code generation. Exhausted budgets and internal
+faults stop both commands before publication.
+
+This remains a bounded compiler facet. Unsafe or partial exports, definitions
 carrying executable-replacement or extern attributes, unsupported source
 carriers, and cyclic control flow are also refused. Native object-code
 generation, linking, and executable build facets remain unavailable.

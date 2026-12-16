@@ -4,7 +4,10 @@
 use super::*;
 use fln::source_check::modules::persisted::{ModuleProvenance, PersistedModules};
 use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
-use fln::source_check::modules::{SourceModuleCheckLimits, parse_source_header};
+use fln::source_check::modules::{
+    SourceModuleArtifact, SourceModuleCheckLimits, SourceModuleIrError, SourceModuleIrLimits,
+    parse_source_header,
+};
 use fln::{Name, Outcome};
 use fln_lake::{LakeConfig, ModuleGlob, TargetKind, library_module_is_buildable};
 use std::path::Component;
@@ -118,6 +121,19 @@ struct Module {
 struct SourceLocation {
     package: PathBuf,
     path: PathBuf,
+}
+
+impl SourceLocation {
+    fn check_file(&self) -> Result<(), Failure> {
+        check_path(&self.package, &self.path, false)?;
+        if !source_import_candidate_is_file(&self.path)? {
+            return Err(Failure::input(format!(
+                "missing source module {}",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn name(text: &str) -> Result<Name, Failure> {
@@ -256,24 +272,30 @@ fn validate_executable_roots(config: &LakeConfig) -> Result<(), Failure> {
 fn library_sources(root: &Path, config: &LakeConfig) -> Result<Vec<Library>, Failure> {
     relative_directory(&config.src_dir)?;
     relative_directory(&config.build_dir)?;
-    let mut libraries = Vec::new();
-    for target in &config.targets {
-        if target.kind != TargetKind::Library {
-            continue;
-        }
-        let directory = target.src_dir.as_deref().unwrap_or(Path::new("."));
-        relative_directory(directory)?;
-        libraries.push(Library {
-            roots: target
-                .roots
-                .iter()
-                .map(|root| name(root))
-                .collect::<Result<_, _>>()?,
-            globs: target.globs.clone(),
-            directory: root.join(&config.src_dir).join(directory),
-        });
-    }
-    Ok(libraries)
+    config
+        .targets
+        .iter()
+        .filter(|target| target.kind == TargetKind::Library)
+        .map(|target| library_source(root, config, target))
+        .collect()
+}
+
+fn library_source(
+    root: &Path,
+    config: &LakeConfig,
+    target: &fln_lake::LakeTarget,
+) -> Result<Library, Failure> {
+    let directory = target.src_dir.as_deref().unwrap_or(Path::new("."));
+    relative_directory(directory)?;
+    Ok(Library {
+        roots: target
+            .roots
+            .iter()
+            .map(|root| name(root))
+            .collect::<Result<_, _>>()?,
+        globs: target.globs.clone(),
+        directory: root.join(&config.src_dir).join(directory),
+    })
 }
 
 /// The same module name cannot stand for two source/configuration owners in a
@@ -333,7 +355,7 @@ impl ModuleFacet {
 
 #[derive(Clone, Copy)]
 pub(super) enum BuildCommand {
-    Build { quiet: bool },
+    Build { quiet: bool, allow_empty: bool },
     Query,
 }
 
@@ -576,52 +598,39 @@ fn requested_outputs(
     Ok(paths)
 }
 
-/// Lake prints one target result per line, including repeated requests.
-fn query_results(paths: &[PathBuf], json: bool) -> String {
-    let mut output = String::new();
-    for path in paths {
-        let path = path.display().to_string();
-        if json {
-            output.push_str(&json_string(&path));
-        } else {
-            output.push_str(&path);
-        }
-        output.push('\n');
-    }
-    output
+/// A mixed query must build from the bytes whose imports it reports. Include
+/// the path in the key because package-qualified targets can share a name.
+struct SourceInputs {
+    max_bytes: usize,
+    bytes: usize,
+    count: usize,
+    imports: usize,
+    queried: BTreeMap<(Name, PathBuf), Module>,
 }
 
-fn load_sources_with(
-    entries: &[Name],
-    max_bytes: usize,
-    mut resolve: impl FnMut(&Name) -> Result<Option<SourceLocation>, Failure>,
-) -> Result<BTreeMap<Name, Module>, Failure> {
-    let mut pending: BTreeSet<_> = entries.iter().cloned().collect();
-    let mut modules = BTreeMap::new();
-    let mut source_bytes = 0usize;
-    let mut import_count = 0usize;
-    while let Some(module) = pending.pop_first() {
-        if modules.contains_key(&module) {
-            continue;
+impl SourceInputs {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            bytes: 0,
+            count: 0,
+            imports: 0,
+            queried: BTreeMap::new(),
         }
-        if modules.len() >= MAX_MODULES {
+    }
+
+    fn read(&mut self, module: &Name, location: &SourceLocation) -> Result<Module, Failure> {
+        if self.count >= MAX_MODULES {
             return Err(Failure::new("resource", "source module count exceeds 256"));
         }
-        let location = resolve(&module)?
-            .ok_or_else(|| Failure::input("source module lost its package owner"))?;
-        let path = location.path;
-        check_path(&location.package, &path, false)?;
-        if !source_import_candidate_is_file(&path)? {
-            return Err(Failure::input(format!(
-                "missing source module {}",
-                path.display()
-            )));
-        }
+        self.count += 1;
+        location.check_file()?;
+        let path = &location.path;
         let source =
-            read_bounded_cumulative(&path, &mut source_bytes, max_bytes, "Lake module source")?;
+            read_bounded_cumulative(path, &mut self.bytes, self.max_bytes, "Lake module source")?;
         let header = parse_source_header(&source)
             .map_err(|error| Failure::parse(format!("{}: {error}", path.display()), &error))?;
-        fln::source_check::modules::validate_source_header(&module, &header).map_err(|error| {
+        fln::source_check::modules::validate_source_header(module, &header).map_err(|error| {
             let (class, _, _) = error.disposition();
             Failure::new(class, error.to_string())
         })?;
@@ -629,23 +638,285 @@ fn load_sources_with(
         if !header.prelude && !imports.contains(&Name::from_components(["Init"])) {
             imports.insert(0, Name::from_components(["Init"]));
         }
-        import_count = import_count
+        self.imports = self
+            .imports
             .checked_add(imports.len())
             .filter(|n| *n <= MAX_IMPORTS)
             .ok_or_else(|| Failure::new("resource", "source import count exceeds 4096"))?;
-        for imported in &imports {
+        Ok(Module {
+            source,
+            imports,
+            module_system: header.module_system,
+        })
+    }
+
+    /// Direct imports only require a name and an owner. In particular, do
+    /// not open the child or attempt to elaborate a possibly unfinished body.
+    fn local_imports(
+        &mut self,
+        name: &Name,
+        location: &SourceLocation,
+        resolve: &impl Fn(&Name) -> Result<Option<SourceLocation>, Failure>,
+    ) -> Result<Vec<(Name, SourceLocation)>, Failure> {
+        let key = (name.clone(), location.path.clone());
+        if !self.queried.contains_key(&key) {
+            let module = self.read(name, location)?;
+            self.queried.insert(key.clone(), module);
+        }
+        let mut seen = BTreeSet::new();
+        let mut result = Vec::new();
+        for imported in &self.queried[&key].imports {
+            if seen.insert(imported)
+                && let Some(location) = resolve(imported)?
+            {
+                result.push((imported.clone(), location));
+            }
+        }
+        Ok(result)
+    }
+
+    /// Dependency-first traversal of workspace imports or of one library.
+    /// The synthetic parent lets multiple roots share a single visited set.
+    fn ordered_modules(
+        &mut self,
+        roots: Vec<(Name, SourceLocation)>,
+        resolve: impl Fn(&Name) -> Result<Option<SourceLocation>, Failure>,
+        cancellation: Option<&dyn fln::CancellationProbe>,
+    ) -> Result<Vec<Name>, Failure> {
+        // Postorder, with ties broken by the original import directives.
+        let mut active = BTreeSet::new();
+        let mut done = BTreeSet::new();
+        let mut stack = vec![(None, roots.into_iter())];
+        let mut ordered = Vec::new();
+        while let Some((_, children)) = stack.last_mut() {
+            if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
+                return Err(Failure::new("cancelled", "module query cancelled"));
+            }
+            if let Some((name, location)) = children.next() {
+                if done.contains(&name) {
+                    continue;
+                }
+                if !active.insert(name.clone()) {
+                    return Err(Failure::input(format!(
+                        "cyclic import of `{}`",
+                        name.to_display_string()
+                    )));
+                }
+                let imports = self.local_imports(&name, &location, &resolve)?;
+                stack.push((Some(name), imports.into_iter()));
+            } else if let Some((Some(name), _)) = stack.pop() {
+                active.remove(&name);
+                done.insert(name.clone());
+                ordered.push(name);
+            }
+        }
+        Ok(ordered)
+    }
+
+    fn library_modules(
+        &mut self,
+        sources: &local_dependencies::Sources,
+        selector: &str,
+        cancellation: Option<&dyn fln::CancellationProbe>,
+    ) -> Result<Vec<Name>, Failure> {
+        let (packages, target) = match selector.split_once('/') {
+            Some((package, target)) => {
+                let owner = sources.package(package.strip_prefix('@').unwrap_or(package))?;
+                (std::slice::from_ref(owner), target)
+            }
+            None => (sources.packages.as_slice(), selector),
+        };
+        let identity = fln_lake::canonical_package_name(target);
+        let (owner, library) = packages
+            .iter()
+            .find_map(|owner| {
+                owner.config.targets.iter().find_map(|item| {
+                    (item.kind == TargetKind::Library
+                        && fln_lake::canonical_package_name(&item.name) == identity)
+                        .then_some((owner, item))
+                })
+            })
+            .ok_or_else(|| Failure::input(format!("unknown library `{selector}`")))?;
+        let library = library_source(&owner.root, &owner.config, library)?;
+        let resolve = |module: &Name| {
+            Ok(
+                source_path(module, std::slice::from_ref(&library))?.map(|path| SourceLocation {
+                    package: owner.root.clone(),
+                    path,
+                }),
+            )
+        };
+        let mut roots = Vec::new();
+        let mut select = |module: &Name| -> Result<(), Failure> {
+            let location = resolve(module)?.ok_or_else(|| {
+                Failure::new("internal-fault", "library selection lost its source")
+            })?;
+            roots.push((module.clone(), location));
+            Ok(())
+        };
+        if let Some(globs) = &library.globs {
+            for glob in globs {
+                let ModuleGlob::One(module) = glob else {
+                    return Err(Failure::unsupported(
+                        "library module queries with directory globs are unavailable",
+                    ));
+                };
+                select(module)?;
+            }
+        } else {
+            for module in &library.roots {
+                select(module)?;
+            }
+        }
+        self.ordered_modules(roots, resolve, cancellation)
+    }
+}
+
+fn query_names(names: &[Name], json: bool) -> String {
+    let names = names.iter().map(Name::to_display_string);
+    if json {
+        let items = names.map(|s| json_string(&s)).collect::<Vec<_>>();
+        format!("[{}]", items.join(","))
+    } else {
+        names.collect::<Vec<_>>().join("\n")
+    }
+}
+
+fn query_path(path: &Path, json: bool) -> String {
+    let path = path.display().to_string();
+    if json { json_string(&path) } else { path }
+}
+
+/// None reserves one output slot for a checked artifact. Source facets never
+/// become additional compiler roots or enter a build explanation.
+struct Requests {
+    artifacts: Vec<String>,
+    results: Vec<Option<String>>,
+}
+
+impl Requests {
+    fn collect(
+        targets: Vec<String>,
+        command: BuildCommand,
+        json: bool,
+        sources: &local_dependencies::Sources,
+        inputs: &mut SourceInputs,
+        cancellation: Option<&dyn fln::CancellationProbe>,
+    ) -> Result<Self, Failure> {
+        if targets.len() > MAX_MODULES {
+            return Err(Failure::new("resource", "build target count exceeds 256"));
+        }
+        let mut results = Vec::new();
+        let mut artifacts = Vec::new();
+        let mut remaining = MAX_ARTIFACT_BYTES;
+        for target in targets {
+            let Some((selector, facet @ ("lean" | "imports" | "transImports" | "modules"))) =
+                target.rsplit_once(':')
+            else {
+                artifacts.push(target);
+                results.push(None);
+                continue;
+            };
+            if facet != "lean" && !matches!(command, BuildCommand::Query) {
+                return Err(Failure::input(format!(
+                    "`{target}` is a query target; use lake query"
+                )));
+            }
+            let value = if facet == "modules" {
+                query_names(
+                    &inputs.library_modules(sources, selector, cancellation)?,
+                    json,
+                )
+            } else {
+                let (name, owner) = module_target(sources, selector)?;
+                let path = owner.target_path(&name)?.ok_or_else(|| {
+                    Failure::new("internal-fault", "source target lost its package owner")
+                })?;
+                let location = SourceLocation {
+                    package: owner.root.clone(),
+                    path,
+                };
+                let resolve = |module: &Name| sources.resolve(module);
+                match facet {
+                    "lean" => {
+                        location.check_file()?;
+                        query_path(&location.path.components().collect::<PathBuf>(), json)
+                    }
+                    "imports" => {
+                        let direct = inputs.local_imports(&name, &location, &resolve)?;
+                        let names: Vec<_> = direct.into_iter().map(|(name, _)| name).collect();
+                        query_names(&names, json)
+                    }
+                    _ => {
+                        let mut names = inputs.ordered_modules(
+                            vec![(name, location)],
+                            resolve,
+                            cancellation,
+                        )?;
+                        names.pop(); // Exclude the requested module itself.
+                        query_names(&names, json)
+                    }
+                }
+            };
+            remaining = remaining
+                .checked_sub(value.len() + 1)
+                .ok_or_else(|| Failure::new("resource", "Lake query output exceeds 64 MiB"))?;
+            results.push(Some(value));
+        }
+        Ok(Self { artifacts, results })
+    }
+
+    fn render(&self, paths: &[PathBuf], json: bool) -> Result<String, Failure> {
+        if paths.len() != self.artifacts.len() {
+            return Err(Failure::new("internal-fault", "missing Lake query output"));
+        }
+        let mut paths = paths.iter();
+        let mut output = String::new();
+        for result in &self.results {
+            match result {
+                Some(value) => output.push_str(value),
+                None => {
+                    let path = paths.next().ok_or_else(|| {
+                        Failure::new("internal-fault", "missing Lake artifact path")
+                    })?;
+                    output.push_str(&query_path(path, json));
+                }
+            }
+            output.push('\n');
+            if output.len() > MAX_ARTIFACT_BYTES {
+                return Err(Failure::new("resource", "Lake query output exceeds 64 MiB"));
+            }
+        }
+        Ok(output)
+    }
+}
+
+fn load_sources_with(
+    entries: &[Name],
+    inputs: &mut SourceInputs,
+    mut resolve: impl FnMut(&Name) -> Result<Option<SourceLocation>, Failure>,
+) -> Result<BTreeMap<Name, Module>, Failure> {
+    let mut pending: BTreeSet<_> = entries.iter().cloned().collect();
+    let mut modules = BTreeMap::new();
+    while let Some(module) = pending.pop_first() {
+        if modules.contains_key(&module) {
+            continue;
+        }
+        let location = resolve(&module)?
+            .ok_or_else(|| Failure::input("source module lost its package owner"))?;
+        let loaded = match inputs
+            .queried
+            .remove(&(module.clone(), location.path.clone()))
+        {
+            Some(captured) => captured,
+            None => inputs.read(&module, &location)?,
+        };
+        for imported in &loaded.imports {
             if resolve(imported)?.is_some() {
                 pending.insert(imported.clone());
             }
         }
-        modules.insert(
-            module,
-            Module {
-                source,
-                imports,
-                module_system: header.module_system,
-            },
-        );
+        modules.insert(module, loaded);
     }
     Ok(modules)
 }
@@ -695,47 +966,58 @@ fn artifact_part_path(path: &Path, suffix: &str) -> PathBuf {
     }
 }
 
+fn ir_limits() -> SourceModuleIrLimits {
+    let mut limits = SourceModuleIrLimits::new(fln::EngineExecutionLimits::for_stack_bytes(
+        SOURCE_RUN_KERNEL_STACK_BYTES,
+    ));
+    limits.writer.container.max_bytes = MAX_ARTIFACT_BYTES as u64;
+    limits
+}
+
+/// Both front doors compile from the checked artifact before publication.
+/// A compiler capability stop is distinct from a fault or an exhausted budget.
+fn compiled_ir<T>(
+    result: Result<Outcome<T>, SourceModuleIrError>,
+    kind: &str,
+) -> Result<T, Failure> {
+    match result {
+        Err(error) => {
+            let (class, authority, _) = error.disposition();
+            Err(Failure {
+                class,
+                authority,
+                detail: error.to_string(),
+            })
+        }
+        Ok(Outcome::Complete(compiled)) => Ok(compiled),
+        Ok(Outcome::Inconclusive(reason)) => Err(Failure::new(
+            "inconclusive",
+            format!("{kind} IR compilation exhausted its resources: {reason:?}"),
+        )),
+        Ok(Outcome::InternalFault(fault)) => Err(Failure::new(
+            "internal-fault",
+            format!("{kind} IR compilation faulted: {fault:?}"),
+        )),
+    }
+}
+
+fn embed_ir(artifact: &mut SourceModuleArtifact) -> Result<(), Failure> {
+    compiled_ir(artifact.compile_embedded_ir(ir_limits()), "legacy")
+}
+
 /// The Lean front door shares Lake's bounded, rollback-capable family writer.
 /// Metadata may have a separate destination or be the only requested artifact.
 /// The requested file names never change the checked module's logical name.
 pub(super) fn publish_lean_artifacts(
-    artifact: Option<fln::source_check::modules::SourceModuleArtifact>,
+    artifact: Option<SourceModuleArtifact>,
     olean: Option<&Path>,
     metadata: Option<(&Path, Vec<u8>)>,
 ) -> Result<(), MultiplexerOutput> {
     let publish = || -> Result<(), Failure> {
         let family = match (artifact, olean) {
             (Some(mut artifact), Some(_)) => {
-                let mut limits = fln::source_check::modules::SourceModuleIrLimits::new(
-                    fln::EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
-                );
-                limits.writer.container.max_bytes = MAX_ARTIFACT_BYTES as u64;
                 let (ir_sig, ir) = if artifact.companions.is_some() {
-                    let compiled = artifact.compile_ir(limits).map_err(|error| {
-                        let (class, authority, _) = error.disposition();
-                        Failure {
-                            class,
-                            authority,
-                            detail: error.to_string(),
-                        }
-                    })?;
-                    let ir = match compiled {
-                        Outcome::Complete(encoded) => encoded.bytes,
-                        Outcome::Inconclusive(reason) => {
-                            return Err(Failure::new(
-                                "inconclusive",
-                                format!(
-                                    "module IR compilation exhausted its resources: {reason:?}"
-                                ),
-                            ));
-                        }
-                        Outcome::InternalFault(fault) => {
-                            return Err(Failure::new(
-                                "internal-fault",
-                                format!("module IR compilation faulted: {fault:?}"),
-                            ));
-                        }
-                    };
+                    let ir = compiled_ir(artifact.compile_ir(ir_limits()), "module")?.bytes;
                     let ir_sig = fln::source_check::modules::empty_ir_sig_bytes(
                         &artifact.name,
                         MAX_ARTIFACT_BYTES as u64,
@@ -750,31 +1032,8 @@ pub(super) fn publish_lean_artifacts(
                     })?;
                     (Some(ir_sig), Some(ir))
                 } else {
-                    let compiled = artifact.compile_embedded_ir(limits).map_err(|error| {
-                        let (class, authority, _) = error.disposition();
-                        Failure {
-                            class,
-                            authority,
-                            detail: error.to_string(),
-                        }
-                    })?;
-                    match compiled {
-                        Outcome::Complete(()) => (None, None),
-                        Outcome::Inconclusive(reason) => {
-                            return Err(Failure::new(
-                                "inconclusive",
-                                format!(
-                                    "legacy IR compilation exhausted its resources: {reason:?}"
-                                ),
-                            ));
-                        }
-                        Outcome::InternalFault(fault) => {
-                            return Err(Failure::new(
-                                "internal-fault",
-                                format!("legacy IR compilation faulted: {fault:?}"),
-                            ));
-                        }
-                    }
+                    embed_ir(&mut artifact)?;
+                    (None, None)
                 };
                 Some(ModuleArtifacts {
                     exported: artifact.bytes,
@@ -855,6 +1114,8 @@ fn lean_output_destination(path: &Path) -> Result<(PathBuf, PathBuf), Failure> {
 
 struct Compilation {
     artifacts: BTreeMap<Name, ModuleArtifacts>,
+    /// Legacy .olean is an admission facet even outside our executable subset.
+    logical_only: BTreeMap<Name, String>,
     elaborated_modules: usize,
     reused_modules: usize,
     /// Modules re-admitted from persisted records (bead `franken_lean-z8j.1.1`).
@@ -933,6 +1194,7 @@ fn compile(
 ) -> Result<Compilation, Failure> {
     let cancellation = facets.cancellation;
     let mut artifacts = BTreeMap::new();
+    let mut logical_only = BTreeMap::new();
     let mut imports = Vec::new();
     let mut macro_reports = Vec::new();
     let mut elaborated_modules = 0usize;
@@ -1055,34 +1317,19 @@ fn compile(
         }
         for mut artifact in built.artifacts {
             let ir = if facets.executable.contains(&artifact.name) {
-                let mut limits = fln::source_check::modules::SourceModuleIrLimits::new(
-                    fln::EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
-                );
-                limits.writer.container.max_bytes = MAX_ARTIFACT_BYTES as u64;
-                let result = artifact.compile_ir(limits).map_err(|error| {
-                    let (class, authority, _) = error.disposition();
-                    Failure {
-                        class,
-                        authority,
-                        detail: error.to_string(),
-                    }
-                })?;
-                match result {
-                    Outcome::Complete(encoded) => Some(encoded.bytes),
-                    Outcome::Inconclusive(reason) => {
-                        return Err(Failure::new(
-                            "inconclusive",
-                            format!("module IR compilation exhausted its resources: {reason:?}"),
-                        ));
-                    }
-                    Outcome::InternalFault(fault) => {
-                        return Err(Failure::new(
-                            "internal-fault",
-                            format!("module IR compilation faulted: {fault:?}"),
-                        ));
-                    }
-                }
+                Some(compiled_ir(artifact.compile_ir(ir_limits()), "module")?.bytes)
             } else {
+                // Legacy imports have no separate IR file. Include executable
+                // declarations whenever supported. The encoder replaces the
+                // logical artifact only after the whole module compiles.
+                if artifact.companions.is_none()
+                    && let Err(error) = embed_ir(&mut artifact)
+                {
+                    if error.class != "unsupported" || error.authority {
+                        return Err(error);
+                    }
+                    logical_only.insert(artifact.name.clone(), error.detail);
+                }
                 None
             };
             let ilean = if facets.metadata.contains(&artifact.name) {
@@ -1189,6 +1436,7 @@ fn compile(
     }
     Ok(Compilation {
         artifacts,
+        logical_only,
         elaborated_modules,
         reused_modules,
         cached_modules,
@@ -1613,16 +1861,51 @@ fn build(
     let config = loaded.config.clone();
     let sources = local_dependencies::load(&root, loaded, evaluation)?;
     let configuration_imports = &sources.configuration_imports;
-    // The pin queries an empty result set when no explicit or default targets
-    // exist. Defaults that do exist still need their complete artifact facets.
-    if matches!(command, BuildCommand::Query)
-        && targets.is_empty()
-        && config.default_targets.is_empty()
-    {
-        return Ok(MultiplexerOutput::success(String::new()));
+    let mut inputs = SourceInputs::new(SOURCE_RUN_DEFAULT_MAX_BYTES);
+    let requests = Requests::collect(targets, command, json, &sources, &mut inputs, cancellation)?;
+    let targets = &requests.artifacts;
+    // A configured default still needs the entire artifact family. An explicit
+    // source-only request, by contrast, must never trigger those defaults.
+    if targets.is_empty() && (!requests.results.is_empty() || config.default_targets.is_empty()) {
+        sources.verify_configurations()?;
+        if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
+            return Err(Failure::new("cancelled", "source request cancelled"));
+        }
+        let BuildCommand::Build { quiet, allow_empty } = command else {
+            return Ok(MultiplexerOutput::success(requests.render(&[], json)?));
+        };
+        let mut warnings = control
+            .publication
+            .publish_with(|| sources.publish_initial_manifest())?;
+        let empty = requests.results.is_empty();
+        if empty && !allow_empty && !quiet {
+            warnings.push_str("warning: no targets specified and no default targets configured\n  Note: This will be an error in a future version of Lake.\n  Hint: This warning (or error) can be suppressed with '--allow-empty'.\n");
+        }
+        let stdout = if json {
+            format!(
+                "{{\"schema\":\"fln.lake-build/2\",\"status\":\"success\",\"package\":{},\"facet\":{},\"modules_built\":0,\"artifacts\":[],\"source_targets\":{},\"admission\":null}}\n",
+                json_string(&config.name),
+                json_string(if empty { "empty" } else { "lean" }),
+                requests.results.len()
+            )
+        } else {
+            if !quiet {
+                warnings.push_str(if empty {
+                    "Nothing to build.\n"
+                } else {
+                    "Build completed successfully.\n"
+                });
+            }
+            String::new()
+        };
+        return Ok(MultiplexerOutput {
+            stdout,
+            stderr: warnings,
+            exit_code: 0,
+        });
     }
-    let plan = plan_modules(&sources, &targets)?;
-    let modules = load_sources_with(&plan.entries, SOURCE_RUN_DEFAULT_MAX_BYTES, |module| {
+    let plan = plan_modules(&sources, targets)?;
+    let modules = load_sources_with(&plan.entries, &mut inputs, |module| {
         sources.resolve_build(module, &plan.owners)
     })?;
     sources.validate_entry_imports(&plan.owners, &modules)?;
@@ -1646,6 +1929,7 @@ fn build(
         .then(|| source_check::module_records(posture));
     let Compilation {
         artifacts,
+        logical_only,
         elaborated_modules,
         reused_modules,
         cached_modules,
@@ -1680,6 +1964,9 @@ fn build(
         MACRO_RECORDS_UNAVAILABLE
     };
     let requested = requested_outputs(&plan, &artifacts, &destinations)?;
+    let query_output = matches!(command, BuildCommand::Query)
+        .then(|| requests.render(&requested, json))
+        .transpose()?;
     sources.verify_configurations()?;
     let (paths, warnings) = control.publication.publish_with(|| {
         let warnings = match command {
@@ -1693,7 +1980,7 @@ fn build(
         &root,
         &config,
         &sources,
-        &targets,
+        targets,
         &plan,
         &modules,
         &artifacts,
@@ -1702,8 +1989,7 @@ fn build(
         posture,
         records_state,
     );
-    if matches!(command, BuildCommand::Query) {
-        let stdout = query_results(&requested, json);
+    if let Some(stdout) = query_output {
         // Publication has succeeded before any result is exposed. Preserve a
         // failed provenance write as a diagnostic without mixing it into the
         // pin-compatible query result stream.
@@ -1716,7 +2002,7 @@ fn build(
             exit_code: 0,
         });
     }
-    if !json && matches!(command, BuildCommand::Build { quiet: true }) {
+    if !json && matches!(command, BuildCommand::Build { quiet: true, .. }) {
         let mut stderr = warnings;
         if let Err(reason) = snapshot {
             stderr.push_str(&format!(
@@ -1793,6 +2079,17 @@ fn build(
                 }
                 if let Some(write) = row.record_write.code() {
                     fields.push_str(&format!(",\"recordWrite\":{}", json_string(write)));
+                }
+                if let Some(reason) = logical_only.get(&row.name) {
+                    fields.push_str(&format!(
+                        ",\"embeddedIr\":false,\"embeddedIrReason\":{}",
+                        json_string(reason)
+                    ));
+                } else if artifacts
+                    .get(&row.name)
+                    .is_some_and(|a| a.companions.is_none())
+                {
+                    fields.push_str(",\"embeddedIr\":true");
                 }
                 format!("{{{fields}}}")
             })
@@ -1872,8 +2169,12 @@ fn build(
         } else {
             format!(" and {metadata_count} checked .ilean companions")
         };
+        let legacy = logical_only
+            .values()
+            .map(|reason| format!(" Logical .olean only, no embedded IR: {reason}."))
+            .collect::<String>();
         format!(
-            "Built {} checked .olean modules{executable}{metadata} for {} ({elaborated_modules} elaborated, {cached_modules} re-admitted from verified records; {reused_modules} module checks reused).{imports}{configuration_imports}{macros}{snapshot}\n",
+            "Built {} checked .olean modules{executable}{metadata} for {} ({elaborated_modules} elaborated, {cached_modules} re-admitted from verified records; {reused_modules} module checks reused).{imports}{configuration_imports}{macros}{legacy}{snapshot}\n",
             artifacts.len(),
             config.name
         )
@@ -2379,8 +2680,14 @@ mod publication_tests {
         assert!(publication.request_cancel());
         let mut writes = 0;
         for command in [
-            BuildCommand::Build { quiet: false },
-            BuildCommand::Build { quiet: true },
+            BuildCommand::Build {
+                quiet: false,
+                allow_empty: false,
+            },
+            BuildCommand::Build {
+                quiet: true,
+                allow_empty: false,
+            },
             BuildCommand::Query,
         ] {
             let error = publication

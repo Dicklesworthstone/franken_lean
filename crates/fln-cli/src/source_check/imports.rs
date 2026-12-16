@@ -3,7 +3,7 @@
 //! module checker. Import text never becomes an arbitrary filesystem path.
 //!
 //! An import with no source file under the root is looked up as an `.olean`
-//! on the search path (`LEAN_PATH`, else the pinned toolchain's `lib/lean`).
+//! on the search path (`LEAN_PATH`, then the installation's `lib/lean`).
 //! Its closure is read as data and admitted through K1 and the independent
 //! checker before any source is checked: the `recheck` trust level. Under the
 //! `reuse-verified` posture (bead `fln-uyuz`) an earlier admission of the
@@ -793,17 +793,94 @@ fn default_toolchain_olean_dir() -> Option<PathBuf> {
         })
 }
 
-/// `LEAN_PATH` entries, else the pinned toolchain's `lib/lean`.
-pub(super) fn olean_search_path() -> Vec<PathBuf> {
+/// Keep --print-libdir, build planning and admission on the same installation.
+/// A development executable outside a toolchain can still use the pinned data.
+/// An explicit development LEAN_PATH remains a closed search for admission,
+/// whereas --deps includes the pin's default directory when planning outputs.
+fn library_search_path(dependencies: bool) -> Vec<PathBuf> {
+    let mut search = Vec::new();
     if let Some(value) = std::env::var_os("LEAN_PATH") {
-        let entries: Vec<PathBuf> = std::env::split_paths(&value)
-            .filter(|entry| !entry.as_os_str().is_empty())
-            .collect();
-        if !entries.is_empty() {
-            return entries;
-        }
+        search.extend(std::env::split_paths(&value).filter(|entry| !entry.as_os_str().is_empty()));
     }
-    default_toolchain_olean_dir().into_iter().collect()
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|exe| crate::derive_lean_installation_paths(&exe).ok())
+        .map(|paths| paths.libdir)
+        .filter(|dir| dir.is_dir());
+    if let Some(dir) = installed {
+        if !search.contains(&dir) {
+            search.push(dir);
+        }
+    } else if search.is_empty() || dependencies {
+        search.extend(default_toolchain_olean_dir());
+    }
+    search
+}
+
+pub(super) fn olean_search_path() -> Vec<PathBuf> {
+    library_search_path(false)
+}
+
+/// Dependency generation assigns the first matching *prefix* to a build
+/// directory. The final artifact may not exist yet. Admission instead looks
+/// up a complete file with find_olean and checks its contents independently.
+pub(crate) fn object_dependencies(source: &[u8], max_output: usize) -> MultiplexerOutput {
+    let header = match parse_source_header(source) {
+        Ok(header) => header,
+        Err(error) => {
+            let (_, _, exit) = fln::source_check::classify_parse_error(&error);
+            return MultiplexerOutput::failure(format!("lean: {error}\n"), exit);
+        }
+    };
+    let implicit = if header.prelude { 0 } else { 2 };
+    if header.imports.len() + implicit > MAX_IMPORTS {
+        return MultiplexerOutput::failure("lean: too many module dependencies\n".into(), 3);
+    }
+    let search = library_search_path(true);
+    let init = Name::from_components(["Init"]);
+    let mut stdout = String::new();
+    for name in std::iter::repeat_n(&init, implicit).chain(&header.imports) {
+        let Some(components) = source_module_components(name) else {
+            return MultiplexerOutput::failure("lean: invalid dependency name\n".into(), 1);
+        };
+        if components.len() > MAX_NAME_DEPTH {
+            return MultiplexerOutput::failure("lean: dependency name too deep\n".into(), 3);
+        }
+        for component in &components {
+            if let Err(error) = validate_component(component) {
+                return MultiplexerOutput::failure(format!("lean: {}\n", error.detail), error.exit);
+            }
+        }
+        let prefix = &components[0];
+        let file = format!("{prefix}.olean");
+        let Some(root) = search
+            .iter()
+            .find(|root| root.join(prefix).is_dir() || root.join(&file).is_file())
+        else {
+            let entries = search
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            return MultiplexerOutput {
+                stdout,
+                stderr: format!(
+                    "unknown module prefix '{prefix}'\n\nNo directory '{prefix}' or file '{file}' in the search path entries:\n{}\n",
+                    entries.join("\n")
+                ),
+                exit_code: 1,
+            };
+        };
+        let mut path = root.clone();
+        path.extend(components);
+        path.add_extension("olean");
+        let path = path.to_string_lossy();
+        if stdout.len().saturating_add(path.len() + 1) > max_output {
+            return MultiplexerOutput::failure("lean: dependency output too large\n".into(), 3);
+        }
+        stdout.push_str(&path);
+        stdout.push('\n');
+    }
+    MultiplexerOutput::success(stdout)
 }
 
 pub(super) fn search_has_non_toolchain_olean(search: &[PathBuf]) -> bool {

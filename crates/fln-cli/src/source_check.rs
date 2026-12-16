@@ -7,6 +7,7 @@ mod imports;
 pub(super) mod lsp;
 pub use imports::execution::LeanImportBaseCache;
 pub(super) use imports::macros::Config as ImportedMacroConfig;
+pub(super) use imports::object_dependencies;
 
 /// An admitted or reused external import closure, with the posture report that says which.
 pub(super) type BuildBase = Option<(SourceOleanImport, ImportPostureReport)>;
@@ -269,7 +270,7 @@ pub(super) fn run_imported(
 
 /// The drop-in `lean` gives every source module its ordinary implicit Init
 /// import unless that module declares `prelude`. Imports resolve from
-/// `LEAN_PATH`, else the pinned library, under the interactive reuse posture.
+/// `LEAN_PATH` and the installed library under the interactive reuse posture.
 /// A missing import never falls back to a synthetic source environment.
 pub(super) fn run_imported_lean(
     path: &Path,

@@ -317,7 +317,7 @@ fn output_flags_accept_real_compilation_and_reject_conflicting_modes() {
         assert!(artifact.with_extension("ir").is_file());
         assert!(artifact.with_extension("olean.server").is_file());
     }
-    for mode in ["--stdin", "--src-deps", "--deps-json", "--run"] {
+    for mode in ["--stdin", "--src-deps", "--deps", "--deps-json", "--run"] {
         let output = Command::new(env!("CARGO_BIN_EXE_lean"))
             .args(["-o", "never.olean", mode])
             .arg(&source)
@@ -520,7 +520,7 @@ fn editor_output_flag_forms_and_conflicting_modes_are_checked() {
         succeeds(&output);
         assert_eq!(metadata(&index).module, "Main");
     }
-    for mode in ["--stdin", "--src-deps", "--deps-json", "--run"] {
+    for mode in ["--stdin", "--src-deps", "--deps", "--deps-json", "--run"] {
         let output = Command::new(env!("CARGO_BIN_EXE_lean"))
             .current_dir(&directory.0)
             .args(["-i", "never.ilean", mode])
@@ -564,6 +564,144 @@ fn pinned_reference() -> Option<std::ffi::OsString> {
     succeeds(&version);
     assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), pin);
     Some(lean)
+}
+
+#[test]
+fn installed_library_serves_dependency_queries_and_checked_imports_after_lean_path() {
+    let producer = Directory::new();
+    let client = Directory::new();
+    let library = producer.0.join("lib/lean");
+    std::fs::create_dir_all(&library).unwrap();
+    let source = producer.write("Installed.lean", "prelude\naxiom installed : Prop\n");
+    let object = library.join("Installed.olean");
+    succeeds(&compile(&producer, &source, &object));
+    client.write("Use.lean", "prelude\nimport Installed\n#check installed\n");
+    let local = client.0.join("objects");
+    std::fs::create_dir(&local).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lean"))
+            .current_dir(&client.0)
+            .env("LEAN_SYSROOT", &producer.0)
+            .env("LEAN_PATH", &local)
+            .env("ELAN_HOME", &client.0)
+            .env("FLN_IMPORT_REUSE_DIR", client.0.join("records"))
+            .env_remove("FLN_IMPORTED_MACROS")
+            .env_remove("FLN_IMPORTED_SYNTAX")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check_path = |args: &[&str], expected: &Path| {
+        let out = run(args);
+        succeeds(&out);
+        assert_eq!(out.stdout, format!("{}\n", expected.display()).as_bytes());
+    };
+    check_path(&["--print-libdir"], &library);
+    check_path(&["--deps", "Use.lean"], &object);
+    let out = run(&["Use.lean"]);
+    succeeds(&out);
+    assert_eq!(out.stdout, b"installed : Prop\n");
+
+    // An invalid shadowing artifact must still fail admission. A verified
+    // record for the installed object cannot repair it or redirect the lookup.
+    let shadow = client.write("objects/Installed.olean", "invalid object");
+    check_path(&["--deps", "Use.lean"], &shadow);
+    let bad = run(&["Use.lean"]);
+    assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+    let diagnostic = String::from_utf8(bad.stdout).unwrap();
+    assert!(diagnostic.contains("invalid header"), "{diagnostic}");
+    assert!(
+        diagnostic.contains(&*shadow.to_string_lossy()),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn object_dependencies_resolve_the_first_prefix_without_loading_the_artifact() {
+    let dir = Directory::new();
+    for path in ["first/Lib", "second/Lib", "first/Init"] {
+        std::fs::create_dir_all(dir.0.join(path)).unwrap();
+    }
+    dir.write(
+        "second/Lib/Child.olean",
+        "deliberately not a valid artifact",
+    );
+    dir.write("first/Top.olean", "");
+    let source = dir.write("Input.lean",
+        "module\npublic import Lib.Child\nmeta import Lib.«A.B»\nimport Top.Missing\nimport Lib.Child\n#unfinished\n");
+    let search = std::env::join_paths(["first", "second"]).unwrap();
+    let run = |mut command: Command, stdin: bool| {
+        command
+            .current_dir(&dir.0)
+            .env("LEAN_PATH", &search)
+            .arg("--deps");
+        if stdin {
+            command
+                .arg("--stdin")
+                .stdin(std::fs::File::open(&source).unwrap());
+        } else {
+            command.arg(&source);
+        }
+        command.output().unwrap()
+    };
+    let expected = [
+        "first/Init.olean",
+        "first/Init.olean",
+        "first/Lib/Child.olean",
+        "first/Lib/A.B.olean",
+        "first/Top/Missing.olean",
+        "first/Lib/Child.olean",
+    ]
+    .map(|s| {
+        format!(
+            "{}\n",
+            PathBuf::from(s).components().collect::<PathBuf>().display()
+        )
+    })
+    .concat();
+    let native = |stdin| run(Command::new(env!("CARGO_BIN_EXE_lean")), stdin);
+    let pin = pinned_reference();
+    for stdin in [false, true] {
+        let output = native(stdin);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(output.stderr.is_empty());
+        if let Some(pin) = &pin {
+            let reference = run(Command::new(pin), stdin);
+            assert!(reference.status.success(), "{reference:?}");
+            assert_eq!(output.stdout, reference.stdout);
+        }
+    }
+    dir.write(
+        "Input.lean",
+        "prelude\nimport Top\nimport NoSuchPrefix.Child\n",
+    );
+    let missing = native(false);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(
+        missing.stdout,
+        format!("{}\n", Path::new("first").join("Top.olean").display()).as_bytes()
+    );
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("unknown module prefix 'NoSuchPrefix'")
+    );
+    dir.write("Input.lean", "prelude\n#check Unknown");
+    let empty = native(false);
+    succeeds(&empty);
+    assert!(empty.stdout.is_empty());
+    for bad in ["prelude\nimport", "prelude\nimport Lib.«../Outside»"] {
+        dir.write("Input.lean", bad);
+        let refused = native(false);
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+    }
+    let bounded = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .args(["--deps", "--max-bytes=3"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(bounded.status.code(), Some(3), "{bounded:?}");
+    assert!(bounded.stdout.is_empty());
 }
 
 #[test]
@@ -638,6 +776,70 @@ unsafe def main : IO Unit := do
         .unwrap();
     succeeds(&output);
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+}
+
+#[test]
+fn lake_publishes_embedded_legacy_ir_for_artifact_only_consumers() {
+    let package = Directory::new();
+    package.write(
+        "lakefile.toml",
+        "name = \"example\"\n[[lean_lib]]\nname = \"Legacy\"\n",
+    );
+    let source = package.write(
+        "Legacy.lean",
+        "prelude\ninductive Value where | no | yes\ndef identity (v : Value) : Value := v\n",
+    );
+    let build = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_lake"))
+            .current_dir(&package.0)
+            .args(["--json", "build", "+Legacy:olean"])
+            .env("LEAN_PATH", &package.0)
+            .env("FLN_IMPORT_REUSE_DIR", package.0.join("records"))
+            .env_remove("FLN_IMPORTED_MACROS")
+            .env_remove("FLN_IMPORTED_SYNTAX")
+            .output()
+            .unwrap();
+        succeeds(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let root = package.0.join(".lake/build/lib/lean");
+    let olean = root.join("Legacy.olean");
+    let direct = package.0.join("Legacy.olean");
+    succeeds(&compile(&package, &source, &direct));
+    let expected = std::fs::read(&direct).unwrap();
+    for _ in 0..2 {
+        let report = build();
+        assert!(report.contains("\"embeddedIr\":true"), "{report}");
+        assert_eq!(std::fs::read(&olean).unwrap(), expected);
+        assert!(!olean.with_extension("ir").exists());
+    }
+    if let Some(pin) = pinned_reference() {
+        let client = Directory::new();
+        // Observe the runtime tag directly, as in the lean -o test below.
+        // A prelude-only inductive need not export the casesOn helper.
+        client.write(
+            "Client.lean",
+            "import Legacy\n#eval (unsafeCast (identity Value.yes) : UInt8)\n",
+        );
+        let out = Command::new(pin)
+            .current_dir(&client.0)
+            .env("LEAN_PATH", &root)
+            .args(["-j1", "Client.lean"])
+            .output()
+            .unwrap();
+        succeeds(&out);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+    }
+    // The logical facet is still available for unsupported runtime layouts.
+    // A rebuild must replace the previous implementation and report the gap.
+    package.write(
+        "Legacy.lean",
+        "prelude\ninductive Value where | no | yes (f : Prop -> Value)\ndef identity (v : Value) : Value := v\n",
+    );
+    let report = build();
+    assert!(report.contains("\"embeddedIr\":false"), "{report}");
+    assert!(report.contains("\"embeddedIrReason\":"), "{report}");
+    assert_ne!(std::fs::read(olean).unwrap(), expected);
 }
 
 #[test]

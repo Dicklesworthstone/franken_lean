@@ -64,7 +64,8 @@ fn program(
     // findModule? / findTargetModule? distinction. A loose file or another
     // executable cannot silently become an ambient library.
     let mut paths = BTreeMap::<PathBuf, Name>::new();
-    let mut modules = load_sources_with(std::slice::from_ref(&entry), max_bytes, |module| {
+    let mut inputs = SourceInputs::new(max_bytes);
+    let mut modules = load_sources_with(std::slice::from_ref(&entry), &mut inputs, |module| {
         let selected = if module == &entry {
             Some(SourceLocation {
                 package: location.package.clone(),

@@ -4,6 +4,210 @@
 use super::*;
 
 #[test]
+fn source_queries_follow_workspace_import_order_without_compiling_bodies() {
+    let ws = artifact_workspace();
+    ws.write(
+        "root/src/app/App/Main.lean",
+        "import App.Top\nimport Feature.Right\nimport Std\nimport App.Top\n#broken\n",
+    );
+    let main =
+        ws.0.join("root/src/app/App/Main.lean")
+            .canonicalize()
+            .unwrap();
+    let result = build_success(ws.run(
+        &[
+            "--json",
+            "query",
+            "+App.Main:lean",
+            "root/src/app/App/Main.lean:imports",
+            "@program/+App.Main:transImports",
+            "@right/+Feature.Right:imports",
+            "+Shared:imports",
+            "+App.Main:imports",
+        ],
+        None,
+    ));
+    let lines: Vec<_> = result.lines().collect();
+    assert_eq!(lines.len(), 6);
+    assert_eq!(lines[0], format!("{:?}", main.display().to_string()));
+    assert_eq!(lines[1], r#"["App.Top","Feature.Right"]"#);
+    assert_eq!(
+        lines[2],
+        r#"["Shared","Feature.Left","Feature.Right","App.Top"]"#
+    );
+    assert_eq!(lines[3], r#"["Shared"]"#);
+    assert_eq!(lines[4], "[]");
+    assert_eq!(lines[5], lines[1]);
+    assert_eq!(
+        build_success(ws.run(&["query", "+Shared:imports", "+App.Top:transImports"], None)),
+        "\nShared\nFeature.Left\nFeature.Right\n"
+    );
+    ws.no_products();
+    ws.no_manifests();
+    assert!(!ws.0.join("import-records").exists());
+}
+
+#[test]
+fn library_queries_follow_the_pinned_root_and_import_order() {
+    let make = || {
+        let ws = Workspace::new();
+        ws.write("root/lakefile.toml", concat!(
+            "name = \"demo\"\nsrcDir = \"src\"\n",
+            "[[lean_lib]]\nname = \"Bundle\"\nroots = [\"Lib\", \"Extra\"]\nsrcDir = \"proofs\"\n",
+            "[[lean_lib]]\nname = \"Support\"\n",
+            "[[lean_lib]]\nname = \"Chosen\"\nroots = []\nglobs = [\"X.One\", \"X.Two\"]\n",
+            "[[lean_lib]]\nname = \"Empty\"\nroots = []\n",
+        ));
+        ws.write(
+            "root/src/proofs/Lib.lean",
+            "import Support\nimport Lib.B\nimport Lib.A\n",
+        );
+        ws.write("root/src/proofs/Extra.lean", "import Lib.A\n");
+        ws.write("root/src/proofs/Lib/B.lean", "import Extra.K\n");
+        ws.write("root/src/proofs/Lib/A.lean", "import Extra.K\n");
+        ws.write("root/src/proofs/Extra/K.lean", "prelude\n");
+        ws.write("root/src/proofs/Lib/Unused.lean", "import Lib.Missing\n");
+        ws.write("root/src/Support.lean", "prelude\n");
+        ws.write("root/src/X/One.lean", "import X.Two\n");
+        ws.write("root/src/X/Two.lean", "prelude\n");
+        ws
+    };
+    let native = make();
+    let requests = [
+        "query",
+        "@demo/Bundle:modules",
+        "+Lib:imports",
+        "+Lib:transImports",
+        "+Lib:lean",
+        "Chosen:modules",
+        "Empty:modules",
+        "Bundle:modules",
+    ];
+    let mut json = requests.to_vec();
+    json.push("--json");
+    let results = build_success(native.run(&json, None));
+    let lines: Vec<_> = results.lines().collect();
+    assert_eq!(lines.len(), 7);
+    assert_eq!(lines[0], r#"["Extra.K","Lib.B","Lib.A","Lib","Extra"]"#);
+    assert_eq!(lines[1], r#"["Support","Lib.B","Lib.A"]"#);
+    assert_eq!(lines[2], r#"["Support","Extra.K","Lib.B","Lib.A"]"#);
+    assert_eq!(lines[4], r#"["X.Two","X.One"]"#);
+    assert_eq!(lines[5], "[]");
+    assert_eq!(lines[6], lines[0]);
+    native.no_products();
+    native.no_manifests();
+    let Some((lake, _)) = reference() else { return };
+    let oracle = make();
+    for args in [requests.as_slice(), &json] {
+        let expected = Command::new(&lake)
+            .arg("--dir")
+            .arg(oracle.0.join("root"))
+            .args(args)
+            .current_dir(&oracle.0)
+            .env_remove("LEAN_PATH")
+            .output()
+            .unwrap();
+        assert!(expected.status.success(), "{expected:?}");
+        let is_json = args.contains(&"--json");
+        assert_eq!(
+            normalize_query_output(build_success(native.run(args, None)), &native, is_json),
+            normalize_query_output(
+                String::from_utf8(expected.stdout).unwrap(),
+                &oracle,
+                is_json
+            )
+        );
+    }
+}
+
+#[test]
+fn mixed_query_publishes_only_checked_targets_after_all_headers_succeed() {
+    let ws = artifact_workspace();
+    let args = [
+        "query",
+        "+App.Top:imports",
+        "+Feature.Left:olean",
+        "+App.Top:transImports",
+    ];
+    let result = build_success(ws.run(&args, None));
+    let left = ws.0.join("left/.lake/build/lib/lean/Feature/Left.olean");
+    assert_eq!(
+        result,
+        format!(
+            "Feature.Left\nFeature.Right\n{}\nShared\nFeature.Left\nFeature.Right\n",
+            left.canonicalize().unwrap().display()
+        )
+    );
+    assert!(!ws.0.join("root/output/lib/lean/App/Top.olean").exists());
+    let snapshot = ws.0.join("root/output/fln-build.snapshot");
+    let previous = std::fs::read(&snapshot).unwrap();
+    let bytes = std::fs::read(&left).unwrap();
+    for (child, source) in [
+        ("App.Missing", "import App.Missing\n"),
+        ("App.Top", "import App.Top\n"),
+    ] {
+        ws.write("root/src/lib/App/Top.lean", source);
+        let direct = build_success(ws.run(&["query", "+App.Top:imports"], None));
+        assert_eq!(direct, format!("{child}\n"));
+        let error = ws.run(&args, None);
+        assert!(!error.status.success(), "{error:?}");
+        assert!(error.stdout.is_empty(), "{error:?}");
+        assert_eq!(std::fs::read(&left).unwrap(), bytes);
+        assert_eq!(std::fs::read(&snapshot).unwrap(), previous);
+    }
+    ws.write("root/src/lib/App/Top.lean", "import App.Other\n");
+    ws.write("root/src/lib/App/Other.lean", "import App.Top\n");
+    let cycle = ws.run(&args, None);
+    assert!(
+        String::from_utf8_lossy(&cycle.stderr).contains("cyclic import"),
+        "{cycle:?}"
+    );
+    let missing = ws.run(&["query", "+App.Missing:lean"], None);
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(missing.stdout.is_empty());
+    ws.no_manifests();
+}
+
+#[test]
+fn empty_and_input_only_builds_never_claim_checked_artifacts() {
+    let ws = Workspace::new();
+    ws.write(
+        "root/lakefile.toml",
+        "name = \"simple\"\n[[lean_lib]]\nname = \"Lib\"\n",
+    );
+    ws.write("root/Lib.lean", "import Missing\n#broken\n");
+    let first = ws.run(&["build"], None);
+    assert!(first.status.success(), "{first:?}");
+    assert!(String::from_utf8_lossy(&first.stderr).contains("no default targets"));
+    assert!(ws.0.join("root/lake-manifest.json").is_file());
+    let empty = build_success(ws.run(&["build", "--allow-empty", "--json"], None));
+    assert!(empty.contains(r#""facet":"empty""#), "{empty}");
+    let input = build_success(ws.run(&["--json", "build", "+Lib:lean"], None));
+    assert!(input.contains(r#""admission":null"#), "{input}");
+    assert!(input.contains(r#""modules_built":0"#), "{input}");
+    let lean = build_success(ws.run(&["query", "+Lib:lean"], None));
+    assert_eq!(
+        lean.trim(),
+        ws.0.join("root/Lib.lean")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    for target in ["+Lib:imports", "+Lib:transImports", "+Lib.Missing:lean"] {
+        let error = ws.run(&["build", target], None);
+        assert!(!error.status.success(), "{target}: {error:?}");
+    }
+    assert!(!ws.0.join("root/.lake/build").exists());
+    ws.write(
+        "root/lakefile.toml",
+        "name = \"simple\"\ndefaultTargets = [\"Lib\"]\n[[lean_lib]]\nname = \"Lib\"\n",
+    );
+    let unavailable = ws.run(&["build", "--allow-empty"], None);
+    assert_eq!(unavailable.status.code(), Some(5), "{unavailable:?}");
+}
+
+#[test]
 fn query_builds_ordered_results_and_reuses_checked_records() {
     let workspace = artifact_workspace();
     let arguments = [

@@ -1,4 +1,4 @@
-//! Batch dependency discovery for `lean --deps-json`.
+//! Direct object dependencies and batch discovery for `lean --deps-json`.
 //! The pinned `Lean.Elab.ParseImportsFast` used for this API has its own
 //! grammar: it reads keyword prefixes, stops at documentation comments, and
 //! accepts `public import all` for discovery. No declaration is elaborated.
@@ -11,6 +11,29 @@ use std::path::{Path, PathBuf};
 pub(super) const MAX_FILES: usize = 65_536;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PATH_LIST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Unlike the JSON batch API, --deps reads Lean source on stdin and uses
+/// the ordinary module header grammar, including its structural names.
+pub(super) fn objects(
+    path: Option<&Path>,
+    input: Option<&mut dyn Read>,
+    max_bytes: usize,
+) -> MultiplexerOutput {
+    let bytes = match (path, input) {
+        (Some(path), _) => read_bounded(path, max_bytes, "dependency source"),
+        (None, Some(reader)) => read_bounded_from(reader, max_bytes, "dependency source"),
+        (None, None) => {
+            return MultiplexerOutput::failure(
+                "lean: --stdin requires an input handle\n".into(),
+                2,
+            );
+        }
+    };
+    match bytes {
+        Ok(bytes) => super::source_check::object_dependencies(&bytes, MAX_OUTPUT_BYTES),
+        Err(error) => MultiplexerOutput::failure(format!("lean: {error}\n"), error.exit_code()),
+    }
+}
 
 struct Header<'a> {
     source: &'a str,

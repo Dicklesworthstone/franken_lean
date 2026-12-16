@@ -214,7 +214,7 @@ const USAGE: &str = concat!(
     "  fln check-source [--json] [--max-bytes BYTES] [--jobs N] [--import-posture P] [--imported-macros PARTITION.tsv [--macro-max-bytes BYTES] [--imported-syntax MODULE]...] PATH...\n",
     "    Check definitions and theorems without executing code. An import with no\n",
     "    source file under the entry's directory is read as an .olean from\n",
-    "    LEAN_PATH (else the pinned toolchain's lib/lean) and its whole closure is\n",
+    "    LEAN_PATH or the toolchain's lib/lean. Its whole closure is\n",
     "    admitted by K1 and the independent checker first (trust: recheck), or,\n",
     "    under the default --import-posture reuse-verified, rebuilt from an\n",
     "    earlier admission of the identical bytes by the same admission\n",
@@ -481,6 +481,7 @@ const LEAN_USAGE: &str = concat!(
     "  lean [-o OUTPUT.olean] [-i OUTPUT.ilean] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] PATH\n",
     "  lean --stdin [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N]\n",
     "  lean --src-deps [--max-bytes BYTES] PATH\n",
+    "  lean --deps [--max-bytes BYTES] (PATH | --stdin)\n",
     "  lean --deps-json [--max-bytes BYTES] [PATH ... | --stdin]\n",
     "  lean [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] --run PATH [ARG...]\n",
     "  lean --help\n",
@@ -524,7 +525,7 @@ const LEAN_USAGE: &str = concat!(
     "Each source module imports Init unless that module declares prelude.\n",
     "For `import A.B`, the complete local A/B.lean closure is resolved from\n",
     "the entry's directory under aggregate input limits. Compiled imports\n",
-    "resolve from LEAN_PATH, else the pinned toolchain. Missing imports and\n",
+    "resolve from LEAN_PATH and the installed library. Missing imports and\n",
     "source symlinks are refused. A missing Init never substitutes a source seed.\n",
     "--stdin reads one bounded source module with the same import semantics,\n",
     "rooted at the current directory. The stream is the virtual _stdin module;\n",
@@ -541,6 +542,9 @@ const LEAN_USAGE: &str = concat!(
     "FrankenLean extensions stop with exit 3 and do not change elaboration fuel.\n",
     "--src-deps prints validated direct local source imports in source order\n",
     "without elaborating or executing the file.\n",
+    "--deps prints direct .olean paths in header order, including both implicit\n",
+    "Init imports unless prelude is present. Paths are build inputs and may\n",
+    "name files that have not yet been compiled.\n",
     "--run (or -r) checks the source and runs main once in its admitted import\n",
     "world, including implicit Init for files without prelude. Main accepts\n",
     "IO Unit, IO PUnit, IO UInt32, or one List String argument followed by one\n",
@@ -553,9 +557,9 @@ const LEAN_USAGE: &str = concat!(
     "currently has no verbose success messages for them to suppress. --githash\n",
     "prints the exact pinned Reference commit, and --features reports [] because\n",
     "this binary has no LLVM backend. --print-prefix and --print-libdir derive\n",
-    "the conventional installation paths only when the running executable is\n",
-    "located at <prefix>/bin/lean; development binaries outside that layout are\n",
-    "refused instead of reporting a false toolchain root.\n",
+    "installation paths from LEAN_SYSROOT or the <prefix>/bin/lean layout.\n",
+    "Development binaries outside that layout need an explicit sysroot for\n",
+    "these two queries.\n",
     "--server starts the LSP server over stdin/stdout, matching the Reference's\n",
     "`lean --server` entry point used by editor extensions. The server handles\n",
     "the LSP lifecycle, incremental document sync, local and .olean import\n",
@@ -563,7 +567,8 @@ const LEAN_USAGE: &str = concat!(
     "procedures. This is the same synchronous single-client server as\n",
     "`fln serve-lsp`.\n",
     "An import that is not a local source is loaded as a compiled module from\n",
-    "LEAN_PATH, else from the pinned toolchain under ELAN_HOME or ~/.elan. Its\n",
+    "LEAN_PATH, then the installation's lib/lean. With neither available,\n",
+    "development builds use the pin under ELAN_HOME or ~/.elan. The import\n",
     "closure is checked by the kernel before the file runs, or reused from a\n",
     "verified record of an earlier check; the first check of a large closure\n",
     "takes minutes. The file's own output is printed and nothing else.\n",
@@ -770,6 +775,10 @@ enum LeanCommand {
     },
     SourceDependencies {
         path: PathBuf,
+        max_bytes: usize,
+    },
+    ObjectDependencies {
+        path: Option<PathBuf>,
         max_bytes: usize,
     },
     ImportHeaders {
@@ -2510,6 +2519,7 @@ fn parse_lean_command(
     let mut max_bytes_seen = false;
     let mut stdin_source = false;
     let mut source_dependencies = false;
+    let mut object_dependencies = false;
     let mut import_headers = false;
     let mut olean_output = None;
     let mut ilean_output = None;
@@ -2527,6 +2537,7 @@ fn parse_lean_command(
         if options && (argument == "--run" || argument == "-r") {
             if stdin_source
                 || source_dependencies
+                || object_dependencies
                 || import_headers
                 || olean_output.is_some()
                 || ilean_output.is_some()
@@ -2679,6 +2690,10 @@ fn parse_lean_command(
             import_headers = true;
             continue;
         }
+        if options && argument == "--deps" {
+            object_dependencies = true;
+            continue;
+        }
         if options && argument == "--stdin" {
             if stdin_source {
                 return Err(UsageError(
@@ -2742,7 +2757,7 @@ fn parse_lean_command(
     }
 
     if (olean_output.is_some() || ilean_output.is_some())
-        && (stdin_source || source_dependencies || import_headers)
+        && (stdin_source || source_dependencies || object_dependencies || import_headers)
     {
         return Err(UsageError(
             "artifact output requires a source file and cannot be combined with dependency or stdin modes"
@@ -2767,6 +2782,20 @@ fn parse_lean_command(
         ));
     }
     let path = paths.pop();
+    if object_dependencies {
+        if vm_options.supplied() {
+            return Err(UsageError(
+                "execution limits cannot be combined with --deps".to_owned(),
+            ));
+        }
+        if !stdin_source && path.is_none() {
+            return Err(UsageError("--deps requires PATH or --stdin".to_owned()));
+        }
+        return Ok(LeanCommand::ObjectDependencies {
+            path: if stdin_source { None } else { path },
+            max_bytes,
+        });
+    }
     if stdin_source {
         if source_dependencies {
             return Err(UsageError(
@@ -17293,7 +17322,10 @@ pub fn run_lake_build_in_region(
         json,
         jobs,
         ImportPosture::ReuseVerified,
-        lake_build::BuildCommand::Build { quiet: false },
+        lake_build::BuildCommand::Build {
+            quiet: false,
+            allow_empty: false,
+        },
         cancel_rx,
         counters,
         sink,
@@ -17708,6 +17740,9 @@ fn run_lean_with_optional_input(
         },
         Ok(LeanCommand::SourceDependencies { path, max_bytes }) => {
             run_lean_source_dependencies(&path, max_bytes)
+        }
+        Ok(LeanCommand::ObjectDependencies { path, max_bytes }) => {
+            lean_deps::objects(path.as_deref(), input, max_bytes)
         }
         Ok(LeanCommand::Source {
             path,
@@ -18246,7 +18281,9 @@ const LAKE_HELP_BUILD: &str = concat!(
     "  [@[<package>]/][<target>|[+]<module>][:<facet>]\n",
     "\n",
     "See `lake help <command>` for more information on a specific command.\n",
-    "\nFrankenLean supports +Module:olean, +Module:ilean and supported +Module:ir\n",
+    "\n+Module:lean checks the source path without compiling the module.\n",
+    "With no target or default, --allow-empty suppresses the empty build warning.\n",
+    "FrankenLean supports +Module:olean, +Module:ilean and supported +Module:ir\n",
     "exports for modules owned by a declared lean_lib.\n",
     "Module-system files also support +Module:olean.server, +Module:olean.private\n",
     "and +Module:ir.sig. Both IR facets build the matching IR family.\n",
@@ -18259,14 +18296,14 @@ const LAKE_HELP_BUILD: &str = concat!(
     "dependencies build into their own output directories; a root manifest\n",
     "locks their selection. Remote dependencies and other build fields remain unavailable.\n",
     "Local source imports are built first; external imports (including implicit\n",
-    "Init) are read from LEAN_PATH or the pinned toolchain and admitted by K1\n",
+    "Init) are read from LEAN_PATH and the toolchain library and admitted by K1\n",
     "and the independent checker, or under the default --import-posture\n",
     "reuse-verified rebuilt from an earlier admission of the same bytes by the\n",
     "same admission authority and re-proved by logical root. Outputs are in\n",
     "buildDir/lib/lean.\n",
     "All selected sources must check and encode before any output is replaced.\n",
     "Source is bounded to 1 MiB and 256 modules; artifacts to 64 MiB.\n",
-    "Source always rechecks. Default leanArts, executable facets, custom build\n",
+    "Default leanArts, executable facets, custom build\n",
     "settings and distinct external-import scopes remain unavailable.\n",
     "--jobs N checks up to N external modules at once (default: available\n",
     "cores, at most 8); the build does not depend on N.\n",
@@ -18289,7 +18326,11 @@ const LAKE_HELP_QUERY: &str = concat!(
     "+Module:ir facets and module-system +Module:olean.server, +Module:olean.private\n",
     "and +Module:ir.sig facets,\n",
     "including package-qualified modules. Results retain request order and\n",
-    "duplicates; JSON output contains one path string per line.\n",
+    "duplicates. +Module:lean returns the source path. +Module:imports and\n",
+    "+Module:transImports list direct and transitive workspace imports.\n",
+    "Library:modules lists the library's modules in dependency order for\n",
+    "declared roots and exact module globs. Directory globs are unavailable.\n",
+    "JSON emits one path string or module name array per request.\n",
 );
 
 const LAKE_HELP_EXE: &str = concat!(
@@ -18429,6 +18470,7 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
     let mut lean_arguments = Vec::new();
     let mut driver_arguments = Vec::new();
     let mut is_json = false;
+    let mut allow_empty = false;
     let mut quiet = None;
     let mut ignored_options = Vec::new();
     // `lake build --jobs N`: external `.olean` closure modules checked at once.
@@ -18586,6 +18628,10 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
             quiet = Some(s.to_owned());
             continue;
         }
+        if s == "--allow-empty" {
+            allow_empty = true;
+            continue;
+        }
         if let Some(refusal) = lake_unknown_option(s) {
             return MultiplexerOutput::failure(refusal, 1);
         }
@@ -18695,6 +18741,7 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                 } else {
                     lake_build::BuildCommand::Build {
                         quiet: quiet.is_some(),
+                        allow_empty,
                     }
                 },
             )
