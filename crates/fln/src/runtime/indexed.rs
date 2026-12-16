@@ -540,6 +540,7 @@ impl Preparation<'_> {
         left: &Expr,
         right: &Expr,
     ) -> Result<bool, IngressError> {
+        self.tick()?;
         if left == right {
             return Ok(true);
         }

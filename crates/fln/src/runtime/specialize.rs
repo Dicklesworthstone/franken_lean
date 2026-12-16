@@ -547,6 +547,8 @@ impl Preparation<'_> {
             return Ok(None);
         };
         if subtype_ind.is_unsafe
+            || subtype_ind.all.as_slice() != [super::name("Subtype")]
+            || subtype_ind.base.level_params.len() != 1
             || subtype_ind.num_params != 2
             || subtype_ind.num_indices != 0
             || subtype_ind.ctors.as_slice() != [super::name("Subtype.mk")]
@@ -558,7 +560,11 @@ impl Preparation<'_> {
         else {
             return Ok(None);
         };
-        if subtype_ctor.is_unsafe || subtype_ctor.num_params != 2 || subtype_ctor.num_fields != 2 {
+        if subtype_ctor.is_unsafe
+            || subtype_ctor.base.level_params.len() != 1
+            || subtype_ctor.num_params != 2
+            || subtype_ctor.num_fields != 2
+        {
             return Ok(None);
         }
         // Verify `Subtype.mk` really binds `val : α` at field 0 and
@@ -596,19 +602,6 @@ impl Preparation<'_> {
         {
             return Ok(None);
         }
-        if self.executable_replacement(opaque_name)?.is_some() {
-            return Ok(None);
-        }
-        source_intrinsics::check_selected_extern_attribute(
-            self.environment,
-            opaque_name,
-            &mut self.externs,
-            &mut self.visited,
-            self.limits,
-        )?;
-        if self.has_extern_attribute(opaque_name)? {
-            return Ok(None);
-        }
         let mut type_ =
             self.universe_instance(&opaque.base.type_, &opaque.base.level_params, levels)?;
         let mut forward_args = Vec::new();
@@ -631,6 +624,7 @@ impl Preparation<'_> {
         if !forward_args.is_empty() {
             type_ = self.substitutions(&type_, &forward_args)?;
         }
+        let type_ = self.type_head(&type_)?;
         let (head, sub_args) = self.spine(&type_)?;
         let ExprNode::Const {
             name: head_name, ..
@@ -672,7 +666,6 @@ impl Preparation<'_> {
         if witness.has_loose_bvar(0) {
             return Ok(None);
         }
-        self.check_equality_family()?;
         // Unshift `witness` past the `Subtype` predicate's binder (unused).
         let target = self.substitution(witness, &erased_proposition())?;
         let reduced = self.type_head(&target)?;
@@ -687,8 +680,27 @@ impl Preparation<'_> {
         if !matches!(inner.node(), ExprNode::BVar { idx: 0 }) {
             return Ok(None);
         }
+        // Only check equality canonicality and extern/override barriers once
+        // the opaque's type actually matches the identity-subtype contract, so
+        // unrelated extern `Subtype` opaques (such as platform queries) stay
+        // unreduced without raising a spurious extern-ABI refusal.
+        self.check_equality_family()?;
+        if self.executable_replacement(opaque_name)?.is_some() {
+            return Ok(None);
+        }
+        source_intrinsics::check_selected_extern_attribute(
+            self.environment,
+            opaque_name,
+            &mut self.externs,
+            &mut self.visited,
+            self.limits,
+        )?;
+        if self.has_extern_attribute(opaque_name)? {
+            return Ok(None);
+        }
         Ok(Some(reduced))
     }
+
     pub(super) fn type_parameter(&mut self, type_: &Expr) -> Result<bool, IngressError> {
         Ok(self.type_parameter_sort(type_)?.is_some())
     }

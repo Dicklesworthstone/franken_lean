@@ -536,6 +536,32 @@ structure Subtype {alpha : Sort u} (p : alpha -> Prop) where
         .unwrap();
     assert!(reduced.is_some());
 
+    // Both `Subtype.{1}` and `Subtype.{max 1 1}` discover valid constructor
+    // value types without colliding in `value_types.records`.
+    let unnormalized_family = Expr::app(
+        Expr::app(
+            Expr::const_(
+                name("Subtype"),
+                vec![Level::max(Level::one(), Level::one()).unwrap()],
+            ),
+            c("Nat"),
+        ),
+        pred.clone(),
+    );
+    assert_eq!(
+        preparation.value_type(&canonical).unwrap(),
+        Some(fln_comp::fir::ValueType::Constructor)
+    );
+    assert_eq!(
+        preparation.value_type(&unnormalized_family).unwrap(),
+        Some(fln_comp::fir::ValueType::Constructor)
+    );
+    assert!(
+        preparation
+            .same_type_up_to_level_norm(&canonical, &unnormalized_family)
+            .unwrap()
+    );
+
     // A genuinely mismatched motive domain must still be refused.
     let bad_motive = Expr::lam(name("x"), c("Bool"), c("Nat"), BinderInfo::Default);
     assert!(matches!(
@@ -666,4 +692,16 @@ def TestShrink.deflate (A : Type) (x : A) : TestShrink A :=
     );
     let mut unsafe_prep = Preparation::new(&with_unsafe, IngressLimits::default());
     assert_ne!(unsafe_prep.normalize_type(&unsafe_proj).unwrap(), c("Nat"));
+
+    // Negative 5: an unrelated `@[extern]` `Subtype` opaque (non-identity) must
+    // simply remain unreduced (`Ok`) without raising a spurious extern-ABI error.
+    let with_const_extern = fln_elab::externs::register(
+        &engine.environment,
+        &name("constNatOpaque"),
+        vec![fln_elab::externs::ExternEntry::Opaque],
+    )
+    .unwrap();
+    let mut const_ext_prep = Preparation::new(&with_const_extern, IngressLimits::default());
+    let const_ext_out = const_ext_prep.normalize_type(&const_proj).unwrap();
+    assert_ne!(const_ext_out, c("Nat"));
 }
