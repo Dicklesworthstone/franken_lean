@@ -1620,17 +1620,44 @@ fn symbolic_nat_subtraction_uses_smart_delta_and_keeps_neutral_conversions() {
             assert_semantics_unchanged(&txn, &base);
         }
     }
-    // A symbolic subtraction cannot convert to its input. The ordinary
-    // budget must yield a negative answer, rather than expand the compiled
-    // course-of-values body until the equality probe exhausts its fuel.
-    for k in [3, 99, 127] {
-        let subtracted = nat_operation("sub", &[x.clone(), numeral(k)]);
+    // The elaborator supplies a projection. A different OfNat dictionary
+    // at the same index may even return zero.
+    let project = |dictionary| {
+        let head = Expr::const_(
+            Name::from_components(["OfNat", "ofNat"]),
+            vec![Level::zero()],
+        );
+        [nat(), numeral(99), dictionary]
+            .into_iter()
+            .fold(head, Expr::app)
+    };
+    let instance = Expr::app(Expr::const_(name("instOfNatNat"), vec![]), numeral(99));
+    let mk = Expr::const_(Name::from_components(["OfNat", "mk"]), vec![Level::zero()]);
+    let zero = [nat(), numeral(99), numeral(0)]
+        .into_iter()
+        .fold(mk, Expr::app);
+    let unchanged = nat_operation("sub", &[x.clone(), project(zero)]);
+    let mut txn = base.clone();
+    txn.unify(&unchanged, &x, default_budget()).unwrap();
+    assert_semantics_unchanged(&txn, &base);
+
+    // A positive amount blocks conversion to the rigid parameter. Avoid
+    // expanding the compiled course-of-values body until fuel runs out.
+    for amount in [
+        numeral(3),
+        numeral(99),
+        numeral(127),
+        project(instance),
+        Expr::app(identity(), numeral(99)),
+        Expr::mdata(KVMap::new(), numeral(99)),
+    ] {
+        let subtracted = nat_operation("sub", &[x.clone(), amount]);
         for (left, right) in [(&subtracted, &x), (&x, &subtracted)] {
             let mut txn = base.clone();
             let result = txn.unify(left, right, default_budget());
             assert!(
                 matches!(&result, Err(UnificationError::Deferred(_))),
-                "k={k}: {result:?}"
+                "{subtracted:?}: {result:?}"
             );
             assert_semantics_unchanged(&txn, &base);
         }

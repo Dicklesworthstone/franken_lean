@@ -570,26 +570,10 @@ impl Engine<'_> {
         {
             return Ok(false);
         }
-        let ExprNode::Lit {
-            literal: Literal::Nat(k),
-        } = amount.node()
-        else {
-            return Ok(false);
-        };
-        // Bound this shortcut by the pin's recursion cost. Measuring
-        // isDefEq in both orientations with varying currRecDepth at
-        // v4.36.0 takes four levels per predecessor plus three to finish
-        // (99 needs 399, 127 needs 511, 128 needs 515). Leave longer
-        // chains to ordinary reduction and its resource checks.
-        let budget = &self.work.budget;
-        let depth = budget
-            .max_rec_depth
-            .saturating_sub(budget.current_rec_depth);
-        let max_predecessors = u64::from(depth.saturating_sub(3) / 4);
-        let Some(k) = k.to_u64().filter(|k| *k > 0 && *k <= max_predecessors) else {
-            return Ok(false);
-        };
-        if !self.budget.beta
+        if amount.has_expr_mvar()
+            || amount.has_level_mvar()
+            || amount.has_fvar()
+            || !self.budget.beta
             || !self.budget.iota
             || self.budget.transparency != UnificationTransparency::Default
         {
@@ -607,6 +591,26 @@ impl Engine<'_> {
         if !self.has_delta_candidate(expression)? || !self.has_nat_sub_smart_model()? {
             return Ok(false);
         }
+        // Source numerals arrive as OfNat.ofNat applications. As in
+        // nat_literal_step, reduce the actual dictionary projection. Its
+        // value can differ from the numeral index.
+        let amount = self.whnf(amount, locals)?;
+        let Some(k) = self.nat_operand(&amount)? else {
+            return Ok(false);
+        };
+        // Bound this shortcut by the pin's recursion cost. Measuring
+        // isDefEq in both orientations with varying currRecDepth at
+        // v4.36.0 takes four levels per predecessor plus three to finish
+        // (99 needs 399, 127 needs 511, 128 needs 515). Leave longer
+        // chains to ordinary reduction and its resource checks.
+        let budget = &self.work.budget;
+        let depth = budget
+            .max_rec_depth
+            .saturating_sub(budget.current_rec_depth);
+        let max_predecessors = u64::from(depth.saturating_sub(3) / 4);
+        let Some(k) = k.to_u64().filter(|k| *k > 0 && *k <= max_predecessors) else {
+            return Ok(false);
+        };
         self.charge_nat_work(u128::from(k))?;
         Ok(true)
     }
