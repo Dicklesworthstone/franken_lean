@@ -1272,10 +1272,81 @@ fn split_olean_selectors_build_and_query_the_checked_family() {
 }
 
 #[test]
+fn ir_signature_facets_query_explain_and_repair_the_whole_ir_family() {
+    let package = module_library();
+    let top = package.artifact("Lib.Top");
+    let sig = top.with_extension("ir.sig");
+    let ir = top.with_extension("ir");
+    let base = package.artifact("Lib.Base").with_extension("ir.sig");
+    // A partial installation must also recover on an admission-only request.
+    package.write(".lake/build/lib/lean/Lib/Top.ir.sig", b"stale");
+    let repaired = success(&package.build(&["+Lib.Top:olean"]));
+    assert!(repaired.contains("\"executable_modules\":2"), "{repaired}");
+    let expected = std::fs::read(&sig).unwrap();
+    assert!(fln_olean::region::OleanView::parse(&expected).is_ok());
+    assert!(base.is_file() && ir.is_file());
+    let target = "+Lib.Top:ir.sig";
+    let explain = || {
+        success(
+            &Command::new(env!("CARGO_BIN_EXE_fln"))
+                .args(["build", "explain", "--json", "--dir"])
+                .arg(&package.0)
+                .arg(target)
+                .env("LEAN_PATH", package.0.join("no-imports"))
+                .output()
+                .unwrap(),
+        )
+    };
+    std::fs::write(&sig, b"changed").unwrap();
+    let changed = explain();
+    // The pinned Lake trace reports an existing file as current even when
+    // its bytes drift. Our snapshot also identifies the changed output.
+    assert!(
+        changed.contains("\"reference_decision\":\"up-to-date\""),
+        "{changed}"
+    );
+    assert!(changed.contains("\"kind\":\"output\""), "{changed}");
+    assert!(changed.contains("Top.ir.sig"), "{changed}");
+    std::fs::rename(&sig, top.with_extension("ir.sig.retained")).unwrap();
+    let missing = explain();
+    assert!(
+        missing.contains("\"reference_decision\":\"rebuild\""),
+        "{missing}"
+    );
+    assert!(missing.contains("Top.ir.sig"), "{missing}");
+    let warm = success(&package.build(&[target]));
+    assert!(warm.contains("\"facet\":\"ir.sig\""), "{warm}");
+    assert!(warm.contains("\"module_elaborations\":0"), "{warm}");
+    assert_eq!(std::fs::read(&sig).unwrap(), expected);
+    let fresh = explain();
+    assert!(
+        fresh.contains("\"reference_decision\":\"up-to-date\""),
+        "{fresh}"
+    );
+    let query = success(&file_target_command(
+        &package,
+        &package.0,
+        "query",
+        &[
+            target,
+            "Lib/Top.lean:ir",
+            "@checked/+Lib.Base:ir.sig",
+            target,
+        ],
+    ));
+    let expected = [&sig, &ir, &base, &sig].map(|p| format!("{:?}", p.canonicalize().unwrap()));
+    assert_eq!(query.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn split_facets_on_legacy_sources_never_return_stale_outputs_or_publish_other_targets() {
     let package = library();
     package.write("Lib/Other.lean", MODULE_BASE);
-    for (command, suffix) in [("build", "olean.server"), ("query", "olean.private")] {
+    for (command, suffix) in [
+        ("build", "olean.server"),
+        ("query", "olean.private"),
+        ("query", "ir.sig"),
+    ] {
         let stale = package.artifact("Lib.Top").with_extension(suffix);
         std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
         std::fs::write(&stale, b"stale").unwrap();
@@ -1310,7 +1381,7 @@ fn explain_distinguishes_unbuilt_facets_from_an_unchanged_legacy_module() {
     };
     let package = library();
     success(&package.build(&["+Lib.Top:olean"]));
-    for suffix in ["olean.server", "olean.private"] {
+    for suffix in ["olean.server", "olean.private", "ir.sig"] {
         std::fs::write(package.artifact("Lib.Top").with_extension(suffix), b"stale").unwrap();
         let output = explain(&package, suffix);
         assert_eq!(output.status.code(), Some(5), "{output:?}");
@@ -1330,7 +1401,7 @@ fn explain_distinguishes_unbuilt_facets_from_an_unchanged_legacy_module() {
 
     let package = module_library();
     success(&package.build(&["+Lib.Top:olean"]));
-    for suffix in ["ir", "ilean"] {
+    for suffix in ["ir", "ir.sig", "ilean"] {
         std::fs::write(package.artifact("Lib.Top").with_extension(suffix), b"stale").unwrap();
         let report = success(&explain(&package, suffix));
         assert!(
@@ -2642,7 +2713,7 @@ fn module_family_preflight_checks_every_companion_before_replacing_any_module() 
 #[cfg(unix)]
 #[test]
 fn dangling_ir_and_companion_symlinks_cannot_bypass_family_preflight() {
-    for part in ["ir", "ilean", "olean.server", "olean.private"] {
+    for part in ["ir", "ir.sig", "ilean", "olean.server", "olean.private"] {
         let package = module_library();
         package.write(
             ".lake/build/lib/lean/Lib/Base.olean",

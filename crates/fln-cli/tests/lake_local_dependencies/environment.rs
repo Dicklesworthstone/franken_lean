@@ -229,7 +229,11 @@ fn lake_env_native_lean_consumes_built_transitive_package_artifacts() {
         !before.status.success(),
         "artifacts must exist before consumption: {before:?}"
     );
-    build_success(workspace.run(&["build", "+App.Top:olean"], None));
+    workspace.no_manifests();
+    let build = workspace.run(&["build", "+App.Top:olean"], None);
+    assert!(build.status.success(), "{build:?}");
+    assert_eq!(build.stderr, workspace.diamond_warnings().as_bytes());
+    let lock = workspace.root_lock(DIAMOND_LOCK);
     let output = command(&workspace)
         .args(["env", "lean", "Consumer.lean"])
         .output()
@@ -243,6 +247,7 @@ fn lake_env_native_lean_consumes_built_transitive_package_artifacts() {
     assert!(!workspace.0.join("root/Consumer.lean").exists());
     let paths = artifact_paths(&workspace);
     assert!(paths.iter().all(|path| path.is_file()));
+    assert_eq!(workspace.root_lock(DIAMOND_LOCK), lock);
     let previous = paths
         .iter()
         .map(|path| std::fs::read(path).unwrap())
@@ -263,7 +268,7 @@ fn lake_env_native_lean_consumes_built_transitive_package_artifacts() {
     for (path, bytes) in paths.iter().zip(previous) {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
-    workspace.no_manifests();
+    assert_eq!(workspace.root_lock(DIAMOND_LOCK), lock);
 }
 
 #[test]

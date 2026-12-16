@@ -1,5 +1,5 @@
-//! Checked TOML and native Lean package module builds. The `+Module:ir` facet
-//! also compiles the supported source ABI; the `+Module:ilean` facet emits checked
+//! Checked TOML and native Lean package module builds. The `+Module:ir` and
+//! `+Module:ir.sig` facets compile the supported source ABI. `+Module:ilean` emits checked
 //! editor metadata. Library defaults require further artifacts.
 use super::*;
 use fln::source_check::modules::persisted::{ModuleProvenance, PersistedModules};
@@ -112,6 +112,7 @@ impl Library {
 struct Module {
     source: Vec<u8>,
     imports: Vec<Name>,
+    module_system: bool,
 }
 
 struct SourceLocation {
@@ -296,6 +297,7 @@ enum ModuleFacet {
     OleanServer,
     OleanPrivate,
     Ir,
+    IrSig,
     Ilean,
 }
 
@@ -306,6 +308,7 @@ impl ModuleFacet {
             Self::OleanServer,
             Self::OleanPrivate,
             Self::Ir,
+            Self::IrSig,
             Self::Ilean,
         ]
         .into_iter()
@@ -318,8 +321,13 @@ impl ModuleFacet {
             Self::OleanServer => "olean.server",
             Self::OleanPrivate => "olean.private",
             Self::Ir => "ir",
+            Self::IrSig => "ir.sig",
             Self::Ilean => "ilean",
         }
+    }
+
+    fn requires_module_system(self) -> bool {
+        matches!(self, Self::OleanServer | Self::OleanPrivate | Self::IrSig)
     }
 }
 
@@ -506,7 +514,7 @@ fn plan_modules<'a>(
         };
         let facet = ModuleFacet::parse(facet).ok_or_else(|| {
             Failure::unsupported(format!(
-                "facet `{facet}` is unavailable; supported module facets: +Module:olean, +Module:olean.server, +Module:olean.private, +Module:ir, +Module:ilean"
+                "facet `{facet}` is unavailable; supported module facets: +Module:olean, +Module:olean.server, +Module:olean.private, +Module:ir, +Module:ir.sig, +Module:ilean"
             ))
         })?;
         let (module, owner) = module_target(sources, module)?;
@@ -523,7 +531,7 @@ fn plan_modules<'a>(
         }
         plan.requests.push((module.clone(), facet));
         match facet {
-            ModuleFacet::Ir => {
+            ModuleFacet::Ir | ModuleFacet::IrSig => {
                 plan.ir.insert(module);
             }
             ModuleFacet::Ilean => {
@@ -536,7 +544,7 @@ fn plan_modules<'a>(
 }
 
 /// Resolve build and query selectors against the outputs of this compilation
-/// before publishing anything. Legacy modules have no split olean companions.
+/// before publishing anything. Source-level eligibility was checked before compilation.
 fn requested_outputs(
     plan: &BuildPlan<'_>,
     artifacts: &BTreeMap<Name, ModuleArtifacts>,
@@ -549,12 +557,6 @@ fn requested_outputs(
             .ok_or_else(|| Failure::new("internal-fault", "requested module was not built"))?;
         let extension = facet.extension();
         if !family.parts().any(|(part, _)| part == extension) {
-            if matches!(facet, ModuleFacet::OleanServer | ModuleFacet::OleanPrivate) {
-                return Err(Failure::input(format!(
-                    "module `{}` has no {extension} output; this facet requires the module system",
-                    module.to_display_string(),
-                )));
-            }
             return Err(Failure::new(
                 "internal-fault",
                 format!(
@@ -636,7 +638,14 @@ fn load_sources_with(
                 pending.insert(imported.clone());
             }
         }
-        modules.insert(module, Module { source, imports });
+        modules.insert(
+            module,
+            Module {
+                source,
+                imports,
+                module_system: header.module_system,
+            },
+        );
     }
     Ok(modules)
 }
@@ -885,28 +894,29 @@ fn companion_modules(entries: &BTreeSet<Name>, modules: &BTreeMap<Name, Module>)
 /// added companion cannot silently survive next to a different public root.
 fn required_companions(
     requested: &BTreeSet<Name>,
-    suffix: &str,
+    suffixes: &[&str],
     destinations: &BTreeMap<Name, (PathBuf, PathBuf)>,
     modules: &BTreeMap<Name, Module>,
 ) -> Result<BTreeSet<Name>, Failure> {
     let mut entries = requested.clone();
     for (module, (root, directory)) in destinations {
-        let path = directory
-            .join(source_import_relative_path(module)?)
-            .with_extension(suffix);
-        check_path(root, &path, true)?;
-        match std::fs::symlink_metadata(&path) {
-            Ok(info) if info.is_file() => {
-                entries.insert(module.clone());
+        let base = directory.join(source_import_relative_path(module)?);
+        for suffix in suffixes {
+            let path = base.with_extension(suffix);
+            check_path(root, &path, true)?;
+            match std::fs::symlink_metadata(&path) {
+                Ok(info) if info.is_file() => {
+                    entries.insert(module.clone());
+                }
+                Ok(_) => {
+                    return Err(Failure::input(format!(
+                        "output is not a regular file: {}",
+                        path.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Failure::io(&path, error)),
             }
-            Ok(_) => {
-                return Err(Failure::input(format!(
-                    "output is not a regular file: {}",
-                    path.display()
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Failure::io(&path, error)),
         }
     }
     Ok(companion_modules(&entries, modules))
@@ -1616,9 +1626,21 @@ fn build(
         sources.resolve_build(module, &plan.owners)
     })?;
     sources.validate_entry_imports(&plan.owners, &modules)?;
+    // Check the requested module itself before asking for IR on its import
+    // closure. Otherwise a legacy dependency can mask the invalid selector.
+    for (module, facet) in &plan.requests {
+        if facet.requires_module_system() && !modules[module].module_system {
+            return Err(Failure::input(format!(
+                "module `{}` has no {} output; this facet requires the module system",
+                module.to_display_string(),
+                facet.extension(),
+            )));
+        }
+    }
     let destinations = sources.destinations(modules.keys(), &plan.owners)?;
-    let executable = required_companions(&plan.ir, "ir", &destinations, &modules)?;
-    let metadata = required_companions(&plan.ilean, "ilean", &destinations, &modules)?;
+    // Either surviving part requires regeneration of the whole IR family.
+    let executable = required_companions(&plan.ir, &["ir", "ir.sig"], &destinations, &modules)?;
+    let metadata = required_companions(&plan.ilean, &["ilean"], &destinations, &modules)?;
     let records = macro_config
         .is_none()
         .then(|| source_check::module_records(posture));
@@ -1715,8 +1737,14 @@ fn build(
         .values()
         .filter(|family| family.ilean.is_some())
         .count();
-    let facet = if !plan.ir.is_empty() {
+    let facet = if plan
+        .requests
+        .iter()
+        .any(|(_, f)| matches!(f, ModuleFacet::Ir))
+    {
         "ir"
+    } else if !plan.ir.is_empty() {
+        "ir.sig"
     } else if !plan.ilean.is_empty() {
         "ilean"
     } else {

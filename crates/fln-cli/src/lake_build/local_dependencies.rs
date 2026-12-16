@@ -1475,6 +1475,7 @@ mod tests {
             Module {
                 source: Vec::new(),
                 imports: vec![shared.clone()],
+                module_system: false,
             },
         )]);
         let mut executable = package(LakeConfigFormat::Lean, "Shared");

@@ -336,7 +336,9 @@ const USAGE: &str = concat!(
     "`ir inspect` budget-decodes the compiled declarations stored in one\n",
     "pinned-format .ir file, or in an .olean that carries its own, and reports\n",
     "how many there are, which are extern, and which names they call;\n",
-    "--declarations lists them. It executes nothing and does not establish\n",
+    "--declarations lists them. With --json, declarationKeys gives the matching\n",
+    "--entry-key and --user-key spellings, with null for names outside the\n",
+    "runner's limits. Inspection executes nothing and does not establish\n",
     "that FrankenLean can run any of them.\n",
     "`ir run` executes a bounded closure decoded from supplied IR files on Golem.\n",
     "--module resolves transitive imports through public .olean tables and reads\n",
@@ -4053,7 +4055,19 @@ fn inspect_ir_bytes_with_sig(
         let (other_tables, tables_omitted) = ir_name_list(module.uninterpreted.iter());
         let listing = if declarations {
             let (names, omitted) = ir_name_list(module.decls.iter().map(IrDecl::name));
-            format!(",\"declarationNames\":{names},\"declarationNamesOmitted\":{omitted}")
+            let keys = module
+                .decls
+                .iter()
+                .take(IR_INSPECT_LISTED_NAMES)
+                .map(|decl| {
+                    imported_ir::declaration_key(decl.name())
+                        .map_or_else(|| "null".to_owned(), |key| json_string(&key))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                ",\"declarationNames\":{names},\"declarationNamesOmitted\":{omitted},\"declarationKeys\":[{keys}]"
+            )
         } else {
             String::new()
         };
@@ -18205,7 +18219,7 @@ const LAKE_USAGE: &str = concat!(
     "See `lake help <command>` for more information on a specific command.\n",
     "\nFrankenLean builds checked +Module:olean and +Module:ilean facets,\n",
     "and supported +Module:ir facets. Module-system sources also provide\n",
-    "+Module:olean.server and +Module:olean.private.\n",
+    "+Module:olean.server, +Module:olean.private and +Module:ir.sig.\n",
     "Supported TOML/Lean fields cover package paths, library roots and executable\n",
     "roots. Lean terms are checked against real Init and evaluated by Golem.\n",
     "Default library, native executable and other build facets remain unavailable.\n",
@@ -18234,7 +18248,8 @@ const LAKE_HELP_BUILD: &str = concat!(
     "See `lake help <command>` for more information on a specific command.\n",
     "\nFrankenLean supports +Module:olean, +Module:ilean and supported +Module:ir\n",
     "exports for modules owned by a declared lean_lib.\n",
-    "Module-system files also support +Module:olean.server and +Module:olean.private.\n",
+    "Module-system files also support +Module:olean.server, +Module:olean.private\n",
+    "and +Module:ir.sig. Both IR facets build the matching IR family.\n",
     "The ilean facet emits checked editor metadata with its matching olean family;\n",
     "unsupported reference forms are reported before any output is replaced.\n",
     "A native lakefile.lean may define checked helpers, package srcDir/buildDir\n",
@@ -18271,7 +18286,8 @@ const LAKE_HELP_QUERY: &str = concat!(
     "\n",
     "See `lake help build` for information on and examples of targets.\n",
     "\nFrankenLean queries checked +Module:olean, +Module:ilean and supported\n",
-    "+Module:ir facets and module-system +Module:olean.server and +Module:olean.private,\n",
+    "+Module:ir facets and module-system +Module:olean.server, +Module:olean.private\n",
+    "and +Module:ir.sig facets,\n",
     "including package-qualified modules. Results retain request order and\n",
     "duplicates; JSON output contains one path string per line.\n",
 );
@@ -20013,6 +20029,7 @@ mod tests {
         }
         // Without --declarations the listing is absent, not empty.
         assert!(!robot.stdout.contains("declarationNames"));
+        assert!(!robot.stdout.contains("declarationKeys"));
 
         let listed =
             inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), true, true);
@@ -20023,6 +20040,11 @@ mod tests {
                 .contains("\"declarationNames\":[\"Lean.profileit\",")
         );
         assert!(listed.stdout.contains("\"declarationNamesOmitted\":0"));
+        assert!(
+            listed
+                .stdout
+                .contains(r#""declarationKeys":["a/s\"Lean\"/s\"profileit\"","#)
+        );
 
         let human = inspect_ir_bytes_with_sig(
             PINNED_IR,

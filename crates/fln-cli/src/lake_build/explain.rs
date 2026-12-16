@@ -576,13 +576,15 @@ fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result
                         row.companions.is_some()
                     }
                     ModuleFacet::Ir => row.ir_digest.is_some(),
+                    ModuleFacet::IrSig => row.ir_sig_digest.is_some(),
                     ModuleFacet::Ilean => row.ilean_digest.is_some(),
                 };
                 if !produced {
                     // Every checked module-system file yields both split oleans.
                     // Only an unchanged source establishes the recorded legacy
                     // form still applies. An edit requires a fresh build.
-                    if matches!(facet, ModuleFacet::OleanServer | ModuleFacet::OleanPrivate)
+                    if facet.requires_module_system()
+                        && row.companions.is_none()
                         && now
                             .digest
                             .as_ref()

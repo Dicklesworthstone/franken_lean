@@ -94,9 +94,43 @@ fn parse_name(value: OsString, option: &str) -> Result<fln::Name, UsageError> {
     Ok(fln::Name::from_components(text.split('.')))
 }
 
+const MAX_KEY_BYTES: usize = 16 * 1024;
+const MAX_KEY_COMPONENTS: u64 = 128;
+
+/// The input spelling accepted by both structural name options. A displayed
+/// name loses dots inside components and conflates numeric and string leaves.
+/// Never truncate a key into a different, apparently usable declaration.
+pub(super) fn declaration_key(name: &fln::Name) -> Option<String> {
+    if name.is_anonymous() {
+        return None;
+    }
+    let mut cursor = name.clone();
+    let mut parts = Vec::new();
+    let mut remaining = MAX_KEY_BYTES - 1; // anonymous root
+    while !cursor.is_anonymous() {
+        if parts.len() as u64 >= MAX_KEY_COMPONENTS || cursor.component_overflowed() {
+            return None;
+        }
+        let part = match cursor.leaf_view() {
+            fln::LeafView::Str(s) if s.len() <= remaining => format!("/s{}", json_string(s)),
+            fln::LeafView::Num(n) => format!("/n{n}"),
+            _ => return None,
+        };
+        remaining = remaining.checked_sub(part.len())?;
+        parts.push(part);
+        cursor = cursor.parent();
+    }
+    let mut key = String::with_capacity(MAX_KEY_BYTES - remaining);
+    key.push('a');
+    for part in parts.iter().rev() {
+        key.push_str(part);
+    }
+    Some(key)
+}
+
 fn parse_name_key(value: OsString, option: &str) -> Result<fln::Name, UsageError> {
     let value = text(value, option)?;
-    let name = fln::imported_ir::parse_name_key(&value, 16 * 1024, 128)
+    let name = fln::imported_ir::parse_name_key(&value, MAX_KEY_BYTES, MAX_KEY_COMPONENTS)
         .map_err(|error| UsageError(format!("{option}: {error}")))?;
     if name.is_anonymous() {
         return Err(UsageError(format!(
@@ -1091,6 +1125,25 @@ mod tests {
     }
 
     #[test]
+    fn inspection_keys_round_trip_escapes_and_refuse_lossy_names() {
+        let escaped = fln::Name::from_components(["α/b", "x.y", "\"\\\t\n\u{1}"]);
+        let deep = (0..128).fold(fln::Name::anonymous(), fln::Name::num);
+        let last = fln::Name::str(fln::Name::anonymous(), "x".repeat(MAX_KEY_BYTES - 5));
+        for n in [escaped, last, deep.clone()] {
+            let key = declaration_key(&n).unwrap();
+            assert_eq!(parse_name_key(key.into(), "--user-key").unwrap(), n);
+        }
+        for n in [
+            fln::Name::anonymous(),
+            fln::Name::num_overflowing(name("f"), 17),
+            fln::Name::str(fln::Name::anonymous(), "\n".repeat(MAX_KEY_BYTES / 2)),
+            fln::Name::num(deep, 128),
+        ] {
+            assert!(declaration_key(&n).is_none());
+        }
+    }
+
+    #[test]
     fn structural_names_preserve_generated_initializer_identity() {
         let key = r#"a/s"_private"/s"User.Main"/n0/s"initFn""#;
         let argv = [
@@ -1114,6 +1167,11 @@ mod tests {
             "initFn",
         );
         assert_eq!(args.entry, expected);
+        assert_eq!(declaration_key(&expected).as_deref(), Some(key));
+        assert_ne!(
+            declaration_key(&name("_private.User.Main.0.initFn")),
+            declaration_key(&expected)
+        );
         assert!(args.users.contains(&expected));
         assert!(args.users.contains(&name("_private.User.Main.0.initFn")));
         assert_eq!(args.users.len(), 2);
