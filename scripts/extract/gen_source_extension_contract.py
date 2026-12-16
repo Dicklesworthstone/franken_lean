@@ -570,6 +570,8 @@ def render():
     files.append("src/Lean/Meta/Match/MatchPatternAttr.lean")
     files.append("src/Lean/Meta/Tactic/Symm.lean")
     files.append("src/Lean/Meta/Tactic/Ext.lean")
+    congr_path = "src/Lean/Meta/Tactic/Simp/SimpCongrTheorems.lean"
+    files.append(congr_path)
     files.append("src/Lean/Elab/App.lean")
     files.append("stage0/stdlib/Lean/AuxRecursor.c")
     files.append("src/Lean/Meta/CoeAttr.lean")
@@ -607,7 +609,20 @@ def render():
         lines.append(f"//! {path}: sha256 {digest}")
     lines += ["#![allow(dead_code)]", ""]
     pointers = {"Name", "Array Nat", "Array InstanceKey", "Expr", "Nat", "Option Name", "Array SimpTheoremKey", "Array DiscrTree.Key", "Array Name", "Origin", "Array StructureFieldInfo", "Array StructureParentInfo", "Option Expr", "Option String"}
-    for prefix, path, name in [("CLASS", files[0], "ClassEntry"), ("INSTANCE", files[1], "InstanceEntry"), ("DEFAULT", files[1], "DefaultInstanceEntry"), ("SIMP_THM", files[4], "SimpTheorem"), ("EXT", "src/Lean/Meta/Tactic/Ext.lean", "ExtTheorem"), ("STRUCTURE_FIELD", files[16], "StructureFieldInfo"), ("STRUCTURE_PARENT", files[16], "StructureParentInfo"), ("STRUCTURE", files[16], "StructureInfo"), ("DEPRECATION", "src/Lean/Linter/Deprecated.lean", "DeprecationEntry"), ("COE_FN", "src/Lean/Meta/CoeAttr.lean", "CoeFnInfo"), ("PROJECTION", "src/Lean/ProjFns.lean", "ProjectionFunctionInfo")]:
+    for prefix, path, name in [
+        ("CLASS", files[0], "ClassEntry"),
+        ("INSTANCE", files[1], "InstanceEntry"),
+        ("DEFAULT", files[1], "DefaultInstanceEntry"),
+        ("SIMP_THM", files[4], "SimpTheorem"),
+        ("EXT", "src/Lean/Meta/Tactic/Ext.lean", "ExtTheorem"),
+        ("CONGR", congr_path, "SimpCongrTheorem"),
+        ("STRUCTURE_FIELD", files[16], "StructureFieldInfo"),
+        ("STRUCTURE_PARENT", files[16], "StructureParentInfo"),
+        ("STRUCTURE", files[16], "StructureInfo"),
+        ("DEPRECATION", "src/Lean/Linter/Deprecated.lean", "DeprecationEntry"),
+        ("COE_FN", "src/Lean/Meta/CoeAttr.lean", "CoeFnInfo"),
+        ("PROJECTION", "src/Lean/ProjFns.lean", "ProjectionFunctionInfo"),
+    ]:
         body = declaration(text[path], "structure", name)
         fields = re.findall(r"^\s+(\w+\??)\s*:\s*(.+?)(?:\s*:=.*)?$", body, re.M)
         if not fields:
@@ -927,6 +942,20 @@ def render():
     if namespace is None or registration is None:
         raise ValueError("ext extension identity or scoped ExtTheorem layout drift")
     lines.append(f'pub const EXT_EXTENSION: &str = "{namespace[1]}.{registration[1]}";')
+
+    congr = text[congr_path]
+    namespace = re.search(r"^namespace (Lean\.Meta)\s*$", congr, re.M)
+    registration = re.search(
+        r"builtin_initialize\s+(\w+)\s*:\s*SimpleScopedEnvExtension\s+"
+        r"SimpCongrTheorem\s+SimpCongrTheorems\s*←\s*"
+        r"registerSimpleScopedEnvExtension\s*\{\s*"
+        r"initial\s*:=\s*\{\}\s*addEntry\s*:=\s*addSimpCongrTheoremEntry\s*"
+        r"finalizeImport\s*:=\s*fun s => \{ s with lemmas := s\.lemmas\.switch \}\s*\}",
+        congr,
+    )
+    if namespace is None or registration is None:
+        raise ValueError("congr extension identity or scoped SimpCongrTheorem layout drift")
+    lines.append(f'pub const CONGR_EXTENSION: &str = "{namespace[1]}.{registration[1]}";')
 
     # Coercion delaboration uses the same chronological global scope wrapper,
     # carrying Prod(Name, CoeFnInfo). Its type enum occupies a scalar byte in

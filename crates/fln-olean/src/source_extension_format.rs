@@ -34,6 +34,7 @@
 //! src/Lean/Meta/Match/MatchPatternAttr.lean: sha256 f36d6e98af39f988cd066ecfdc00d026b1c962102745082055fffb7c164659f9
 //! src/Lean/Meta/Tactic/Symm.lean: sha256 30128dc01015c517702073afcc6fa10054120e2f15b8e3acf10aaeb2e89eb244
 //! src/Lean/Meta/Tactic/Ext.lean: sha256 93beb6ec9041dd274d3b702ed809dde75965b8579735bdb990084b7e54573323
+//! src/Lean/Meta/Tactic/Simp/SimpCongrTheorems.lean: sha256 46852cd6ba7a38bf58188ccce2dcec4dd6b21c072f05d45d3bd6425a5a863b1b
 //! src/Lean/Elab/App.lean: sha256 df6ff668a2e193355912649e8eaf15a3f7c8234d1fde3e6481bafc18ec19e5e7
 //! stage0/stdlib/Lean/AuxRecursor.c: sha256 6238a82c2bd622b583847db81ba8d86362b544d8e988a9490e340184034a0cfb
 //! src/Lean/Meta/CoeAttr.lean: sha256 b71fe94a3fe4dc0430dda77c5f77c97a5b8fde6f7a9fef5fafaca0b5aaedd0b9
