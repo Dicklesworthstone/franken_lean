@@ -448,6 +448,25 @@ theorem simpleVar_ok : simpleVar 4 = 5 := rfl
 }
 
 #[test]
+fn single_arm_wildcard_keeps_its_matcher_even_with_a_printable_field_name() {
+    let after = check(
+        &with_unit(),
+        "def simpleWild (x : Nat) : Nat := match x with | _ => 7
+theorem simpleWild_ok (x : Nat) : simpleWild x = 7 := rfl",
+    );
+    let env = after.environment();
+    let matcher = name("simpleWild.match_1");
+    let row = fln_elab::source::matcher::journal::find(env, &matcher)
+        .unwrap()
+        .expect("the wildcard binds one field in a declared matcher");
+    assert_eq!(row.alt_fields, vec![1]);
+    let Some(ConstantInfo::Defn(definition)) = env.find(&name("simpleWild")) else {
+        panic!("simpleWild is not a definition");
+    };
+    assert!(mentions(&definition.value, &matcher));
+}
+
+#[test]
 fn mixed_constructor_and_nat_literal_patterns_decrement_value_expression() {
     // Regression test for `expandNatValuePattern`: a `Nat` literal `n > 0` in the
     // same column as a constructor (`Nat.zero`) expands to `Nat.succ (n - 1)`,

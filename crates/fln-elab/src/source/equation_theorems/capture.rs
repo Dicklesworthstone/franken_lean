@@ -1024,6 +1024,7 @@ impl Context {
         if rhs.has_expr_mvar() || rhs.has_level_mvar() {
             return Ok(None);
         }
+        let single_ident = matches!(patterns, [Syntax::Ident { .. }]);
         let mut patterns = Vec::new();
         for pattern in elaborated {
             let pattern = self.instantiate(&pattern)?;
@@ -1052,6 +1053,7 @@ impl Context {
         Ok(Some(Alternative {
             fields,
             patterns,
+            single_ident,
             rhs,
             h_fields,
         }))

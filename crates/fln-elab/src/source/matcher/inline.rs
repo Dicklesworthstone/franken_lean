@@ -375,6 +375,7 @@ impl Context {
             arms.push(Arm {
                 fields,
                 patterns,
+                single_ident: matches!(pat_syntaxes.as_slice(), [Syntax::Ident { .. }]),
                 rhs,
                 h_fields,
             });

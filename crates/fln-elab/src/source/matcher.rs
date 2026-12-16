@@ -40,6 +40,9 @@ pub mod journal;
 pub(in crate::source) struct Arm {
     pub fields: Vec<LocalDecl>,
     pub patterns: Vec<Expr>,
+    /// A wildcard also elaborates to a variable with a printable name. Only
+    /// an identifier written in the source can trigger `expandSimpleMatch`.
+    pub single_ident: bool,
     pub rhs: Expr,
     /// Optional per-discriminant equality-hypothesis field IDs (`match h : x with`).
     pub h_fields: Vec<Option<FVarId>>,
@@ -815,6 +818,7 @@ impl Context {
         if discriminants.len() == 1
             && discriminants[0].h_name.is_none()
             && rows.len() == 1
+            && arms[0].single_ident
             && let [Pattern::Variable(Some(var_id))] = rows[0].patterns.as_slice()
             && arms[0].fields.iter().any(|field| {
                 field.id == *var_id
