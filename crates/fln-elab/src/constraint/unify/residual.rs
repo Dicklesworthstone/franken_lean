@@ -632,7 +632,12 @@ impl Engine<'_> {
                     let Some(&position) = local_positions.get(&local.id) else {
                         return Err(UnificationError::Deferred(target.escaping()));
                     };
-                    if !seen.insert(local.id.clone()) || &allowed.decls()[position] != local {
+                    let allowed_local = &allowed.decls()[position];
+                    if !seen.insert(local.id.clone())
+                        || allowed_local.type_ != local.type_
+                        || allowed_local.value != local.value
+                        || allowed_local.binder_info != local.binder_info
+                    {
                         return Err(UnificationError::Deferred(target.escaping()));
                     }
                 }

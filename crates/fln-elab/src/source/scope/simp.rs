@@ -445,10 +445,85 @@ pub fn reducibility(
     Ok(Some((val.clone(), status)))
 }
 
-/// Decode a canonical inline request. This only describes metadata: it must be
-/// installed on the successor of ordinary declaration admission, never before.
+/// Validate a bare `@[norm_cast]` attribute (global, local, or scoped).
+pub(super) fn norm_cast_attribute(
+    attribute: &fln_syntax::tree::Syntax,
+) -> Result<bool, crate::NatDefinitionElabError> {
+    use super::super::*;
+    let instance = expect_node(
+        attribute,
+        &parser_kind(&["Term", "attrInstance"]),
+        2,
+        "attribute instance",
+    )?;
+    let Syntax::Node { kind, args, .. } = &instance[1] else {
+        return Ok(false);
+    };
+    if kind != &parser_kind(&["Attr", "norm_cast"]) {
+        return Ok(false);
+    }
+    let [head, label, priority] = args.as_slice() else {
+        return Err(NatDefinitionElabError::UnexpectedSyntax {
+            expected: "norm_cast attribute",
+        });
+    };
+    expect_atom(head, "norm_cast", "norm_cast attribute keyword")?;
+    expect_empty_null(label, "norm_cast without label")?;
+    expect_empty_null(priority, "norm_cast without priority")?;
+    let scope = expect_node(
+        &instance[0],
+        &parser_kind(&["Term", "attrKind"]),
+        1,
+        "attribute scope",
+    )?;
+    match expect_null_args(&scope[0], "norm_cast attribute scope")? {
+        [] => {}
+        [syntax] if syntax.kind() == Some(&parser_kind(&["Term", "local"])) => {
+            let parts = expect_node(
+                syntax,
+                &parser_kind(&["Term", "local"]),
+                1,
+                "local attribute",
+            )?;
+            expect_atom(&parts[0], "local", "local attribute keyword")?;
+        }
+        [syntax] if syntax.kind() == Some(&parser_kind(&["Term", "scoped"])) => {
+            let parts = expect_node(
+                syntax,
+                &parser_kind(&["Term", "scoped"]),
+                1,
+                "scoped attribute",
+            )?;
+            expect_atom(&parts[0], "scoped", "scoped attribute keyword")?;
+        }
+        _ => {
+            return Err(NatDefinitionElabError::UnexpectedSyntax {
+                expected: "global, local or scoped norm_cast attribute",
+            });
+        }
+    }
+    Ok(true)
+}
+
+/// Decode a canonical inline global `@[simp]` request. This only describes
+/// metadata: it must be installed on the successor of ordinary declaration
+/// admission, never before.
 pub fn registration(
     syntax: &fln_syntax::tree::Syntax,
+) -> Result<Option<(Name, u32, bool, bool)>, crate::NatDefinitionElabError> {
+    registration_with_scope(syntax, false)
+}
+
+/// Decode an inline `@[local simp]` request on a declaration.
+pub fn local_registration(
+    syntax: &fln_syntax::tree::Syntax,
+) -> Result<Option<(Name, u32, bool, bool)>, crate::NatDefinitionElabError> {
+    registration_with_scope(syntax, true)
+}
+
+fn registration_with_scope(
+    syntax: &fln_syntax::tree::Syntax,
+    local: bool,
 ) -> Result<Option<(Name, u32, bool, bool)>, crate::NatDefinitionElabError> {
     use super::super::*;
     let declaration = expect_node(
@@ -467,6 +542,7 @@ pub fn registration(
     instance_command::inline_registration(syntax)?;
     let mut simp = None;
     let mut method_specs_simp = false;
+    let mut norm_cast = false;
     let mut inlining = false;
     let mut macro_inline = false;
     for attribute in super::visibility::attributes(&modifiers[1])? {
@@ -484,6 +560,10 @@ pub fn registration(
         }
         if method_specs_simp_attribute(attribute)? {
             method_specs_simp = true;
+            continue;
+        }
+        if norm_cast_attribute(attribute)? {
+            norm_cast = true;
             continue;
         }
         if let Some(hint) = compiler_hint(attribute)? {
@@ -545,6 +625,15 @@ pub fn registration(
             expected: "a `macro_inline` attribute on a non-recursive definition",
         });
     }
+    if norm_cast
+        && !["definition", "abbrev", "theorem", "instance", "axiom"]
+            .iter()
+            .any(|kind| declaration[1].kind() == Some(&parser_kind(&["Command", kind])))
+    {
+        return Err(NatDefinitionElabError::UnexpectedSyntax {
+            expected: "norm_cast definition, abbreviation, theorem, instance or axiom",
+        });
+    }
     let Some(attribute) = simp else {
         return Ok(None);
     };
@@ -560,7 +649,24 @@ pub fn registration(
         1,
         "attribute scope",
     )?;
-    expect_empty_null(&scope[0], "global attribute")?;
+    let is_local = match expect_null_args(&scope[0], "global or local simp attribute")? {
+        [] => false,
+        [syntax] if syntax.kind() == Some(&parser_kind(&["Term", "local"])) => {
+            let parts = expect_node(
+                syntax,
+                &parser_kind(&["Term", "local"]),
+                1,
+                "local attribute",
+            )?;
+            expect_atom(&parts[0], "local", "local attribute keyword")?;
+            true
+        }
+        _ => {
+            return Err(NatDefinitionElabError::UnexpectedSyntax {
+                expected: "global or local simp attribute",
+            });
+        }
+    };
     let (reverse, priority, post) = if matches!(
         &instance[1],
         Syntax::Node { kind, args, .. }
@@ -623,7 +729,7 @@ pub fn registration(
                 expected: "simp instance declaration",
             });
         };
-        return Ok(Some((name, priority, reverse, post)));
+        return Ok((local == is_local).then_some((name, priority, reverse, post)));
     }
     let definition = match &declaration[1] {
         Syntax::Node { kind, .. } if kind == &parser_kind(&["Command", "definition"]) => {
@@ -659,7 +765,7 @@ pub fn registration(
     if val.is_anonymous() {
         return Err(NatDefinitionElabError::AnonymousDeclarationName);
     }
-    Ok(Some((val.clone(), priority, reverse, post)))
+    Ok((local == is_local).then(|| (val.clone(), priority, reverse, post)))
 }
 
 /// Decode the shared attribute/argument phase syntax without discarding an

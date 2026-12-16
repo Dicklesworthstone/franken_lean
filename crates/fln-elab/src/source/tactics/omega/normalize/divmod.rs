@@ -306,6 +306,171 @@ impl Normalization {
         Ok(Some((next, evidence)))
     }
 
+    pub(super) fn pow_nat_cast(
+        &mut self,
+        context: &mut Context,
+        argument: &Expr,
+    ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+        let Some((base, exp)) = nat_pow_expression(argument) else {
+            return Ok(None);
+        };
+        let lemma = if context.txn.env.contains(&Name::from_components([
+            "Lean",
+            "Omega",
+            "Int",
+            "ofNat_pow",
+        ])) {
+            "Lean.Omega.Int.ofNat_pow"
+        } else if context
+            .txn
+            .env
+            .contains(&Name::from_components(["Int", "natCast_pow"]))
+        {
+            "Int.natCast_pow"
+        } else {
+            return Ok(None);
+        };
+        let Some(base_nat) = self.ground_nat(context, &base)? else {
+            return Ok(None);
+        };
+        self.divmod_charge(context, 32)?;
+        let next = standard_int_pow(
+            integer(&BigInt::from_sign_magnitude(false, base_nat)),
+            exp.clone(),
+        );
+        let evidence = apply(constant(lemma), [base, exp]);
+        Ok(Some((next, evidence)))
+    }
+
+    pub(super) fn shift_nat_cast(
+        &mut self,
+        context: &mut Context,
+        argument: &Expr,
+    ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+        if let Some((x, y)) = canonical_binary(
+            argument,
+            "Nat",
+            "HShiftLeft.hShiftLeft",
+            "instHShiftLeftOfShiftLeft",
+            "Nat.instShiftLeft",
+        ) && context.txn.env.contains(&Name::from_components([
+            "Lean",
+            "Omega",
+            "Int",
+            "ofNat_shiftLeft_eq",
+        ])) {
+            self.divmod_charge(context, 32)?;
+            let two_pow = standard_nat_pow(natural(&BigNat::from_u64(2)), y.clone());
+            let next = apply(
+                constant("Int.mul"),
+                [
+                    apply(constant("Int.ofNat"), [x.clone()]),
+                    apply(constant("Int.ofNat"), [two_pow]),
+                ],
+            );
+            let evidence = apply(constant("Lean.Omega.Int.ofNat_shiftLeft_eq"), [x, y]);
+            return Ok(Some((next, evidence)));
+        }
+        if let Some((x, y)) = canonical_binary(
+            argument,
+            "Nat",
+            "HShiftRight.hShiftRight",
+            "instHShiftRightOfShiftRight",
+            "Nat.instShiftRight",
+        ) && context.txn.env.contains(&Name::from_components([
+            "Lean",
+            "Omega",
+            "Int",
+            "ofNat_shiftRight_eq_div_pow",
+        ])) {
+            self.divmod_charge(context, 32)?;
+            let two_pow = standard_nat_pow(natural(&BigNat::from_u64(2)), y.clone());
+            let next = standard_division(
+                Division::Quotient,
+                apply(constant("Int.ofNat"), [x.clone()]),
+                apply(constant("Int.ofNat"), [two_pow]),
+            );
+            let evidence = apply(
+                constant("Lean.Omega.Int.ofNat_shiftRight_eq_div_pow"),
+                [x, y],
+            );
+            return Ok(Some((next, evidence)));
+        }
+        Ok(None)
+    }
+
+    fn ground_int(
+        &mut self,
+        context: &mut Context,
+        expression: &Expr,
+    ) -> Result<Option<BigInt>, NatDefinitionElabError> {
+        let mut cursor = expression.clone();
+        let mut negated = false;
+        loop {
+            self.divmod_charge(context, 1)?;
+            if let Some(value) = transparent_value(&cursor) {
+                cursor = value;
+                continue;
+            }
+            if let Some(inner) = neg_expression(&cursor) {
+                negated = !negated;
+                cursor = inner;
+                continue;
+            }
+            let signed = if let Some(nat) = self.integer_divisor(context, &cursor)? {
+                BigInt::from_sign_magnitude(false, nat)
+            } else if let Some((head, args)) = named_application(&cursor)
+                && head == Name::from_components(["Int", "negSucc"])
+                && args.len() == 1
+                && let Some(nat) = self.ground_nat(context, &args[0])?
+            {
+                BigInt::from_sign_magnitude(true, nat.add(&BigNat::from_u64(1)))
+            } else {
+                return Ok(None);
+            };
+            check_integer(&signed, self.limits)?;
+            return Ok(Some(if negated { signed.neg() } else { signed }));
+        }
+    }
+
+    pub(super) fn int_pow_expansion(
+        &mut self,
+        context: &mut Context,
+        expression: &Expr,
+    ) -> Result<Option<(Expr, Option<Expr>)>, NatDefinitionElabError> {
+        let Some((base, exp)) = int_pow_expression(expression) else {
+            return Ok(None);
+        };
+        let Some(base_int) = self.ground_int(context, &base)? else {
+            return Ok(None);
+        };
+        let base_canon = integer(&base_int);
+        let canonical = standard_int_pow(base_canon.clone(), exp.clone());
+        if *expression != canonical {
+            return Ok(Some((canonical, None)));
+        }
+        let Some(pred) = succ_expression(&exp, self.limits)? else {
+            return Ok(None);
+        };
+        if !context
+            .txn
+            .env
+            .contains(&Name::from_components(["Int", "pow_succ"]))
+        {
+            return Ok(None);
+        }
+        self.divmod_charge(context, 32)?;
+        let next = apply(
+            constant("Int.mul"),
+            [
+                standard_int_pow(base_canon.clone(), pred.clone()),
+                base_canon.clone(),
+            ],
+        );
+        let evidence = apply(constant("Int.pow_succ"), [base_canon, pred]);
+        Ok(Some((next, Some(evidence))))
+    }
+
     fn integer_divisor(
         &mut self,
         context: &mut Context,
@@ -534,6 +699,11 @@ fn ground_operation(expression: &Expr) -> Option<(Operation, Expr, Expr)> {
             return Some((operation, left, right));
         }
     }
+    let (base, exp) = nat_pow_expression(expression)?;
+    Some((Operation::Pow, base, exp))
+}
+
+fn nat_pow_expression(expression: &Expr) -> Option<(Expr, Expr)> {
     let (head, arguments) = named_application(expression)?;
     if head != Name::from_components(["HPow", "hPow"])
         || arguments.len() != 6
@@ -560,7 +730,94 @@ fn ground_operation(expression: &Expr) -> Option<(Operation, Expr, Expr)> {
     {
         return None;
     }
-    Some((Operation::Pow, arguments[4].clone(), arguments[5].clone()))
+    Some((arguments[4].clone(), arguments[5].clone()))
+}
+
+fn int_pow_expression(expression: &Expr) -> Option<(Expr, Expr)> {
+    let (head, arguments) = named_application(expression)?;
+    if head != Name::from_components(["HPow", "hPow"])
+        || arguments.len() != 6
+        || !named_constant(&arguments[0], "Int")
+        || !named_constant(&arguments[1], "Nat")
+        || !named_constant(&arguments[2], "Int")
+    {
+        return None;
+    }
+    let (lift, dictionary) = named_application(&arguments[3])?;
+    if lift != Name::from_components(["instHPow"])
+        || dictionary.len() != 3
+        || !named_constant(&dictionary[0], "Int")
+        || !named_constant(&dictionary[1], "Nat")
+    {
+        return None;
+    }
+    let (lift, dictionary) = named_application(&dictionary[2])?;
+    if lift != Name::from_components(["instPowNat"])
+        || dictionary.len() != 2
+        || !named_constant(&dictionary[0], "Int")
+        || !named_constant(&dictionary[1], "Int.instNatPow")
+    {
+        return None;
+    }
+    Some((arguments[4].clone(), arguments[5].clone()))
+}
+
+fn succ_expression(
+    expression: &Expr,
+    limits: OmegaLimits,
+) -> Result<Option<Expr>, NatDefinitionElabError> {
+    if let Some((head, args)) = named_application(expression)
+        && head == Name::from_components(["Nat", "succ"])
+        && args.len() == 1
+    {
+        return Ok(Some(args[0].clone()));
+    }
+    if let Some((Binary::Add, left, right)) = binary_expression(expression, "Nat")
+        && let Some(value) = nat_literal(&right, limits)?
+        && value == BigNat::from_u64(1)
+    {
+        return Ok(Some(left));
+    }
+    Ok(None)
+}
+
+fn standard_nat_pow(base: Expr, exp: Expr) -> Expr {
+    let nat = constant("Nat");
+    let pow_nat = apply(
+        Expr::const_(Name::from_components(["instPowNat"]), vec![Level::zero()]),
+        [nat.clone(), constant("instNatPowNat")],
+    );
+    let dictionary = apply(
+        Expr::const_(Name::from_components(["instHPow"]), vec![Level::zero(); 2]),
+        [nat.clone(), nat.clone(), pow_nat],
+    );
+    apply(
+        Expr::const_(
+            Name::from_components(["HPow", "hPow"]),
+            vec![Level::zero(); 3],
+        ),
+        [nat.clone(), nat.clone(), nat, dictionary, base, exp],
+    )
+}
+
+fn standard_int_pow(base: Expr, exp: Expr) -> Expr {
+    let int = constant("Int");
+    let nat = constant("Nat");
+    let pow_nat = apply(
+        Expr::const_(Name::from_components(["instPowNat"]), vec![Level::zero()]),
+        [int.clone(), constant("Int.instNatPow")],
+    );
+    let dictionary = apply(
+        Expr::const_(Name::from_components(["instHPow"]), vec![Level::zero(); 2]),
+        [int.clone(), nat.clone(), pow_nat],
+    );
+    apply(
+        Expr::const_(
+            Name::from_components(["HPow", "hPow"]),
+            vec![Level::zero(); 3],
+        ),
+        [int.clone(), nat, int, dictionary, base, exp],
+    )
 }
 
 fn standard_division(operation: Division, left: Expr, right: Expr) -> Expr {

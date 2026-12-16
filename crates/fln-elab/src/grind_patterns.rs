@@ -262,8 +262,13 @@ fn validate_with(
     }
     let level_parameters = &info.constant_val().level_params;
     let mut covered = vec![false; row.data_params as usize];
-    let mut pending = Vec::new();
-    for pattern in &row.patterns {
+    let mut pending: Vec<(&Expr, Option<&Expr>, bool)> = Vec::new();
+    let captured_patterns = row
+        .captured
+        .as_ref()
+        .filter(|capture| capture.patterns.len() == row.patterns.len())
+        .map(|capture| capture.patterns.as_slice());
+    for (index, pattern) in row.patterns.iter().enumerate() {
         let mut head = pattern;
         while let ExprNode::App { f, .. } = head.node() {
             spend(remaining)?;
@@ -277,12 +282,13 @@ fn validate_with(
         if !supported_head(name) {
             return Err(Error::Unsupported("an interpreted trigger head"));
         }
-        pending.push(pattern);
+        pending.push((pattern, captured_patterns.map(|pats| &pats[index]), false));
     }
     let mut seen = HashSet::new();
-    while let Some(term) = pending.pop() {
+    while let Some((term, cap, erased)) = pending.pop() {
         spend(remaining)?;
-        if !seen.insert(term.allocation_identity()) {
+        let erased = erased || cap.is_some_and(is_wildcard);
+        if !seen.insert((term.allocation_identity(), erased)) {
             continue;
         }
         match term.node() {
@@ -309,12 +315,25 @@ fn validate_with(
                     spend(remaining)?;
                     head = f;
                 }
-                if !matches!(head.node(), ExprNode::Const { name, .. } if supported_head(name)) {
+                let allowed_head = if erased {
+                    matches!(head.node(), ExprNode::Const { .. })
+                } else {
+                    matches!(head.node(), ExprNode::Const { name, .. } if supported_head(name))
+                };
+                if !allowed_head {
                     return Err(Error::Unsupported(
                         "an interpreted or variable-headed subpattern",
                     ));
                 }
-                pending.extend([f, a]);
+                let (cap_f, cap_a) = if !erased
+                    && let Some(c) = cap
+                    && let ExprNode::App { f: cf, a: ca } = c.node()
+                {
+                    (Some(cf), Some(ca))
+                } else {
+                    (None, None)
+                };
+                pending.extend([(f, cap_f, erased), (a, cap_a, erased)]);
             }
             ExprNode::Lit { .. } => {}
             _ => {

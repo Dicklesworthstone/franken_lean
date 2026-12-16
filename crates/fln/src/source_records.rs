@@ -631,6 +631,7 @@ impl Engine {
                                 local_ext: Vec::new(),
                                 local_custom_eliminators: Vec::new(),
                                 local_named_simp: Vec::new(),
+                                local_simp: Vec::new(),
                                 congr_theorems: Vec::new(),
                             })
                         }
@@ -1264,6 +1265,9 @@ impl Engine {
         let simp = fln_elab::source::scope::simp::registration(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
+        let local_simp = fln_elab::source::scope::simp::local_registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
         let named_simp = fln_elab::source::scope::simp::named::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -1734,6 +1738,7 @@ impl Engine {
                 let mut batch = match self.finish_source_simp_batch(
                     batch,
                     simp,
+                    local_simp,
                     &named_simp,
                     &scope,
                     options,
@@ -2147,6 +2152,10 @@ impl Engine {
                     .any(|request| {
                         request.kind == fln_elab::source::scope::eliminators::Kind::Local
                     })
+                || fln_elab::source::scope::simp::local_registration(parsed.syntax())
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)?
+                    .is_some()
                 || fln_elab::source::scope::simp::named::registrations(parsed.syntax())
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
@@ -2286,6 +2295,7 @@ impl Engine {
                 local_ext: Vec::new(),
                 local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
+                local_simp: Vec::new(),
                 congr_theorems: Vec::new(),
             },
             (&request.handlers, &request.targets),

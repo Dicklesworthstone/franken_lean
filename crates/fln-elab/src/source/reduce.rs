@@ -381,7 +381,7 @@ impl Context {
                             if definition.base.level_params.len() != levels.len() {
                                 return Err(failure(SourceInferenceError::Scope));
                             }
-                            match self.smart_unfolding(
+                            let unfolding = match self.smart_unfolding(
                                 &definition,
                                 levels,
                                 &arguments,
@@ -389,6 +389,16 @@ impl Context {
                                 zeta_delta,
                                 KEndpointCheck::Syntactic,
                             )? {
+                                SmartUnfolding::Plain => self.imported_smart_unfolding_whnf(
+                                    &definition,
+                                    levels,
+                                    &arguments,
+                                    transparency,
+                                    zeta_delta,
+                                )?,
+                                other => other,
+                            };
+                            match unfolding {
                                 SmartUnfolding::Plain => {}
                                 SmartUnfolding::Folded => break,
                                 SmartUnfolding::Alternative { value, consumed } => {
@@ -542,8 +552,27 @@ impl Context {
                         recursor,
                         arguments: mut outer,
                     } => {
-                        let reduced =
-                            self.source_iota(&rec_head, &recursor, &outer, &head, &arguments)?;
+                        // Mirror Lean 4's `reduceRec` (`WHNF.lean:244`): clean up `Nat` offset
+                        // majors (`Nat.succ (Nat.add j 0)` -> `Nat.succ j`, `j + 1` -> `Nat.succ j`)
+                        // *before* `source_iota` so reducing `Nat.rec`/`Nat.casesOn` never leaks
+                        // `Nat.add _ 0` into the successor branch (issue #3022).
+                        let cleaned = if recursor.all == [Name::from_components(["Nat"])] {
+                            self.cleanup_nat_offset_major(&head, &arguments)?
+                        } else {
+                            None
+                        };
+                        let reduced = match cleaned {
+                            Some((cleaned_head, cleaned_args)) => self.source_iota(
+                                &rec_head,
+                                &recursor,
+                                &outer,
+                                &cleaned_head,
+                                &cleaned_args,
+                            )?,
+                            None => {
+                                self.source_iota(&rec_head, &recursor, &outer, &head, &arguments)?
+                            }
+                        };
                         let reduced = match reduced {
                             Some(reduced) => Some(reduced),
                             None => {
@@ -948,11 +977,12 @@ impl Context {
             reference = Expr::app(reference, argument.clone());
         }
         let original = self.instantiate_params(original, &definition.base.level_params, levels)?;
-        let mut substitution = supplied;
+        let mut substitution = supplied.clone();
         substitution.push(reference);
         let mut current = original
             .subst_loose(0, &substitution)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let mut matched_recursor = false;
         loop {
             self.tick()?;
             let mut head = current.clone();
@@ -1009,24 +1039,64 @@ impl Context {
                         major_arguments.push(a.clone());
                         major_head = f.clone();
                     }
-                    let reduced = match self.source_iota(
-                        &head,
-                        &recursor,
-                        &spine,
-                        &major_head,
-                        &major_arguments,
-                    )? {
+                    let cleaned = if recursor.all == [Name::from_components(["Nat"])] {
+                        self.cleanup_nat_offset_major(&major_head, &major_arguments)?
+                    } else {
+                        None
+                    };
+                    let iota = match cleaned {
+                        Some((cleaned_head, cleaned_args)) => self.source_iota(
+                            &head,
+                            &recursor,
+                            &spine,
+                            &cleaned_head,
+                            &cleaned_args,
+                        )?,
+                        None => self.source_iota(
+                            &head,
+                            &recursor,
+                            &spine,
+                            &major_head,
+                            &major_arguments,
+                        )?,
+                    };
+                    let reduced = match iota {
                         Some(reduced) => Some(reduced),
                         None => self.source_k_iota_checked(&head, &recursor, &spine, endpoints)?,
                     };
                     let Some(reduced) = reduced else {
                         return Ok(SmartUnfolding::Folded);
                     };
+                    matched_recursor = true;
                     spine.truncate(position);
                     self.rebuild_application(reduced, spine)?
                 }
                 _ => break,
             };
+        }
+        // When the structural body was not headed by a recursor (e.g. `if hi : ... then ... else
+        // match j with ...` in `Fin.reverseInduction.go`), the loop broke without firing `iota`.
+        // Verify closed kernel definitional equality before claiming `Alternative`, matching
+        // `imported_smart_unfolding`: otherwise a stuck variable major (`j = i.val`) would
+        // unsafely emit an unproved definitional unfolding that K1 rejects.
+        if !matched_recursor {
+            let mut original_app = Expr::const_(definition.base.name.clone(), levels.to_vec());
+            for argument in &supplied {
+                self.tick()?;
+                original_app = Expr::app(original_app, argument.clone());
+            }
+            let original_app = self.instantiate(&original_app)?;
+            let candidate = self.instantiate(&current)?;
+            if original_app.has_expr_mvar()
+                || original_app.has_level_mvar()
+                || original_app.has_loose_bvars()
+                || candidate.has_expr_mvar()
+                || candidate.has_level_mvar()
+                || candidate.has_loose_bvars()
+                || !self.coercion_kernel_eq(original_app, candidate)?
+            {
+                return Ok(SmartUnfolding::Folded);
+            }
         }
         Ok(SmartUnfolding::Alternative {
             value: current,
@@ -1160,8 +1230,247 @@ impl Context {
         Ok(head)
     }
 
-    /// Ordinary constructor reduction for single, mutual, and nested families.
-    /// Unknown majors use the separate, sufficient K gate or remain stuck.
+    /// Mirror Lean 4's `cleanupNatOffsetMajor` (`Lean/Meta/WHNF.lean:219-245`) and
+    /// `isOffset?` (`Lean/Meta/Offset.lean:89-103`): before `Nat.rec` fires, collapse
+    /// canonical `Nat` offset chains (such as `Nat.succ (Nat.add j 0)` left by unfolding
+    /// `Nat.add` at `Instances`, or unreduced `j + 1`, `j + k`, `OfNat.ofNat Nat k`) into
+    /// `Nat.succ base` / `Nat.succ (base + (k - 1))` / `Literal::Nat` so `Nat.rec`/`Nat.casesOn`
+    /// never exposes `Nat.add _ 0` (Lean 4 issue #3022).
+    fn cleanup_nat_offset_major(
+        &mut self,
+        major_head: &Expr,
+        major_arguments: &[Expr],
+    ) -> Result<Option<(Expr, Vec<Expr>)>, NatDefinitionElabError> {
+        if self
+            .simp_active_reductions
+            .is_some_and(|config| !config.iota)
+        {
+            return Ok(None);
+        }
+        self.tick()?;
+        fn peel_mdata(mut expr: &Expr) -> &Expr {
+            while let ExprNode::MData { expr: inner, .. } = expr.node() {
+                expr = inner;
+            }
+            expr
+        }
+        fn is_const(expr: &Expr, parts: &[&str]) -> bool {
+            matches!(
+                peel_mdata(expr).node(),
+                ExprNode::Const { name, .. }
+                    if *name == Name::from_components(parts.iter().copied())
+            )
+        }
+        fn is_safe_defn(env: &Environment, parts: &[&str]) -> bool {
+            matches!(
+                env.find(&Name::from_components(parts.iter().copied())),
+                Some(ConstantInfo::Defn(defn)) if defn.safety == DefinitionSafety::Safe
+            )
+        }
+        fn pinned_nat_lit(env: &Environment, mut expr: &Expr) -> Option<u64> {
+            let mut acc = 0u64;
+            loop {
+                expr = peel_mdata(expr);
+                if let ExprNode::Lit {
+                    literal: Literal::Nat(v),
+                } = expr.node()
+                {
+                    return acc.checked_add(v.to_u64()?);
+                }
+                if is_const(expr, &["Nat", "zero"]) {
+                    return Some(acc);
+                }
+                let mut head = expr;
+                let mut args = Vec::new();
+                while let ExprNode::App { f, a } = head.node() {
+                    args.push(peel_mdata(a));
+                    head = peel_mdata(f);
+                }
+                args.reverse();
+                if is_const(head, &["Nat", "succ"]) && args.len() == 1 {
+                    acc = acc.checked_add(1)?;
+                    expr = args[0];
+                    continue;
+                }
+                if is_const(head, &["OfNat", "ofNat"])
+                    && args.len() == 3
+                    && is_const(args[0], &["Nat"])
+                    && is_safe_defn(env, &["OfNat", "ofNat"])
+                    && is_safe_defn(env, &["instOfNatNat"])
+                    && let ExprNode::Lit {
+                        literal: Literal::Nat(v),
+                    } = args[1].node()
+                    && let ExprNode::App {
+                        f: inst_f,
+                        a: inst_a,
+                    } = args[2].node()
+                    && is_const(inst_f, &["instOfNatNat"])
+                    && peel_mdata(inst_a) == args[1]
+                {
+                    return acc.checked_add(v.to_u64()?);
+                }
+                return None;
+            }
+        }
+        fn is_inst_hadd_nat(expr: &Expr) -> bool {
+            let expr = peel_mdata(expr);
+            let ExprNode::App { f, a } = expr.node() else {
+                return false;
+            };
+            if !is_const(a, &["instAddNat"]) {
+                return false;
+            }
+            let ExprNode::App { f: head, a: ty } = peel_mdata(f).node() else {
+                return false;
+            };
+            is_const(head, &["instHAdd"]) && is_const(ty, &["Nat"])
+        }
+        fn peel_offset_step<'a>(
+            env: &Environment,
+            head: &Expr,
+            args_fwd: &[&'a Expr],
+        ) -> Option<(&'a Expr, u64, bool)> {
+            let ExprNode::Const { name, .. } = peel_mdata(head).node() else {
+                return None;
+            };
+            if *name == Name::from_components(["Nat", "succ"]) && args_fwd.len() == 1 {
+                return Some((peel_mdata(args_fwd[0]), 1, false));
+            }
+            if *name == Name::from_components(["Nat", "add"])
+                && args_fwd.len() == 2
+                && is_safe_defn(env, &["Nat", "add"])
+            {
+                let v = pinned_nat_lit(env, args_fwd[1])?;
+                return Some((peel_mdata(args_fwd[0]), v, true));
+            }
+            if *name == Name::from_components(["Add", "add"])
+                && args_fwd.len() == 4
+                && is_const(args_fwd[0], &["Nat"])
+                && is_const(args_fwd[1], &["instAddNat"])
+                && is_safe_defn(env, &["Add", "add"])
+                && is_safe_defn(env, &["instAddNat"])
+                && is_safe_defn(env, &["Nat", "add"])
+            {
+                let v = pinned_nat_lit(env, args_fwd[3])?;
+                return Some((peel_mdata(args_fwd[2]), v, true));
+            }
+            if *name == Name::from_components(["HAdd", "hAdd"])
+                && args_fwd.len() == 6
+                && is_const(args_fwd[0], &["Nat"])
+                && is_const(args_fwd[1], &["Nat"])
+                && is_const(args_fwd[2], &["Nat"])
+                && is_inst_hadd_nat(args_fwd[3])
+                && is_safe_defn(env, &["HAdd", "hAdd"])
+                && is_safe_defn(env, &["instHAdd"])
+                && is_safe_defn(env, &["instAddNat"])
+                && is_safe_defn(env, &["Nat", "add"])
+            {
+                let v = pinned_nat_lit(env, args_fwd[5])?;
+                return Some((peel_mdata(args_fwd[4]), v, true));
+            }
+            None
+        }
+        let top_args_fwd: Vec<&Expr> = major_arguments.iter().rev().map(peel_mdata).collect();
+        let Some((mut base, mut offset, mut saw_add)) =
+            peel_offset_step(&self.txn.env, major_head, &top_args_fwd)
+        else {
+            return Ok(None);
+        };
+        let mut inner_args: Vec<&Expr> = Vec::new();
+        loop {
+            self.tick()?;
+            inner_args.clear();
+            let mut inner_head = peel_mdata(base);
+            while let ExprNode::App { f, a } = inner_head.node() {
+                inner_args.push(peel_mdata(a));
+                inner_head = peel_mdata(f);
+            }
+            inner_args.reverse();
+            let Some((next_base, step, step_add)) =
+                peel_offset_step(&self.txn.env, inner_head, &inner_args)
+            else {
+                break;
+            };
+            let Some(sum) = offset.checked_add(step) else {
+                return Ok(None);
+            };
+            base = next_base;
+            offset = sum;
+            saw_add |= step_add;
+        }
+        // A pure `Nat.succ ...` chain with no `Nat.add`/`Add.add`/`HAdd.hAdd` already
+        // exposes no `Nat.add`; let `source_iota` consume it directly without rebuilding.
+        if !saw_add {
+            return Ok(None);
+        }
+        if let Some(base_val) = pinned_nat_lit(&self.txn.env, base) {
+            let Some(total) = base_val.checked_add(offset) else {
+                return Ok(None);
+            };
+            return Ok(Some((
+                Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(total))),
+                Vec::new(),
+            )));
+        }
+        if offset == 0 {
+            return Ok(None);
+        }
+        let succ_head = Expr::const_(Name::from_components(["Nat", "succ"]), Vec::new());
+        if offset == 1 {
+            return Ok(Some((succ_head, vec![base.clone()])));
+        }
+        let km1 = Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(offset - 1)));
+        let pred = if is_safe_defn(&self.txn.env, &["HAdd", "hAdd"])
+            && is_safe_defn(&self.txn.env, &["instHAdd"])
+            && is_safe_defn(&self.txn.env, &["instAddNat"])
+            && is_safe_defn(&self.txn.env, &["OfNat", "ofNat"])
+            && is_safe_defn(&self.txn.env, &["instOfNatNat"])
+        {
+            let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+            let km1_ofnat = Expr::app(
+                Expr::app(
+                    Expr::app(
+                        Expr::const_(
+                            Name::from_components(["OfNat", "ofNat"]),
+                            vec![Level::zero()],
+                        ),
+                        nat.clone(),
+                    ),
+                    km1.clone(),
+                ),
+                Expr::app(
+                    Expr::const_(Name::from_components(["instOfNatNat"]), Vec::new()),
+                    km1,
+                ),
+            );
+            let inst = Expr::app(
+                Expr::app(
+                    Expr::const_(Name::from_components(["instHAdd"]), vec![Level::zero()]),
+                    nat.clone(),
+                ),
+                Expr::const_(Name::from_components(["instAddNat"]), Vec::new()),
+            );
+            [nat.clone(), nat.clone(), nat, inst, base.clone(), km1_ofnat]
+                .into_iter()
+                .fold(
+                    Expr::const_(
+                        Name::from_components(["HAdd", "hAdd"]),
+                        vec![Level::zero(), Level::zero(), Level::zero()],
+                    ),
+                    Expr::app,
+                )
+        } else {
+            Expr::app(
+                Expr::app(
+                    Expr::const_(Name::from_components(["Nat", "add"]), Vec::new()),
+                    base.clone(),
+                ),
+                km1,
+            )
+        };
+        Ok(Some((succ_head, vec![pred])))
+    }
+
     fn source_iota(
         &mut self,
         rec_head: &Expr,

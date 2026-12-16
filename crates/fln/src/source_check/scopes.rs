@@ -959,6 +959,11 @@ impl Scopes {
         self.set_ext_scopes(ext, public_ext);
         self.set_custom_eliminator_scopes(custom_eliminators, public_custom_eliminators);
         self.set_named_simp_scopes(named_simp, public_named_simp);
+        for entry in &batch.local_simp {
+            let mut rule = entry.clone();
+            rule.order = usize::MAX - self.current.local_simp.len();
+            self.current.local_simp.push(rule);
+        }
         for (kind, entry) in &batch.congr_theorems {
             if !self.current.congr_theorems.contains(entry) {
                 self.current.congr_theorems.push(entry.clone());

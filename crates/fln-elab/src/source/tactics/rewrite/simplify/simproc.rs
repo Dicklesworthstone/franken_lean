@@ -83,10 +83,11 @@ pub(super) enum NatSimproc {
     UInt16ToNat,
     UInt32ToNat,
     UInt64ToNat,
+    FinIsValue,
 }
 
 /// Each procedure with its declaration name, in the enumeration's order.
-const PROCEDURES: [(NatSimproc, &str); 36] = [
+const PROCEDURES: [(NatSimproc, &str); 37] = [
     (NatSimproc::Succ, "Nat.reduceSucc"),
     (NatSimproc::Add, "Nat.reduceAdd"),
     (NatSimproc::Mul, "Nat.reduceMul"),
@@ -123,6 +124,7 @@ const PROCEDURES: [(NatSimproc, &str); 36] = [
     (NatSimproc::UInt16ToNat, "UInt16.reduceToNat"),
     (NatSimproc::UInt32ToNat, "UInt32.reduceToNat"),
     (NatSimproc::UInt64ToNat, "UInt64.reduceToNat"),
+    (NatSimproc::FinIsValue, "Fin.isValue"),
 ];
 
 /// The candidate list for an equality keyed on a fixed-width unsigned carrier.
@@ -812,6 +814,7 @@ impl Context {
             ("UInt16.toNat", 1) => &[UInt16ToNat],
             ("UInt32.toNat", 1) => &[UInt32ToNat],
             ("UInt64.toNat", 1) => &[UInt64ToNat],
+            ("OfNat.ofNat", 3) => &[FinIsValue],
             ("HAdd.hAdd", 6) if nat(3) => &[Add],
             ("HMul.hMul", 6) if nat(3) => &[Mul],
             ("HSub.hSub", 6) if nat(3) => &[Sub, SubDiff],
@@ -1004,6 +1007,7 @@ impl Context {
             UInt16ToNat => self.simp_procedure_uint_to_nat(args[0], "UInt16", u64::from(u16::MAX)),
             UInt32ToNat => self.simp_procedure_uint_to_nat(args[0], "UInt32", u64::from(u32::MAX)),
             UInt64ToNat => self.simp_procedure_uint_to_nat(args[0], "UInt64", u64::MAX),
+            FinIsValue => self.simp_procedure_fin_is_value(args[0], args[1], args[2]),
             // `reduceEqDiff` (`Nat.lean:228-247`).
             EqDiff => Ok(match self.simp_procedure_nat_eq(args[1], args[2])? {
                 None => None,
@@ -1246,6 +1250,59 @@ impl Context {
     }
 
     /// `reduceOfNat` in the pinned UInt simproc table: introduce the canonical numeral.
+    /// `Fin.isValue` (`BuiltinSimprocs/Fin.lean:120-128`): reduce `(m : Fin n)`
+    /// (`@OfNat.ofNat (Fin n) m (@Fin.instOfNat n inst m)`) modulo a closed
+    /// positive bound `n` whenever `m ≥ n`.
+    fn simp_procedure_fin_is_value(
+        &mut self,
+        carrier: &Expr,
+        raw_val: &Expr,
+        inst: &Expr,
+    ) -> Result<Option<ProcedureStep>, NatDefinitionElabError> {
+        let fin_inst_name = name("Fin.instOfNat");
+        if !self.txn.env.contains(&fin_inst_name) {
+            return Ok(None);
+        }
+        let Some(fin_args) = application(carrier, "Fin", 1) else {
+            return Ok(None);
+        };
+        let Some(bound) = self.simp_procedure_literal(fin_args[0])? else {
+            return Ok(None);
+        };
+        if bound.is_zero() {
+            return Ok(None);
+        }
+        let Some(value) = self.simp_procedure_literal(raw_val)? else {
+            return Ok(None);
+        };
+        if value < bound {
+            return Ok(None);
+        }
+        let Some(inst_args) = application(inst, "Fin.instOfNat", 3) else {
+            return Ok(None);
+        };
+        if inst_args[0] != fin_args[0] {
+            return Ok(None);
+        }
+        let reduced = value.rem(&bound);
+        let numeral = Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_limbs_le(
+            reduced.limbs_le().to_vec(),
+        )));
+        let dictionary = apply(
+            Expr::const_(fin_inst_name, Vec::new()),
+            [inst_args[0].clone(), inst_args[1].clone(), numeral.clone()],
+        );
+        let replacement = apply(
+            Expr::const_(name("OfNat.ofNat"), vec![Level::zero()]),
+            [carrier.clone(), numeral, dictionary],
+        );
+        Ok(Some(ProcedureStep {
+            replacement,
+            proof: Proof::Definitional,
+            carrier: carrier.clone(),
+        }))
+    }
+
     fn simp_procedure_uint_of_nat(
         &mut self,
         arg: &Expr,

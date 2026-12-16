@@ -2349,9 +2349,12 @@ impl Context {
         pairs: &[(Expr, Expr)],
         allow_delta: bool,
     ) -> Result<(), UnificationError> {
-        let first = self.ambient_budget(UnificationTransparency::Abbreviations);
-        let mut result = self.txn.unify_many_with(pairs, first, &|| false);
+        let mut first = self.ambient_budget(UnificationTransparency::Abbreviations);
         let retry = self.ambient_budget(UnificationTransparency::Default);
+        if allow_delta && retry.transparency != first.transparency {
+            first.defer_delta_record_eta = true;
+        }
+        let mut result = self.txn.unify_many_with(pairs, first, &|| false);
         if allow_delta && retry.transparency != first.transparency && retries_with_delta(&result) {
             result = self.txn.unify_many_with(pairs, retry, &|| false);
         }
@@ -2465,8 +2468,11 @@ impl Context {
         };
         let pairs = stripped.as_deref().unwrap_or(pairs);
         let first = budget.transparency;
-        let mut result = self.unify_pending(pairs, budget)?;
         let mut retry = self.ambient_budget(UnificationTransparency::Default);
+        if allow_delta && retry.transparency != first {
+            budget.defer_delta_record_eta = true;
+        }
+        let mut result = self.unify_pending(pairs, budget)?;
         if allow_delta && !rewrite {
             retry.univ_approx = allow_univ_approx;
         }
@@ -3688,7 +3694,11 @@ impl Context {
             Proof(tactics::ProofState<'a>),
             ProofAdvanced(tactics::ProofState<'a>, Box<tactics::ProofAction<'a>>),
             AuxiliaryProof(tactics::ProofState<'a>, tactics::ProofGoal),
-            ChangeTarget(tactics::ProofState<'a>, tactics::ProofGoal),
+            ChangeTarget(
+                tactics::ProofState<'a>,
+                tactics::ProofGoal,
+                Option<tactics::RewriteLocations>,
+            ),
             SimpaTerm(
                 tactics::ProofState<'a>,
                 tactics::ProofGoal,
@@ -3963,14 +3973,18 @@ impl Context {
                                     if self.resolve_next_default_instance()? {
                                         continue;
                                     }
-                                    if self.tactic_macro_depth != 0
-                                        && let Some(blocker) = blockers.into_iter().next()
-                                    {
-                                        // This queue borrows an owned generated tree.
-                                        // Its containing source argument must replay it
-                                        // before a closing scope discards that tree.
-                                        escaping_owned_blocker = Some(blocker.clone());
-                                        return Err(blocker.problem);
+                                    if let Some(blocker) = blockers.into_iter().next() {
+                                        if self.tactic_macro_depth != 0 {
+                                            // This queue borrows an owned generated tree.
+                                            // Its containing source argument must replay it
+                                            // before a closing scope discards that tree.
+                                            escaping_owned_blocker = Some(blocker.clone());
+                                            return Err(blocker.problem);
+                                        }
+                                        if self.allow_binder_postpone && attempts.is_empty() {
+                                            self.binder_suspension = Some(blocker.id);
+                                            return Err(blocker.problem);
+                                        }
                                     }
                                 }
                             }
@@ -6140,9 +6154,9 @@ impl Context {
                                 self.accept_record_field(&mut state, &target, value)?;
                                 tasks.push(Task::RecordNext(state));
                             }
-                            Task::ChangeTarget(mut proof, goal) => {
+                            Task::ChangeTarget(mut proof, goal, locations) => {
                                 let annotation = values.pop().expect("change target visit");
-                                self.change_proof_goal(&mut proof, goal, annotation)?;
+                                self.change_proof_goal(&mut proof, goal, annotation, locations)?;
                                 tasks.push(Task::Proof(proof));
                             }
                             Task::Proof(proof) => return Ok(Step::AdvanceProof(proof)),
@@ -6152,9 +6166,13 @@ impl Context {
                                     tasks.push(Task::AuxiliaryProof(proof, goal));
                                     tasks.push(Task::Proof(child));
                                 }
-                                tactics::ProofAction::Change { goal, target } => {
+                                tactics::ProofAction::Change {
+                                    goal,
+                                    target,
+                                    locations,
+                                } => {
                                     self.txn.lctx = goal.lctx.clone();
-                                    tasks.push(Task::ChangeTarget(proof, goal));
+                                    tasks.push(Task::ChangeTarget(proof, goal, locations));
                                     tasks.push(Task::Visit(
                                         target,
                                         Some(self.type_expected()?),
@@ -6503,7 +6521,25 @@ impl Context {
                                     if let Some(check) = check {
                                         tasks.push(Task::ApplicationTyping(syntax, check));
                                     }
-                                    tasks.push(if no_implicit_lambda && expected.is_some() {
+                                    // Mirror `elabTermForApply` (`Lean/Elab/Tactic/ElabTerm.lean:265-270`):
+                                    // a bare resolved identifier in `apply f` bypasses implicit,
+                                    // `optParam`, and `autoParam` elaboration so `MVarId.apply`
+                                    // opens its telescope and turns unresolved premises into
+                                    // named subgoals (e.g. `apply IsLinearOrder.of_le`).
+                                    let apply_bare_ident = apply
+                                        && match syntax {
+                                            Syntax::Ident { val, .. } => {
+                                                self.txn.lctx.find_by_user_name(val).is_some()
+                                                    || matches!(
+                                                        self.resolve_source_candidates(val)?,
+                                                        Ok(Some(_))
+                                                    )
+                                            }
+                                            _ => false,
+                                        };
+                                    tasks.push(if apply_bare_ident {
+                                        Task::StartApplication(syntax, syntax, &[], None, true)
+                                    } else if no_implicit_lambda && expected.is_some() {
                                         Task::VisitWithoutImplicitLambda(syntax, expected, true)
                                     } else {
                                         Task::Visit(syntax, expected, true)
@@ -6611,7 +6647,20 @@ impl Context {
                                 self.resolve_instances(false)?;
                                 self.resume_postponed_eliminators(false)?;
                                 self.flush(false)?;
-                                let annotation_value = self.instantiate(&annotation.value)?;
+                                let mut annotation_value = self.instantiate(&annotation.value)?;
+                                // A local binding forces its proof before the next tactic. Give a
+                                // direct by-block the same defaults as start_proof here, so a
+                                // numeral in its annotation does not recursively re-enter term
+                                // elaboration at each nested have. Other terms can still constrain
+                                // the annotation, and genuinely open goals still defer.
+                                if annotation_value.has_expr_mvar()
+                                    && (value.kind() == Some(&parser_kind(&["Term", "byTactic"]))
+                                        || value.kind()
+                                            == Some(&parser_kind(&["Term", "byTactic'"])))
+                                {
+                                    self.resolve_instances_with_defaults()?;
+                                    annotation_value = self.instantiate(&annotation_value)?;
+                                }
                                 let tactic_start = self.postponed_tactics.len();
                                 let saved_tactic_base =
                                     self.postponed_tactic_base_lctx.replace(goal.lctx.len());

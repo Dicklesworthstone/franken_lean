@@ -43,6 +43,49 @@ impl Context {
         transparency: UnificationTransparency,
         zeta_delta: bool,
     ) -> Result<SmartUnfolding, NatDefinitionElabError> {
+        self.imported_smart_unfolding_core(
+            definition,
+            levels,
+            arguments,
+            transparency,
+            zeta_delta,
+            false,
+        )
+    }
+
+    /// Variant used by `reduce_source_head_with_depth` (`whnf`): uses imported
+    /// `<f>._sunfold` companions so `@[instance_reducible]` / default-unfolded
+    /// structural definitions like `Nat.add` never leak raw `Nat.brecOn`/`Nat.add._f`
+    /// into goals or matcher reduction. When the structural match succeeded but an
+    /// unrelated argument carries an open metavariable (preventing closed kernel
+    /// verification), falls back to `Plain` so unification retains full coverage.
+    pub(super) fn imported_smart_unfolding_whnf(
+        &mut self,
+        definition: &DefinitionVal,
+        levels: &[Level],
+        arguments: &[Expr],
+        transparency: UnificationTransparency,
+        zeta_delta: bool,
+    ) -> Result<SmartUnfolding, NatDefinitionElabError> {
+        self.imported_smart_unfolding_core(
+            definition,
+            levels,
+            arguments,
+            transparency,
+            zeta_delta,
+            true,
+        )
+    }
+
+    fn imported_smart_unfolding_core(
+        &mut self,
+        definition: &DefinitionVal,
+        levels: &[Level],
+        arguments: &[Expr],
+        transparency: UnificationTransparency,
+        zeta_delta: bool,
+        plain_on_open_match: bool,
+    ) -> Result<SmartUnfolding, NatDefinitionElabError> {
         let name = Name::str(definition.base.name.clone(), "_sunfold");
         let Some(ConstantInfo::Defn(companion)) = self.txn.env.find(&name).cloned() else {
             return Ok(SmartUnfolding::Plain);
@@ -68,8 +111,13 @@ impl Context {
         if consumed == 0 || arguments.is_empty() {
             return Ok(SmartUnfolding::Folded);
         }
-        let Some(candidate) = self.reduce_imported_smart_body(&body, transparency, zeta_delta)?
-        else {
+        self.txn
+            .budget
+            .enter_rec()
+            .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+        let reduced = self.reduce_imported_smart_body(&body, transparency, zeta_delta);
+        self.txn.budget.exit_rec();
+        let Some(candidate) = reduced? else {
             return Ok(SmartUnfolding::Folded);
         };
         let mut original = Expr::const_(definition.base.name.clone(), levels.to_vec());
@@ -87,8 +135,14 @@ impl Context {
             || candidate.has_expr_mvar()
             || candidate.has_level_mvar()
             || candidate.has_loose_bvars()
-            || !self.coercion_kernel_eq(original, candidate.clone())?
         {
+            return Ok(if plain_on_open_match {
+                SmartUnfolding::Plain
+            } else {
+                SmartUnfolding::Folded
+            });
+        }
+        if !self.coercion_kernel_eq(original, candidate.clone())? {
             return Ok(SmartUnfolding::Folded);
         }
         Ok(SmartUnfolding::Alternative {
@@ -347,13 +401,28 @@ impl Context {
                             major_arguments.push(a.clone());
                             major_head = f.clone();
                         }
-                        let reduced = match self.source_iota(
-                            &head,
-                            &recursor,
-                            &arguments,
-                            &major_head,
-                            &major_arguments,
-                        )? {
+                        let cleaned = if recursor.all == [Name::from_components(["Nat"])] {
+                            self.cleanup_nat_offset_major(&major_head, &major_arguments)?
+                        } else {
+                            None
+                        };
+                        let iota = match cleaned {
+                            Some((cleaned_head, cleaned_args)) => self.source_iota(
+                                &head,
+                                &recursor,
+                                &arguments,
+                                &cleaned_head,
+                                &cleaned_args,
+                            )?,
+                            None => self.source_iota(
+                                &head,
+                                &recursor,
+                                &arguments,
+                                &major_head,
+                                &major_arguments,
+                            )?,
+                        };
+                        let reduced = match iota {
                             Some(value) => Some(value),
                             None => self.source_k_iota(&head, &recursor, &arguments)?,
                         };

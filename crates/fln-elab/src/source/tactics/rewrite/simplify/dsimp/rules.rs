@@ -258,15 +258,25 @@ impl Context {
 
     /// Validate the whole user theorem with rigid parameters, never a lucky
     /// use-site specialization. Naked source `:= rfl` prepends the explicit
-    /// defeq attribute in the pin; that validator allows safe delta, including
-    /// irreducible definitions. Generated-equation inference is a different API.
-    /// Arbitrary local equality evidence does not enter this metadata path.
+    /// defeq attribute in the pin (`Lean/DefEqAttrib.lean:33-35`,
+    /// `isDefEqCareful`): try `Default` transparency first so `@[irreducible]`
+    /// helpers like `Nat.modCore` do not blow past the step budget, and fall
+    /// back to `SafeDefinitions` (`.all`) only if `Default` returns `false`.
+    /// Generated-equation inference is a different API. Arbitrary local
+    /// equality evidence does not enter this metadata path.
     pub(in crate::source) fn dsimp_generic_defeq(
         &mut self,
         type_: &Expr,
         levels: &[Name],
     ) -> Result<bool, NatDefinitionElabError> {
-        self.dsimp_generic_defeq_at(type_, levels, UnificationTransparency::SafeDefinitions)
+        self.dsimp_generic_defeq_careful(
+            type_,
+            levels,
+            &[
+                UnificationTransparency::Default,
+                UnificationTransparency::SafeDefinitions,
+            ],
+        )
     }
 
     /// Generated-theorem inference compares the two sides at implicit
@@ -277,6 +287,15 @@ impl Context {
         type_: &Expr,
         levels: &[Name],
         transparency: UnificationTransparency,
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.dsimp_generic_defeq_careful(type_, levels, &[transparency])
+    }
+
+    fn dsimp_generic_defeq_careful(
+        &mut self,
+        type_: &Expr,
+        levels: &[Name],
+        transparencies: &[UnificationTransparency],
     ) -> Result<bool, NatDefinitionElabError> {
         let mut trial = self.rewrite_trial();
         let result = (|| {
@@ -311,10 +330,15 @@ impl Context {
             let Some((_, _, left, right)) = equality_target(&target) else {
                 return Ok(false);
             };
-            let mut budget = UnificationBudget::new(trial.kernel);
-            budget.transparency = transparency;
-            budget.zeta_delta = false;
-            trial.proof_types_match_with_budget(&left, &right, budget)
+            for &transparency in transparencies {
+                let mut budget = UnificationBudget::new(trial.kernel);
+                budget.transparency = transparency;
+                budget.zeta_delta = false;
+                if trial.proof_types_match_with_budget(&left, &right, budget)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })();
         self.charge_rewrite_trial(&trial);
         result

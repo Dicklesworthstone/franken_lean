@@ -714,15 +714,55 @@ impl Context {
     /// so the sort of the term's type decides; a level that does not normalize to
     /// zero is not a proposition there either. A term this trial cannot elaborate
     /// keeps the per-use path, which refuses or skips it as before.
+    fn syntax_contains_by_tactic(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut pending = vec![syntax];
+        while let Some(term) = pending.pop() {
+            self.tick()?;
+            if let Syntax::Node { kind, args, .. } = term {
+                if kind == &parser_kind(&["Term", "byTactic"])
+                    || kind == &parser_kind(&["Term", "byTactic'"])
+                {
+                    return Ok(true);
+                }
+                pending.extend(args);
+            }
+        }
+        Ok(false)
+    }
+
     fn check_simp_term_is_proposition(
         &mut self,
         syntax: &Syntax,
         reverse: bool,
     ) -> Result<Option<Arc<PreelaboratedSimpRule>>, NatDefinitionElabError> {
+        let has_by = self.syntax_contains_by_tactic(syntax)?;
+        if has_by && self.simp_discharge_depth >= MAX_DISCHARGER_FRAMES {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
         let mut trial = self.rewrite_trial();
+        if has_by {
+            trial.simp_reductions = None;
+            trial.simp_active_reductions = None;
+            trial.simp_discharge_depth += 1;
+            trial
+                .txn
+                .budget
+                .enter_rec()
+                .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+        }
         let elaborated = (|| -> Result<Option<(Expr, Typed)>, NatDefinitionElabError> {
             let term = trial.term(syntax, None)?;
             trial.resolve_instances(false)?;
+            trial.resume_postponed_eliminators(false)?;
+            trial.flush(false)?;
+            // Mirror Lean 4's `elabSimpTheorem` (`Lean/Elab/Tactic/Simp.lean:241`),
+            // which runs default instances (`synthesizeSyntheticMVarsUsingDefault`)
+            // so numeral-polymorphic terms like `congrArg (2^·) j_def` resolve
+            // their default `Nat` instances once instead of staying unindexed.
+            trial.resolve_instances_with_defaults()?;
             trial.resume_postponed_eliminators(false)?;
             trial.flush(false)?;
             let value = trial.instantiate(&term.value)?;
@@ -740,8 +780,11 @@ impl Context {
         if let Some(uses) = trial.deprecated_uses.get(self.deprecated_uses.len()..) {
             self.deprecated_uses.extend_from_slice(uses);
         }
-        let Ok(Some((sort, term))) = elaborated else {
-            return Ok(None);
+        let (sort, term) = match elaborated {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(None),
+            Err(err) if !backtrack::recoverable(&err) => return Err(err),
+            Err(_) => return Ok(None),
         };
         match sort.node() {
             ExprNode::Sort { level } if !level.normalize().is_zero() => {
@@ -834,7 +877,16 @@ impl Context {
         let Ok(table) = crate::reducibility::table(&self.txn.env) else {
             return Ok(None);
         };
-        let keys = simp_type_keys(&self.txn.env, &table, &term.type_, reverse, true);
+        // Mirror Lean 4's `mkSimpTheoremFromExpr` (`SimpTheorems.lean:502`):
+        // non-constant proof expressions are indexed with `noIndexAtArgs := true`,
+        // keeping head and arity while leaving all argument positions as wildcards
+        // so explicit/local rules match through definitional argument reductions
+        // (Lean 4 issue #2670) and take DiscrTree precedence over more-specific
+        // global `@[simp]` rules (e.g. `simp [mod_eq_of_lt h']` vs `Nat.mod_add_mod`).
+        let mut keys = simp_type_keys(&self.txn.env, &table, &term.type_, reverse, true);
+        for key in keys.iter_mut().flatten() {
+            key.args.clear();
+        }
         let fvars = collect_expr_fvars(&[&term.value, &term.type_]);
         Ok(Some(Arc::new(PreelaboratedSimpRule { term, keys, fvars })))
     }
@@ -1105,7 +1157,47 @@ impl Context {
         if type_.has_expr_mvar() {
             return None;
         }
-        simp_type_keys(&self.txn.env, table, &type_, reverse, true)[side as usize].clone()
+        // Mirror `mkSimpTheoremFromExpr` (`SimpTheorems.lean:502`,
+        // `noIndexAtArgs := true`) for unquantified local hypotheses (`h : lhs = rhs`):
+        // wildcard argument keys let ground hypotheses match through projections and
+        // reducible arguments (Lean 4 issue #2670). Universally quantified local lemmas
+        // (e.g. `bind_assoc`, `pure_bind`, `autoParam` fields in `LawfulMonad.mk'`)
+        // retain their argument keys so they do not misfire on every unrelated node.
+        let mut inner = &type_;
+        loop {
+            match inner.node() {
+                ExprNode::MData { expr, .. } => inner = expr,
+                ExprNode::App { f, .. } => {
+                    let mut head = f;
+                    let mut args = Vec::new();
+                    while let ExprNode::App { f: hf, a } = head.node() {
+                        args.push(a);
+                        head = hf;
+                    }
+                    if args.len() == 1
+                        && matches!(
+                            head.node(),
+                            ExprNode::Const { name, .. }
+                                if *name == Name::from_components(["autoParam"])
+                                    || *name == Name::from_components(["optParam"])
+                        )
+                    {
+                        inner = args[0];
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let mut key =
+            simp_type_keys(&self.txn.env, table, &type_, reverse, true)[side as usize].clone();
+        if !matches!(inner.node(), ExprNode::ForallE { .. })
+            && let Some(key) = &mut key
+        {
+            key.args.clear();
+        }
+        key
     }
 
     /// Read a registered rule's memoized key in the environment `environment`
@@ -2024,9 +2116,24 @@ impl Context {
         if let Some(term) = self.specialized_induction_rule(syntax)? {
             return Ok(term);
         }
+        let has_by = self.syntax_contains_by_tactic(syntax)?;
+        if has_by {
+            if self.simp_discharge_depth >= MAX_DISCHARGER_FRAMES {
+                return Err(failure(SourceInferenceError::ResourceLimit));
+            }
+            self.txn
+                .budget
+                .enter_rec()
+                .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+            self.simp_discharge_depth += 1;
+        }
         let check = std::mem::replace(&mut self.check_deprecated, false);
         let term = self.term(syntax, None);
         self.check_deprecated = check;
+        if has_by {
+            self.simp_discharge_depth -= 1;
+            self.txn.budget.exit_rec();
+        }
         term
     }
 
@@ -2435,7 +2542,14 @@ impl Context {
         expect_atom(open, "[", "simp rule opener")?;
         expect_atom(close, "]", "simp rule closer")?;
         let rows = expect_null_args(rows, "simp rules")?;
-        let mut rules: Vec<(Option<Name>, SimpRule<'a>)> = Vec::new();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ExplicitRuleTier {
+            Unfold,
+            LocalTheorem,
+            GlobalTheorem,
+            RecursiveEqn,
+        }
+        let mut rules: Vec<(Option<Name>, ExplicitRuleTier, SimpRule<'a>)> = Vec::new();
         // `elabSimpArgs` appends extensions to the theorem array. Explicit
         // arguments and erasures continue to edit only its initial set, even
         // when they appear after a named set in the argument list.
@@ -2477,7 +2591,11 @@ impl Context {
                         && !sort.has_level_mvar()
                         && self.proof_types_match(&sort, &Expr::sort(Level::zero()))?
                     {
-                        rules.push((None, SimpRule::Local(local.id)));
+                        rules.push((
+                            None,
+                            ExplicitRuleTier::LocalTheorem,
+                            SimpRule::Local(local.id),
+                        ));
                     }
                 }
                 continue;
@@ -2515,7 +2633,7 @@ impl Context {
                 for _ in 0..rules.len().saturating_add(defaults.len()) {
                     self.tick()?;
                 }
-                rules.retain(|(origin, _)| origin.as_ref() != Some(&name));
+                rules.retain(|(origin, _, _)| origin.as_ref() != Some(&name));
                 defaults.retain(
                     |rule| !matches!(rule, SimpRule::Global(entry) if entry.declaration == name),
                 );
@@ -2603,30 +2721,39 @@ impl Context {
                 }
                 continue;
             }
-            // `term` below runs the normal heap-driven elaborator on the native
-            // stack. Refuse a nested proof script in the rule, whether the
-            // source parser or a direct Syntax caller built it, so this one
-            // level of re-entry can never grow with source-controlled depth.
-            let mut pending = vec![&parts[2]];
-            while let Some(term) = pending.pop() {
-                self.tick()?;
-                if let Syntax::Node { kind, args, .. } = term {
-                    if kind == &parser_kind(&["Term", "byTactic"]) {
-                        return Err(error(TacticError::MalformedScript));
-                    }
-                    pending.extend(args);
-                }
+            // A simp rule containing a nested `by ...` proof script (e.g.
+            // `simp [(by omega : i - b < c)]`) re-enters the proof driver; bound
+            // host-stack nesting through `simp_discharge_depth` (`MAX_DISCHARGER_FRAMES`)
+            // so source-controlled nesting can never overflow the Rust stack.
+            if self.syntax_contains_by_tactic(&parts[2])?
+                && self.simp_discharge_depth >= MAX_DISCHARGER_FRAMES
+            {
+                return Err(failure(SourceInferenceError::ResourceLimit));
             }
             let origin = self.simp_rule_global(&parts[2])?;
             // A definition selects the shared unfolding set, which has no
             // theorem phase. `↓` and `↑` still apply to proof-valued terms.
-            if !post
-                && self
+            let is_unfold = if !post {
+                let unfold = self
                     .simp_unfold_selection_for_term(&parts[2], reverse)?
-                    .is_some()
-            {
-                post = true;
-            }
+                    .is_some();
+                if unfold {
+                    post = true;
+                }
+                unfold
+            } else {
+                !reverse
+                    && self
+                        .simp_unfold_selection_for_term(&parts[2], false)?
+                        .is_some()
+            };
+            let mut rule_tier = if is_unfold {
+                ExplicitRuleTier::Unfold
+            } else if origin.is_none() {
+                ExplicitRuleTier::LocalTheorem
+            } else {
+                ExplicitRuleTier::GlobalTheorem
+            };
             let preelaborated = if origin.is_none() && !matches!(parts[2], Syntax::Ident { .. }) {
                 self.check_simp_term_is_proposition(&parts[2], reverse)?
             } else {
@@ -2638,7 +2765,7 @@ impl Context {
                 for _ in 0..rules.len().saturating_add(defaults.len()) {
                     self.tick()?;
                 }
-                rules.retain(|(previous, rule)| {
+                rules.retain(|(previous, _, rule)| {
                     previous.as_ref() != Some(name)
                         || (rule.reverse() == reverse && rule.post() != post)
                 });
@@ -2651,23 +2778,57 @@ impl Context {
                 // them before the fallback that expands the matcher itself.
                 if !dsimp
                     && !reverse
-                    && matches!(self.txn.env.find(name), Some(ConstantInfo::Defn(_)))
+                    && let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned()
                 {
-                    for declaration in
-                        scope::simp::equations::admitted_patterns(&self.txn.env, name, self.kernel)?
-                    {
-                        self.tick()?;
+                    // Mirror Lean 4's `Simp.unfoldEvenWithEqns` (`SimpTheorems.lean:550-588`):
+                    // recursive definitions do not enter `toUnfold` ahead of default `@[simp]`
+                    // theorems; their equation theorems run at low priority after defaults so
+                    // conditional/equality simplifications (e.g. `dite_true`) collapse dead
+                    // branches before recursive unfolding can spin inside them.
+                    let is_recursive = scope::structurally_recursive(&self.txn.env, name)
+                        || self.txn.env.contains(&Name::str(name.clone(), "_sunfold"))
+                        || equation_theorems::mentions_well_founded(&definition.value);
+                    if is_recursive {
+                        rule_tier = ExplicitRuleTier::RecursiveEqn;
+                    }
+                    let admitted = scope::simp::equations::admitted_patterns(
+                        &self.txn.env,
+                        name,
+                        self.kernel,
+                    )?;
+                    if !admitted.is_empty() {
+                        for declaration in admitted {
+                            self.tick()?;
+                            rules.push((
+                                origin.clone(),
+                                rule_tier,
+                                SimpRule::Global(scope::simp::SimpEntry {
+                                    declaration,
+                                    proof: None,
+                                    priority: 1000,
+                                    reverse,
+                                    post,
+                                    order: 0,
+                                }),
+                            ));
+                        }
+                        if is_recursive {
+                            continue;
+                        }
+                    } else if let Some(wf_rule) = self.wf_unfold_simp_rule(&definition)? {
                         rules.push((
                             origin.clone(),
-                            SimpRule::Global(scope::simp::SimpEntry {
-                                declaration,
-                                proof: None,
-                                priority: 1000,
+                            ExplicitRuleTier::RecursiveEqn,
+                            SimpRule::Explicit(RewriteRule {
+                                syntax: &parts[2],
                                 reverse,
                                 post,
-                                order: 0,
+                                global: None,
+                                occs: RewriteOccs::All,
+                                preelaborated: Some(wf_rule),
                             }),
                         ));
+                        continue;
                     }
                 }
                 // `elabDeclToUnfoldOrTheorem` (`Lean/Elab/Tactic/Simp.lean:270-284`):
@@ -2698,6 +2859,7 @@ impl Context {
             }
             rules.push((
                 origin.clone(),
+                rule_tier,
                 SimpRule::Explicit(RewriteRule {
                     syntax: &parts[2],
                     reverse,
@@ -2708,12 +2870,42 @@ impl Context {
                 }),
             ));
         }
-        // Explicit arguments and defaults form the initial theorem set. Named
-        // extensions follow as separate sets, in argument-list order.
-        let rules = rules
+        // Mirror Lean 4 (`Simp/Main.lean:208-252`, `mkSimpContext` -> `elabSimpArgs`,
+        // `DiscrTree.insertVal` append order):
+        // 1. Non-recursive explicit definition unfolds (`toUnfold`) run first in
+        //    `reduceStep` so `simp [HAnd.hAnd, AndOp.and, land]` unfolds instead
+        //    of cycling with `@[simp] Nat.land_eq`.
+        // 2. Local hypotheses & proof expressions (`[*]`, `origin.is_none()`, e.g.
+        //    `LawfulMonad.mk'`'s local `bind_assoc`/`pure_bind`/`← bind_pure_comp`
+        //    and `simp [mod_eq_of_lt h']`) run ahead of global `@[simp]` defaults
+        //    so matching local laws fire without wasted typeclass search on global
+        //    laws sharing the same key.
+        // 3. Default `@[simp]` / `@[local simp]` global theorems run before
+        //    explicit global constant arguments (so `@[local simp] testBit_add_one`
+        //    precedes explicit `testBit_eq_decide_div_mod_eq` in the shared
+        //    `DiscrTree` bucket, and `dite_true`/`if_pos` collapse dead branches).
+        // 4. Explicit global constant theorems (`origin.is_some()`) follow defaults.
+        // 5. Recursive definition equation theorems follow so conditional/equality
+        //    simplifications run before recursive unfolding can spin.
+        // 6. Named simp extensions follow last as separate theorem sets.
+        let mut unfolds = Vec::new();
+        let mut local_thms = Vec::new();
+        let mut global_thms = Vec::new();
+        let mut recursive_eqns = Vec::new();
+        for (_, tier, rule) in rules {
+            match tier {
+                ExplicitRuleTier::Unfold => unfolds.push(rule),
+                ExplicitRuleTier::LocalTheorem => local_thms.push(rule),
+                ExplicitRuleTier::GlobalTheorem => global_thms.push(rule),
+                ExplicitRuleTier::RecursiveEqn => recursive_eqns.push(rule),
+            }
+        }
+        let rules = unfolds
             .into_iter()
-            .map(|(_, rule)| rule)
+            .chain(local_thms)
             .chain(defaults)
+            .chain(global_thms)
+            .chain(recursive_eqns)
             .chain(extensions)
             .collect();
         Ok(SimpRuleSelection {
@@ -3220,9 +3412,10 @@ impl Context {
                     continue;
                 }
                 SimpRule::Explicit(explicit)
-                    if self
-                        .simp_unfold_selection_for_term(explicit.syntax, explicit.reverse)?
-                        .is_some() =>
+                    if explicit.preelaborated.is_none()
+                        && self
+                            .simp_unfold_selection_for_term(explicit.syntax, explicit.reverse)?
+                            .is_some() =>
                 {
                     unfold_rules.push(idx);
                     continue;
@@ -3322,39 +3515,69 @@ impl Context {
             post_index,
             permute,
             None,
+            0,
             None,
             false,
         )
     }
 
-    fn simp_can_cache_no_match(&self, lctx: &LocalContext, rules: &[SimpRule<'_>]) -> bool {
-        !self.simp_single_pass
-            && self.simp_reach_limit.is_none()
-            && !lctx.decls().iter().any(|decl| {
-                decl.type_.has_expr_mvar()
-                    || decl.type_.has_level_mvar()
-                    || decl
-                        .value
-                        .as_ref()
-                        .is_some_and(|v| v.has_expr_mvar() || v.has_level_mvar())
-            })
-            && !rules.iter().any(|rule| {
-                matches!(
-                    rule,
-                    SimpRule::Explicit(explicit)
-                        if explicit.preelaborated.as_ref().is_some_and(|pre| {
-                            pre.term.value.has_expr_mvar()
-                                || pre.term.type_.has_expr_mvar()
-                                || pre.term.value.has_level_mvar()
-                                || pre.term.type_.has_level_mvar()
-                        })
-                )
-            })
+    fn simp_can_cache_no_match(
+        &mut self,
+        lctx: &LocalContext,
+        rules: &[SimpRule<'_>],
+    ) -> Result<bool, NatDefinitionElabError> {
+        if self.simp_single_pass || self.simp_reach_limit.is_some() {
+            return Ok(false);
+        }
+        if rules.iter().any(|rule| {
+            matches!(
+                rule,
+                SimpRule::Explicit(explicit)
+                    if explicit.preelaborated.as_ref().is_some_and(|pre| {
+                        pre.term.value.has_expr_mvar()
+                            || pre.term.type_.has_expr_mvar()
+                            || pre.term.value.has_level_mvar()
+                            || pre.term.type_.has_level_mvar()
+                    })
+            )
+        }) {
+            return Ok(false);
+        }
+        let saved_lctx = self.txn.lctx.clone();
+        self.txn.lctx = lctx.clone();
+        let ok = (|| -> Result<bool, NatDefinitionElabError> {
+            for decl in lctx.decls() {
+                let ty = self.instantiate(&decl.type_)?;
+                if ty.has_expr_mvar() || ty.has_level_mvar() {
+                    return Ok(false);
+                }
+                if let Some(v) = &decl.value {
+                    let val = self.instantiate(v)?;
+                    if val.has_expr_mvar() || val.has_level_mvar() {
+                        let is_prop = match self.known_type(&ty)? {
+                            Some(sort) => matches!(
+                                self.whnf(&sort)?.node(),
+                                ExprNode::Sort { level } if level.normalize().is_zero()
+                            ),
+                            None => false,
+                        };
+                        if !is_prop {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })();
+        self.txn.lctx = saved_lctx;
+        ok
     }
 
     /// Like [`Self::simp_post_node_first_expr`], reusing a per-call set of closed
     /// subterms already proven to match no rule in `post_index` under the fixed
-    /// local context (avoiding O(steps × nodes) re-matching of unchanged subtrees).
+    /// local context and exact opened-binder scope `scope_id` (avoiding
+    /// O(steps × nodes) re-matching of unchanged subtrees, including beneath
+    /// nested `∀`/`fun` binders).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn simp_post_node_first_expr_cached(
         &mut self,
@@ -3363,7 +3586,8 @@ impl Context {
         premise_rules: &[SimpRule<'_>],
         post_index: &PostRuleIndex,
         permute: bool,
-        mut no_match: Option<&mut HashSet<(Expr, bool)>>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+        scope_id: usize,
         fixed_point_nodes: Option<&HashSet<Expr>>,
         enter_binders: bool,
     ) -> Result<NodeFirstExpr, NatDefinitionElabError> {
@@ -3387,8 +3611,7 @@ impl Context {
                     continue;
                 }
                 if let Some(cache) = no_match.as_deref()
-                    && (cache.contains(&(term.clone(), false))
-                        || (prefix_only && cache.contains(&(term.clone(), true))))
+                    && cache.contains(scope_id, term, prefix_only)
                 {
                     continue;
                 }
@@ -3452,6 +3675,8 @@ impl Context {
                     premise_rules,
                     post_index,
                     permute,
+                    no_match.as_deref_mut(),
+                    scope_id,
                     fixed_point_nodes,
                 )? {
                     NodeFirstExpr::NoClosedMatch => {}
@@ -3481,10 +3706,8 @@ impl Context {
                 }
             }
             if candidates.is_empty() {
-                if let Some(cache) = no_match.as_deref_mut()
-                    && cache.len() < 4096
-                {
-                    cache.insert((term.clone(), prefix_only));
+                if let Some(cache) = no_match.as_deref_mut() {
+                    cache.insert(scope_id, term.clone(), prefix_only);
                 }
                 continue;
             }
@@ -3521,18 +3744,28 @@ impl Context {
                 SimpPlace,
             );
             let mut chosen: Option<ChosenNodeMatch> = None;
-            for &(rule_idx, _) in &candidates {
+            for &(rule_idx, cand_key) in &candidates {
                 let rule = &rules[rule_idx];
                 let rule_group = post_index.groups[rule_idx];
                 let rule_priority = match rule {
                     SimpRule::Global(entry) => entry.priority,
                     _ => 1000,
                 };
-                if let Some((_, _, chosen_group, chosen_priority, _, _)) = &chosen {
+                if let Some((_, chosen_idx, chosen_group, chosen_priority, _, chosen_place)) =
+                    &chosen
+                {
                     if rule_group > *chosen_group {
                         break;
                     }
                     if rule_group == *chosen_group && rule_priority < *chosen_priority {
+                        break;
+                    }
+                    if rule_group == *chosen_group
+                        && rule_priority == *chosen_priority
+                        && let (Some(cp), Some(ak)) = (&chosen_place.pattern, cand_key)
+                        && (rule_idx > *chosen_idx || !ak.unfolded_head)
+                        && simp_key_strictly_after_pattern(cp, ak)
+                    {
                         continue;
                     }
                 }
@@ -3601,10 +3834,8 @@ impl Context {
                 self.txn.budget.heartbeats_consumed = spent;
                 return Ok(NodeFirstExpr::Matched(evidence, occurrence, reverse));
             }
-            if let Some(cache) = no_match.as_deref_mut()
-                && cache.len() < 4096
-            {
-                cache.insert((term.clone(), prefix_only));
+            if let Some(cache) = no_match.as_deref_mut() {
+                cache.insert(scope_id, term.clone(), prefix_only);
             }
         }
         Ok(NodeFirstExpr::NoClosedMatch)
@@ -3620,7 +3851,7 @@ impl Context {
         post_index: &PostRuleIndex,
         target_index: Option<&SimpTargetIndex>,
         permute: bool,
-        no_match: Option<&mut HashSet<(Expr, bool)>>,
+        no_match: Option<&mut SimpNoMatchCache>,
         fixed_point_nodes: Option<&HashSet<Expr>>,
     ) -> Result<NodeFirstStep, NatDefinitionElabError> {
         if post_index.has_auto_unfold || target.has_expr_mvar() || target.has_level_mvar() {
@@ -3661,6 +3892,9 @@ impl Context {
             match self.unfold_simp_rule(rule, target)? {
                 UnfoldResult::Changed(next_target) => {
                     let (child, next_goal) = self.proof_goal(next_target)?;
+                    if let Some(tag) = self.goal_tags.get(&goal.id).cloned() {
+                        self.goal_tags.insert(next_goal.id.clone(), tag);
+                    }
                     return Ok(NodeFirstStep::Matched(next_goal, child, None));
                 }
                 UnfoldResult::Unchanged | UnfoldResult::NotDefinition => {}
@@ -3674,6 +3908,7 @@ impl Context {
             post_index,
             permute,
             no_match,
+            0,
             fixed_point_nodes,
             true,
         );
@@ -3763,8 +3998,8 @@ impl Context {
         let mut fixed_point_nodes: HashSet<Expr> = HashSet::new();
         let permute = self.simp_rules_permute(rules)?;
         let mut no_match = self
-            .simp_can_cache_no_match(&goal.lctx, rules)
-            .then(HashSet::<(Expr, bool)>::new);
+            .simp_can_cache_no_match(&goal.lctx, rules)?
+            .then(SimpNoMatchCache::default);
         let mut cached_lctx_len = goal.lctx.len();
         loop {
             self.tick()?;
@@ -3881,6 +4116,9 @@ impl Context {
                         simp_proper_subterm_fixed_point(&step_rewrites, idx, step_rewrite.as_ref())
                         && fixed_point_nodes.insert(frozen)
                     {
+                        if let Some(cache) = no_match.as_mut() {
+                            cache.clear();
+                        }
                         history.truncate(idx + 1);
                         step_rewrites.truncate(idx);
                         parents.push((goal, value));
@@ -4061,9 +4299,17 @@ impl Context {
                 else {
                     return Ok(None);
                 };
-                let (next, step) =
-                    this.conv_congr_arg_step(&current, evidence, &occurrence, reverse, false)?;
-                Ok(Some(((next, Some(step)), place)))
+                let before = this.rewrite_trial();
+                match this.conv_congr_arg_step(&current, evidence, &occurrence, reverse, false) {
+                    Ok((next, step)) => Ok(Some(((next, Some(step)), place))),
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch,
+                    ))) => {
+                        this.restore_simp_trial(before);
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
             })?;
             let next = if let Some((_, next)) = pre {
                 Some(next)
@@ -4071,49 +4317,71 @@ impl Context {
                 Some((normalized, None))
             } else {
                 let index = self.simp_visited_target_index(&current)?;
-                self.simp_first_rewrite(
-                    rules,
-                    permute,
-                    Some(&current),
-                    |this, rule| {
-                        Ok(rule.post()
-                            && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
-                            && !this.simp_definition_absent(rule, index.as_ref()))
-                    },
-                    |this, rule| {
-                        if !this.simp_rule_may_rewrite(rule, &current)? {
-                            return Ok(None);
-                        }
-                        match this.unfold_simp_rule(rule, &current)? {
-                            UnfoldResult::Unchanged => Ok(None),
-                            UnfoldResult::Changed(next) => {
-                                Ok(Some(((next, None), SimpPlace::of(SimpReach::Unfold))))
+                let post = self
+                    .simp_first_rewrite(
+                        rules,
+                        permute,
+                        Some(&current),
+                        |this, rule| {
+                            Ok(rule.post()
+                                && this.simp_rule_admitted(
+                                    rule,
+                                    index.as_ref(),
+                                    SimpKeySide::Rewrite,
+                                )
+                                && !this.simp_definition_absent(rule, index.as_ref()))
+                        },
+                        |this, rule| {
+                            if !this.simp_rule_may_rewrite(rule, &current)? {
+                                return Ok(None);
                             }
-                            UnfoldResult::NotDefinition => {
-                                let Some((evidence, occurrence, reverse, place)) = this
-                                    .simp_rule_evidence(
+                            match this.unfold_simp_rule(rule, &current)? {
+                                UnfoldResult::Unchanged => Ok(None),
+                                UnfoldResult::Changed(next) => {
+                                    Ok(Some(((next, None), SimpPlace::of(SimpReach::Unfold))))
+                                }
+                                UnfoldResult::NotDefinition => {
+                                    let Some((evidence, occurrence, reverse, place)) = this
+                                        .simp_rule_evidence(
+                                            &current,
+                                            rule,
+                                            rules,
+                                            index.as_ref(),
+                                            false,
+                                        )?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    let before = this.rewrite_trial();
+                                    match this.conv_congr_arg_step(
                                         &current,
-                                        rule,
-                                        rules,
-                                        index.as_ref(),
+                                        evidence,
+                                        &occurrence,
+                                        reverse,
                                         false,
-                                    )?
-                                else {
-                                    return Ok(None);
-                                };
-                                let (next, step) = this.conv_congr_arg_step(
-                                    &current,
-                                    evidence,
-                                    &occurrence,
-                                    reverse,
-                                    false,
-                                )?;
-                                Ok(Some(((next, Some(step)), place)))
+                                    ) {
+                                        Ok((next, step)) => Ok(Some(((next, Some(step)), place))),
+                                        Err(NatDefinitionElabError::Inference(
+                                            SourceInferenceError::Tactic(
+                                                TacticError::RewriteNoMatch,
+                                            ),
+                                        )) => {
+                                            this.restore_simp_trial(before);
+                                            Ok(None)
+                                        }
+                                        Err(error) => Err(error),
+                                    }
+                                }
                             }
-                        }
-                    },
-                )?
-                .map(|(_, found)| found)
+                        },
+                    )?
+                    .map(|(_, found)| found);
+                if post.is_some() {
+                    post
+                } else {
+                    self.simp_congr_theorem_expr_step(&current, rules, None)?
+                        .map(|(next, step)| (next, Some(step)))
+                }
             };
             let Some((next, step)) = next else {
                 break;
@@ -4189,6 +4457,7 @@ impl Context {
         mut steps: usize,
         completion: Option<&SimpaCompletion>,
     ) -> Result<(), NatDefinitionElabError> {
+        let original_tag = self.goal_tags.get(&goal.id).cloned();
         let mut history = vec![self.instantiate(&goal.target)?];
         let mut step_rewrites: Vec<Option<(Expr, Expr)>> = Vec::new();
         let mut fixed_point_nodes: HashSet<Expr> = HashSet::new();
@@ -4199,8 +4468,8 @@ impl Context {
             None
         };
         let mut no_match = self
-            .simp_can_cache_no_match(&goal.lctx, rules)
-            .then(HashSet::<(Expr, bool)>::new);
+            .simp_can_cache_no_match(&goal.lctx, rules)?
+            .then(SimpNoMatchCache::default);
         let mut cached_lctx_len = goal.lctx.len();
         let mut dsimp_cache = None;
         loop {
@@ -4347,6 +4616,9 @@ impl Context {
                         simp_proper_subterm_fixed_point(&step_rewrites, idx, step_rewrite.as_ref())
                         && fixed_point_nodes.insert(frozen)
                     {
+                        if let Some(cache) = no_match.as_mut() {
+                            cache.clear();
+                        }
                         history.truncate(idx + 1);
                         step_rewrites.truncate(idx);
                         proof.work.push(Work::Close(goal, value));
@@ -4462,6 +4734,9 @@ impl Context {
             } else if steps > 0 {
                 // Simplification can expose a non-reflexive remaining goal.
                 // Later instructions must solve it; progress is not completion.
+                if let Some(tag) = original_tag {
+                    self.goal_tags.entry(goal.id.clone()).or_insert(tag);
+                }
                 proof.work.push(Work::Goal(goal));
             } else {
                 return Err(error(TacticError::SimplificationNoProgress));
@@ -4791,6 +5066,10 @@ pub(super) struct SimpKey {
     /// A relation passed as a function is not an occurrence of its application.
     arity: usize,
     args: Vec<SimpArgKey>,
+    /// True when `head` came from unfolding a reducible definition at the root
+    /// (`depth > 0` in `simp_constant_key`), so the unreduced pattern's head may
+    /// differ from `head`.
+    unfolded_head: bool,
 }
 
 impl SimpKey {
@@ -4800,6 +5079,131 @@ impl SimpKey {
             .then_with(|| self.arity.cmp(&other.arity))
             .then_with(|| SimpArgKey::discr_cmp_args(&self.args, &other.args))
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BinderScopeKey {
+    parent_scope: usize,
+    binder_type: Expr,
+    binder_info: BinderInfo,
+    value: Option<Expr>,
+}
+
+/// Per-`simp` cache of closed subterms proven to match no rule in `PostRuleIndex`,
+/// indexed by the exact stack of opened binders (`scope_id`) so unchanged subtrees
+/// beneath nested `∀`/`fun` binders are not re-matched on every rewrite step.
+#[derive(Default)]
+pub(super) struct SimpNoMatchCache {
+    entries: HashSet<(usize, Expr, bool)>,
+    binder_scopes: HashMap<BinderScopeKey, (usize, FVarId)>,
+    next_scope: usize,
+}
+
+impl SimpNoMatchCache {
+    pub(super) fn contains(&self, scope: usize, term: &Expr, prefix_only: bool) -> bool {
+        self.entries.contains(&(scope, term.clone(), false))
+            || (prefix_only && self.entries.contains(&(scope, term.clone(), true)))
+    }
+
+    pub(super) fn insert(&mut self, scope: usize, term: Expr, prefix_only: bool) {
+        if self.entries.len() < 4096 {
+            self.entries.insert((scope, term, prefix_only));
+        }
+    }
+
+    pub(super) fn open_binder(
+        &mut self,
+        parent_scope: usize,
+        binder_type: &Expr,
+        binder_info: BinderInfo,
+        value: Option<&Expr>,
+        lctx: &LocalContext,
+    ) -> Option<(usize, FVarId)> {
+        let key = BinderScopeKey {
+            parent_scope,
+            binder_type: binder_type.clone(),
+            binder_info,
+            value: value.cloned(),
+        };
+        if let Some(&(scope, ref id)) = self.binder_scopes.get(&key) {
+            return (!lctx.contains(id)).then(|| (scope, id.clone()));
+        }
+        if self.binder_scopes.len() >= 1024 {
+            return None;
+        }
+        loop {
+            self.next_scope = self.next_scope.checked_add(1)?;
+            let scope = self.next_scope;
+            let id = FVarId(Name::num(
+                Name::from_components(["_fln_simp_binder"]),
+                scope as u64,
+            ));
+            if !lctx.contains(&id) {
+                self.binder_scopes.insert(key, (scope, id.clone()));
+                return Some((scope, id));
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.binder_scopes.clear();
+        self.next_scope = 0;
+    }
+}
+
+/// True when `chosen_pattern`'s `DiscrTree` key path strictly precedes any
+/// pattern matching `cand_key` (i.e. at the first argument position where
+/// `cand_key` is concrete and `chosen_pattern` has an `MVar` hole, matching
+/// `simp_pattern_order`'s wildcard-first rule). Since `simp_key_argument_visibility`
+/// only produces non-`Any` keys on non-instance positions, a candidate for which
+/// this holds (with `rule_idx > chosen_idx` for the `None` fallback) can never
+/// win `simp_place_precedes` against `chosen`.
+fn simp_key_strictly_after_pattern(chosen_pattern: &Expr, cand_key: &SimpKey) -> bool {
+    let mut head = chosen_pattern;
+    let mut cp_args = Vec::new();
+    loop {
+        match head.node() {
+            ExprNode::MData { expr, .. } => head = expr,
+            ExprNode::App { f, a } => {
+                cp_args.push(a);
+                head = f;
+            }
+            _ => break,
+        }
+    }
+    if !matches!(head.node(), ExprNode::Const { name, .. } if *name == cand_key.head)
+        || cp_args.len() != cand_key.arity
+    {
+        return false;
+    }
+    cp_args.reverse();
+    for (cp_arg, cand_arg) in cp_args.iter().zip(cand_key.args.iter()) {
+        let mut arg = *cp_arg;
+        while let ExprNode::MData { expr, .. } = arg.node() {
+            arg = expr;
+        }
+        if matches!(arg.node(), ExprNode::MVar { .. }) {
+            if !matches!(cand_arg, SimpArgKey::Any) {
+                return true;
+            }
+        } else if matches!(cand_arg, SimpArgKey::Any) {
+            return false;
+        } else if matches!(arg.node(), ExprNode::Lam { .. })
+            && matches!(
+                cand_arg,
+                SimpArgKey::Lam
+                    | SimpArgKey::LamHead(_)
+                    | SimpArgKey::LamApp(_, _)
+                    | SimpArgKey::LamOther
+            )
+        {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    false
 }
 
 /// Post-order theorem rules indexed by head symbol for O(node_candidates)
@@ -5331,6 +5735,7 @@ fn simp_pattern_key(
                 head: simp_arrow_key(),
                 arity: 2,
                 args: keys,
+                unfolded_head: false,
             });
         }
         ExprNode::Lam { .. } if args.is_empty() => {
@@ -5338,6 +5743,7 @@ fn simp_pattern_key(
                 head: simp_other_key(),
                 arity: 0,
                 args: Vec::new(),
+                unfolded_head: false,
             });
         }
         ExprNode::Const { .. } => {}
@@ -5518,6 +5924,7 @@ fn simp_constant_key(
             head: name.clone(),
             arity: args.len(),
             args: keys,
+            unfolded_head: depth > 0,
         });
     }
     if depth == MAX_UNFOLDINGS {
@@ -7010,11 +7417,13 @@ mod tests {
             head: simp_arrow_key(),
             arity: 0,
             args: Vec::new(),
+            unfolded_head: false,
         };
         let other = SimpKey {
             head: simp_other_key(),
             arity: 0,
             args: Vec::new(),
+            unfolded_head: false,
         };
         let wrapped = Expr::app(c("wrap"), local("x"));
         let implication = apps(c("imp"), &[local("p"), local("q")]);
@@ -7111,6 +7520,7 @@ mod tests {
             head: n(head),
             arity: 3,
             args: Vec::new(),
+            unfolded_head: false,
         };
         assert!(context.simp_node_admits(&rule("And.left"), &node).unwrap());
         assert!(!context.simp_node_admits(&rule("Nat.succ"), &node).unwrap());
@@ -7633,6 +8043,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(local_key.head, n("map"));
+            assert_eq!(local_key.arity, 2);
             assert_eq!(local_key.args, vec![SimpArgKey::Lam]);
             assert!(context.simp_node_admits(&local_key, &lam_target).unwrap());
             assert!(!context.simp_node_admits(&local_key, &const_target).unwrap());

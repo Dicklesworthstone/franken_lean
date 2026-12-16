@@ -424,6 +424,50 @@ fn is_indexable_pattern(expr: &Expr) -> bool {
     }
 }
 
+fn head_beta_reduce(ctx: &mut Context, mut expr: Expr) -> Result<Expr, NatDefinitionElabError> {
+    loop {
+        ctx.tick()?;
+        while let ExprNode::MData { expr: inner, .. } = expr.node() {
+            expr = inner.clone();
+        }
+        let mut head = &expr;
+        let mut args = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            ctx.tick()?;
+            args.push(a);
+            head = f;
+        }
+        if args.is_empty() {
+            return Ok(expr);
+        }
+        let mut unwrapped = head;
+        while let ExprNode::MData { expr: inner, .. } = unwrapped.node() {
+            unwrapped = inner;
+        }
+        if !matches!(unwrapped.node(), ExprNode::Lam { .. }) {
+            return Ok(expr);
+        }
+        args.reverse();
+        let mut current = unwrapped.clone();
+        let mut idx = 0usize;
+        while idx < args.len() {
+            ctx.tick()?;
+            while let ExprNode::MData { expr: inner, .. } = current.node() {
+                current = inner.clone();
+            }
+            let ExprNode::Lam { body, .. } = current.node() else {
+                break;
+            };
+            current = ctx.substitute(body, args[idx])?;
+            idx += 1;
+        }
+        for rest in &args[idx..] {
+            current = Expr::app(current, (*rest).clone());
+        }
+        expr = current;
+    }
+}
+
 /// Extract indexable trigger subterms from a search place (skipping logical
 /// connectives / equality heads at the root and descending into arguments).
 fn collect_place_patterns(
@@ -438,10 +482,11 @@ fn collect_place_patterns(
         if !seen.insert(node.allocation_identity()) {
             continue;
         }
-        let mut cur = &node;
-        while let ExprNode::MData { expr, .. } = cur.node() {
-            cur = expr;
-        }
+        // Mirror Lean 4's `preprocessPattern` (`Core.betaReduce` in
+        // `EMatchTheorem.lean:281`): reduce head beta redexes such as
+        // `(fun i => Fin.induction zero hs i) 0` produced by `@[elab_as_elim]`.
+        let reduced = head_beta_reduce(ctx, node)?;
+        let cur = &reduced;
         if is_indexable_pattern(cur) {
             out.push(cur.clone());
             continue;

@@ -342,6 +342,22 @@ impl UniverseStore {
         self.assignment_scope = Some(HashSet::new());
     }
 
+    pub(crate) fn save_assignment_scope(&self) -> Option<HashSet<LMVarId>> {
+        self.assignment_scope.clone()
+    }
+
+    pub(crate) fn restore_assignment_scope(&mut self, saved: Option<HashSet<LMVarId>>) {
+        debug_assert_eq!(self.undo.active, 0);
+        self.assignment_scope = match (saved, self.assignment_scope.take()) {
+            (None, _) => None,
+            (Some(mut outer), Some(inner)) => {
+                outer.extend(inner);
+                Some(outer)
+            }
+            (Some(outer), None) => Some(outer),
+        };
+    }
+
     pub(crate) fn register_fresh(&mut self, id: LMVarId) {
         debug_assert_eq!(self.undo.active, 0);
         if let Some(fresh) = &mut self.assignment_scope {

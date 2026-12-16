@@ -68,7 +68,7 @@ impl Facts {
     }
 }
 fn is_constant(expr: &Expr, name: &str) -> bool {
-    matches!(expr.node(), ExprNode::Const { name: found, .. }
+    matches!(strip_mdata(expr).node(), ExprNode::Const { name: found, .. }
         if found == &Name::from_components(name.split('.')))
 }
 fn application(expr: &Expr) -> Option<(Name, Vec<Expr>)> {
@@ -1030,6 +1030,17 @@ impl Context {
             if !value.has_loose_bvars()
                 && let Some((left, right)) = normalize::nat_subtraction(&value)
             {
+                if let Some((inner_left, inner_right)) = normalize::nat_subtraction(&left)
+                    && self.txn.env.contains(&Name::from_components([
+                        "Lean",
+                        "Omega",
+                        "Int",
+                        "ofNat_sub_sub",
+                    ]))
+                {
+                    let combined = normalize::standard_add("Nat", inner_right, right.clone());
+                    pending.push(normalize::standard_sub("Nat", inner_left, combined));
+                }
                 let key = normalize::standard_sub("Nat", left.clone(), right.clone());
                 if facts.subtractions.insert(key.clone()) {
                     let cast = |x| apply(constant("Int.ofNat"), [x]);

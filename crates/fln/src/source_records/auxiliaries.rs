@@ -595,6 +595,7 @@ impl Engine {
                 local_ext: Vec::new(),
                 local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
+                local_simp: Vec::new(),
                 congr_theorems: Vec::new(),
             },
             &mut metadata,

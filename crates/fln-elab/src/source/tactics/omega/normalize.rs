@@ -441,6 +441,16 @@ impl Normalization {
                             work.push(Work::Visit(next));
                             continue;
                         }
+                        if let Some((next, evidence)) = self.pow_nat_cast(context, &argument)? {
+                            work.push(Work::Rewrite(expression, Some(evidence)));
+                            work.push(Work::Visit(next));
+                            continue;
+                        }
+                        if let Some((next, evidence)) = self.shift_nat_cast(context, &argument)? {
+                            work.push(Work::Rewrite(expression, Some(evidence)));
+                            work.push(Work::Visit(next));
+                            continue;
+                        }
                         if let Some((operation, left, right)) = binary_expression(&argument, "Nat")
                         {
                             let (primitive, lemma) = match operation {
@@ -449,6 +459,30 @@ impl Normalization {
                                 // Truncated subtraction is an atom. The tactic's
                                 // checked dichotomy branches constrain this same atom.
                                 Binary::Sub => {
+                                    if let Some((inner_left, inner_right)) = nat_subtraction(&left)
+                                        && context.txn.env.contains(&Name::from_components([
+                                            "Lean",
+                                            "Omega",
+                                            "Int",
+                                            "ofNat_sub_sub",
+                                        ]))
+                                    {
+                                        let combined =
+                                            standard_add("Nat", inner_right.clone(), right.clone());
+                                        let next = apply(
+                                            constant("Int.ofNat"),
+                                            [standard_sub("Nat", inner_left.clone(), combined)],
+                                        );
+                                        work.push(Work::Rewrite(
+                                            expression,
+                                            Some(apply(
+                                                constant("Lean.Omega.Int.ofNat_sub_sub"),
+                                                [inner_left, inner_right, right],
+                                            )),
+                                        ));
+                                        work.push(Work::Visit(next));
+                                        continue;
+                                    }
                                     let canonical = apply(
                                         constant("Int.ofNat"),
                                         [standard_sub("Nat", left, right)],
@@ -531,6 +565,11 @@ impl Normalization {
                             }
                             continue;
                         }
+                    }
+                    if let Some((next, evidence)) = self.int_pow_expansion(context, &expression)? {
+                        work.push(Work::Rewrite(expression, evidence));
+                        work.push(Work::Visit(next));
+                        continue;
                     }
                     if let Some(expansion) = self.divmod_expansion(context, &expression)? {
                         match expansion {
@@ -845,8 +884,15 @@ fn zero_coefficients_proof(vector: &[BigInt]) -> Expr {
     )
 }
 
+fn strip_mdata(mut expression: &Expr) -> &Expr {
+    while let ExprNode::MData { expr, .. } = expression.node() {
+        expression = expr;
+    }
+    expression
+}
+
 fn named_constant(expression: &Expr, name: &str) -> bool {
-    matches!(expression.node(), ExprNode::Const { name: found, .. } if found == &Name::from_components(name.split('.')))
+    matches!(strip_mdata(expression).node(), ExprNode::Const { name: found, .. } if found == &Name::from_components(name.split('.')))
 }
 
 fn named_application(expression: &Expr) -> Option<(Name, Vec<Expr>)> {
@@ -875,7 +921,7 @@ fn standard_numeral_instance(instance: &Expr, value: &Expr, name: &str) -> bool 
     named_application(instance).is_some_and(|(head, arguments)| {
         head == Name::from_components(name.split('.'))
             && arguments.len() == 1
-            && arguments[0] == *value
+            && strip_mdata(&arguments[0]) == strip_mdata(value)
     })
 }
 
@@ -885,7 +931,7 @@ fn nat_literal(
 ) -> Result<Option<BigNat>, NatDefinitionElabError> {
     if let ExprNode::Lit {
         literal: Literal::Nat(value),
-    } = expression.node()
+    } = strip_mdata(expression).node()
     {
         if value.limbs_le().len() > limits.max_coefficient_limbs {
             return Err(resource(
@@ -906,7 +952,7 @@ fn nat_literal(
         && standard_numeral_instance(&arguments[2], &arguments[1], "instOfNatNat")
         && let ExprNode::Lit {
             literal: Literal::Nat(value),
-        } = arguments[1].node()
+        } = strip_mdata(&arguments[1]).node()
     {
         if value.limbs_le().len() > limits.max_coefficient_limbs {
             return Err(resource(
@@ -939,7 +985,7 @@ fn cast_argument(expression: &Expr) -> Option<Expr> {
 pub(in crate::source::tactics) fn small_numeral(expression: &Expr) -> Option<u64> {
     if let ExprNode::Lit {
         literal: Literal::Nat(value),
-    } = expression.node()
+    } = strip_mdata(expression).node()
     {
         return value.to_u64();
     }
@@ -957,7 +1003,7 @@ pub(in crate::source::tactics) fn small_numeral(expression: &Expr) -> Option<u64
                 && standard_numeral_instance(instance, value, "instOfNat")))
         && let ExprNode::Lit {
             literal: Literal::Nat(value),
-        } = value.node()
+        } = strip_mdata(value).node()
     {
         return value.to_u64();
     }
@@ -1066,6 +1112,28 @@ pub(super) fn nat_subtraction(expression: &Expr) -> Option<(Expr, Expr)> {
         (Binary::Sub, left, right) => Some((left, right)),
         _ => None,
     }
+}
+
+pub(super) fn standard_add(domain: &str, left: Expr, right: Expr) -> Expr {
+    let alpha = constant(domain);
+    let dictionary = apply(
+        Expr::const_(Name::from_components(["instHAdd"]), vec![Level::zero()]),
+        [
+            alpha.clone(),
+            constant(if domain == "Int" {
+                "Int.instAdd"
+            } else {
+                "instAddNat"
+            }),
+        ],
+    );
+    apply(
+        Expr::const_(
+            Name::from_components(["HAdd", "hAdd"]),
+            vec![Level::zero(); 3],
+        ),
+        [alpha.clone(), alpha.clone(), alpha, dictionary, left, right],
+    )
 }
 
 /// Generated inequalities use the same standard notation spine that the pin

@@ -2501,6 +2501,7 @@ impl Engine {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            local_simp: Vec::new(),
             congr_theorems: Vec::new(),
         }))
     }
@@ -4272,6 +4273,7 @@ impl Engine {
                                                         local_ext: Vec::new(),
                                                         local_custom_eliminators: Vec::new(),
                                                         local_named_simp: Vec::new(),
+                                                        local_simp: Vec::new(),
                                                         congr_theorems: Vec::new(),
                                                     },
                                                 },
@@ -5025,6 +5027,15 @@ impl Engine {
                         at: Some(original_offset),
                     })?
                     .is_some()
+                        || fln_elab::source::scope::simp::local_registration(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_some()
                         || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
                             .map_err(EngineExecutionError::Frontend)
@@ -6346,6 +6357,7 @@ impl Engine {
                         admission = match engine
                             .finish_source_simp_batch(
                                 admission,
+                                None,
                                 None,
                                 &[],
                                 &equation_scope,
@@ -7971,6 +7983,10 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?
             .is_some()
+            || fln_elab::source::scope::simp::local_registration(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_some()
             || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
@@ -10222,6 +10238,8 @@ pub struct DeclarationBatchAdmission {
     pub local_custom_eliminators: Vec<fln_elab::custom_eliminators::CustomEliminator>,
     /// Checked named simp entries selected only until the enclosing scope ends.
     pub local_named_simp: Vec<fln_elab::source::scope::simp::named::LocalRegistration>,
+    /// Checked `@[local simp]` entries selected only until the enclosing scope ends.
+    pub local_simp: Vec<fln_elab::source::scope::simp::SimpEntry>,
     /// Validated `@[congr]` theorems declared by this batch.
     pub congr_theorems: Vec<(
         fln_elab::source::scope::congr::Kind,

@@ -420,8 +420,9 @@ impl Context {
             binder_info: local.binder_info,
             index: 0,
         };
-        let dependencies = self.elimination_reads(&replacement.type_)?;
-        needed |= dependencies.contains(&local.id);
+        let replacement_type = self.instantiate(&replacement.type_)?;
+        let dependencies = self.elimination_reads(&replacement_type)?;
+        needed |= replacement_type.has_expr_mvar() || dependencies.contains(&local.id);
         let insert_after = parent
             .lctx
             .decls()
@@ -452,6 +453,9 @@ impl Context {
         }
         self.txn.lctx = context.clone();
         let (child, next) = self.proof_goal(target)?;
+        if let Some(tag) = self.goal_tags.get(&parent.id).cloned() {
+            self.goal_tags.insert(next.id.clone(), tag);
+        }
         // The pin asserts the rewritten hypothesis and applies the new goal to its proof, which
         // `instantiateMVars` beta-reduces away when nothing reads it; so does this binding.
         self.discarded_lets.insert(id.clone());

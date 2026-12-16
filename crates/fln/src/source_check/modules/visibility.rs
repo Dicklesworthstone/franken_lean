@@ -936,6 +936,7 @@ impl<'a> PublicWorld<'a> {
         checked.local_ext = staged.public.local_ext;
         checked.local_custom_eliminators = staged.public.local_custom_eliminators;
         checked.local_named_simp = staged.public.local_named_simp;
+        checked.local_simp = staged.public.local_simp;
         for item in staged.public.congr_theorems {
             if !checked.congr_theorems.contains(&item) {
                 checked.congr_theorems.push(item);

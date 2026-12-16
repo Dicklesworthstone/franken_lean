@@ -23,6 +23,50 @@ enum PropClassification {
 }
 
 impl Engine<'_> {
+    /// Assignment-free proof-irrelevance check for singleton-recursor K-reduction:
+    /// if both `left` and `right` are proofs whose synthesized types classify as
+    /// `Prop`, return `Some((left_type, right_type))` so K-reduction can compare
+    /// their propositions on its pending stack.
+    pub(super) fn k_proof_irrelevance_types(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<(Expr, Expr)>, UnificationError> {
+        if self.k_proof_irrelevance_depth >= 4
+            || left.has_expr_mvar()
+            || right.has_expr_mvar()
+            || self.is_definitely_non_prop(left, locals)?
+            || self.is_definitely_non_prop(right, locals)?
+        {
+            return Ok(None);
+        }
+        self.k_proof_irrelevance_depth += 1;
+        let result = (|| {
+            let Some(left_type) = self.eta_neutral_type(left, locals)? else {
+                return Ok(None);
+            };
+            if !matches!(
+                self.classify_proof_type(&left_type, locals)?,
+                PropClassification::Prop
+            ) {
+                return Ok(None);
+            }
+            let Some(right_type) = self.eta_neutral_type(right, locals)? else {
+                return Ok(None);
+            };
+            if !matches!(
+                self.classify_proof_type(&right_type, locals)?,
+                PropClassification::Prop
+            ) {
+                return Ok(None);
+            }
+            Ok(Some((left_type, right_type)))
+        })();
+        self.k_proof_irrelevance_depth -= 1;
+        result
+    }
+
     pub(super) fn proof_irrelevance(
         &mut self,
         left: &Expr,

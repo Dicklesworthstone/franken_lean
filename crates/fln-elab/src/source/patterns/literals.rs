@@ -17,6 +17,37 @@ enum Value {
     Char(char),
 }
 
+pub(super) enum LiteralColumnType {
+    Fin(Expr),
+    Int(Expr),
+}
+
+enum IntPatternValue {
+    OfNat(NatLit),
+    NegSucc(NatLit),
+}
+
+fn is_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+    while let Some(inner) = parenthesized_inner(syntax)? {
+        syntax = inner;
+    }
+    if syntax.kind() == Some(&Name::from_components(["num"])) {
+        return Ok(true);
+    }
+    if syntax.kind() == Some(&Name::from_components(["term-_"]))
+        && let Syntax::Node { args, .. } = syntax
+        && let [Syntax::Atom { val, .. }, inner] = args.as_slice()
+        && val == "-"
+    {
+        let mut operand = inner;
+        while let Some(unwrapped) = parenthesized_inner(operand)? {
+            operand = unwrapped;
+        }
+        return Ok(operand.kind() == Some(&Name::from_components(["num"])));
+    }
+    Ok(false)
+}
+
 fn literal_kind(kind: &Name) -> bool {
     ["num", "str", "char"]
         .iter()
@@ -114,6 +145,29 @@ impl Context {
                 }
                 outcome => outcome?,
             }
+        }
+        Ok(())
+    }
+
+    /// Verify that `Int`, `Int.ofNat`, and `Int.negSucc` are the canonical
+    /// admitted constructors (`Nat → Int`) before expanding integer literal
+    /// patterns (`Match.expandIntValuePattern`).
+    fn check_int_pattern_constructors(&mut self) -> Result<(), NatDefinitionElabError> {
+        let int_name = Name::from_components(["Int"]);
+        let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+        let int = Expr::const_(int_name.clone(), Vec::new());
+        let ctor_type = Expr::forall_e(Name::anonymous(), nat, int, BinderInfo::Default);
+        for leaf in ["ofNat", "negSucc"] {
+            let ctor = Name::from_components(["Int", leaf]);
+            if !matches!(self.txn.env.find(&ctor), Some(ConstantInfo::Ctor(info))
+                if info.induct == int_name
+                    && info.num_params == 0
+                    && info.num_fields == 1
+                    && info.base.level_params.is_empty())
+            {
+                return Err(invalid());
+            }
+            self.check_finite_pattern_term(Expr::const_(ctor, Vec::new()), ctor_type.clone())?;
         }
         Ok(())
     }
@@ -274,9 +328,54 @@ impl Context {
         }
     }
 
+    fn closed_nat_pattern_value(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<Option<NatLit>, NatDefinitionElabError> {
+        let mut current = self.finite_pattern_whnf(expr)?;
+        let mut succs: u64 = 0;
+        loop {
+            match current.node() {
+                ExprNode::Lit {
+                    literal: Literal::Nat(n),
+                } => {
+                    if succs == 0 {
+                        return Ok(Some(n.clone()));
+                    }
+                    let Some(base) = n.to_u64().and_then(|v| v.checked_add(succs)) else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(NatLit::from_u64(base)));
+                }
+                ExprNode::Const { name, levels }
+                    if *name == Name::from_components(["Nat", "zero"]) && levels.is_empty() =>
+                {
+                    return Ok(Some(NatLit::from_u64(succs)));
+                }
+                ExprNode::App { f, a }
+                    if succs < 256
+                        && matches!(
+                            f.node(),
+                            ExprNode::Const { name, levels }
+                                if *name == Name::from_components(["Nat", "succ"])
+                                    && levels.is_empty()
+                        ) =>
+                {
+                    self.tick()?;
+                    succs += 1;
+                    current = self.finite_pattern_whnf(a)?;
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
     /// Match.getFinValue? canonicalizes a typed numeral modulo its closed
-    /// bound. Require the original dictionary's actual value to agree as well:
-    /// the pin retains that original value in a dependent RHS's expected type.
+    /// bound, and symbolic bounds (such as `0 : Fin (n + 1)`) also reduce
+    /// directly to `Fin.mk <closed nat> _` when the elaborated `OfNat` term
+    /// normalizes. Require the original dictionary's actual value to agree as
+    /// well: the pin retains that original value in a dependent RHS's expected
+    /// type.
     fn finite_literal_value(
         &mut self,
         syntax: &Syntax,
@@ -299,13 +398,10 @@ impl Context {
             return Err(invalid());
         }
         let bound = self.finite_pattern_whnf(bound)?;
-        let ExprNode::Lit {
-            literal: Literal::Nat(bound_value),
-        } = bound.node()
-        else {
-            return Err(unsupported("the bound is not a closed natural number"));
-        };
-        let empty_bound = bound_value.limbs_le().is_empty();
+        let closed_bound = self.closed_nat_pattern_value(&bound)?;
+        let empty_bound = closed_bound
+            .as_ref()
+            .is_some_and(|bound_value| bound_value.limbs_le().is_empty());
         // Establish the bound in the original context. A trial cannot choose
         // it by assignments that would disappear when that trial is discarded.
         let mut trial = self.clone();
@@ -341,52 +437,132 @@ impl Context {
             {
                 return Err(invalid());
             }
-            let remainder = trial.finite_pattern_whnf(&Expr::app(
-                Expr::app(
-                    Expr::const_(Name::from_components(["Nat", "mod"]), Vec::new()),
-                    number.clone(),
-                ),
-                bound,
-            ))?;
-            let ExprNode::Lit {
-                literal: Literal::Nat(number),
-            } = remainder.node()
-            else {
-                return Err(unsupported("the canonical numeral does not reduce"));
+            let canonical_closed = if closed_bound.is_some() {
+                let remainder = trial.finite_pattern_whnf(&Expr::app(
+                    Expr::app(
+                        Expr::const_(Name::from_components(["Nat", "mod"]), Vec::new()),
+                        number.clone(),
+                    ),
+                    bound,
+                ))?;
+                let ExprNode::Lit {
+                    literal: Literal::Nat(number),
+                } = remainder.node()
+                else {
+                    return Err(unsupported("the canonical numeral does not reduce"));
+                };
+                Some(number.clone())
+            } else {
+                None
             };
             // A changed dictionary needs a separate original RHS typing
             // witness. Never silently type its RHS against a different value.
             let actual = trial.finite_pattern_whnf(&value)?;
             let (head, arguments) = operators::spine(&actual);
             let [_, natural, _] = arguments.as_slice() else {
-                return Err(unsupported(
-                    "the OfNat dictionary does not expose a Fin constructor",
-                ));
+                return Err(unsupported(if canonical_closed.is_none() {
+                    "the bound is not a closed natural number"
+                } else {
+                    "the OfNat dictionary does not expose a Fin constructor"
+                }));
             };
             if !matches!(head.node(), ExprNode::Const { name, levels }
                 if name == &Name::from_components(["Fin", "mk"]) && levels.is_empty())
             {
-                return Err(unsupported(
-                    "the OfNat dictionary does not expose a Fin constructor",
-                ));
+                return Err(unsupported(if canonical_closed.is_none() {
+                    "the bound is not a closed natural number"
+                } else {
+                    "the OfNat dictionary does not expose a Fin constructor"
+                }));
+            }
+            let Some(natural) = trial.closed_nat_pattern_value(natural)? else {
+                return Err(unsupported(if canonical_closed.is_none() {
+                    "the bound is not a closed natural number"
+                } else {
+                    "the OfNat dictionary's value is not a closed natural number"
+                }));
+            };
+            if let Some(number) = canonical_closed {
+                if !trial.same_pattern_literal(&Value::Nat(number.clone()), &Value::Nat(natural))? {
+                    return Err(unsupported(
+                        "the OfNat dictionary changes the canonical numeral",
+                    ));
+                }
+                Ok(number)
+            } else {
+                Ok(natural)
+            }
+        })();
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        result
+    }
+
+    /// Mirror `Match.getIntValue?` + `expandIntValuePattern` (`Lean/Meta/Match/Match.lean:756`):
+    /// elaborate an integer literal pattern (`k` or `-k`) in a read-only trial,
+    /// kernel-check the elaborated term, and reduce it to `Int.ofNat n` or
+    /// `Int.negSucc n` so custom `OfNat`/`Neg` dictionaries are never silently bypassed.
+    fn int_literal_value(
+        &mut self,
+        syntax: &Syntax,
+        expected: &Expr,
+    ) -> Result<IntPatternValue, NatDefinitionElabError> {
+        let expected = self.instantiate(expected)?;
+        if expected.has_expr_mvar() || expected.has_level_mvar() {
+            return Err(invalid());
+        }
+        let reduced = self.whnf(&expected)?;
+        if !matches!(reduced.node(), ExprNode::Const { name, levels }
+            if name == &Name::from_components(["Int"]) && levels.is_empty())
+        {
+            return Err(invalid());
+        }
+        let mut trial = self.clone();
+        trial.equations.clear();
+        trial.stalled_flush = None;
+        trial.instance_goals.clear();
+        trial.bound_metavars.clear();
+        trial.postponed_coercions.clear();
+        trial.postponed_fields.clear();
+        trial.postponed_substs.clear();
+        let result = (|| {
+            let term = trial.term(syntax, Some(expected.clone()))?;
+            trial.resolve_instances(true)?;
+            trial.flush(true)?;
+            let value = trial.instantiate(&term.value)?;
+            trial.check_finite_pattern_term(value.clone(), expected)?;
+            let actual = trial.finite_pattern_whnf(&value)?;
+            let (head, arguments) = operators::spine(&actual);
+            let [natural] = arguments.as_slice() else {
+                return Err(invalid());
+            };
+            let ExprNode::Const { name, levels } = head.node() else {
+                return Err(invalid());
+            };
+            if !levels.is_empty() {
+                return Err(invalid());
+            }
+            let is_of_nat = name == &Name::from_components(["Int", "ofNat"]);
+            let is_neg_succ = name == &Name::from_components(["Int", "negSucc"]);
+            if !is_of_nat && !is_neg_succ {
+                return Err(invalid());
             }
             let natural = trial.finite_pattern_whnf(natural)?;
-            let ExprNode::Lit {
-                literal: Literal::Nat(natural),
-            } = natural.node()
-            else {
-                return Err(unsupported(
-                    "the OfNat dictionary's value is not a closed natural number",
-                ));
+            let nat_lit = match natural.node() {
+                ExprNode::Lit {
+                    literal: Literal::Nat(n),
+                } => n.clone(),
+                ExprNode::Const { name, levels }
+                    if name == &Name::from_components(["Nat", "zero"]) && levels.is_empty() =>
+                {
+                    NatLit::from_u64(0)
+                }
+                _ => return Err(invalid()),
             };
-            if !trial
-                .same_pattern_literal(&Value::Nat(number.clone()), &Value::Nat(natural.clone()))?
-            {
-                return Err(unsupported(
-                    "the OfNat dictionary changes the canonical numeral",
-                ));
-            }
-            Ok(number.clone())
+            Ok(if is_of_nat {
+                IntPatternValue::OfNat(nat_lit)
+            } else {
+                IntPatternValue::NegSucc(nat_lit)
+            })
         })();
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
         result
@@ -437,27 +613,35 @@ impl Context {
         &mut self,
         discriminants: &[&Syntax],
         patterns: &[Cow<'_, Syntax>],
-    ) -> Result<Vec<Option<Expr>>, NatDefinitionElabError> {
+    ) -> Result<Vec<Option<LiteralColumnType>>, NatDefinitionElabError> {
         // Most matrices contain no numeral columns. In particular, do not
         // normalize their local types or trigger unrelated source constraints.
-        let mut numeric = vec![false; discriminants.len()];
+        let mut has_num = vec![false; discriminants.len()];
+        let mut has_int_lit = vec![false; discriminants.len()];
         for row in patterns {
             let [group] = expect_null_args(row, "one pattern row")? else {
                 return Err(invalid());
             };
             let columns = sequence(group)?;
-            if columns.len() != numeric.len() {
+            if columns.len() != has_num.len() {
                 return Err(invalid());
             }
-            for (column, numeric) in columns.into_iter().zip(&mut numeric) {
+            for ((column, num_flag), int_flag) in
+                columns.into_iter().zip(&mut has_num).zip(&mut has_int_lit)
+            {
                 self.tick()?;
-                *numeric |= column.kind() == Some(&Name::from_components(["num"]));
+                *num_flag |= column.kind() == Some(&Name::from_components(["num"]));
+                *int_flag |= is_int_literal_pattern(column)?;
             }
         }
         let mut columns = Vec::with_capacity(discriminants.len());
-        for (discriminant, numeric) in discriminants.iter().zip(numeric) {
+        let mut any_fin = false;
+        let mut any_int = false;
+        for ((discriminant, num_flag), int_flag) in
+            discriminants.iter().zip(has_num).zip(has_int_lit)
+        {
             self.tick()?;
-            if !numeric {
+            if !num_flag && !int_flag {
                 columns.push(None);
                 continue;
             }
@@ -488,15 +672,30 @@ impl Context {
                 continue;
             };
             let reduced = self.whnf(&type_)?;
-            let finite = matches!(reduced.node(), ExprNode::App { f, .. }
+            let finite = num_flag
+                && matches!(reduced.node(), ExprNode::App { f, .. }
                     if matches!(f.node(), ExprNode::Const { name, levels }
                         if name == &Name::from_components(["Fin"]) && levels.is_empty()));
+            let integer = int_flag
+                && matches!(reduced.node(), ExprNode::Const { name, levels }
+                    if name == &Name::from_components(["Int"]) && levels.is_empty());
             // Instance synthesis must see the original expected type. A
             // semireducible alias must not become transparent to class search.
-            columns.push(finite.then_some(type_));
+            if finite {
+                any_fin = true;
+                columns.push(Some(LiteralColumnType::Fin(type_)));
+            } else if integer {
+                any_int = true;
+                columns.push(Some(LiteralColumnType::Int(type_)));
+            } else {
+                columns.push(None);
+            }
         }
-        if columns.iter().any(Option::is_some) {
+        if any_fin {
             self.check_finite_pattern_constructor()?;
+        }
+        if any_int {
+            self.check_int_pattern_constructors()?;
         }
         Ok(columns)
     }
@@ -506,13 +705,16 @@ impl Context {
     /// typing is checked independently before this normalization erases it.
     /// The proof field is retained as a matrix column; it is the evidence that
     /// can make an otherwise missing Nat constructor genuinely unreachable.
+    /// Likewise `expandIntValuePattern` expands integer literal patterns (`k`
+    /// and `-k`) into `Int.ofNat` / `Int.negSucc` applied to a compact Nat
+    /// literal without enabling Fin-specific bound-unreachable fallbacks.
     pub(super) fn expand_finite_pattern_row(
         &mut self,
         row: &Syntax,
-        types: &[Option<Expr>],
-    ) -> Result<Option<Syntax>, NatDefinitionElabError> {
+        types: &[Option<LiteralColumnType>],
+    ) -> Result<(Option<Syntax>, bool), NatDefinitionElabError> {
         if types.iter().all(Option::is_none) {
-            return Ok(None);
+            return Ok((None, false));
         }
         let [group] = expect_null_args(row, "one pattern row")? else {
             return Err(invalid());
@@ -522,35 +724,55 @@ impl Context {
             return Err(invalid());
         }
         let mut changed = false;
+        let mut expanded_fin = false;
         let mut expanded = Vec::new();
-        for (index, (syntax, type_)) in columns.into_iter().zip(types).enumerate() {
+        for (index, (syntax, column_type)) in columns.into_iter().zip(types).enumerate() {
             if index != 0 {
                 expanded.push(atom(","));
             }
-            let Some(type_) = type_
-                .as_ref()
-                .filter(|_| syntax.kind() == Some(&Name::from_components(["num"])))
-            else {
-                expanded.push(self.copy_pattern_syntax(syntax)?);
-                continue;
-            };
-            let natural = self.finite_literal_value(syntax, type_)?;
-            // A complete literal-only column has at most 256 rows. Expose its
-            // small values as constructors so the existing dependent matcher
-            // specializes the retained bound proof. Large sparse values keep
-            // the compact literal decision path; never allocate a unary tree
-            // proportional to an arbitrary-precision numeral.
-            let natural = self.finite_literal_syntax(&natural)?;
-            expanded.push(Syntax::node(
-                parser_kind(&["Term", "app"]),
-                vec![
-                    identifier(Name::from_components(["_root_", "Fin", "mk"])),
-                    null(vec![natural, wildcard()]),
-                ],
-            ));
-            changed = true;
+            match column_type {
+                Some(LiteralColumnType::Fin(type_))
+                    if syntax.kind() == Some(&Name::from_components(["num"])) =>
+                {
+                    let natural = self.finite_literal_value(syntax, type_)?;
+                    // A complete literal-only column has at most 256 rows. Expose its
+                    // small values as constructors so the existing dependent matcher
+                    // specializes the retained bound proof. Large sparse values keep
+                    // the compact literal decision path; never allocate a unary tree
+                    // proportional to an arbitrary-precision numeral.
+                    let natural = self.finite_literal_syntax(&natural)?;
+                    expanded.push(Syntax::node(
+                        parser_kind(&["Term", "app"]),
+                        vec![
+                            identifier(Name::from_components(["_root_", "Fin", "mk"])),
+                            null(vec![natural, wildcard()]),
+                        ],
+                    ));
+                    changed = true;
+                    expanded_fin = true;
+                }
+                Some(LiteralColumnType::Int(type_)) if is_int_literal_pattern(syntax)? => {
+                    let value = self.int_literal_value(syntax, type_)?;
+                    let (ctor, nat) = match value {
+                        IntPatternValue::OfNat(n) => (["_root_", "Int", "ofNat"], n),
+                        IntPatternValue::NegSucc(n) => (["_root_", "Int", "negSucc"], n),
+                    };
+                    let nat_syntax = self.finite_literal_syntax(&nat)?;
+                    expanded.push(Syntax::node(
+                        parser_kind(&["Term", "app"]),
+                        vec![
+                            identifier(Name::from_components(ctor)),
+                            null(vec![nat_syntax]),
+                        ],
+                    ));
+                    changed = true;
+                }
+                _ => {
+                    expanded.push(self.copy_pattern_syntax(syntax)?);
+                }
+            }
         }
-        Ok(changed.then(|| null(vec![null(expanded)])))
+        Ok((changed.then(|| null(vec![null(expanded)])), expanded_fin))
     }
 
     /// Expand deferred literals before classifying any pattern in the row.
@@ -858,7 +1080,7 @@ impl Context {
                     fields,
                     ellipsis: false,
                     record: false,
-                    offset: false,
+                    offset: zero,
                 }));
                 expanded.insert(pattern, index);
                 row.patterns[0] = index;

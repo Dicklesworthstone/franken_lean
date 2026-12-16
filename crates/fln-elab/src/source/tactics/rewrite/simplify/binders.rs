@@ -25,6 +25,16 @@ struct Scan {
     known_prop: bool,
 }
 
+fn is_simp_template_nonmatch(error: &NatDefinitionElabError) -> bool {
+    Context::rewrite_nonmatch(error)
+        || matches!(
+            error,
+            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                TacticError::RewriteNoMatch | TacticError::ApplyMismatch
+            ))
+        )
+}
+
 impl Context {
     /// Goal, hypothesis and `simpa using` simplification select identical
     /// evidence. A scoped rewrite lifts to an equality of the whole target;
@@ -404,8 +414,11 @@ impl Context {
             return Ok(None);
         };
         assert!(found.premises.is_empty(), "simp discharges its premises");
-        self.simp_occurrence_equality(body, &found.occurrence, found.rule, rule.reverse())
-            .map(Some)
+        match self.simp_occurrence_equality(body, &found.occurrence, found.rule, rule.reverse()) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(e) if is_simp_template_nonmatch(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// For a known-Prop dependent `∀` (`body.has_loose_bvar(0)`) or a `fun` whose body has
@@ -1188,10 +1201,240 @@ impl Context {
         result
     }
 
+    /// Descend beneath binders (`∀`, `fun`, non-dependent `let`) to apply
+    /// registered `@[congr]` theorems and built-in `decide` subsingleton
+    /// congruence, lifting the resulting equality back to `target`.
+    pub(super) fn simp_congr_theorem_binder(
+        &mut self,
+        target: &Expr,
+        strategy: &congr::CongrArgStrategy<'_, '_>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let mut frames = Vec::<BinderFrame>::new();
+        let outer = self.txn.lctx.clone();
+        let mut pending = vec![Scan {
+            root: target.clone(),
+            term: target.clone(),
+            parent: None,
+            known_prop: false,
+        }];
+        let mut visited = HashSet::new();
+        let mut retained = Vec::new();
+        while let Some(scan) = pending.pop() {
+            self.tick()?;
+            if !visited.insert((scan.parent, scan.term.allocation_identity())) {
+                continue;
+            }
+            retained.push(scan.term.clone());
+            if scan.term.has_loose_bvars() {
+                continue;
+            }
+            let binding = match scan.term.node() {
+                ExprNode::Lam {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                }
+                | ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } => Some((binder_type, body, *binder_info, None)),
+                ExprNode::LetE {
+                    type_,
+                    value,
+                    body,
+                    non_dep: true,
+                    ..
+                } => Some((type_, body, BinderInfo::Default, Some(value))),
+                _ => None,
+            };
+            if let Some((binder_type, body, binder_info, value)) = binding {
+                self.txn.lctx = match scan.parent {
+                    Some(index) => frames[index].inner.clone(),
+                    None => outer.clone(),
+                };
+                let is_forall = matches!(scan.term.node(), ExprNode::ForallE { .. });
+                if is_forall && !scan.known_prop && !self.simp_known_proposition(&scan.term)? {
+                    continue;
+                }
+                let enclosing = self.txn.lctx.clone();
+                let mut local = self.equality_local(binder_type.clone())?;
+                local.binder_info = binder_info;
+                local.value = value.cloned();
+                let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
+                eliminate::add_local(&mut self.txn.lctx, &local);
+                let frame_index = frames.len();
+                frames.push(BinderFrame {
+                    parent: scan.parent,
+                    root: scan.root.clone(),
+                    binder: scan.term.clone(),
+                    local: Some(local),
+                    outer: enclosing.clone(),
+                    inner: self.txn.lctx.clone(),
+                });
+                let before = self.rewrite_trial();
+                if let Some((evidence, occurrence)) =
+                    self.simp_congr_theorem_expr(&opened, strategy)?
+                {
+                    match self.simp_occurrence_equality(&opened, &occurrence, evidence, false) {
+                        Ok((mut next, mut evidence)) => {
+                            let mut current = Some(frame_index);
+                            while let Some(at) = current {
+                                self.tick()?;
+                                let frame = &frames[at];
+                                let lifted =
+                                    self.simp_close_binder_equality(frame, next, evidence)?;
+                                (next, evidence) = self.simp_occurrence_equality(
+                                    &frame.root,
+                                    &frame.binder,
+                                    lifted,
+                                    false,
+                                )?;
+                                current = frame.parent;
+                            }
+                            self.txn.lctx = outer;
+                            return Ok(Some(evidence));
+                        }
+                        Err(e) if is_simp_template_nonmatch(&e) => {
+                            self.restore_simp_trial(before);
+                        }
+                        Err(e) => {
+                            self.restore_simp_trial(before);
+                            self.txn.lctx = outer;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    self.restore_simp_trial(before);
+                }
+                pending.push(Scan {
+                    root: opened.clone(),
+                    term: opened,
+                    parent: Some(frame_index),
+                    known_prop: is_forall,
+                });
+                let simplify_domain = is_forall
+                    && (!body.has_loose_bvars()
+                        || ({
+                            self.txn.lctx = enclosing.clone();
+                            self.simp_known_proposition(binder_type)?
+                                && self.has_canonical_forall_prop_congr_dom()
+                        }));
+                if simplify_domain {
+                    let domain_index = frames.len();
+                    frames.push(BinderFrame {
+                        parent: scan.parent,
+                        root: scan.root.clone(),
+                        binder: scan.term.clone(),
+                        local: None,
+                        outer: enclosing.clone(),
+                        inner: enclosing,
+                    });
+                    if body.has_loose_bvars() {
+                        self.txn.lctx = frames[domain_index].outer.clone();
+                        let before = self.rewrite_trial();
+                        if let Some((evidence, occurrence)) =
+                            self.simp_congr_theorem_expr(binder_type, strategy)?
+                        {
+                            match self.simp_occurrence_equality(
+                                binder_type,
+                                &occurrence,
+                                evidence,
+                                false,
+                            ) {
+                                Ok((mut next, mut evidence)) => {
+                                    let mut current = Some(domain_index);
+                                    while let Some(at) = current {
+                                        self.tick()?;
+                                        let frame = &frames[at];
+                                        let lifted =
+                                            self.simp_close_binder_equality(frame, next, evidence)?;
+                                        (next, evidence) = self.simp_occurrence_equality(
+                                            &frame.root,
+                                            &frame.binder,
+                                            lifted,
+                                            false,
+                                        )?;
+                                        current = frame.parent;
+                                    }
+                                    self.txn.lctx = outer;
+                                    return Ok(Some(evidence));
+                                }
+                                Err(e) if is_simp_template_nonmatch(&e) => {
+                                    self.restore_simp_trial(before);
+                                }
+                                Err(e) => {
+                                    self.restore_simp_trial(before);
+                                    self.txn.lctx = outer;
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            self.restore_simp_trial(before);
+                        }
+                    }
+                    pending.push(Scan {
+                        root: binder_type.clone(),
+                        term: binder_type.clone(),
+                        parent: Some(domain_index),
+                        known_prop: false,
+                    });
+                }
+                continue;
+            }
+            if matches!(scan.term.node(), ExprNode::LetE { .. }) {
+                continue;
+            }
+            for child in self.simp_visited_children(&scan.term).into_iter().rev() {
+                self.tick()?;
+                pending.push(Scan {
+                    root: scan.root.clone(),
+                    term: child.clone(),
+                    parent: scan.parent,
+                    known_prop: false,
+                });
+            }
+        }
+        self.txn.lctx = outer;
+        Ok(None)
+    }
+
+    fn simp_try_open_congr(
+        &mut self,
+        opened: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+    ) -> Result<Option<(Expr, Typed)>, NatDefinitionElabError> {
+        if !self.has_open_congr_candidate(opened)? {
+            return Ok(None);
+        }
+        let before = self.rewrite_trial();
+        let Some((evidence, occurrence)) =
+            self.simp_congr_theorem_open_expr(opened, rules, post_index)?
+        else {
+            self.restore_simp_trial(before);
+            return Ok(None);
+        };
+        match self.simp_occurrence_equality(opened, &occurrence, evidence, false) {
+            Ok((next, evidence)) => Ok(Some((next, evidence))),
+            Err(e) if is_simp_template_nonmatch(&e) => {
+                self.restore_simp_trial(before);
+                Ok(None)
+            }
+            Err(e) => {
+                self.restore_simp_trial(before);
+                Err(e)
+            }
+        }
+    }
+
     /// True post-order binder descent for a single closed binder node (`Lam`,
     /// dependent `ForallE`, or non-dep `LetE` whose body references the binder).
     /// Mirrors Lean 4's `simpLambda`/`simpForall` so subterms inside `∃ b c, ...`
     /// simplify before post-rules fire on enclosing `Exists`/`Iff`/`And`/`Or`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn simp_post_node_first_single_binder(
         &mut self,
         term: &Expr,
@@ -1199,6 +1442,8 @@ impl Context {
         premise_rules: &[SimpRule<'_>],
         post_index: &PostRuleIndex,
         permute: bool,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+        scope_id: usize,
         fixed_point_nodes: Option<&HashSet<Expr>>,
     ) -> Result<NodeFirstExpr, NatDefinitionElabError> {
         let (binder_type, body, binder_info, value, is_forall) = match term.node() {
@@ -1238,9 +1483,27 @@ impl Context {
         }
         let outer = self.txn.lctx.clone();
         let before = self.rewrite_trial();
-        let mut local = self.equality_local(binder_type.clone())?;
-        local.binder_info = binder_info;
-        local.value = value.cloned();
+        let (local, child_scope) = match no_match.as_deref_mut().and_then(|cache| {
+            cache.open_binder(scope_id, binder_type, binder_info, value, &self.txn.lctx)
+        }) {
+            Some((child_scope, id)) => (
+                LocalDecl {
+                    id: id.clone(),
+                    user_name: id.0,
+                    type_: binder_type.clone(),
+                    value: value.cloned(),
+                    binder_info,
+                    index: 0,
+                },
+                Some(child_scope),
+            ),
+            None => {
+                let mut local = self.equality_local(binder_type.clone())?;
+                local.binder_info = binder_info;
+                local.value = value.cloned();
+                (local, None)
+            }
+        };
         let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
         eliminate::add_local(&mut self.txn.lctx, &local);
         let frame = BinderFrame {
@@ -1251,13 +1514,18 @@ impl Context {
             outer: outer.clone(),
             inner: self.txn.lctx.clone(),
         };
+        let (body_cache, body_scope) = match child_scope {
+            Some(child_scope) => (no_match.as_deref_mut(), child_scope),
+            None => (None, 0),
+        };
         match self.simp_post_node_first_expr_cached(
             &opened,
             rules,
             premise_rules,
             post_index,
             permute,
-            None,
+            body_cache,
+            body_scope,
             fixed_point_nodes,
             true,
         )? {
@@ -1271,16 +1539,18 @@ impl Context {
                         self.txn.lctx = outer;
                         return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
                     }
-                    Err(e)
-                        if Self::rewrite_nonmatch(&e)
-                            || matches!(
-                                e,
-                                NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
-                                    TacticError::ApplyMismatch
-                                ))
-                            ) =>
-                    {
+                    Err(e) if is_simp_template_nonmatch(&e) => {
                         self.restore_simp_trial(before);
+                        let retry = self.rewrite_trial();
+                        self.txn.lctx = frame.inner.clone();
+                        if let Some((next, evidence)) =
+                            self.simp_try_open_congr(&opened, rules, Some(post_index))?
+                        {
+                            let lifted = self.simp_close_binder_equality(&frame, next, evidence)?;
+                            self.txn.lctx = outer;
+                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                        }
+                        self.restore_simp_trial(retry);
                         return Ok(NodeFirstExpr::FallbackFull);
                     }
                     Err(e) => {
@@ -1291,6 +1561,18 @@ impl Context {
             }
             NodeFirstExpr::NoClosedMatch => {
                 self.restore_simp_trial(before);
+                if self.has_open_congr_candidate(&opened)? {
+                    let retry = self.rewrite_trial();
+                    self.txn.lctx = frame.inner.clone();
+                    if let Some((next, evidence)) =
+                        self.simp_try_open_congr(&opened, rules, Some(post_index))?
+                    {
+                        let lifted = self.simp_close_binder_equality(&frame, next, evidence)?;
+                        self.txn.lctx = outer;
+                        return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                    }
+                    self.restore_simp_trial(retry);
+                }
             }
             NodeFirstExpr::FallbackFull => {
                 self.restore_simp_trial(before);
@@ -1316,7 +1598,8 @@ impl Context {
                 premise_rules,
                 post_index,
                 permute,
-                None,
+                no_match,
+                scope_id,
                 fixed_point_nodes,
                 true,
             )? {
@@ -1330,16 +1613,19 @@ impl Context {
                             self.txn.lctx = outer;
                             return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
                         }
-                        Err(e)
-                            if Self::rewrite_nonmatch(&e)
-                                || matches!(
-                                    e,
-                                    NatDefinitionElabError::Inference(
-                                        SourceInferenceError::Tactic(TacticError::ApplyMismatch)
-                                    )
-                                ) =>
-                        {
+                        Err(e) if is_simp_template_nonmatch(&e) => {
                             self.restore_simp_trial(before);
+                            let retry = self.rewrite_trial();
+                            self.txn.lctx = outer.clone();
+                            if let Some((next, evidence)) =
+                                self.simp_try_open_congr(binder_type, rules, Some(post_index))?
+                            {
+                                let lifted =
+                                    self.simp_close_binder_equality(&frame, next, evidence)?;
+                                self.txn.lctx = outer;
+                                return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                            }
+                            self.restore_simp_trial(retry);
                             return Ok(NodeFirstExpr::FallbackFull);
                         }
                         Err(e) => {
@@ -1350,6 +1636,18 @@ impl Context {
                 }
                 NodeFirstExpr::NoClosedMatch => {
                     self.restore_simp_trial(before);
+                    if self.has_open_congr_candidate(binder_type)? {
+                        let retry = self.rewrite_trial();
+                        self.txn.lctx = outer.clone();
+                        if let Some((next, evidence)) =
+                            self.simp_try_open_congr(binder_type, rules, Some(post_index))?
+                        {
+                            let lifted = self.simp_close_binder_equality(&frame, next, evidence)?;
+                            self.txn.lctx = outer;
+                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                        }
+                        self.restore_simp_trial(retry);
+                    }
                 }
                 NodeFirstExpr::FallbackFull => {
                     self.restore_simp_trial(before);
@@ -1446,8 +1744,24 @@ impl Context {
                     permute,
                 )? {
                     NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
-                        let (mut next, mut evidence) =
-                            self.simp_occurrence_equality(&opened, &occurrence, evidence, reverse)?;
+                        let lifted_body = match self.simp_occurrence_equality(
+                            &opened,
+                            &occurrence,
+                            evidence,
+                            reverse,
+                        ) {
+                            Ok(pair) => Some(pair),
+                            Err(e) if is_simp_template_nonmatch(&e) => {
+                                self.restore_simp_trial(before);
+                                self.txn.lctx = frames[frame_index].inner.clone();
+                                self.simp_try_open_congr(&opened, rules, Some(post_index))?
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let Some((mut next, mut evidence)) = lifted_body else {
+                            self.txn.lctx = outer;
+                            return Ok(NodeFirstExpr::FallbackFull);
+                        };
                         let mut current = Some(frame_index);
                         while let Some(at) = current {
                             self.tick()?;
@@ -1466,6 +1780,31 @@ impl Context {
                     }
                     NodeFirstExpr::NoClosedMatch => {
                         self.restore_simp_trial(before);
+                        if self.has_open_congr_candidate(&opened)? {
+                            let retry = self.rewrite_trial();
+                            self.txn.lctx = frames[frame_index].inner.clone();
+                            if let Some((mut next, mut evidence)) =
+                                self.simp_try_open_congr(&opened, rules, Some(post_index))?
+                            {
+                                let mut current = Some(frame_index);
+                                while let Some(at) = current {
+                                    self.tick()?;
+                                    let frame = &frames[at];
+                                    let lifted =
+                                        self.simp_close_binder_equality(frame, next, evidence)?;
+                                    (next, evidence) = self.simp_occurrence_equality(
+                                        &frame.root,
+                                        &frame.binder,
+                                        lifted,
+                                        false,
+                                    )?;
+                                    current = frame.parent;
+                                }
+                                self.txn.lctx = outer;
+                                return Ok(NodeFirstExpr::Matched(evidence, target.clone(), false));
+                            }
+                            self.restore_simp_trial(retry);
+                        }
                         pending.push(Scan {
                             root: opened.clone(),
                             term: opened,
@@ -1507,12 +1846,28 @@ impl Context {
                             permute,
                         )? {
                             NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
-                                let (mut next, mut evidence) = self.simp_occurrence_equality(
+                                let lifted_dom = match self.simp_occurrence_equality(
                                     binder_type,
                                     &occurrence,
                                     evidence,
                                     reverse,
-                                )?;
+                                ) {
+                                    Ok(pair) => Some(pair),
+                                    Err(e) if is_simp_template_nonmatch(&e) => {
+                                        self.restore_simp_trial(before);
+                                        self.txn.lctx = frames[domain_index].outer.clone();
+                                        self.simp_try_open_congr(
+                                            binder_type,
+                                            rules,
+                                            Some(post_index),
+                                        )?
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                let Some((mut next, mut evidence)) = lifted_dom else {
+                                    self.txn.lctx = outer;
+                                    return Ok(NodeFirstExpr::FallbackFull);
+                                };
                                 let mut current = Some(domain_index);
                                 while let Some(at) = current {
                                     self.tick()?;

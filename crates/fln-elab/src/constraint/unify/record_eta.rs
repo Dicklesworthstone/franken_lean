@@ -119,6 +119,9 @@ impl Engine<'_> {
         } else {
             (right_head, right_args, left, true)
         };
+        if self.budget.defer_delta_record_eta && self.has_delta_candidate(neutral)? {
+            return Ok(None);
+        }
         let Some(record) = self.eta_constructor(&head, arguments, locals)? else {
             return Ok(None);
         };

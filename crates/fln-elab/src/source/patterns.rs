@@ -1054,6 +1054,28 @@ impl Context {
                         continue;
                     }
                     if let Syntax::Node { kind, args, .. } = syntax
+                        && kind == &parser_kind(&["Term", "flnLitZero"])
+                        && args.is_empty()
+                    {
+                        let zero_name = Name::from_components(["Nat", "zero"]);
+                        values.push(arena.len());
+                        arena.push(Pattern::Constructor(Constructor {
+                            head: Head {
+                                relative: false,
+                                name: zero_name,
+                            },
+                            syntax: Cow::Owned(identifier(Name::from_components([
+                                "_root_", "Nat", "zero",
+                            ]))),
+                            labels: Vec::new(),
+                            fields: Vec::new(),
+                            ellipsis: false,
+                            record: false,
+                            offset: true,
+                        }));
+                        continue;
+                    }
+                    if let Syntax::Node { kind, args, .. } = syntax
                         && kind == &parser_kind(&["Term", "flnOffsetSucc"])
                         && let [inner] = args.as_slice()
                     {
@@ -1283,16 +1305,6 @@ impl Context {
             }
             expanded_patterns.push(expanded);
         }
-        if original.is_some_and(|original| {
-            self.equation_pattern_source == Some(std::ptr::from_ref(original).addr())
-        }) || self.equation_root_rows(alts)
-        {
-            let patterns = expanded_patterns
-                .iter()
-                .map(|pattern| self.copy_pattern_syntax(pattern))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.equation_patterns = Some(std::sync::Arc::new(patterns));
-        }
         let mut arena = vec![Pattern::Bind(None)];
         let mut rows = Vec::new();
         let finite_types = self.finite_pattern_columns(&discriminants, &expanded_patterns)?;
@@ -1301,9 +1313,31 @@ impl Context {
         // witnesses. Normalization never replaces the source-side obligation.
         let mut finite_rows = Vec::with_capacity(expanded_patterns.len());
         for expanded in &expanded_patterns {
-            let finite = self.expand_finite_pattern_row(expanded, &finite_types)?;
-            finite_patterns |= finite.is_some();
+            let (finite, expanded_fin) = self.expand_finite_pattern_row(expanded, &finite_types)?;
+            finite_patterns |= expanded_fin;
             finite_rows.push(finite);
+        }
+        if original.is_some_and(|original| {
+            self.equation_pattern_source == Some(std::ptr::from_ref(original).addr())
+        }) || self.equation_root_rows(alts)
+        {
+            // When `Int` literal patterns (without `Fin` columns) were expanded
+            // to `Int.ofNat`/`Int.negSucc`, expose those constructor patterns to
+            // matcher/equation capture so definitions like `Int.fdiv` record
+            // their matchers and equation theorems cleanly.
+            let patterns = expanded_patterns
+                .iter()
+                .zip(&finite_rows)
+                .map(|(pattern, finite)| {
+                    let source = if !finite_patterns {
+                        finite.as_ref().unwrap_or(pattern.as_ref())
+                    } else {
+                        pattern.as_ref()
+                    };
+                    self.copy_pattern_syntax(source)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            self.equation_patterns = Some(std::sync::Arc::new(patterns));
         }
         let column_families = if allow_speculative {
             self.pattern_column_families_for_elab(&discriminants, alts)?
@@ -1367,6 +1401,8 @@ impl Context {
         }
         let mut inputs = Vec::new();
         let mut subjects = Vec::new();
+        let mut eq_binders: HashMap<Name, Syntax> = HashMap::new();
+        let mut consumed_eq_binders: HashSet<Name> = HashSet::new();
         // The pin elaborates the atomic discriminants of a match as written once more, before
         // its inputs (`deprecated.rs`): when one of them names a deprecated constant, the first
         // input carries them all, so that each is reported in the pin's order.
@@ -1400,11 +1436,31 @@ impl Context {
                 2,
                 "discriminant",
             )?;
-            expect_empty_null(&parts[0], "discriminant equality annotation")?;
+            let eq_ann = match expect_null_args(&parts[0], "discriminant equality annotation")? {
+                [] => None,
+                [name, colon] => {
+                    matching::conditional_binding(name)?;
+                    expect_atom(colon, ":", "discriminant equality colon")?;
+                    if recursive_root {
+                        return Err(failure(SourceInferenceError::Match(
+                            matching::MatchError::UnrefinedIndices,
+                        )));
+                    }
+                    Some(self.copy_pattern_syntax(&parts[0])?)
+                }
+                _ => {
+                    return Err(failure(SourceInferenceError::Match(
+                        matching::MatchError::InvalidPattern,
+                    )));
+                }
+            };
             let fresh = self.matrix_name()?;
             self.record_matrix_column_owner(fresh.clone(), matrix_id, true);
             if self.traces.enabled() {
                 self.trace_pattern_inputs.insert(fresh.clone());
+            }
+            if let Some(eq_ann) = eq_ann {
+                eq_binders.insert(fresh.clone(), eq_ann);
             }
             // Retain every original expression, even a wildcard-only column.
             // Every column has a private identity, including global constants.
@@ -1425,6 +1481,7 @@ impl Context {
         // A match as written is typed as the pin types its patterns once every input is bound
         // (`pattern_typing`); the bodies play no part, so only the pattern rows are kept.
         if !recursive_root
+            && eq_binders.is_empty()
             && (definition_patterns
                 || matches!(&parts[0], Syntax::Atom { info, .. } if matches!(info, SourceInfo::Original { .. })))
             && let Some((last, _)) = inputs.last()
@@ -1562,10 +1619,18 @@ impl Context {
                             ))
                         })
                         .collect::<Result<_, NatDefinitionElabError>>()?;
-                    let discriminant = if root {
-                        inputs[root_column].1.clone()
+                    let (eq_annotation, discriminant) = if root {
+                        (null(vec![]), inputs[root_column].1.clone())
+                    } else if let Some(eq_ann) = eq_binders.get(&subject)
+                        && let Some((_, orig)) = inputs.iter().find(|(n, _)| n == &subject)
+                    {
+                        consumed_eq_binders.insert(subject.clone());
+                        (
+                            self.copy_pattern_syntax(eq_ann)?,
+                            self.copy_pattern_syntax(orig)?,
+                        )
                     } else {
-                        identifier(subject)
+                        (null(vec![]), identifier(subject))
                     };
                     let generalizing_arg = if generalizing {
                         null(vec![])
@@ -1580,7 +1645,7 @@ impl Context {
                             null(vec![]),
                             null(vec![Syntax::node(
                                 parser_kind(&["Term", "matchDiscr"]),
-                                vec![null(vec![]), discriminant],
+                                vec![eq_annotation, discriminant],
                             )]),
                             atom("with"),
                             Syntax::node(
@@ -1854,11 +1919,29 @@ impl Context {
                                 }
                                 _ => true,
                             });
+                        let all_offset_zero = !named
+                            && exact == Some(0)
+                            && fields.is_empty()
+                            && resolved.name == Name::from_components(["Nat", "zero"])
+                            && matrix.rows.iter().any(|row| {
+                                matches!(&arena[row.patterns[0]], Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head])
+                            })
+                            && matrix.rows.iter().all(|row| match &arena[row.patterns[0]] {
+                                Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head] =>
+                                {
+                                    other.offset
+                                }
+                                _ => true,
+                            });
                         let pattern = if all_offset {
                             Syntax::node(
                                 parser_kind(&["Term", "flnOffsetSucc"]),
                                 vec![identifier(fields[0].clone())],
                             )
+                        } else if all_offset_zero {
+                            Syntax::node(parser_kind(&["Term", "flnLitZero"]), Vec::new())
                         } else if named {
                             // Each row retains its argument layout. Only the ordinary typed
                             // matcher can resolve `.mk`, validate labels, and identify columns
@@ -1992,13 +2075,40 @@ impl Context {
                 }
             }
         }
+        for subject in eq_binders.keys() {
+            if !consumed_eq_binders.contains(subject) {
+                return Err(invalid());
+            }
+        }
         let mut result = built.pop().ok_or_else(invalid)?;
         if !recursive_root {
             for (name, value) in inputs.into_iter().rev() {
+                if consumed_eq_binders.contains(&name)
+                    && !self.syntax_mentions_ident(&result, &name)?
+                {
+                    continue;
+                }
                 result = bind(name, value, result);
             }
         }
         Ok(result)
+    }
+
+    fn syntax_mentions_ident(
+        &mut self,
+        syntax: &Syntax,
+        target: &Name,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut stack = vec![syntax];
+        while let Some(node) = stack.pop() {
+            self.tick()?;
+            match node {
+                Syntax::Ident { val, .. } if val == target => return Ok(true),
+                Syntax::Node { args, .. } => stack.extend(args.iter()),
+                _ => {}
+            }
+        }
+        Ok(false)
     }
 
     /// Lower a generated pattern conditional at its construction site. Its

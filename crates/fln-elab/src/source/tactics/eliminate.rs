@@ -27,6 +27,7 @@ struct Alternative<'a> {
     exact_fields: bool,
     whole: Option<Name>,
     nat_offset: bool,
+    nat_lit_zero: bool,
 }
 #[derive(Clone, Copy)]
 pub(super) enum PreTacticBody<'a> {
@@ -96,6 +97,7 @@ struct EliminationContext<'a> {
     source_typing: Option<&'a matching::SourceMatchTyping>,
     empty_fields: Option<&'a [Name]>,
     track_substitutions: bool,
+    normalize_nat_ctors: bool,
 }
 
 /// The pinned `elimTarget` production retains an optional equation binder and
@@ -480,6 +482,40 @@ impl Context {
         )
     }
 
+    /// Build `0` (`@OfNat.ofNat.{0} Nat 0 (instOfNatNat 0)`) for a `Nat.zero`
+    /// constructor value when tactic elimination (`cases`/`induction`/`rcases`)
+    /// normalizes `Nat` constructors to arithmetic form, matching Lean 4.
+    pub(in crate::source) fn nat_zero_expr(&self) -> Option<Expr> {
+        let nat_name = Name::from_components(["Nat"]);
+        let of_nat_name = Name::from_components(["OfNat", "ofNat"]);
+        let inst_of_nat_nat_name = Name::from_components(["instOfNatNat"]);
+        if !matches!(self.txn.env.find(&nat_name), Some(ConstantInfo::Induct(_)))
+            || self
+                .txn
+                .env
+                .find(&of_nat_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 1)
+            || self
+                .txn
+                .env
+                .find(&inst_of_nat_nat_name)
+                .is_none_or(|c| !c.constant_val().level_params.is_empty())
+        {
+            return None;
+        }
+        let nat = Expr::const_(nat_name, Vec::new());
+        let zero_lit = Expr::lit(Literal::Nat(NatLit::from_limbs_le(Vec::new())));
+        Some(
+            [
+                nat,
+                zero_lit.clone(),
+                Expr::app(Expr::const_(inst_of_nat_nat_name, Vec::new()), zero_lit),
+            ]
+            .into_iter()
+            .fold(Expr::const_(of_nat_name, vec![Level::zero()]), Expr::app),
+        )
+    }
+
     fn elimination_branch(
         &mut self,
         mut branch: ProofGoal,
@@ -511,6 +547,7 @@ impl Context {
             source_typing,
             empty_fields,
             track_substitutions,
+            normalize_nat_ctors,
         } = context;
         let names = alternative.map_or(empty_fields.unwrap_or(&[]), |alt| alt.names.as_slice());
         let explicit_fields = alternative.is_some_and(|alt| alt.explicit_fields);
@@ -592,10 +629,14 @@ impl Context {
             parameters.len(),
             indices.len(),
         )?;
-        let branch_ctor = if alternative.is_some_and(|alt| alt.nat_offset)
+        let branch_ctor = if (normalize_nat_ctors || alternative.is_some_and(|alt| alt.nat_offset))
             && constructor.base.name == Name::from_components(["Nat", "succ"])
         {
             self.nat_add_one_expr(&ctor).unwrap_or_else(|| ctor.clone())
+        } else if (normalize_nat_ctors || alternative.is_some_and(|alt| alt.nat_lit_zero))
+            && constructor.base.name == Name::from_components(["Nat", "zero"])
+        {
+            self.nat_zero_expr().unwrap_or_else(|| ctor.clone())
         } else {
             ctor.clone()
         };
@@ -1821,8 +1862,10 @@ impl Context {
                 .collect();
             match_positions = Some((positions, fallback_position));
             let nat_succ_name = Name::from_components(["Nat", "succ"]);
+            let nat_zero_name = Name::from_components(["Nat", "zero"]);
             for (ctor, (fields, body)) in patterns.constructors {
                 let nat_offset = patterns.nat_offset_succ && ctor == nat_succ_name;
+                let nat_lit_zero = patterns.nat_lit_zero && ctor == nat_zero_name;
                 scripts.insert(
                     ctor,
                     Alternative {
@@ -1846,6 +1889,7 @@ impl Context {
                         exact_fields: true,
                         whole: None,
                         nat_offset,
+                        nat_lit_zero,
                     },
                 );
             }
@@ -1856,6 +1900,7 @@ impl Context {
                 exact_fields: false,
                 whole,
                 nat_offset: false,
+                nat_lit_zero: false,
             });
         }
         for row in rows {
@@ -1930,6 +1975,7 @@ impl Context {
                         exact_fields: false,
                         whole: None,
                         nat_offset: false,
+                        nat_lit_zero: false,
                     });
                     continue;
                 }
@@ -1983,6 +2029,7 @@ impl Context {
                             exact_fields: false,
                             whole: None,
                             nat_offset: false,
+                            nat_lit_zero: false,
                         },
                     )
                     .is_some()
@@ -2138,6 +2185,10 @@ impl Context {
                         _ => None,
                     },
                     track_substitutions: matches!(input, EliminationSyntax::RCases(_)),
+                    normalize_nat_ctors: matches!(
+                        input,
+                        EliminationSyntax::Tactic(_) | EliminationSyntax::RCases(_)
+                    ),
                 },
                 alternative,
                 &mut hypotheses,

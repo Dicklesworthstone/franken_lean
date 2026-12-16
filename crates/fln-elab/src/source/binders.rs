@@ -60,10 +60,10 @@ fn invalid() -> NatDefinitionElabError {
 }
 
 /// The pin's `blockImplicitLambda` (vendored `Lean/Elab/Term/TermElabM.lean:1647-1694`), on a
-/// term whose parentheses are already dropped: `@f`, `@f a…`, `fun` with an implicit or
-/// instance-implicit binder, a hole, a `by` block, `no_implicit_lambda% e` and a type ascription
-/// are elaborated without the implicit lambda.
-fn blocks_implicit_lambda(syntax: &Syntax) -> bool {
+/// term whose parentheses and internal pattern-matrix wrappers are dropped: `@f`, `@f a…`,
+/// `fun` with an implicit or instance-implicit binder, a hole, a `by` block,
+/// `no_implicit_lambda% e` and a type ascription are elaborated without the implicit lambda.
+fn blocks_implicit_lambda_leaf(syntax: &Syntax) -> bool {
     let Syntax::Node { kind, args, .. } = syntax else {
         return false;
     };
@@ -499,6 +499,77 @@ impl Context {
     /// telescope returned has no written binders and the term itself as its body; closing it
     /// abstracts the binders and checks the result against `expected`. Nothing is returned
     /// when the feature does not apply.
+    fn blocks_implicit_lambda(&mut self, syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+        let mut stack = vec![syntax];
+        while let Some(mut current) = stack.pop() {
+            loop {
+                self.tick()?;
+                if let Some(next) = parenthesized_inner(current)? {
+                    current = next;
+                    continue;
+                }
+                if let Syntax::Node { kind, args, .. } = current {
+                    if (kind == &parser_kind(&["Term", "matrixScope"])
+                        || kind == &parser_kind(&["Term", "matrixBranch"]))
+                        && let [_, body] = args.as_slice()
+                    {
+                        current = body;
+                        continue;
+                    }
+                    if (kind == &parser_kind(&["Term", "matrixAlias"])
+                        || kind == &parser_kind(&["Term", "matrixAliasWithEquality"])
+                        || kind == &parser_kind(&["Term", "matrixTypeHint"])
+                        || kind == &parser_kind(&["Term", "matrixTypeCheck"]))
+                        && let [_, _, body] = args.as_slice()
+                    {
+                        current = body;
+                        continue;
+                    }
+                    if kind == &parser_kind(&["Term", "matchMatrix"])
+                        && let [
+                            _,
+                            _,
+                            _,
+                            _,
+                            _,
+                            Syntax::Node {
+                                kind: alts_kind,
+                                args: alts_args,
+                                ..
+                            },
+                        ] = args.as_slice()
+                        && alts_kind == &parser_kind(&["Term", "matchAlts"])
+                        && let [Syntax::Node { args: rows, .. }] = alts_args.as_slice()
+                        && !rows.is_empty()
+                    {
+                        for row in rows {
+                            let Syntax::Node {
+                                kind: row_kind,
+                                args: row_args,
+                                ..
+                            } = row
+                            else {
+                                return Ok(false);
+                            };
+                            if row_kind != &parser_kind(&["Term", "matchAlt"])
+                                || row_args.len() != 4
+                            {
+                                return Ok(false);
+                            }
+                            stack.push(&row_args[3]);
+                        }
+                        break;
+                    }
+                }
+                if !blocks_implicit_lambda_leaf(current) {
+                    return Ok(false);
+                }
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn start_implicit_lambda<'a>(
         &mut self,
         syntax: &'a Syntax,
@@ -509,7 +580,7 @@ impl Context {
             self.tick()?;
             inner = next;
         }
-        if blocks_implicit_lambda(inner) || self.implicit_lambda_blocked(expected)? {
+        if self.blocks_implicit_lambda(inner)? || self.implicit_lambda_blocked(expected)? {
             return Ok(None);
         }
         let reduced = self.whnf(expected)?;

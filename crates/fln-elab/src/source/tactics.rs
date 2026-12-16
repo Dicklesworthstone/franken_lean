@@ -35,6 +35,7 @@ mod rcases;
 mod refine;
 mod relations;
 mod rewrite;
+pub(super) use rewrite::RewriteLocations;
 mod search;
 mod split;
 mod trace;
@@ -968,6 +969,7 @@ pub(super) enum ProofAction<'a> {
     Change {
         goal: ProofGoal,
         target: &'a Syntax,
+        locations: Option<rewrite::RewriteLocations>,
     },
     Simpa {
         goal: ProofGoal,
@@ -2940,8 +2942,12 @@ impl Context {
                 return Err(error(TacticError::MalformedScript));
             };
             expect_atom(keyword, "change", "target replacement tactic")?;
-            expect_empty_null(location, "goal-only change location")?;
-            return Ok(Some(ProofAction::Change { goal, target }));
+            let locations = self.rewrite_locations(location)?;
+            return Ok(Some(ProofAction::Change {
+                goal,
+                target,
+                locations,
+            }));
         } else if kind == &parser_kind(&["Tactic", "show"]) {
             // `syntax (name := «show») "show " term : tactic` (`Init/Tactics.lean`): the first
             // goal whose target unifies with the term becomes the main goal, its target
@@ -2955,7 +2961,11 @@ impl Context {
             if !self.txn.env.contains(&syntax) {
                 return Err(failure(SourceInferenceError::UnknownConstant(syntax)));
             }
-            return Ok(Some(ProofAction::Change { goal, target }));
+            return Ok(Some(ProofAction::Change {
+                goal,
+                target,
+                locations: None,
+            }));
         } else if let Some(tactic) = relations::classify(kind) {
             self.relation_proof_goal(proof, goal, tactic, args)?;
         } else if kind == &parser_kind(&["Tactic", "tacticSorry"])

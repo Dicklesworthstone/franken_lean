@@ -207,8 +207,15 @@ impl Context {
         let Some(definition) = super::safe_definition(&env, name) else {
             return Ok(None);
         };
-        let Some(companion) = super::structural_matcher(&env, definition)? else {
-            return Ok(None);
+        let companion = match super::structural_matcher(&env, definition)? {
+            Some(companion) => companion,
+            None if super::super::scope::structurally_recursive(&env, name) => {
+                let Some(companion) = super::structural_unfold_companion(&env, definition) else {
+                    return Ok(None);
+                };
+                companion
+            }
+            None => return Ok(None),
         };
         let suffix = if call.has_loose_bvars() {
             super::Suffix::Unfold
@@ -1426,19 +1433,24 @@ impl Context {
         );
         let hnc_id = FVarId(self.fresh_name()?);
         let saved = self.txn.lctx.len();
-        self.txn.lctx.add_param(
-            hnc_id.clone(),
-            Name::from_components(["hnc"]),
-            not_cond.clone(),
-            BinderInfo::Default,
-        );
         let else_applied = match else_fn.node() {
             ExprNode::Lam { body, .. } => self.substitute(body, &Expr::fvar(hnc_id.clone()))?,
             _ => Expr::app(else_fn.clone(), Expr::fvar(hnc_id.clone())),
         };
-        let rest = self.prove(&else_applied, rhs, hypotheses, level_params, depth + 1)?;
+        // The outer dite_eq_right proof uses hnc. Keep it out of the next
+        // literal's substitution context when the subtree does not use it.
+        // Otherwise an irrelevant x ≠ v blocks generalization of x.
+        if mentions(&else_applied, &hnc_id) {
+            self.txn.lctx.add_param(
+                hnc_id.clone(),
+                Name::from_components(["hnc"]),
+                not_cond.clone(),
+                BinderInfo::Default,
+            );
+        }
+        let rest = self.prove(&else_applied, rhs, hypotheses, level_params, depth + 1);
         self.txn.lctx.truncate(saved);
-        let Some(rest_proof) = rest else {
+        let Some(rest_proof) = rest? else {
             return Ok(None);
         };
         let eq_right = app_n(
@@ -1617,6 +1629,11 @@ impl Context {
             let (head, args) = spine(&current);
             if let ExprNode::Proj { expr, .. } = head.node() {
                 current = self.whnf(expr)?;
+                // A recursor eliminating a field of a pair is stuck on the
+                // pair itself. Split its local so the projection can reduce.
+                if let Some(id) = as_fvar(&current) {
+                    return Ok(Some(Stuck::Variable(id.clone())));
+                }
                 continue;
             }
             let ExprNode::Const { name, .. } = head.node() else {
@@ -1755,9 +1772,10 @@ impl Context {
                 }
             } else if varying.iter().any(|v| mentions(&decl.type_, v)) {
                 // Revert the transitive dependents in telescope order. For
-                // example a bound proof in a Fin pattern can precede the
-                // vector yet must have a new type in each constructor case.
-                if decl.value.is_some() || (indices.is_empty() && !hypotheses.contains(&decl.id)) {
+                // example a bound proof in a Fin pattern or dependent arguments
+                // `(h : j < n + 1) (h2 : i ≤ j) (x : motive ⟨j, h⟩)` must get
+                // specialized types in each constructor case.
+                if decl.value.is_some() {
                     return Ok(None);
                 }
                 varying.push(decl.id.clone());

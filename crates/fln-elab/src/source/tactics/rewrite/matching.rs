@@ -1375,8 +1375,61 @@ impl Context {
         } else {
             None
         };
-        let target_mvars = if inside_out && target.has_expr_mvar() {
+        let mut target_mvars = if inside_out && target.has_expr_mvar() {
             self.txn.mvars.collect_mvars(target)
+        } else {
+            HashSet::new()
+        };
+        target_mvars.retain(|id| !self.txn.mvars.is_assigned(id));
+        // Mirror Lean 4's `withNewMCtxDepth` in `Simp/Rewrite.lean`: matching a
+        // `simp` lemma must never assign an outer universe level metavariable
+        // from the target or local context (e.g. `eq_iff_iff` collapsing
+        // `{motive : Fin (n + 1) → Sort ?u}` to `Prop`).
+        let target_level_mvars = if inside_out {
+            let mut levels = if target.has_level_mvar() {
+                super::level_mvars(target)
+            } else {
+                HashSet::new()
+            };
+            for decl in self.txn.lctx.decls() {
+                if decl.type_.has_level_mvar() {
+                    levels.extend(super::level_mvars(&decl.type_));
+                }
+                if let Some(val) = &decl.value
+                    && val.has_level_mvar()
+                {
+                    levels.extend(super::level_mvars(val));
+                }
+            }
+            levels.retain(|id| !self.txn.universes.is_assigned(id));
+            levels
+        } else {
+            HashSet::new()
+        };
+        // Rule-local level holes remain assignable during `simp` matching so
+        // unifying an outer target level mvar `?u_target` with a rule's fresh
+        // level mvar `?u_rule` assigns `?u_rule := ?u_target` (matching Lean's
+        // `withNewMCtxDepth`) rather than assigning `?u_target` and failing.
+        let rule_level_mvars = if !target_level_mvars.is_empty() {
+            let mut levels = HashSet::new();
+            for expr in [&rule.value, &rule.type_, &pattern, &alpha] {
+                if expr.has_level_mvar() {
+                    levels.extend(super::level_mvars(expr));
+                }
+            }
+            for id in &holes {
+                if let Some(decl) = template.txn.mvars.get_decl(id)
+                    && decl.type_.has_level_mvar()
+                {
+                    levels.extend(super::level_mvars(&decl.type_));
+                }
+            }
+            levels.retain(|id| {
+                !target_level_mvars.contains(id)
+                    && !template.txn.universes.is_assigned(id)
+                    && template.txn.universes.assignment_permitted(id)
+            });
+            levels
         } else {
             HashSet::new()
         };
@@ -1514,6 +1567,16 @@ impl Context {
             }
             let mut trial = template.rewrite_trial();
             trial.txn.budget = self.txn.budget.clone();
+            let saved_level_scope = if !target_level_mvars.is_empty() {
+                let saved = trial.txn.universes.save_assignment_scope();
+                trial.txn.universes.restrict_assignments_to_new();
+                for id in &rule_level_mvars {
+                    trial.txn.universes.register_fresh(id.clone());
+                }
+                Some(saved)
+            } else {
+                None
+            };
             let attempt = (|| {
                 if global_index && !trial.simp_global_index_admits(&pattern, term)? {
                     return Ok(None);
@@ -1544,6 +1607,13 @@ impl Context {
                     && target_mvars
                         .iter()
                         .any(|id| trial.txn.mvars.is_assigned(id))
+                {
+                    return Ok(None);
+                }
+                if !target_level_mvars.is_empty()
+                    && target_level_mvars
+                        .iter()
+                        .any(|id| trial.txn.universes.is_assigned(id))
                 {
                     return Ok(None);
                 }
@@ -1703,6 +1773,20 @@ impl Context {
                         });
                     }
                 }
+                if !target_mvars.is_empty()
+                    && target_mvars
+                        .iter()
+                        .any(|id| trial.txn.mvars.is_assigned(id))
+                {
+                    return Ok(None);
+                }
+                if !target_level_mvars.is_empty()
+                    && target_level_mvars
+                        .iter()
+                        .any(|id| trial.txn.universes.is_assigned(id))
+                {
+                    return Ok(None);
+                }
                 Ok(Some(RewriteMatch {
                     rule: Typed { value, type_ },
                     occurrence,
@@ -1716,6 +1800,9 @@ impl Context {
             self.charge_rewrite_trial(&trial);
             match attempt {
                 Ok(Some(rule)) => {
+                    if let Some(saved) = saved_level_scope {
+                        trial.txn.universes.restore_assignment_scope(saved);
+                    }
                     trial.pending_synth_holes = self.pending_synth_holes.clone();
                     *self = trial;
                     return Ok(Some(rule));

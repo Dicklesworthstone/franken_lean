@@ -1132,6 +1132,20 @@ impl Context {
         let (yes, yes_goal) = self.decision_branch(&name, proposition.clone(), &goal.target)?;
         let negative = Expr::app(constant("Not", vec![]), proposition.clone());
         let (no, no_goal) = self.decision_branch(&name, negative, &goal.target)?;
+        let parent_tag = self
+            .goal_tags
+            .get(&goal.id)
+            .cloned()
+            .unwrap_or_else(Name::anonymous);
+        // Lean 4's `by_cases h : p` expands to `if h : p then ?pos else ?neg` (`Init/ByCases.lean`).
+        self.goal_tags.insert(
+            yes_goal.id.clone(),
+            super::super::trace::append_tag(&parent_tag, &Name::from_components(["pos"])),
+        );
+        self.goal_tags.insert(
+            no_goal.id.clone(),
+            super::super::trace::append_tag(&parent_tag, &Name::from_components(["neg"])),
+        );
         let value = apps(
             constant("dite", vec![universe]),
             [goal.target.clone(), proposition, dictionary, yes, no],

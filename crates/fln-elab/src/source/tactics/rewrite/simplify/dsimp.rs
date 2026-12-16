@@ -113,6 +113,26 @@ impl Context {
         self.dsimp_expression(expression, &set)
     }
 
+    /// Definitional reduction of reducible/matcher subterms (beta/zeta/iota/proj
+    /// and `reduceMatcher?` at `Abbreviations` transparency, with zero theorem rules,
+    /// zero simprocs, and zero non-reducible delta). Used by `with_reducible rfl`
+    /// when a matcher sits beneath a congruence head (such as `succ i (match_1 ...)`),
+    /// mirroring Lean 4's `whnfCore` calling `reduceMatcher?` at reducible transparency.
+    pub(in crate::source::tactics::rewrite) fn dsimp_reduce_reducible(
+        &mut self,
+        expression: &Expr,
+        zeta_delta: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let set = DsimpSet {
+            reductions: crate::source::reduce::SimpReductionConfig {
+                zeta_delta,
+                ..Default::default()
+            },
+            ..DsimpSet::default()
+        };
+        self.dsimp_expression(expression, &set)
+    }
+
     pub(in crate::source) fn dsimplify_proof_goal(
         &mut self,
         proof: &mut ProofState<'_>,

@@ -80,6 +80,7 @@ impl Engine {
                 local_ext: Vec::new(),
                 local_custom_eliminators: Vec::new(),
                 local_named_simp: Vec::new(),
+                local_simp: Vec::new(),
                 congr_theorems: Vec::new(),
             }));
         }
@@ -297,6 +298,7 @@ impl Engine {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            local_simp: Vec::new(),
             congr_theorems: Vec::new(),
         };
         Ok(Outcome::Complete(PublicAuxiliaries { public, private }))
@@ -749,6 +751,7 @@ impl Engine {
             .map_err(EngineExecutionError::Frontend)?;
         let private_implementation = match self.finish_source_simp_batch(
             private_implementation,
+            None,
             None,
             &[],
             &equation_scope,

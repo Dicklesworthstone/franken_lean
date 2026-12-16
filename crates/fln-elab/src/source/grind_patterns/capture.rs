@@ -385,6 +385,14 @@ impl Context {
             return Err(unsupported("a captured pattern without a constant head"));
         };
         if !registry::supported_head(name) {
+            // Mirror Lean 4's `NormalizePattern.goArg`
+            // (`Lean/Meta/Tactic/Grind/EMatchTheorem.lean:604,703-707`):
+            // below the root, an interpreted/forbidden sub-pattern (e.g.
+            // `no_index (n + m)` in `grind_pattern val_castAdd`) normalizes
+            // to `[grind_dontcare]`.
+            if depth > 0 {
+                return Ok(registry::wildcard());
+            }
             return Err(unsupported("an interpreted captured pattern or gadget"));
         }
         capture.symbol(name)?;

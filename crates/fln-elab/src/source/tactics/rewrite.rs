@@ -1,6 +1,7 @@
 //! Goal rewriting by explicit equality proofs. The result is an Eq.rec term,
 //! never an unchecked change of the goal's type or a new equality axiom.
 mod locations;
+pub(in crate::source) use locations::RewriteLocations;
 mod matching;
 mod offset;
 mod simplify;
@@ -342,6 +343,22 @@ impl Context {
         if !equal && (left_nf != left || right_nf != right) {
             equal = self.proof_types_match_with_budget(&left, &right, budget)?;
         }
+        // `whnf_with_transparency` only reduces top-level matchers/recursors; when a
+        // matcher, recursor (`Nat.rec`/`Nat.casesOn`), or `let` sits inside a congruence
+        // argument (e.g. `succ i (f.match_1 ...)` or `succ i (let _; Nat.rec ... (j + 1) ...)`
+        // after `rw [f, dite_eq_right ...]`), Lean 4's `with_reducible rfl` reduces it via
+        // `whnfCore` (`reduceMatcher?` + `reduceRec` + `cleanupNatOffsetMajor`). Mirror that
+        // with reducible-only `dsimp`.
+        if !equal
+            && (self.expr_has_reducible_redex(&left_nf)?
+                || self.expr_has_reducible_redex(&right_nf)?)
+        {
+            let left_d = self.dsimp_reduce_reducible(&left_nf, zeta_delta)?;
+            let right_d = self.dsimp_reduce_reducible(&right_nf, zeta_delta)?;
+            if left_d != left_nf || right_d != right_nf {
+                equal = self.proof_types_match_with_budget(&left_d, &right_d, budget)?;
+            }
+        }
         if !equal
             && !self.automatic_nat_offset_reflexivity(&alpha, &left, &right, zeta_delta)?
             && !self.rewrite_arithmetic_reflexivity(goal, &left, &right, budget)?
@@ -352,6 +369,45 @@ impl Context {
             Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
             [alpha, left_nf],
         )))
+    }
+
+    fn expr_has_reducible_redex(&mut self, expr: &Expr) -> Result<bool, NatDefinitionElabError> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node.allocation_identity()) {
+                continue;
+            }
+            self.tick()?;
+            match node.node() {
+                ExprNode::Const { name, .. }
+                    if crate::source::matcher::journal::matcher_shaped(name)
+                        || matches!(self.txn.env.find(name), Some(ConstantInfo::Rec(_)))
+                        || self.is_auxiliary_recursor(name)? =>
+                {
+                    return Ok(true);
+                }
+                ExprNode::LetE { .. } => return Ok(true),
+                ExprNode::App { f, a } => {
+                    stack.push(f);
+                    stack.push(a);
+                }
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    stack.push(binder_type);
+                    stack.push(body);
+                }
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                    stack.push(expr);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
     }
 
     /// K1 also checks closed operations outside the offset evaluator, including
@@ -778,15 +834,12 @@ impl Context {
                     let target_sort = self
                         .known_type(&target)?
                         .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
-                    let witness = if !reverse {
-                        Some(FVarId(self.fresh_name()?))
-                    } else {
-                        None
-                    };
+                    let witness = Some(FVarId(self.fresh_name()?));
+                    let cast_start = if reverse { &to } else { &from };
                     let cast_ctx = witness.as_ref().map(|witness| SimpCastContext {
                         u: &u,
                         alpha: &alpha,
-                        start: &from,
+                        start: cast_start,
                         witness,
                     });
                     let (template, matched, used_witness) = self.select_simp_template_with_cast(
@@ -811,11 +864,71 @@ impl Context {
                     && self.proof_types_match_default(&next_target, &target)?
                 {
                     let (child, next_goal) = self.proof_goal(next_target)?;
+                    if let Some(tag) = self.goal_tags.get(&goal.id).cloned() {
+                        self.goal_tags.insert(next_goal.id.clone(), tag);
+                    }
                     return Ok((next_goal, child));
                 }
             }
             return Err(error(TacticError::RewriteNoMatch));
         }
+        // When a reverse rewrite (`← h : b = a`) cast a dependent proof field
+        // along `witness : b = marker`, invert `rule_value : a = b` to
+        // `symm_value : b = a` and emit the forward `Eq.rec` transport so
+        // `template[b, Eq.refl b]` reduces definitionally to `target`.
+        let (eq_start, eq_end, eq_proof, use_forward) = if used_witness && reverse {
+            let eq_symm_name = Name::from_components(["Eq", "symm"]);
+            let symm_value = if self.txn.env.contains(&eq_symm_name) {
+                app(
+                    Expr::const_(eq_symm_name, vec![u.clone()]),
+                    [alpha.clone(), from.clone(), to.clone(), rule_value],
+                )
+            } else {
+                let eq_refl = app(
+                    Expr::const_(Name::from_components(["Eq", "refl"]), vec![u.clone()]),
+                    [alpha.clone(), from.clone()],
+                );
+                let symm_motive = Expr::lam(
+                    Name::from_components(["_x"]),
+                    alpha.clone(),
+                    Expr::lam(
+                        Name::from_components(["_h"]),
+                        equality::equation(
+                            u.clone(),
+                            alpha.clone(),
+                            from.clone(),
+                            Expr::bvar(0).expect("zero bvar"),
+                        ),
+                        equality::equation(
+                            u.clone(),
+                            alpha.clone(),
+                            Expr::bvar(1).expect("one bvar"),
+                            from.clone(),
+                        ),
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Default,
+                );
+                app(
+                    Expr::const_(
+                        Name::from_components(["Eq", "rec"]),
+                        vec![Level::zero(), u.clone()],
+                    ),
+                    [
+                        alpha.clone(),
+                        from.clone(),
+                        symm_motive,
+                        eq_refl,
+                        to.clone(),
+                        rule_value,
+                    ],
+                )
+            };
+            (to, from, symm_value, true)
+        } else {
+            (from, to, rule_value, !reverse)
+        };
+        let replacement = if !use_forward { &eq_start } else { &eq_end };
         let next_target = if used_witness {
             let witness_id = witness
                 .as_ref()
@@ -823,7 +936,7 @@ impl Context {
             let with_witness = template
                 .abstract_fvar(witness_id, 0)
                 .map_err(|_| failure(SourceInferenceError::Scope))?;
-            let with_witness = self.substitute(&with_witness, &rule_value)?;
+            let with_witness = self.substitute(&with_witness, &eq_proof)?;
             let abstracted = with_witness
                 .abstract_fvar(&marker, 0)
                 .map_err(|_| failure(SourceInferenceError::Scope))?;
@@ -847,12 +960,12 @@ impl Context {
         // can erase them, including answers to otherwise unused side goals.
         let eq_domain = app(
             Expr::const_(Name::from_components(["Eq"]), vec![u.clone()]),
-            [alpha.clone(), from.clone(), Expr::fvar(marker.clone())],
+            [alpha.clone(), eq_start.clone(), Expr::fvar(marker.clone())],
         );
         // Forward: Eq.rec (fun z _ => T z -> T a) id h : T b -> T a.
         // Backward: Eq.rec (fun z _ => T z) child h : T b.
         // Both directions retain the actual equality proof.
-        let (motive_body, minor) = if reverse {
+        let (motive_body, minor) = if !use_forward {
             (template, child.clone())
         } else {
             (
@@ -894,13 +1007,16 @@ impl Context {
         }
         let transport = app(
             Expr::const_(Name::from_components(["Eq", "rec"]), vec![v.clone(), u]),
-            [alpha, from, motive, minor, to, rule_value],
+            [alpha, eq_start, motive, minor, eq_end, eq_proof],
         );
-        let value = if reverse {
+        let value = if !use_forward {
             transport
         } else {
             Expr::app(transport, child)
         };
+        if let Some(tag) = self.goal_tags.get(&goal.id).cloned() {
+            self.goal_tags.insert(next_goal.id.clone(), tag);
+        }
         Ok((next_goal, value))
     }
 

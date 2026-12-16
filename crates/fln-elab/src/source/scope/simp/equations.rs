@@ -537,7 +537,14 @@ fn split_free<E>(
                     return Ok(false);
                 }
             }
-            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::App { f, a } => {
+                if let Some(args) = super::super::super::equation_theorems::subst_eq_rec_args(term)
+                {
+                    pending.extend(args);
+                } else {
+                    pending.extend([f, a]);
+                }
+            }
             ExprNode::Lam {
                 binder_type, body, ..
             }
@@ -692,13 +699,153 @@ pub(in crate::source) fn admitted_patterns(
         return Ok(Vec::new());
     }
     let equations = checked_patterns(env, origin, kernel, true)?;
-    if equations.iter().any(|(_, existing)| !existing) {
+    if !equations.is_empty() {
+        if equations.iter().any(|(_, existing)| !existing) {
+            return Ok(Vec::new());
+        }
+        return Ok(equations
+            .into_iter()
+            .map(|(theorem, _)| theorem.base.name)
+            .collect());
+    }
+    let local_structural = admitted_local_structural_equations(env, origin)?;
+    if !local_structural.is_empty() {
+        return Ok(local_structural);
+    }
+    admitted_imported_equations(env, origin)
+}
+
+/// Locally elaborated structurally recursive definitions whose body is not
+/// headed by a top-level `match` (for example `Fin.reverseInduction.go`, whose
+/// body starts with `if hi : ... then ... else match j with ...`) admit a
+/// checked `f.eq_1` equation theorem from `<f>._sunfold` rather than
+/// `checked_patterns`. Return those admitted equations so `simp [f]` rewrites
+/// via the proved `f.eq_1` instead of falling back to definitional unfolding.
+fn admitted_local_structural_equations(
+    env: &Environment,
+    origin: &Name,
+) -> Result<Vec<Name>, NatDefinitionElabError> {
+    if !crate::source::scope::structurally_recursive(env, origin) {
         return Ok(Vec::new());
     }
-    Ok(equations
-        .into_iter()
-        .map(|(theorem, _)| theorem.base.name)
-        .collect())
+    let Some(ConstantInfo::Defn(definition)) = env.find(origin) else {
+        return Ok(Vec::new());
+    };
+    if definition.safety != DefinitionSafety::Safe {
+        return Ok(Vec::new());
+    }
+    let mut meter = super::export::Meter {
+        remaining: MAX_WORK,
+        bytes: 0,
+    };
+    let state = read(env, &mut meter.remaining).map_err(failure_set)?;
+    if let Some(policy) = state.definitions.get(origin) {
+        if !policy.exposed || policy.nonrecursive {
+            return Ok(Vec::new());
+        }
+    } else if let Some(parent_policy) = state.definitions.get(&origin.parent())
+        && !parent_policy.exposed
+    {
+        return Ok(Vec::new());
+    }
+    if super::export::known_status(env, origin, &mut meter).map_err(failure_set)?
+        == Some(crate::reducibility::Reducibility::Irreducible)
+    {
+        return Ok(Vec::new());
+    }
+    let names = crate::source::equation_theorems::generated_equations(env, origin);
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    validate_origin_equations(env, origin, definition, &names, &mut meter)
+}
+
+/// Imported recursive or compiled-matcher definitions (such as `Nat.bitwise`,
+/// `Nat.div`, `Nat.mod`) already carry complete, kernel-checked `f.eq_1..k`
+/// and `f.eq_def` theorems in the environment even when their matcher is not
+/// in this file's local `matcher::journal`. Accept them only when `f.eq_def`
+/// is also admitted and every `f.eq_i` is a theorem equating an `origin`-headed
+/// LHS at the exact same universe parameters.
+fn admitted_imported_equations(
+    env: &Environment,
+    origin: &Name,
+) -> Result<Vec<Name>, NatDefinitionElabError> {
+    let Some(ConstantInfo::Defn(definition)) = env.find(origin) else {
+        return Ok(Vec::new());
+    };
+    if definition.safety != DefinitionSafety::Safe {
+        return Ok(Vec::new());
+    }
+    let mut meter = super::export::Meter {
+        remaining: MAX_WORK,
+        bytes: 0,
+    };
+    let state = read(env, &mut meter.remaining).map_err(failure_set)?;
+    if state.definitions.contains_key(origin)
+        || state.generated.contains_key(origin)
+        || super::export::known_status(env, origin, &mut meter).map_err(failure_set)?
+            == Some(crate::reducibility::Reducibility::Irreducible)
+    {
+        return Ok(Vec::new());
+    }
+    let eq_def_name = Name::str(origin.clone(), "eq_def");
+    let Some(ConstantInfo::Thm(eq_def)) = env.find(&eq_def_name) else {
+        return Ok(Vec::new());
+    };
+    if eq_def.base.level_params != definition.base.level_params {
+        return Ok(Vec::new());
+    }
+    let names = crate::source::equation_theorems::generated_equations(env, origin);
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    validate_origin_equations(env, origin, definition, &names, &mut meter)
+}
+
+fn validate_origin_equations(
+    env: &Environment,
+    origin: &Name,
+    definition: &DefinitionVal,
+    names: &[Name],
+    meter: &mut super::export::Meter,
+) -> Result<Vec<Name>, NatDefinitionElabError> {
+    let expected_levels: Vec<Level> = definition
+        .base
+        .level_params
+        .iter()
+        .cloned()
+        .map(Level::param)
+        .collect();
+    let eq_name = Name::from_components(["Eq"]);
+    for name in names {
+        charge(&mut meter.remaining, 1).map_err(failure_set)?;
+        let Some(ConstantInfo::Thm(theorem)) = env.find(name) else {
+            return Ok(Vec::new());
+        };
+        if theorem.base.level_params != definition.base.level_params {
+            return Ok(Vec::new());
+        }
+        let mut cursor = &theorem.base.type_;
+        while let ExprNode::ForallE { body, .. } = cursor.node() {
+            charge(&mut meter.remaining, 1).map_err(failure_set)?;
+            cursor = body;
+        }
+        let (eq_head, eq_args) = crate::source::operators::spine(cursor);
+        let [_, lhs, _] = eq_args.as_slice() else {
+            return Ok(Vec::new());
+        };
+        if !matches!(eq_head.node(), ExprNode::Const { name, .. } if *name == eq_name) {
+            return Ok(Vec::new());
+        }
+        let (lhs_head, _) = crate::source::operators::spine(lhs);
+        if !matches!(
+            lhs_head.node(),
+            ExprNode::Const { name, levels } if name == origin && levels == &expected_levels
+        ) {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(names.to_vec())
 }
 
 fn checked_patterns(

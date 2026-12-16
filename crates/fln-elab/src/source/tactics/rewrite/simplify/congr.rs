@@ -2,7 +2,7 @@
 //! `Lean/Meta/Tactic/Simp/Main.lean`'s `tryUserCongr` / `simpAppUsingCongr`).
 use super::*;
 
-enum CongrArgStrategy<'a, 'b> {
+pub(super) enum CongrArgStrategy<'a, 'b> {
     Simp {
         rules: &'b [SimpRule<'a>],
         post_index: Option<&'b PostRuleIndex>,
@@ -31,6 +31,11 @@ impl Context {
                 .extension(&crate::congr::journal_name())
                 .is_some_and(|ext| !ext.is_empty())
             || self.decide_const_name().is_some()
+            || self.txn.env.contains(&Name::from_components(["ite_congr"]))
+            || self
+                .txn
+                .env
+                .contains(&Name::from_components(["dite_congr"]))
     }
 
     pub(in crate::source::tactics) fn active_congr_theorems(
@@ -80,7 +85,60 @@ impl Context {
                 entries.push(entry.clone());
             }
         }
+        // Standard `@[congr]` theorems from `Init.SimpLemmas` for `ite`/`dite`,
+        // ensuring `simp only` rewrites inside `if` conditions even when imported
+        // `.olean`s do not carry the `congr` extension journal.
+        for (thm, target_fn) in [("ite_congr", "ite"), ("dite_congr", "dite")] {
+            let theorem = Name::from_components([thm]);
+            let target_fn = Name::from_components([target_fn]);
+            if self.txn.env.contains(&theorem)
+                && self.txn.env.contains(&target_fn)
+                && !entries.iter().any(|entry| entry.theorem == theorem)
+            {
+                entries.push(scope::congr::CongrEntry {
+                    theorem,
+                    target_fn,
+                    arity: 5,
+                    hypotheses_pos: Vec::new(),
+                    priority: 1000,
+                });
+            }
+        }
         Ok(entries)
+    }
+
+    /// Try one rewrite step on `current` using any registered `@[congr]`
+    /// theorem (including built-in `decide` subsingleton-instance congruence).
+    pub(super) fn simp_congr_theorem_expr_step(
+        &mut self,
+        current: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+    ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+        if !self.has_any_congr_theorems() || current.has_expr_mvar() || current.has_level_mvar() {
+            return Ok(None);
+        }
+        let strategy = CongrArgStrategy::Simp { rules, post_index };
+        let found = match self.simp_congr_theorem_expr(current, &strategy)? {
+            Some(found) => Some(found),
+            None => self
+                .simp_congr_theorem_binder(current, &strategy)?
+                .map(|evidence| (evidence, current.clone())),
+        };
+        let Some((evidence, occurrence)) = found else {
+            return Ok(None);
+        };
+        let before = self.rewrite_trial();
+        match self.conv_congr_arg_step(current, evidence, &occurrence, false, false) {
+            Ok((next, step)) => Ok(Some((next, step))),
+            Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                TacticError::RewriteNoMatch,
+            ))) => {
+                self.restore_simp_trial(before);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Try one rewrite step on `goal.target` using any registered `@[congr]`
@@ -125,7 +183,13 @@ impl Context {
         if target.has_expr_mvar() || target.has_level_mvar() {
             return Ok(None);
         }
-        let Some((evidence, occurrence)) = self.simp_congr_theorem_expr(&target, strategy)? else {
+        let found = match self.simp_congr_theorem_expr(&target, strategy)? {
+            Some(found) => Some(found),
+            None => self
+                .simp_congr_theorem_binder(&target, strategy)?
+                .map(|evidence| (evidence, target.clone())),
+        };
+        let Some((evidence, occurrence)) = found else {
             return Ok(None);
         };
         match self.rewrite_transport(goal, evidence, &occurrence, false, false) {
@@ -137,14 +201,80 @@ impl Context {
         }
     }
 
-    fn simp_congr_theorem_expr(
+    /// Fast pre-check before cloning a speculative trial to test `@[congr]`
+    /// theorems on an opened binder body: returns `false` when no custom
+    /// `@[congr]` theorems are active and `target` contains no closed
+    /// `ite`/`dite`/`decide` application that built-in congruence can fire on.
+    pub(super) fn has_open_congr_candidate(
+        &mut self,
+        target: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !self.has_any_congr_theorems() || target.has_expr_mvar() || target.has_level_mvar() {
+            return Ok(false);
+        }
+        if !self.source_scope.congr_theorems.is_empty()
+            || self
+                .txn
+                .env
+                .extension(&crate::congr::journal_name())
+                .is_some_and(|ext| !ext.is_empty())
+        {
+            return Ok(true);
+        }
+        let ite_name = Name::from_components(["ite"]);
+        let dite_name = Name::from_components(["dite"]);
+        let decidable_decide = Name::from_components(["Decidable", "decide"]);
+        let plain_decide = Name::from_components(["decide"]);
+        let mut pending = vec![target];
+        let mut visited = HashSet::new();
+        while let Some(sub) = pending.pop() {
+            self.tick()?;
+            if !visited.insert(sub.allocation_identity()) {
+                continue;
+            }
+            if !sub.has_loose_bvars() {
+                let (head, args) = simp_key_spine(sub);
+                if let ExprNode::Const { name, .. } = head.node()
+                    && (((*name == ite_name || *name == dite_name) && args.len() == 5)
+                        || ((*name == decidable_decide || *name == plain_decide)
+                            && args.len() == 2))
+                {
+                    return Ok(true);
+                }
+            }
+            for child in self.simp_visited_children(sub).into_iter().rev() {
+                pending.push(child);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Try registered `@[congr]` theorems (and built-in `decide` subsingleton
+    /// congruence) on a closed expression `target` in the current local context
+    /// (for example an opened binder body inside `binders.rs`).
+    pub(super) fn simp_congr_theorem_open_expr(
+        &mut self,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+    ) -> Result<Option<(Typed, Expr)>, NatDefinitionElabError> {
+        if !self.has_any_congr_theorems() || target.has_expr_mvar() || target.has_level_mvar() {
+            return Ok(None);
+        }
+        self.simp_congr_theorem_expr(target, &CongrArgStrategy::Simp { rules, post_index })
+    }
+
+    pub(super) fn simp_congr_theorem_expr(
         &mut self,
         target: &Expr,
         strategy: &CongrArgStrategy<'_, '_>,
     ) -> Result<Option<(Typed, Expr)>, NatDefinitionElabError> {
         let entries = self.active_congr_theorems()?;
-        let decide_name = self.decide_const_name();
-        if entries.is_empty() && decide_name.is_none() {
+        let decidable_decide = Name::from_components(["Decidable", "decide"]);
+        let plain_decide = Name::from_components(["decide"]);
+        let has_decidable_decide = self.txn.env.contains(&decidable_decide);
+        let has_plain_decide = self.txn.env.contains(&plain_decide);
+        if entries.is_empty() && !has_decidable_decide && !has_plain_decide {
             return Ok(None);
         }
         let mut pending = vec![target];
@@ -175,16 +305,12 @@ impl Context {
                             }
                         }
                     }
-                    if let Some(decide_name) = &decide_name
-                        && name == decide_name
+                    let is_decide = (has_decidable_decide && *name == decidable_decide)
+                        || (has_plain_decide && *name == plain_decide);
+                    if is_decide
                         && args.len() == 2
-                        && let Some(evidence) = self.try_decide_congr_at_node(
-                            decide_name,
-                            sub,
-                            args[0],
-                            args[1],
-                            strategy,
-                        )?
+                        && let Some(evidence) =
+                            self.try_decide_congr_at_node(name, sub, args[0], args[1], strategy)?
                     {
                         return Ok(Some((evidence, sub.clone())));
                     }
@@ -784,67 +910,148 @@ impl Context {
                         trial.txn.lctx = saved_lctx;
                         return Ok(None);
                     };
-                    if trial.txn.mvars.is_assigned(rhs_fn_id) || rhs_args.len() != y_locals.len() {
+                    if trial.txn.mvars.is_assigned(rhs_fn_id) {
                         trial.txn.lctx = saved_lctx;
                         return Ok(None);
                     }
-                    // Verify `x_rhs` applies `rhs_fn_id` to `y_locals` in exact order.
-                    for (arg, local) in rhs_args.iter().zip(&y_locals) {
-                        if !matches!(arg.node(), ExprNode::FVar { id } if *id == local.id) {
-                            trial.txn.lctx = saved_lctx;
-                            return Ok(None);
-                        }
-                    }
-                    let mut rhs_fn_val = x_lhs.clone();
-                    let mut hyp_proof = if hyp_is_iff {
-                        trial.congr_iff_refl(&x_lhs)?
-                    } else {
-                        let Some((level, alpha, _, _)) = eq_parts else {
-                            trial.txn.lctx = saved_lctx;
-                            return Ok(None);
+                    if rhs_args.is_empty() {
+                        // Non-dependent contextual hypothesis (e.g. `ite_congr`'s
+                        // `h₂ : c → x = ?u` / `h₃ : ¬c → y = ?v`): `?u` lives in
+                        // `saved_lctx` without taking `y_locals`, while `hyp_proof`
+                        // abstracts over `y_locals`.
+                        trial.txn.lctx = saved_lctx;
+                        let rewritten = if !x_lhs.has_expr_mvar() && !x_lhs.has_level_mvar() {
+                            match strategy {
+                                CongrArgStrategy::Simp { rules, post_index } => {
+                                    trial.simp_congr_arg_step(&x_lhs, rules, *post_index)?
+                                }
+                                CongrArgStrategy::Direct {
+                                    occurrence,
+                                    eq_rule,
+                                } => {
+                                    trial.simp_congr_direct_arg_step(&x_lhs, occurrence, eq_rule)?
+                                }
+                            }
+                        } else {
+                            None
                         };
-                        app(
-                            Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
-                            [alpha, x_lhs.clone()],
-                        )
-                    };
-                    for local in y_locals.iter().rev() {
-                        let domain = trial.instantiate(&local.type_)?;
-                        rhs_fn_val = rhs_fn_val
-                            .abstract_fvar(&local.id, 0)
-                            .map_err(|_| failure(SourceInferenceError::Scope))?;
-                        rhs_fn_val = Expr::lam(
-                            local.user_name.clone(),
-                            domain.clone(),
-                            rhs_fn_val,
-                            local.binder_info,
-                        );
-                        hyp_proof = hyp_proof
-                            .abstract_fvar(&local.id, 0)
-                            .map_err(|_| failure(SourceInferenceError::Scope))?;
-                        hyp_proof = Expr::lam(
-                            local.user_name.clone(),
-                            domain,
-                            hyp_proof,
-                            local.binder_info,
-                        );
-                    }
-                    trial.txn.lctx = saved_lctx;
-                    let mut budget = UnificationBudget::new(trial.kernel);
-                    budget.transparency = UnificationTransparency::Default;
-                    if let Err(err) = trial.txn.unify_many_with(
-                        &[
-                            (Expr::mvar(rhs_fn_id.clone()), rhs_fn_val),
-                            (Expr::mvar(param_id.clone()), hyp_proof),
-                        ],
-                        budget,
-                        &|| false,
-                    ) {
-                        let wrapped = failure(SourceInferenceError::Unification(Box::new(err)));
-                        if Self::rewrite_nonmatch(&wrapped) {
+                        let (rhs_val, mut hyp_proof) = if let Some((new_lhs, eq_proof)) = rewritten
+                        {
+                            any_changed = true;
+                            let proof = if hyp_is_iff {
+                                trial.congr_eq_to_iff(&x_lhs, &new_lhs, eq_proof)?
+                            } else {
+                                eq_proof
+                            };
+                            (new_lhs, proof)
+                        } else {
+                            let proof = if hyp_is_iff {
+                                trial.congr_iff_refl(&x_lhs)?
+                            } else {
+                                let Some((level, alpha, _, _)) = eq_parts else {
+                                    return Ok(None);
+                                };
+                                app(
+                                    Expr::const_(
+                                        Name::from_components(["Eq", "refl"]),
+                                        vec![level],
+                                    ),
+                                    [alpha, x_lhs.clone()],
+                                )
+                            };
+                            (x_lhs, proof)
+                        };
+                        for local in y_locals.iter().rev() {
+                            let domain = trial.instantiate(&local.type_)?;
+                            hyp_proof = hyp_proof
+                                .abstract_fvar(&local.id, 0)
+                                .map_err(|_| failure(SourceInferenceError::Scope))?;
+                            hyp_proof = Expr::lam(
+                                local.user_name.clone(),
+                                domain,
+                                hyp_proof,
+                                local.binder_info,
+                            );
+                        }
+                        let mut budget = UnificationBudget::new(trial.kernel);
+                        budget.transparency = UnificationTransparency::Default;
+                        if let Err(err) = trial.txn.unify_many_with(
+                            &[
+                                (Expr::mvar(rhs_fn_id.clone()), rhs_val),
+                                (Expr::mvar(param_id.clone()), hyp_proof),
+                            ],
+                            budget,
+                            &|| false,
+                        ) {
+                            let wrapped = failure(SourceInferenceError::Unification(Box::new(err)));
+                            if Self::rewrite_nonmatch(&wrapped) {
+                                return Ok(None);
+                            }
+                            return Err(wrapped);
+                        }
+                    } else {
+                        if rhs_args.len() != y_locals.len() {
+                            trial.txn.lctx = saved_lctx;
                             return Ok(None);
                         }
-                        return Err(wrapped);
+                        // Verify `x_rhs` applies `rhs_fn_id` to `y_locals` in exact order.
+                        for (arg, local) in rhs_args.iter().zip(&y_locals) {
+                            if !matches!(arg.node(), ExprNode::FVar { id } if *id == local.id) {
+                                trial.txn.lctx = saved_lctx;
+                                return Ok(None);
+                            }
+                        }
+                        let mut rhs_fn_val = x_lhs.clone();
+                        let mut hyp_proof = if hyp_is_iff {
+                            trial.congr_iff_refl(&x_lhs)?
+                        } else {
+                            let Some((level, alpha, _, _)) = eq_parts else {
+                                trial.txn.lctx = saved_lctx;
+                                return Ok(None);
+                            };
+                            app(
+                                Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
+                                [alpha, x_lhs.clone()],
+                            )
+                        };
+                        for local in y_locals.iter().rev() {
+                            let domain = trial.instantiate(&local.type_)?;
+                            rhs_fn_val = rhs_fn_val
+                                .abstract_fvar(&local.id, 0)
+                                .map_err(|_| failure(SourceInferenceError::Scope))?;
+                            rhs_fn_val = Expr::lam(
+                                local.user_name.clone(),
+                                domain.clone(),
+                                rhs_fn_val,
+                                local.binder_info,
+                            );
+                            hyp_proof = hyp_proof
+                                .abstract_fvar(&local.id, 0)
+                                .map_err(|_| failure(SourceInferenceError::Scope))?;
+                            hyp_proof = Expr::lam(
+                                local.user_name.clone(),
+                                domain,
+                                hyp_proof,
+                                local.binder_info,
+                            );
+                        }
+                        trial.txn.lctx = saved_lctx;
+                        let mut budget = UnificationBudget::new(trial.kernel);
+                        budget.transparency = UnificationTransparency::Default;
+                        if let Err(err) = trial.txn.unify_many_with(
+                            &[
+                                (Expr::mvar(rhs_fn_id.clone()), rhs_fn_val),
+                                (Expr::mvar(param_id.clone()), hyp_proof),
+                            ],
+                            budget,
+                            &|| false,
+                        ) {
+                            let wrapped = failure(SourceInferenceError::Unification(Box::new(err)));
+                            if Self::rewrite_nonmatch(&wrapped) {
+                                return Ok(None);
+                            }
+                            return Err(wrapped);
+                        }
                     }
                 }
             }
@@ -1004,12 +1211,16 @@ impl Context {
             match self.simp_post_node_first_expr(arg, rules, rules, index, true)? {
                 NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
                     let evidence = self.equivalence_rewrite_rule(evidence)?;
-                    let (next, eq) =
-                        self.simp_occurrence_equality(arg, &occurrence, evidence, reverse)?;
-                    if !self.rewrite_same(arg, &next)? {
-                        return Ok(Some((next, eq.value)));
+                    match self.simp_occurrence_equality(arg, &occurrence, evidence, reverse) {
+                        Ok((next, eq)) if !self.rewrite_same(arg, &next)? => {
+                            return Ok(Some((next, eq.value)));
+                        }
+                        Ok(_)
+                        | Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                            TacticError::RewriteNoMatch | TacticError::ApplyMismatch,
+                        ))) => self.restore_simp_trial(before),
+                        Err(error) => return Err(error),
                     }
-                    self.restore_simp_trial(before);
                 }
                 NodeFirstExpr::NoClosedMatch => {
                     self.restore_simp_trial(before);
@@ -1043,10 +1254,15 @@ impl Context {
                     self.simp_rule_evidence(arg, rule, rules, None, false)?
                 {
                     let evidence = self.equivalence_rewrite_rule(evidence)?;
-                    let (next, eq) =
-                        self.simp_occurrence_equality(arg, &occurrence, evidence, reverse)?;
-                    if !self.rewrite_same(arg, &next)? {
-                        return Ok(Some((next, eq.value)));
+                    match self.simp_occurrence_equality(arg, &occurrence, evidence, reverse) {
+                        Ok((next, eq)) if !self.rewrite_same(arg, &next)? => {
+                            return Ok(Some((next, eq.value)));
+                        }
+                        Ok(_)
+                        | Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                            TacticError::RewriteNoMatch | TacticError::ApplyMismatch,
+                        ))) => {}
+                        Err(error) => return Err(error),
                     }
                 }
                 self.restore_simp_trial(before);

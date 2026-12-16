@@ -96,6 +96,12 @@ pub struct UnificationBudget {
     /// `UnificationBudget::new` so bare-alias validation tests exercise universal
     /// generalization; enabled by source elaboration.
     pub infer_alias_levels: bool,
+    /// Defer structure eta against a delta-unfoldable neutral during the
+    /// speculative `Abbreviations` pre-pass when a `Default` retry will follow,
+    /// matching Lean 4's `isDefEqDelta` before `isDefEqEtaStruct` order
+    /// (`Lean/Meta/ExprDefEq.lean:2422-2428`) so definitions such as `Fin.last n`
+    /// unfold to `⟨n, ...⟩` rather than assigning `?j := (Fin.last n).1`.
+    pub defer_delta_record_eta: bool,
     /// A separate, caller-calibrated bound for each assignment's K1 check.
     pub kernel: Budget,
 }
@@ -120,6 +126,7 @@ impl UnificationBudget {
             solve_self_max: false,
             univ_approx: false,
             infer_alias_levels: false,
+            defer_delta_record_eta: false,
             kernel,
         }
     }
@@ -850,6 +857,7 @@ struct Engine<'a> {
     /// to the enclosing `try_congruence_equations_inner` call so failing later
     /// argument groups roll back without paying wasted K1 validation work.
     defer_congruence_checks: bool,
+    k_proof_irrelevance_depth: u8,
 }
 
 pub(super) struct PatternCandidate {
@@ -3494,6 +3502,7 @@ impl ElabTxn {
             work_lctx_validated: false,
             postponed_levels: None,
             defer_congruence_checks: false,
+            k_proof_irrelevance_depth: 0,
         }
     }
 

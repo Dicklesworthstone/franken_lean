@@ -46,7 +46,8 @@ impl Context {
     /// theorem and a local never unfold.
     pub(super) fn simp_rule_may_unfold(&self, rule: &SimpRule<'_>) -> bool {
         match rule {
-            SimpRule::Explicit(_) | SimpRule::AutoUnfold(_) => true,
+            SimpRule::Explicit(rule) => rule.preelaborated.is_none(),
+            SimpRule::AutoUnfold(_) => true,
             SimpRule::Local(_)
             | SimpRule::Discharger(_)
             | SimpRule::Ac
@@ -75,7 +76,11 @@ impl Context {
         match rule {
             SimpRule::AutoUnfold(policy) => Ok(Some(Selection::Automatic(Arc::clone(policy)))),
             SimpRule::Explicit(rule) => {
-                self.simp_unfold_selection_for_term(rule.syntax, rule.reverse)
+                if rule.preelaborated.is_some() {
+                    Ok(None)
+                } else {
+                    self.simp_unfold_selection_for_term(rule.syntax, rule.reverse)
+                }
             }
             SimpRule::Local(_)
             | SimpRule::Discharger(_)
@@ -561,12 +566,715 @@ impl Context {
         root: &Expr,
         selection: Option<&Selection>,
     ) -> Result<Expr, NatDefinitionElabError> {
-        self.unfold_selected_recording(root, selection, None)
+        self.unfold_selected_recording(root, selection, None, None, false)
     }
 
-    /// A structural unfolding need not be a conversion. Keep the original
-    /// applications selected by the walk so that proof reconstruction visits
-    /// neither an inner call nor a recursive call exposed by this step.
+    fn is_wf_unfoldable_definition(
+        &mut self,
+        definition: &DefinitionVal,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if definition.safety != DefinitionSafety::Safe {
+            return Ok(false);
+        }
+        let mut body = &definition.value;
+        let mut lam_count = 0usize;
+        while let ExprNode::Lam { body: inner, .. } = body.node() {
+            self.tick()?;
+            lam_count += 1;
+            body = inner;
+        }
+        if lam_count == 0 {
+            return Ok(false);
+        }
+        let (head, args) = simp_key_spine(body);
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(false);
+        };
+        if (*name == Name::from_components(["WellFounded", "Nat", "fix"])
+            || *name == Name::from_components(["WellFounded", "fix"]))
+            && !args.is_empty()
+        {
+            return Ok(true);
+        }
+        let unary_name = Name::str(definition.base.name.clone(), "_unary");
+        if *name == unary_name
+            && !args.is_empty()
+            && let Some(ConstantInfo::Defn(helper)) = self.txn.env.find(&unary_name).cloned()
+        {
+            return self.uses_well_founded_recursion(&helper.value);
+        }
+        Ok(false)
+    }
+
+    fn admitted_eq_def(
+        &mut self,
+        name: &Name,
+        definition: &DefinitionVal,
+    ) -> Result<Option<(fln_env::constants::TheoremVal, usize)>, NatDefinitionElabError> {
+        let eq_def_name = Name::str(name.clone(), "eq_def");
+        let Some(ConstantInfo::Thm(theorem)) = self.txn.env.find(&eq_def_name).cloned() else {
+            return Ok(None);
+        };
+        if theorem.base.level_params != definition.base.level_params {
+            return Ok(None);
+        }
+        let expected_levels: Vec<Level> = definition
+            .base
+            .level_params
+            .iter()
+            .cloned()
+            .map(Level::param)
+            .collect();
+        let mut cursor = &theorem.base.type_;
+        let mut arity = 0usize;
+        while let ExprNode::ForallE { body, .. } = cursor.node() {
+            self.tick()?;
+            arity += 1;
+            cursor = body;
+        }
+        let Some((_, _, lhs, _)) = equality_target(cursor) else {
+            return Ok(None);
+        };
+        let (lhs_head, lhs_args) = simp_key_spine(&lhs);
+        if !matches!(
+            lhs_head.node(),
+            ExprNode::Const { name: head_name, levels }
+                if head_name == name && levels == &expected_levels
+        ) || lhs_args.len() != arity
+        {
+            return Ok(None);
+        }
+        for (index, arg) in lhs_args.iter().enumerate() {
+            let expected_idx = u32::try_from(arity - 1 - index).ok();
+            if !matches!(arg.node(), ExprNode::BVar { idx } if Some(*idx) == expected_idx) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((theorem, arity)))
+    }
+
+    fn uses_well_founded_recursion(
+        &mut self,
+        value: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let wf_fix = Name::from_components(["WellFounded", "fix"]);
+        let wf_nat_fix = Name::from_components(["WellFounded", "Nat", "fix"]);
+        let wf_rec = Name::from_components(["WellFounded", "wfRecursion"]);
+        let acc_rec = Name::from_components(["Acc", "rec"]);
+        let mut seen = HashSet::new();
+        let mut pending = vec![value];
+        while let Some(term) = pending.pop() {
+            if !seen.insert(term.allocation_identity()) {
+                continue;
+            }
+            self.tick()?;
+            match term.node() {
+                ExprNode::Const { name, .. }
+                    if *name == wf_fix
+                        || *name == wf_nat_fix
+                        || *name == wf_rec
+                        || *name == acc_rec =>
+                {
+                    return Ok(true);
+                }
+                ExprNode::App { f, a } => pending.extend([f, a]),
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => pending.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => pending.extend([type_, value, body]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn eq_def_expansion(
+        &mut self,
+        call: &Expr,
+        definition: &DefinitionVal,
+        eq_def: &fln_env::constants::TheoremVal,
+        arity: usize,
+    ) -> Result<Option<StructuralExpansion>, NatDefinitionElabError> {
+        let (head, arguments) = simp_key_spine(call);
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
+        if name != &definition.base.name
+            || levels.len() != eq_def.base.level_params.len()
+            || arguments.len() != arity
+        {
+            return Ok(None);
+        }
+        if call.has_loose_bvars() {
+            let unfold_name = Name::str(name.clone(), "eq_unfold");
+            let Some(ConstantInfo::Thm(unfold_thm)) = self.txn.env.find(&unfold_name).cloned()
+            else {
+                return Ok(None);
+            };
+            if unfold_thm.base.level_params != eq_def.base.level_params {
+                return Ok(None);
+            }
+            let inst_type = self.instantiate_params(
+                &unfold_thm.base.type_,
+                &unfold_thm.base.level_params,
+                levels,
+            )?;
+            let Some((_, _, lhs, rhs)) = equality_target(&inst_type) else {
+                return Ok(None);
+            };
+            if !self.rewrite_same(&lhs, head)? {
+                return Ok(None);
+            }
+            let applied = arguments.into_iter().cloned().fold(rhs, Expr::app);
+            let expanded = self.simp_beta_zeta(&applied)?;
+            return Ok(Some(StructuralExpansion {
+                call: call.clone(),
+                expanded,
+                equation: Some(Typed {
+                    value: Expr::const_(unfold_name, levels.clone()),
+                    type_: inst_type,
+                }),
+            }));
+        }
+        let mut rule_type =
+            self.instantiate_params(&eq_def.base.type_, &eq_def.base.level_params, levels)?;
+        let mut rule_value = Expr::const_(eq_def.base.name.clone(), levels.clone());
+        for argument in arguments {
+            self.tick()?;
+            let ExprNode::ForallE { body, .. } = rule_type.node() else {
+                return Ok(None);
+            };
+            rule_type = self.substitute(body, argument)?;
+            rule_value = Expr::app(rule_value, argument.clone());
+        }
+        let Some((_, _, lhs, rhs)) = equality_target(&rule_type) else {
+            return Ok(None);
+        };
+        if !self.rewrite_same(&lhs, call)? {
+            return Ok(None);
+        }
+        let expanded = self.simp_beta_zeta(&rhs)?;
+        Ok(Some(StructuralExpansion {
+            call: call.clone(),
+            expanded,
+            equation: Some(Typed {
+                value: rule_value,
+                type_: rule_type,
+            }),
+        }))
+    }
+
+    fn extract_wf_packed_projections(
+        expr: &Expr,
+        base: &Expr,
+        lam_count: usize,
+        out: &mut HashMap<usize, Expr>,
+    ) -> bool {
+        match expr.node() {
+            ExprNode::BVar { idx } => {
+                let Some(param) = lam_count.checked_sub(1 + (*idx as usize)) else {
+                    return false;
+                };
+                out.insert(param, base.clone());
+                true
+            }
+            _ => {
+                let (head, args) = simp_key_spine(expr);
+                let ExprNode::Const { name, .. } = head.node() else {
+                    return false;
+                };
+                let (struct_name, fields): (Name, &[&Expr]) =
+                    if *name == Name::from_components(["PSigma", "mk"]) && args.len() == 4 {
+                        (Name::from_components(["PSigma"]), &args[2..4])
+                    } else if *name == Name::from_components(["Prod", "mk"]) && args.len() == 4 {
+                        (Name::from_components(["Prod"]), &args[2..4])
+                    } else if *name == Name::from_components(["PProd", "mk"]) && args.len() == 4 {
+                        (Name::from_components(["PProd"]), &args[2..4])
+                    } else {
+                        return false;
+                    };
+                let fst = Expr::proj(struct_name.clone(), 0, base.clone());
+                let snd = Expr::proj(struct_name, 1, base.clone());
+                Self::extract_wf_packed_projections(fields[0], &fst, lam_count, out)
+                    && Self::extract_wf_packed_projections(fields[1], &snd, lam_count, out)
+            }
+        }
+    }
+
+    /// Normalize the RHS produced by `WellFounded.fix_eq` / `WellFounded.Nat.fix_eq`
+    /// after substituting the folded recursive callback: beta/iota/proj-reduce
+    /// (preserving `let`/`have` bindings so recursive results like `r + r` are
+    /// never duplicated), then collapse non-dependent `dite` into definitionally
+    /// equal `ite` once the erased termination proofs leave the condition proof
+    /// variable unused.
+    fn normalize_wf_unfolded_body(&mut self, root: &Expr) -> Result<Expr, NatDefinitionElabError> {
+        let saved_config = self.simp_reductions;
+        let saved_active = self.simp_active_reductions;
+        let preserve_lets = crate::source::reduce::SimpReductionConfig {
+            beta: true,
+            iota: true,
+            proj: true,
+            zeta: false,
+            zeta_have: false,
+            zeta_unused: false,
+            zeta_delta: false,
+        };
+        self.simp_reductions = Some(preserve_lets);
+        self.simp_active_reductions = Some(preserve_lets);
+        let result = self.normalize_wf_unfolded_node(root);
+        self.simp_reductions = saved_config;
+        self.simp_active_reductions = saved_active;
+        result
+    }
+
+    fn normalize_wf_unfolded_node(&mut self, expr: &Expr) -> Result<Expr, NatDefinitionElabError> {
+        self.tick()?;
+        let reduced =
+            self.reduce_source_core(expr, UnificationTransparency::Abbreviations, false)?;
+        let rebuilt = match reduced.node() {
+            ExprNode::App { f, a } => {
+                let nf = self.normalize_wf_unfolded_node(f)?;
+                let na = self.normalize_wf_unfolded_node(a)?;
+                let app = if nf.allocation_identity() == f.allocation_identity()
+                    && na.allocation_identity() == a.allocation_identity()
+                {
+                    reduced.clone()
+                } else {
+                    Expr::app(nf, na)
+                };
+                self.reduce_source_core(&app, UnificationTransparency::Abbreviations, false)?
+            }
+            ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let nt = self.normalize_wf_unfolded_node(binder_type)?;
+                let nb = self.normalize_wf_unfolded_node(body)?;
+                if nt.allocation_identity() == binder_type.allocation_identity()
+                    && nb.allocation_identity() == body.allocation_identity()
+                {
+                    reduced.clone()
+                } else {
+                    Expr::lam(binder_name.clone(), nt, nb, *binder_info)
+                }
+            }
+            ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let nt = self.normalize_wf_unfolded_node(binder_type)?;
+                let nb = self.normalize_wf_unfolded_node(body)?;
+                if nt.allocation_identity() == binder_type.allocation_identity()
+                    && nb.allocation_identity() == body.allocation_identity()
+                {
+                    reduced.clone()
+                } else {
+                    Expr::forall_e(binder_name.clone(), nt, nb, *binder_info)
+                }
+            }
+            ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                non_dep,
+            } => {
+                let nt = self.normalize_wf_unfolded_node(type_)?;
+                let nv = self.normalize_wf_unfolded_node(value)?;
+                let nb = self.normalize_wf_unfolded_node(body)?;
+                if nt.allocation_identity() == type_.allocation_identity()
+                    && nv.allocation_identity() == value.allocation_identity()
+                    && nb.allocation_identity() == body.allocation_identity()
+                {
+                    reduced.clone()
+                } else {
+                    Expr::let_e(decl_name.clone(), nt, nv, nb, *non_dep)
+                }
+            }
+            ExprNode::MData { data, expr } => {
+                let ne = self.normalize_wf_unfolded_node(expr)?;
+                if ne.allocation_identity() == expr.allocation_identity() {
+                    reduced.clone()
+                } else {
+                    Expr::mdata(data.clone(), ne)
+                }
+            }
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr,
+            } => {
+                let ne = self.normalize_wf_unfolded_node(expr)?;
+                let proj = if ne.allocation_identity() == expr.allocation_identity() {
+                    reduced.clone()
+                } else {
+                    Expr::proj(struct_name.clone(), *idx, ne)
+                };
+                self.reduce_source_core(&proj, UnificationTransparency::Abbreviations, false)?
+            }
+            _ => reduced,
+        };
+        // Collapse non-dependent `dite α c dec (fun _ => t) (fun _ => e)` into
+        // `ite α c dec t e` (`dite_eq_ite` is definitional `rfl`).
+        let (head, args) = simp_key_spine(&rebuilt);
+        if let ExprNode::Const { name, levels } = head.node()
+            && *name == Name::from_components(["dite"])
+            && levels.len() == 1
+            && args.len() == 5
+            && self.txn.env.contains(&Name::from_components(["ite"]))
+            && let ExprNode::Lam { body: t_body, .. } = args[3].node()
+            && let ExprNode::Lam { body: e_body, .. } = args[4].node()
+            && !t_body.has_loose_bvar(0)
+            && !e_body.has_loose_bvar(0)
+        {
+            let dummy = Expr::sort(Level::zero());
+            let t_expr = self.substitute(t_body, &dummy)?;
+            let e_expr = self.substitute(e_body, &dummy)?;
+            let ite = [
+                args[0].clone(),
+                args[1].clone(),
+                args[2].clone(),
+                t_expr,
+                e_expr,
+            ]
+            .into_iter()
+            .fold(
+                Expr::const_(Name::from_components(["ite"]), levels.clone()),
+                Expr::app,
+            );
+            return Ok(ite);
+        }
+        Ok(rebuilt)
+    }
+
+    /// Synthesize a kernel-checked one-step unfolding equality proof for a
+    /// well-founded recursive definition (`WellFounded.Nat.fix` or
+    /// `WellFounded.fix`, direct or via a `f._unary` helper) using
+    /// `WellFounded.Nat.fix_eq` / `WellFounded.fix_eq`.
+    fn wf_unfold_call_proof(
+        &mut self,
+        definition: &DefinitionVal,
+        levels: &[Level],
+        arguments: &[Expr],
+        call: &Expr,
+    ) -> Result<Option<(Expr, Typed)>, NatDefinitionElabError> {
+        if definition.safety != DefinitionSafety::Safe
+            || definition.base.level_params.len() != levels.len()
+        {
+            return Ok(None);
+        }
+        let inst_value =
+            self.instantiate_params(&definition.value, &definition.base.level_params, levels)?;
+        let mut template = &inst_value;
+        let mut lam_count = 0usize;
+        while let ExprNode::Lam { body, .. } = template.node() {
+            self.tick()?;
+            lam_count += 1;
+            template = body;
+        }
+        if lam_count == 0 || arguments.len() != lam_count {
+            return Ok(None);
+        }
+        let y_var = Expr::bvar(1).map_err(|_| failure(SourceInferenceError::Scope))?;
+        let mut projections: HashMap<usize, Expr> = HashMap::new();
+        let (tpl_head, tpl_args) = simp_key_spine(template);
+        let unary_name = Name::str(definition.base.name.clone(), "_unary");
+        let is_unary = matches!(
+            tpl_head.node(),
+            ExprNode::Const { name, .. } if *name == unary_name
+        ) && !tpl_args.is_empty();
+        if is_unary {
+            let packed_tpl = tpl_args.last().expect("non-empty _unary args");
+            if !Self::extract_wf_packed_projections(packed_tpl, &y_var, lam_count, &mut projections)
+            {
+                return Ok(None);
+            }
+        } else if matches!(
+            tpl_head.node(),
+            ExprNode::Const { name, .. }
+                if *name == Name::from_components(["WellFounded", "Nat", "fix"])
+                    || *name == Name::from_components(["WellFounded", "fix"])
+        ) && let Some(packed_tpl) = tpl_args.last()
+        {
+            if !Self::extract_wf_packed_projections(packed_tpl, &y_var, lam_count, &mut projections)
+            {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+        if projections.is_empty() {
+            return Ok(None);
+        }
+        // Substitute the call arguments into the definition body (`template`
+        // lives under `lam_count` nested lambdas, so `arguments.last()` is
+        // `BVar(0)` and `arguments[0]` is `BVar(lam_count - 1)`).
+        let mut body = template.clone();
+        for arg in arguments.iter().rev() {
+            self.tick()?;
+            body = self.substitute(&body, arg)?;
+        }
+        // Unwrap `f._unary` if present to expose `WellFounded.(Nat.)fix`.
+        let fix_app = if is_unary {
+            let (body_head, body_args) = simp_key_spine(&body);
+            let ExprNode::Const {
+                name: helper_name,
+                levels: helper_levels,
+            } = body_head.node()
+            else {
+                return Ok(None);
+            };
+            let Some(ConstantInfo::Defn(helper_def)) = self.txn.env.find(helper_name).cloned()
+            else {
+                return Ok(None);
+            };
+            if helper_def.safety != DefinitionSafety::Safe
+                || helper_def.base.level_params.len() != helper_levels.len()
+            {
+                return Ok(None);
+            }
+            let mut helper_val = self.instantiate_params(
+                &helper_def.value,
+                &helper_def.base.level_params,
+                helper_levels,
+            )?;
+            for arg in body_args {
+                self.tick()?;
+                if let ExprNode::Lam { body: inner, .. } = helper_val.node() {
+                    helper_val = self.substitute(inner, arg)?;
+                } else {
+                    helper_val = Expr::app(helper_val, arg.clone());
+                }
+            }
+            helper_val
+        } else {
+            body
+        };
+        let (fix_head, fix_args) = simp_key_spine(&fix_app);
+        let ExprNode::Const {
+            name: fix_name,
+            levels: fix_levels,
+        } = fix_head.node()
+        else {
+            return Ok(None);
+        };
+        let (eq_thm_name, alpha_arg, motive_arg, step_arg, packed_arg) = if *fix_name
+            == Name::from_components(["WellFounded", "Nat", "fix"])
+            && fix_levels.len() == 2
+            && fix_args.len() == 5
+        {
+            (
+                Name::from_components(["WellFounded", "Nat", "fix_eq"]),
+                fix_args[0].clone(),
+                fix_args[1].clone(),
+                fix_args[3].clone(),
+                fix_args[4].clone(),
+            )
+        } else if *fix_name == Name::from_components(["WellFounded", "fix"])
+            && fix_levels.len() == 2
+            && fix_args.len() == 6
+        {
+            (
+                Name::from_components(["WellFounded", "fix_eq"]),
+                fix_args[0].clone(),
+                fix_args[1].clone(),
+                fix_args[4].clone(),
+                fix_args[5].clone(),
+            )
+        } else {
+            return Ok(None);
+        };
+        if !self.txn.env.contains(&eq_thm_name) {
+            return Ok(None);
+        }
+        let proof_value = fix_args
+            .into_iter()
+            .cloned()
+            .fold(Expr::const_(eq_thm_name, fix_levels.clone()), Expr::app);
+        let eq_type =
+            self.normalize_wf_unfolded_body(&Expr::app(motive_arg, packed_arg.clone()))?;
+        // Build the folded callback `fun (y : α) (_ : Prop) => f args_or_projs(y)`.
+        // Since `arguments` are closed (no loose BVars), they remain valid under
+        // the two lambda binders.
+        if arguments.iter().any(Expr::has_loose_bvars) {
+            return Ok(None);
+        }
+        let mut fold_body = Expr::const_(definition.base.name.clone(), levels.to_vec());
+        for (idx, arg) in arguments.iter().enumerate() {
+            let piece = projections
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| arg.clone());
+            fold_body = Expr::app(fold_body, piece);
+        }
+        let fold_cb = Expr::lam(
+            Name::str(Name::anonymous(), "y"),
+            alpha_arg,
+            Expr::lam(
+                Name::anonymous(),
+                Expr::sort(Level::zero()),
+                fold_body,
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        );
+        let raw_rhs = Expr::app(Expr::app(step_arg, packed_arg), fold_cb);
+        let unfolded_rhs = self.normalize_wf_unfolded_body(&raw_rhs)?;
+        let evidence = Typed {
+            type_: equality::equation(
+                fix_levels[1].clone(),
+                eq_type,
+                call.clone(),
+                unfolded_rhs.clone(),
+            ),
+            value: proof_value,
+        };
+        Ok(Some((unfolded_rhs, evidence)))
+    }
+
+    fn wf_unfold_expansion(
+        &mut self,
+        call: &Expr,
+        definition: &DefinitionVal,
+    ) -> Result<Option<StructuralExpansion>, NatDefinitionElabError> {
+        if call.has_loose_bvars() {
+            return Ok(None);
+        }
+        let (head, arguments) = simp_key_spine(call);
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
+        if name != &definition.base.name {
+            return Ok(None);
+        }
+        let args: Vec<Expr> = arguments.into_iter().cloned().collect();
+        let Some((unfolded_rhs, evidence)) =
+            self.wf_unfold_call_proof(definition, levels, &args, call)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(StructuralExpansion {
+            call: call.clone(),
+            expanded: unfolded_rhs,
+            equation: Some(evidence),
+        }))
+    }
+
+    /// Synthesize a closed `PreelaboratedSimpRule` (`∀ xs, f xs = rhs`) for a
+    /// monomorphic well-founded recursive definition passed explicitly to `simp [f]`.
+    pub(super) fn wf_unfold_simp_rule(
+        &mut self,
+        definition: &DefinitionVal,
+    ) -> Result<Option<Arc<PreelaboratedSimpRule>>, NatDefinitionElabError> {
+        if definition.safety != DefinitionSafety::Safe || !definition.base.level_params.is_empty() {
+            return Ok(None);
+        }
+        let mut lam_count = 0usize;
+        let mut cursor = &definition.value;
+        while let ExprNode::Lam { body, .. } = cursor.node() {
+            self.tick()?;
+            lam_count += 1;
+            cursor = body;
+        }
+        if lam_count == 0 {
+            return Ok(None);
+        }
+        let saved_lctx = self.txn.lctx.clone();
+        let result = (|| -> Result<Option<Arc<PreelaboratedSimpRule>>, NatDefinitionElabError> {
+            let mut binders = Vec::with_capacity(lam_count);
+            let mut fvar_args = Vec::with_capacity(lam_count);
+            let mut ty_cursor = definition.base.type_.clone();
+            for _ in 0..lam_count {
+                self.tick()?;
+                let reduced = self.whnf(&ty_cursor)?;
+                let ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } = reduced.node()
+                else {
+                    return Ok(None);
+                };
+                let id = FVarId(self.fresh_name()?);
+                self.txn.lctx.add_param(
+                    id.clone(),
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    *binder_info,
+                );
+                let fvar = Expr::fvar(id.clone());
+                ty_cursor = self.substitute(body, &fvar)?;
+                binders.push((id, binder_name.clone(), binder_type.clone(), *binder_info));
+                fvar_args.push(fvar);
+            }
+            let call = fvar_args.iter().cloned().fold(
+                Expr::const_(definition.base.name.clone(), Vec::new()),
+                Expr::app,
+            );
+            let Some((_, evidence)) =
+                self.wf_unfold_call_proof(definition, &[], &fvar_args, &call)?
+            else {
+                return Ok(None);
+            };
+            let mut thm_type = evidence.type_;
+            let mut thm_value = evidence.value;
+            for (id, binder_name, binder_type, binder_info) in binders.into_iter().rev() {
+                self.tick()?;
+                thm_type = Expr::forall_e(
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    thm_type
+                        .abstract_fvar(&id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    binder_info,
+                );
+                thm_value = Expr::lam(
+                    binder_name,
+                    binder_type,
+                    thm_value
+                        .abstract_fvar(&id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    binder_info,
+                );
+            }
+            let term = Typed {
+                type_: thm_type,
+                value: thm_value,
+            };
+            let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Reducibility(error),
+                )))
+            })?;
+            let mut keys = simp_type_keys(&self.txn.env, &table, &term.type_, false, true);
+            for key in keys.iter_mut().flatten() {
+                key.args.clear();
+            }
+            Ok(Some(Arc::new(PreelaboratedSimpRule {
+                term,
+                keys,
+                fvars: Vec::new(),
+            })))
+        })();
+        self.txn.lctx = saved_lctx;
+        result
+    }
+
+    /// A structural, `eq_def`-backed, or well-founded unfolding need not be a
+    /// conversion. Keep the original applications selected by the walk so that
+    /// proof reconstruction visits neither an inner call nor a recursive call
+    /// exposed by this step.
     pub(in crate::source::tactics) fn unfold_with_proof(
         &mut self,
         syntax: &Syntax,
@@ -575,11 +1283,28 @@ impl Context {
         let Syntax::Ident { val, .. } = syntax else {
             return Err(error(TacticError::MalformedScript));
         };
+        let mut eq_def_target = None;
+        let mut wf_target = false;
         let selected = if self.txn.lctx.find_by_user_name(val).is_none()
             && let Some(name) = self.resolve_source_name(val)?
-            && scope::structurally_recursive(&self.txn.env, &name)
         {
-            self.simp_unfold_selection_for_term(syntax, false)?
+            if scope::structurally_recursive(&self.txn.env, &name) {
+                self.simp_unfold_selection_for_term(syntax, false)?
+            } else if let Some(Selection::Global(definition)) =
+                self.simp_unfold_selection_for_term(syntax, false)?
+            {
+                if let Some(eq_def) = self.admitted_eq_def(&name, &definition)? {
+                    eq_def_target = Some(eq_def);
+                    Some(Selection::Global(definition))
+                } else if self.is_wf_unfoldable_definition(&definition)? {
+                    wf_target = true;
+                    Some(Selection::Global(definition))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -591,16 +1316,35 @@ impl Context {
         let name = &definition.base.name;
         let mut calls = Vec::new();
         let saved = std::mem::replace(&mut self.unfold_tactic, true);
-        let result = self.unfold_selected_recording(target, selected.as_ref(), Some(&mut calls));
+        let eq_def_ref = eq_def_target
+            .as_ref()
+            .map(|(theorem, arity)| (theorem, *arity));
+        let result = self.unfold_selected_recording(
+            target,
+            selected.as_ref(),
+            Some(&mut calls),
+            eq_def_ref,
+            wf_target,
+        );
         self.unfold_tactic = saved;
         let result = result?;
+        if calls.is_empty() && (eq_def_target.is_some() || wf_target) {
+            if !wf_target && !self.uses_well_founded_recursion(&definition.value)? {
+                let (delta_result, changed) =
+                    self.unfold_tactic_expression(std::slice::from_ref(syntax), target)?;
+                return Ok((delta_result, changed, None));
+            }
+            return Ok((target.clone(), false, None));
+        }
         if self.simp_same_up_to_ascriptions(&result, target)? {
             return Ok((target.clone(), false, None));
         }
-        if !matches!(
-            self.kernel_conversion(target.clone(), result.clone(), true)?,
-            coercions::Conversion::Refuted(_)
-        ) {
+        if !wf_target
+            && !matches!(
+                self.kernel_conversion(target.clone(), result.clone(), true)?,
+                coercions::Conversion::Refuted(_)
+            )
+        {
             return Ok((result, true, None));
         }
 
@@ -634,7 +1378,8 @@ impl Context {
                 // The same open term can occur in more than one scope.
                 continue;
             }
-            if !call.has_loose_bvars()
+            if !wf_target
+                && !call.has_loose_bvars()
                 && slots.len() > 1
                 && self.coercion_kernel_eq(call.clone(), expanded.clone())?
             {
@@ -757,6 +1502,8 @@ impl Context {
         root: &Expr,
         selection: Option<&Selection>,
         mut calls: Option<&mut Vec<StructuralExpansion>>,
+        eq_def: Option<(&fln_env::constants::TheoremVal, usize)>,
+        wf_target: bool,
     ) -> Result<Expr, NatDefinitionElabError> {
         enum UnfoldTask<'a> {
             Visit {
@@ -826,7 +1573,13 @@ impl Context {
                         if !function_position
                             && let Some(calls) = calls.as_deref_mut()
                             && let Some(Selection::Global(definition)) = selection
-                            && let Some(item) = self.structural_expansion(term, definition)?
+                            && let Some(item) = match eq_def {
+                                Some((theorem, arity)) => {
+                                    self.eq_def_expansion(term, definition, theorem, arity)?
+                                }
+                                None if wf_target => self.wf_unfold_expansion(term, definition)?,
+                                None => self.structural_expansion(term, definition)?,
+                            }
                         {
                             done.insert(key, item.expanded.clone());
                             calls.push(item);

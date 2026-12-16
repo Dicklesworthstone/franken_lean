@@ -240,6 +240,116 @@ fn structural_matcher(
     Ok((args.len() == row.arity()).then(|| companion.value.clone()))
 }
 
+/// Companion `<f>._sunfold` for a structurally recursive definition without a
+/// top-level `match` (for example `if hi : ... then ... else match j with ...`
+/// in `Fin.reverseInduction.go`). Exposes only clean user-level bodies without
+/// compiler lowering auxiliaries (`_fln*`, `WellFounded.*`, `brecOn`, etc.).
+pub(super) fn structural_unfold_companion(
+    env: &Environment,
+    definition: &DefinitionVal,
+) -> Option<Expr> {
+    let name = Name::str(definition.base.name.clone(), "_sunfold");
+    let companion = safe_definition(env, &name)?;
+    if companion.base.type_ != definition.base.type_
+        || companion.base.level_params != definition.base.level_params
+    {
+        return None;
+    }
+    let mut pending = vec![&companion.value];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(expr) = pending.pop() {
+        if !seen.insert(expr.allocation_identity()) {
+            continue;
+        }
+        match expr.node() {
+            ExprNode::Const { name, .. } => {
+                let text = name.to_display_string();
+                if text.starts_with("_fln")
+                    || text.starts_with("WellFounded.")
+                    || (is_matcher_name(name) && !local_matcher(env, name))
+                    || matches!(
+                        name.leaf_view(),
+                        LeafView::Str(
+                            "brecOn"
+                                | "binductionOn"
+                                | "below"
+                                | "ibelow"
+                                | "_unary"
+                                | "_binary"
+                                | "_mutual"
+                                | "splitter"
+                        )
+                    )
+                {
+                    return None;
+                }
+            }
+            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => {
+                pending.extend([binder_type, body]);
+            }
+            ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                ..
+            } => {
+                if super::recursion::structural_obligation_parameters(decl_name).is_some() {
+                    return None;
+                }
+                pending.extend([type_, value, body]);
+            }
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            ExprNode::BVar { .. }
+            | ExprNode::FVar { .. }
+            | ExprNode::MVar { .. }
+            | ExprNode::Sort { .. }
+            | ExprNode::Lit { .. } => {}
+        }
+    }
+    Some(companion.value.clone())
+}
+
+/// If `expr` is an `Eq.rec` equality transport (`h ▸ e`, `subst.rs:691`) rather than a
+/// compiled `match` on `Eq`, return its application arguments so callers can traverse the
+/// arguments without treating the `Eq.rec` head as a compiled `match`.
+///
+/// `subst.rs::build_substitution_motive` constructs `fun (x : α) (h : Eq α a x) => P x`
+/// where the equality-proof binder `h` is non-anonymous and unused in `P`.
+/// `matching.rs::indexed_match_motive` always binds the major premise anonymously.
+pub(in crate::source) fn subst_eq_rec_args(expr: &Expr) -> Option<Vec<&Expr>> {
+    let mut args = Vec::new();
+    let mut head = expr;
+    while let ExprNode::App { f, a } = head.node() {
+        args.push(a);
+        head = f;
+    }
+    args.reverse();
+    if !matches!(
+        head.node(),
+        ExprNode::Const { name, .. } if *name == Name::from_components(["Eq", "rec"])
+    ) || args.len() < 6
+    {
+        return None;
+    }
+    let is_transport_motive = matches!(
+        args[2].node(),
+        ExprNode::Lam { body: inner, .. }
+            if matches!(
+                inner.node(),
+                ExprNode::Lam { binder_name, body, .. }
+                    if *binder_name == Name::from_components(["h"]) && !body.has_loose_bvar(0)
+            )
+    );
+    is_transport_motive.then_some(args)
+}
+
 /// A constant the value applies that makes it unsupported here.
 fn unsupported_reason(env: &Environment, declaration: &Name, value: &Expr) -> Option<Unsupported> {
     if super::scope::structurally_recursive(env, declaration) {
@@ -287,7 +397,13 @@ fn unsupported_reason(env: &Environment, declaration: &Name, value: &Expr) -> Op
                     return Some(Unsupported::Auxiliary(name.clone()));
                 }
             }
-            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::App { f, a } => {
+                if let Some(args) = subst_eq_rec_args(expr) {
+                    pending.extend(args);
+                } else {
+                    pending.extend([f, a]);
+                }
+            }
             ExprNode::Lam {
                 binder_name,
                 binder_type,
@@ -353,7 +469,13 @@ pub(super) fn compiled_match(env: &Environment, expr: &Expr) -> bool {
                     return true;
                 }
             }
-            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::App { f, a } => {
+                if let Some(args) = subst_eq_rec_args(expr) {
+                    pending.extend(args);
+                } else {
+                    pending.extend([f, a]);
+                }
+            }
             ExprNode::Lam {
                 binder_name,
                 binder_type,
@@ -390,7 +512,7 @@ pub(super) fn compiled_match(env: &Environment, expr: &Expr) -> bool {
     false
 }
 
-fn mentions_well_founded(expr: &Expr) -> bool {
+pub(super) fn mentions_well_founded(expr: &Expr) -> bool {
     let mut pending = vec![expr];
     let mut seen = std::collections::HashSet::new();
     while let Some(expr) = pending.pop() {
@@ -1566,7 +1688,11 @@ impl Context {
         let saved = self.txn.lctx.clone();
         let result = (|| {
             let telescope = self.equation_telescope(definition, companion)?;
-            let name = Name::str(definition.base.name.clone(), "eq_def");
+            let name = if suffix == Suffix::Equation {
+                equation_name(&definition.base.name, 1)
+            } else {
+                Name::str(definition.base.name.clone(), "eq_def")
+            };
             let rhs = cleanup_annotations(telescope.body.clone());
             let statement = self.equality(&telescope, rhs.clone());
             let type_ = self.close_locals(&telescope.locals, statement, true)?;
@@ -2052,6 +2178,11 @@ pub fn realize(
                     reason = Unsupported::MatchInStatement;
                 }
                 Some(_) => reason = Unsupported::MatchInStatement,
+                None if super::scope::structurally_recursive(env, &declaration) => {
+                    if let Some(companion) = structural_unfold_companion(env, &definition) {
+                        return context.structural_unfold(&definition, companion, suffix);
+                    }
+                }
                 None if reason == Unsupported::CompiledMatch => {
                     reason = Unsupported::UnrecordedMatch;
                 }

@@ -151,6 +151,13 @@ impl<'a> Queue<'a> {
         while let Some(argument) = self.arguments.pop() {
             context.tick()?;
             if !Self::handoff_expected_notation(context, &argument)? {
+                if context.allow_binder_postpone
+                    && let Some(blocker) = context
+                        .application_type_unavailable(&Expr::mvar(argument.blocker.id.clone()))?
+                {
+                    context.binder_suspension = Some(blocker);
+                    return Err(argument.blocker.problem);
+                }
                 context
                     .postponed_application_errors
                     .push(argument.blocker.problem);

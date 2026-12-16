@@ -254,6 +254,8 @@ pub(super) struct MatchPatterns<'a> {
     split_info: Option<KVMap>,
     /// Whether the `Nat.succ` alternative came from a written offset pattern `p + k`.
     pub(super) nat_offset_succ: bool,
+    /// Whether the `Nat.zero` alternative came from a written literal `0` pattern.
+    pub(super) nat_lit_zero: bool,
 }
 pub(super) enum MatchStart<'a> {
     Conditional(Box<ConditionalBuild<'a>>),
@@ -268,6 +270,7 @@ struct Branch<'a> {
     minor: usize,
     minor_type: Expr,
     nat_offset: bool,
+    nat_lit_zero: bool,
 }
 struct DirectMatch<'a> {
     body: Option<BranchBody<'a>>,
@@ -1451,6 +1454,7 @@ impl Context {
             order,
             split_info,
             nat_offset_succ,
+            nat_lit_zero,
         } = self.match_patterns(parts, name, &family.ctors, &family_type)?;
         let split_info = split_info.filter(|_| !recursive && rec.num_motives == 1);
         let fallback_position = order.len();
@@ -1503,6 +1507,7 @@ impl Context {
                 .copied()
                 .unwrap_or(fallback_position);
             let nat_offset = nat_offset_succ && rule.ctor == Name::from_components(["Nat", "succ"]);
+            let nat_lit_zero = nat_lit_zero && rule.ctor == Name::from_components(["Nat", "zero"]);
             branches.push((
                 position,
                 Branch {
@@ -1513,6 +1518,7 @@ impl Context {
                     minor: minor_index,
                     minor_type: minor.type_,
                     nat_offset,
+                    nat_lit_zero,
                 },
             ));
         }
@@ -1742,6 +1748,7 @@ impl Context {
                 order,
                 split_info: None,
                 nat_offset_succ: false,
+                nat_lit_zero: false,
             });
         }
         if let Some(nested) = parts.nested_anonymous {
@@ -1780,13 +1787,16 @@ impl Context {
                 order: vec![only],
                 split_info: None,
                 nat_offset_succ: false,
+                nat_lit_zero: false,
             });
         }
         let mut fallback = None;
         let mut order = Vec::new();
         let mut nat_offset_succ = false;
+        let mut nat_lit_zero = false;
         let offset_succ_head =
             patterns::identifier(Name::from_components(["_root_", "Nat", "succ"]));
+        let lit_zero_head = patterns::identifier(Name::from_components(["_root_", "Nat", "zero"]));
         for (index, syntax) in parts.alternatives.iter().enumerate() {
             self.tick()?;
             let alt = expect_node(
@@ -1811,6 +1821,12 @@ impl Context {
             {
                 nat_offset_succ = true;
                 (&offset_succ_head, &args[..1], None)
+            } else if let Syntax::Node { kind, args, .. } = pattern
+                && kind == &parser_kind(&["Term", "flnLitZero"])
+                && args.is_empty()
+            {
+                nat_lit_zero = true;
+                (&lit_zero_head, &[][..], None)
             } else if let Syntax::Node { kind, args, .. } = pattern
                 && kind == &parser_kind(&["Term", "matrixCtorPattern"])
             {
@@ -2105,6 +2121,7 @@ impl Context {
             order,
             split_info,
             nat_offset_succ,
+            nat_lit_zero,
         })
     }
 
@@ -2477,6 +2494,8 @@ impl Context {
         };
         let offset_ctor = if branch.nat_offset {
             self.nat_add_one_expr(&constructor)
+        } else if branch.nat_lit_zero {
+            self.nat_zero_expr()
         } else {
             None
         };

@@ -486,7 +486,11 @@ impl Engine<'_> {
                     } => {
                         let right = self.rebuild_application(head, args)?;
                         if !same_terms(&left, &right, &mut self.meter)? {
-                            if let Some(literal) = self
+                            if let Some((left_type, right_type)) =
+                                self.k_proof_irrelevance_types(&left, &right, locals)?
+                            {
+                                comparison.candidate.pending.push((left_type, right_type));
+                            } else if let Some(literal) = self
                                 .literal_constructor_equation(&left, &right)?
                                 .or(self.literal_constructor_equation(&right, &left)?)
                             {

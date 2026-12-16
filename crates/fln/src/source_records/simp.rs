@@ -69,6 +69,7 @@ impl Engine {
             local_ext: Vec::new(),
             local_custom_eliminators: Vec::new(),
             local_named_simp: Vec::new(),
+            local_simp: Vec::new(),
             congr_theorems: Vec::new(),
         };
         let mut equations = Vec::new();
@@ -294,10 +295,12 @@ impl Engine {
 
     /// Complete primary metadata and lifted helpers before adding equation
     /// receipts; stages that require a single primary cannot see synthetic rows.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_source_simp_batch(
         &self,
         mut batch: DeclarationBatchAdmission,
         registration: Option<(Name, u32, bool, bool)>,
+        local_registration: Option<(Name, u32, bool, bool)>,
         named: &[source_simp::named::Registration],
         scope: &SourceScope,
         options: &KVMap,
@@ -315,8 +318,11 @@ impl Engine {
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
         }
-        if let Some((name, priority, reverse, post)) = registration {
-            let name = if name.is_anonymous() {
+        let resolve_owner = |batch: &DeclarationBatchAdmission,
+                             name: Name,
+                             anonymous_detail: &'static str|
+         -> Result<Name, EngineExecutionError> {
+            if name.is_anonymous() {
                 // Anonymous instances have no source name to qualify. This
                 // batch still starts with the checked owner; auxiliary
                 // predecessors are prepended after its metadata is complete.
@@ -327,8 +333,8 @@ impl Engine {
                     .and_then(|admitted| declared_name(&admitted.declaration))
                     .cloned()
                     .ok_or(EngineExecutionError::UnexpectedPublication {
-                        detail: "anonymous simp registration requires a checked owner",
-                    })?
+                        detail: anonymous_detail,
+                    })
             } else {
                 scope.declaration_name(&name).map_err(|error| {
                     EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
@@ -336,8 +342,15 @@ impl Engine {
                             fln_elab::source::SourceInferenceError::NameScope(error),
                         ),
                     ))
-                })?
-            };
+                })
+            }
+        };
+        if let Some((name, priority, reverse, post)) = registration {
+            let name = resolve_owner(
+                &batch,
+                name,
+                "anonymous simp registration requires a checked owner",
+            )?;
             let checked = match batch.engine.apply_checked_source_simp(
                 &name,
                 Some((priority, reverse, post)),
@@ -352,6 +365,38 @@ impl Engine {
             };
             batch.engine = checked.engine;
             batch.admissions.extend(checked.admissions);
+        }
+        if let Some((name, priority, reverse, post)) = local_registration {
+            let name = resolve_owner(
+                &batch,
+                name,
+                "anonymous local simp registration requires a checked owner",
+            )?;
+            let checked = match batch.engine.apply_checked_source_simp(
+                &name,
+                Some((priority, reverse, post)),
+                false,
+                true,
+                options,
+                limits,
+            )? {
+                Outcome::Complete(checked) => checked,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            let mut rule = source_simp::SimpEntry {
+                declaration: name,
+                proof: None,
+                priority,
+                reverse,
+                post,
+                order: 0,
+            };
+            source_simp::export::normalize_selection(checked.engine.environment(), &mut rule)
+                .map_err(metadata_error)?;
+            batch.engine = checked.engine;
+            batch.admissions.extend(checked.admissions);
+            batch.local_simp.push(rule);
         }
         self.finish_source_named_simp_batch(batch, named, scope, options, limits)
     }
@@ -547,6 +592,7 @@ impl Engine {
             .finish_source_simp_batch(
                 admitted.into_batch(),
                 registration,
+                None,
                 named,
                 scope,
                 options,
