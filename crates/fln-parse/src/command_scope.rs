@@ -1496,12 +1496,7 @@ fn set_option_with_refusal(
             DataValue::OfNat(u64::from_str_radix(digits, radix).map_err(|_| bad(2))?)
         }
         TokenKind::Literal(LiteralKind::Str) => {
-            let inner = text
-                .strip_prefix('"')
-                .and_then(|rest| rest.strip_suffix('"'))
-                .filter(|inner| !inner.contains('\\'))
-                .ok_or_else(|| bad(2))?;
-            DataValue::OfString(inner.to_owned())
+            DataValue::OfString(fln_syntax::literal::decode_string(text).ok_or_else(|| bad(2))?)
         }
         _ => return Err(bad(2)),
     };
@@ -2664,7 +2659,25 @@ def after : Nat := 3
             ]
         );
 
-        // Not the pin's `optionValue`, a value past `u64`, a string with an escape, no value,
+        assert_eq!(
+            option("set_option o \"a\\nb\"").1,
+            DataValue::OfString("a\nb".into())
+        );
+        assert_eq!(
+            option(r##"set_option o r#"a\nb"#"##).1,
+            DataValue::OfString(r"a\nb".into())
+        );
+        // An invalid escape stops lexing before the operand. Leave the
+        // diagnostic to the command parser without applying a partial option.
+        let malformed = b"set_option o \"a\\qb\"";
+        let text = SourceText::from_utf8(malformed).unwrap();
+        assert!(matches!(
+            lex_for_scope(&SourceView::of(&text)).unwrap(),
+            ScopeLex::Refused { prefix, .. } if prefix.len() == 2
+        ));
+        assert_eq!(parse(malformed).unwrap(), None);
+
+        // Not the pin's optionValue, a value past u64, no value,
         // trailing tokens, and `in` without a command: each refused, none ignored.
         for source in [
             "set_option",
@@ -2672,7 +2685,6 @@ def after : Nat := 3
             "set_option o maybe",
             "set_option o 1.5",
             "set_option o 18446744073709551616",
-            "set_option o \"a\\nb\"",
             "set_option o true false",
             "set_option o true in",
             "set_option 3 true",

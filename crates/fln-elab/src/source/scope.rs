@@ -1298,6 +1298,18 @@ pub fn elaborate_definition_with_effects(
     super::definition_scoped_with_effects(syntax, env, kernel, scope)
 }
 
+/// Apply the same opaque-local checks used for equation types to a closed
+/// expression, without publishing any change to the declaration or its scope.
+/// A dependent let may remain when its body type cannot be reconstructed.
+pub fn let_to_have(
+    env: &Environment,
+    kernel: Budget,
+    value: &Expr,
+    level_params: &[Name],
+) -> Result<Expr, NatDefinitionElabError> {
+    Context::new(env, kernel).let_to_have(value, level_params)
+}
+
 /// An `#eval` candidate (a generated definition) with names resolved in `scope`. As for
 /// [`elaborate_definition`], only a candidate: the caller admits it like any other.
 pub fn elaborate_evaluation(

@@ -9,6 +9,14 @@ use fln_core::options::KVMap;
 /// The options the printer reads, each named for its `getPP*` reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PpOptions {
+    /// Width used by `OneLine.pretty` before assembling the enclosing message.
+    pub width: usize,
+    /// Keep only the first formatted line of each term or signature.
+    pub oneline: bool,
+    /// Choose the Unicode spelling of syntax with an ASCII alternative.
+    pub unicode: bool,
+    /// Ask the lambda delaborator for `↦`, subject to `pp.unicode`.
+    pub unicode_fun: bool,
     /// `getPPAll`.
     pub all: bool,
     /// `getPPExplicit`: applications in explicit mode, `@f a b`, with every argument.
@@ -17,6 +25,10 @@ pub struct PpOptions {
     pub universes: bool,
     /// `getPPMVars`: use names rather than placeholders for metavariables.
     pub mvars: bool,
+    /// Whether to name anonymous expression metavariables.
+    pub mvars_anonymous: bool,
+    /// `getPPMVarsLevels`: display universe level metavariable names.
+    pub mvars_levels: bool,
     /// `getPPProofs`: proofs inside a term shown rather than `⋯`.
     pub proofs: bool,
     /// Whether `pp.proofs` is set at all: `delabCore` turns it on for a term that is itself a
@@ -35,6 +47,8 @@ pub struct PpOptions {
     pub private_names: bool,
     /// `getPPFunBinderTypes`.
     pub fun_binder_types: bool,
+    /// `getPPPiBinderTypes`: show types on explicit universal binders.
+    pub pi_binder_types: bool,
     /// `getPPPiBinderNames`.
     pub pi_binder_names: bool,
     /// `getPPPiBinderNamesHygienic`.
@@ -87,12 +101,21 @@ impl PpOptions {
             options.get_bool(&Name::from_components(key.split('.')), default)
         };
         let all = get("pp.all", false);
+        let mvars = get("pp.mvars", true);
+        let anonymous = get("pp.mvars.anonymous", mvars);
         let numeric_types = get("pp.numericTypes", false);
+        let width = options.get_nat(&Name::from_components(["format", "width"]), 120);
         Self {
+            width: usize::try_from(width).unwrap_or(usize::MAX),
+            oneline: get("pp.oneline", false),
+            unicode: get("pp.unicode", true),
+            unicode_fun: get("pp.unicode.fun", false),
             all,
             explicit: get("pp.explicit", all),
             universes: get("pp.universes", all),
-            mvars: get("pp.mvars", true),
+            mvars,
+            mvars_anonymous: mvars && anonymous,
+            mvars_levels: get("pp.mvars.levels", anonymous),
             proofs: get("pp.proofs", all),
             proofs_set: options.contains(&Name::from_components(["pp", "proofs"])),
             coercions: get("pp.coercions", !all),
@@ -101,6 +124,7 @@ impl PpOptions {
             full_names: get("pp.fullNames", all),
             private_names: get("pp.privateNames", all),
             fun_binder_types: get("pp.funBinderTypes", all),
+            pi_binder_types: get("pp.piBinderTypes", true),
             pi_binder_names: get("pp.piBinderNames", all),
             pi_binder_names_hygienic: get("pp.piBinderNames.hygienic", false),
             foralls: get("pp.foralls", true),
@@ -152,6 +176,8 @@ mod tests {
         assert!(!all.coercions && !all.notation && !all.field_notation);
         assert!(!all.structure_instances && all.structure_instance_types && !all.match_);
         for pp in [default, all] {
+            assert_eq!(pp.width, 120);
+            assert!(!pp.oneline && pp.unicode && !pp.unicode_fun && pp.pi_binder_types);
             assert!(pp.motives_pi && !pp.motives_non_const && !pp.motives_all);
             assert!(pp.safe_shadowing);
         }

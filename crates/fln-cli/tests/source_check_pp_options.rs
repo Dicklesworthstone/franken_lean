@@ -4,8 +4,8 @@
 //! each holds only in its command's scope. An option combination the printer does not
 //! reproduce is refused, typed, rather than printed another way.
 //!
-//! Each program was run through the pinned `lean` v4.32.0 with the same header first
-//! (2026-10-25), and its output is compared with the pinned binary's again when that is present.
+//! Earlier examples record Lean v4.32.0. The one-line, Unicode and universal binder
+//! examples use v4.36.0. Each program is compared with the pinned binary when present.
 #![forbid(unsafe_code)]
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -605,6 +605,300 @@ fn upstream_safe_shadowing_guards_check_queries_and_match_bodies() {
             include_str!("../../../vendor/lean4-src/tests/elab/safeShadowing.lean"),
         ),
         "",
+    );
+}
+
+#[test]
+fn mistyped_options_report_the_value_and_recover_at_the_next_command() {
+    let Some(lib) = pinned_lib() else { return };
+    let root = workspace();
+    let source = r#"prelude
+set_option format.width false in
+#check Type
+set_option pp.oneline 1 in
+#check Type
+set_option pp.mvars "yes" in
+#check Prop
+set_option maxRecDepth true
+#check Type
+set_option pp.unicode "a\"b\\c\nd"
+#check Type
+"#;
+    let (code, stdout, stderr) = ours(&lib, &root, "BadTypes", source);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(stdout.matches("set_option value type mismatch").count(), 5);
+    assert_eq!(stdout.matches("Type : Type 1\n").count(), 4);
+    assert!(stdout.contains("Prop : Type\n"));
+    assert!(stdout.contains(r#""a\"b\\c\nd""#));
+    if let Some(expected) = pinned(&lib, &root, "BadTypes") {
+        assert_eq!((1, stdout), expected);
+    }
+}
+
+#[test]
+fn membership_reverses_operands_and_preserves_nested_precedence() {
+    prints_as_the_pin(
+        "Membership",
+        "prelude
+import Init.NotationExtra
+import Init.Data.List.Basic
+variable (a b : Nat) (xs : List Nat) (ps : List Prop)
+#check a ∈ xs
+#check a ∉ [b]
+#check Membership.mem xs a
+#check (a = b) ∈ ps
+#check (a ∈ xs) = (b ∈ xs)
+#check (a ∈ xs) ∈ ps
+#check a ∈ xs ++ [b] ∧ b ∈ [a]
+set_option pp.unicode false in
+#check a ∈ [b] → b ∈ xs
+set_option pp.notation false in
+#check a ∈ xs
+set_option pp.explicit true in
+#check a ∈ xs
+set_option format.width 8 in
+set_option pp.oneline true in
+#check a ∈ [a, b, a, b]
+",
+        "a ∈ xs : Prop
+¬a ∈ [b] : Prop
+a ∈ xs : Prop
+a = b ∈ ps : Prop
+(a ∈ xs) = (b ∈ xs) : Prop
+(a ∈ xs) ∈ ps : Prop
+a ∈ xs ++ [b] ∧ b ∈ [a] : Prop
+a ∈ [b] -> b ∈ xs : Prop
+Membership.mem xs a : Prop
+@Membership.mem Nat (List Nat) (@List.instMembership Nat) xs a : Prop
+a ∈ [...] : Prop
+",
+    );
+}
+
+#[test]
+fn anonymous_query_holes_keep_their_types_when_names_are_hidden() {
+    prints_as_the_pin(
+        "Holes",
+        "prelude
+#check _
+set_option pp.mvars false in
+#check _
+set_option pp.mvars.anonymous false in
+#check (_ : Prop)
+set_option pp.mvars false in
+set_option pp.mvars.anonymous true in
+#check fun x => x
+set_option pp.mvars.anonymous false in
+#check fun x => x
+set_option pp.mvars.levels false in
+#check fun x => x
+#check fun x => x
+#check _
+",
+        "?m.2 : ?m.1
+?_ : ?_
+?_ : Prop
+fun x => x : ?_ → ?_
+fun x => x : ?_ → ?_
+fun x => x : ?m.1 → ?m.1
+fun x => x : ?m.1 → ?m.1
+?m.2 : ?m.1
+",
+    );
+}
+
+#[test]
+fn upstream_oneline_guards_keep_whole_tokens_at_the_width_boundary() {
+    prints_as_the_pin(
+        "Oneline",
+        concat!(
+            "prelude\nimport Init.NotationExtra\nimport Init.Data.List.Basic\n",
+            include_str!("../../../vendor/lean4-src/tests/elab/ppOneline.lean"),
+        ),
+        "",
+    );
+}
+
+#[test]
+fn print_checks_let_dependence_without_changing_proofs_or_queries() {
+    prints_as_the_pin(
+        "Print",
+        "prelude
+import Init.Data.List.Basic
+set_option linter.unusedVariables false
+set_option linter.defProp false
+def exampleName (xx yy : Nat) : Nat := let z := xx + yy; z + 1
+#print exampleName
+def keep (a : Nat) : Nat := let x := a; x
+#print keep
+def boxed (a : Nat) : Nat := let x := a; let y := x + 1; x + y
+#print boxed
+def witnessed (n : Nat) : n = n := let h := Eq.refl n; h
+#print witnessed
+#check let x := 2; x
+#print boxed
+",
+        "def exampleName : Nat → Nat → Nat :=
+fun xx yy =>
+  have z := xx + yy;
+  z + 1
+def keep : Nat → Nat :=
+fun a =>
+  have x := a;
+  x
+def boxed : Nat → Nat :=
+fun a =>
+  have x := a;
+  have y := x + 1;
+  x + y
+def witnessed : ∀ (n : Nat), n = n :=
+fun n =>
+  let h := Eq.refl n;
+  h
+let x := 2;
+x : Nat
+def boxed : Nat → Nat :=
+fun a =>
+  have x := a;
+  have y := x + 1;
+  x + y
+",
+    );
+}
+
+#[test]
+fn one_line_applies_to_each_formatted_component_and_restores_width() {
+    prints_as_the_pin(
+        "Messages",
+        "prelude
+import Init.Data.List.Basic
+set_option linter.unusedVariables false
+set_option format.width 9 in
+#check fun x1 x2 x3 : Nat => x1 + x2 + x3
+set_option pp.oneline true
+set_option format.width 9 in
+#check Nat.add_comm
+set_option format.width 10 in
+#check @id
+def exampleName (xx yy : Nat) : Nat := let z := xx + yy; z + 1
+set_option format.width 10 in
+#print exampleName
+set_option format.width 0 in
+#check fun (x : Nat) => x
+set_option format.width 7 in
+#check let x := 1; x + x
+set_option format.width 8 in
+#check let x := 1; x + x
+set_option format.width 10 in
+#check let x := 1; x + x
+set_option format.width 11 in
+#check let x := 1; x + x
+set_option pp.letVarTypes true in
+set_option format.width 7 in
+#check let x := 1; x + x
+set_option pp.letVarTypes true in
+set_option format.width 14 in
+#check let x := 1; x + x
+set_option format.width 11 in
+#check have abc := 1; abc
+#check let x := 1; x + x
+set_option pp.oneline false in
+#check let x := 1; x + x
+set_option format.width 9 in
+#check fun x1 x2 x3 : Nat => x1 + x2 + x3
+#check fun x1 x2 x3 : Nat => x1 + x2 + x3
+set_option format.width 9 in
+example (x : Nat) (h : x + 1234567 = x) : x + 1234567 = x := by
+  trace_state
+  exact h
+",
+        "fun x1 x2 x3 => x1 + x2 + x3 : Nat → Nat → Nat → Nat
+Nat.add_comm [...]
+@id : {α : [...]
+def exampleName : Nat → [...] :=
+fun xx [...]
+fun [...] : Nat → [...]
+let [...] : Nat
+let x := [...] : Nat
+let x := [...] : Nat
+let x := 1; [...] : Nat
+let x : [...] : Nat
+let x : Nat := [...] : Nat
+have abc := [...] : Nat
+let x := 1; [...] : Nat
+let x := 1;
+x + x : Nat
+fun x1 x2 [...] : Nat → [...]
+fun x1 x2 x3 => x1 + x2 + x3 : Nat → Nat → Nat → Nat
+x : Nat
+h : x + [...]
+⊢ x + [...]
+",
+    );
+}
+
+#[test]
+fn explicit_forall_groups_and_unicode_syntax_respect_their_options() {
+    prints_as_the_pin(
+        "PrettyBinders",
+        r#"prelude
+import Init.NotationExtra
+import Init.Data.List.Basic
+set_option linter.unusedVariables false
+#check ∀ n : Nat, n = n
+set_option pp.piBinderTypes false
+#check ∀ (n m : Nat), n = m
+#check ∀ (n : Nat) (b : Bool), n = n ∧ b = b
+#check ∀ {n : Nat} (m : Nat), n = m
+#check ∀ (n : Nat) {m : Nat}, n = m
+#check ∀ ⦃x : Nat⦄ (y : Nat), x = y
+#check ∀ [Inhabited Nat] (y : Nat), y = y
+#check ∀ (x : Nat), x = x → x = x
+#check (x : Nat) → Fin x
+#check Nat.add_comm
+set_option pp.foralls false in
+#check ∀ (n : Nat), n = n
+set_option pp.unicode.fun true
+#check fun x : Nat => x
+set_option pp.funBinderTypes true in
+#check fun x y : Nat => x + y
+set_option pp.unicode false
+#check fun x : Nat => x
+#check fun (p q : Prop) => (p → q) ∧ (p ∨ ¬q)
+#check fun (p q : Prop) => p ↔ q
+#check ∀ (x : Nat), x ≤ x ∧ x ≥ x ∧ x ≠ 0
+#check ∃ (x : Nat), x > 0
+#check fun (s : String) => "a ∨ b → c"
+#check ∀ ⦃x : Nat⦄ (y : Nat), x = y
+#check fun ⦃x : Nat⦄ => x
+#check (n : Nat) → Fin n
+#check (⟨Nat.le_refl 0, Nat.le_refl 1⟩ : 0 ≤ 0 ∧ 1 ≤ 1)
+"#,
+        r#"∀ (n : Nat), n = n : Prop
+∀ n m, n = m : Prop
+∀ n, ∀ b, n = n ∧ b = b : Prop
+∀ {n : Nat} m, n = m : Prop
+∀ n, ∀ {m : Nat}, n = m : Prop
+∀ ⦃x : Nat⦄ y, x = y : Prop
+∀ [Inhabited Nat] y, y = y : Prop
+∀ x, x = x → x = x : Prop
+(x : Nat) → Fin x : Type
+Nat.add_comm (n m : Nat) : n + m = m + n
+(n : Nat) → n = n : Prop
+fun x ↦ x : Nat → Nat
+fun (x y : Nat) ↦ x + y : Nat → Nat → Nat
+fun x => x : Nat -> Nat
+fun p q => (p -> q) /\ (p \/ ¬q) : Prop -> Prop -> Prop
+fun p q => p ↔ q : Prop -> Prop -> Prop
+forall x, x <= x /\ x >= x /\ x ≠ 0 : Prop
+∃ x, x > 0 : Prop
+fun s => "a ∨ b → c" : String -> String
+forall ⦃x : Nat⦄ y, x = y : Prop
+fun ⦃x⦄ => x : ⦃x : Nat⦄ -> Nat
+(n : Nat) -> Fin n : Type
+⟨Nat.le_refl 0, Nat.le_refl 1⟩ : 0 <= 0 /\ 1 <= 1
+"#,
     );
 }
 

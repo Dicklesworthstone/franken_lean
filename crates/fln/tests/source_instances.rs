@@ -418,7 +418,9 @@ fn binder_annotation_option_restores_scopes_and_preserves_type_checking() {
         .expect_err("a value of the wrong type is refused");
     assert_eq!(error.disposition(), ("input", false, 1), "{error:?}");
     assert!(
-        format!("{error:?}").contains("the value is not a Bool"),
+        format!("{error:?}").contains(
+            r"set_option value type mismatch: The value\n  0\nhas type\n  Nat\nbut the option `checkBinderAnnotations` expects a value of type\n  Bool"
+        ),
         "{error:?}"
     );
     assert_eq!(base.logical_root(&KVMap::new()), root);

@@ -100,7 +100,7 @@ impl Printer<'_> {
     /// that variable, free in its local context: a variable a later one shadows shows as `x✝`
     /// (`LocalContext.sanitizeNames`), whether or not the later one is used. Returns the value
     /// and type under the binders. Query metavariables follow the section variables and
-    /// are displayed as `?m.1`, `?m.2`, …, with their checked dependent types in scope.
+    /// are displayed as `?m.1`, `?m.2`, … or `?_`, with their checked dependent types in scope.
     pub fn open_query_variables(
         &mut self,
         variables: &[LocalDecl],
@@ -121,8 +121,14 @@ impl Printer<'_> {
                 .cloned()
                 .ok_or(Unsupported("a section variable outside its scope"))
         });
-        let metavariable_names =
-            (0..query_metavariables).map(|index| Ok(format!("?m.{}", index + 1)));
+        let show_names = self.pp.mvars_anonymous;
+        let metavariable_names = (0..query_metavariables).map(|index| {
+            Ok(if show_names {
+                format!("?m.{}", index + 1)
+            } else {
+                "?_".to_owned()
+            })
+        });
         for shown in section_names.chain(metavariable_names) {
             self.tick()?;
             let shown = shown?;

@@ -22,7 +22,11 @@ pub enum OptionRefusal {
     /// No row: the option may exist at the pin, but this engine cannot say what it would do.
     Unknown { name: Name },
     /// The value is not of the option's type (the pin refuses this too).
-    WrongType { name: Name, expected: &'static str },
+    WrongType {
+        name: Name,
+        value: DataValue,
+        expected: &'static str,
+    },
     /// The value would make the pin behave differently, and this engine does not.
     Unsupported {
         name: Name,
@@ -39,11 +43,28 @@ impl std::fmt::Display for OptionRefusal {
                 "set_option `{}`: no option row, so it is refused rather than ignored",
                 name.to_display_string()
             ),
-            Self::WrongType { name, expected } => write!(
-                f,
-                "set_option `{}`: the value is not a {expected}",
-                name.to_display_string()
-            ),
+            Self::WrongType {
+                name,
+                value,
+                expected,
+            } => {
+                // Lean.Elab.validateOptionValue (Lean/Elab/SetOption.lean).
+                let found = match value {
+                    DataValue::OfString(_) => "String",
+                    DataValue::OfBool(_) => "Bool",
+                    DataValue::OfNat(_) => "Nat",
+                    DataValue::OfName(_) => "Name",
+                    DataValue::OfInt(_) => "Int",
+                    DataValue::OfSyntax(_) => "Syntax",
+                };
+                write!(
+                    f,
+                    "set_option value type mismatch: The value\n  {}\nhas type\n  {found}\n\
+                     but the option `{}` expects a value of type\n  {expected}",
+                    show(value),
+                    name.to_display_string()
+                )
+            }
             Self::Unsupported {
                 name,
                 value,
@@ -62,7 +83,7 @@ fn show(value: &DataValue) -> String {
     match value {
         DataValue::OfBool(value) => value.to_string(),
         DataValue::OfNat(value) => value.to_string(),
-        DataValue::OfString(value) => format!("{value:?}"),
+        DataValue::OfString(value) => fln_syntax::literal::quote_string(value),
         other => format!("{other:?}"),
     }
 }
@@ -539,6 +560,18 @@ pub const ROWS: &[Row] = &[
     // printer meets a construct whose printing under them it does not reproduce, it refuses the
     // term rather than print it another way.
     row(
+        "format.width",
+        Nat(120),
+        "Lean/Data/Format.lean:25",
+        Honored,
+    ),
+    row(
+        "pp.oneline",
+        Bool(false),
+        "Lean/PrettyPrinter/Formatter.lean:597",
+        Honored,
+    ),
+    row(
         "pp.all",
         Bool(false),
         "Lean/PrettyPrinter/Delaborator/Options.lean:19",
@@ -548,6 +581,18 @@ pub const ROWS: &[Row] = &[
         "pp.notation",
         Bool(true),
         "Lean/PrettyPrinter/Delaborator/Options.lean:24",
+        Honored,
+    ),
+    row(
+        "pp.unicode",
+        Bool(true),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:32",
+        Honored,
+    ),
+    row(
+        "pp.unicode.fun",
+        Bool(false),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:36",
         Honored,
     ),
     row(
@@ -608,6 +653,12 @@ pub const ROWS: &[Row] = &[
         "pp.funBinderTypes",
         Bool(false),
         "Lean/PrettyPrinter/Delaborator/Options.lean:68",
+        Honored,
+    ),
+    row(
+        "pp.piBinderTypes",
+        Bool(true),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:72",
         Honored,
     ),
     row(
@@ -713,10 +764,13 @@ pub const ROWS: &[Row] = &[
         "pp.mvars.anonymous",
         Bool(true),
         "Lean/PrettyPrinter/Delaborator/Options.lean:119",
-        Inert(
-            "it changes generated metavariable names, which the printer cannot reconstruct. \
-             The supported placeholders under `pp.mvars false` take precedence over it",
-        ),
+        Honored,
+    ),
+    row(
+        "pp.mvars.levels",
+        Bool(true),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:114",
+        Honored,
     ),
     row(
         "pp.mvars",
@@ -776,12 +830,14 @@ pub fn admit(name: &Name, value: &DataValue) -> Result<Effect, OptionRefusal> {
         (Bool(_), _) => {
             return Err(OptionRefusal::WrongType {
                 name: name.clone(),
+                value: value.clone(),
                 expected: "Bool",
             });
         }
         (Nat(_), _) => {
             return Err(OptionRefusal::WrongType {
                 name: name.clone(),
+                value: value.clone(),
                 expected: "Nat",
             });
         }
@@ -1085,20 +1141,30 @@ mod tests {
                 );
             }
         }
-        assert!(matches!(
-            admitted("maxHeartbeats", DataValue::OfBool(true)),
-            Err(OptionRefusal::WrongType {
-                expected: "Nat",
-                ..
-            })
-        ));
-        assert!(matches!(
-            admitted("autoLift", DataValue::OfNat(1)),
-            Err(OptionRefusal::WrongType {
-                expected: "Bool",
-                ..
-            })
-        ));
+        for name in ["maxHeartbeats", "format.width"] {
+            assert!(matches!(
+                admitted(name, DataValue::OfBool(true)),
+                Err(OptionRefusal::WrongType {
+                    expected: "Nat",
+                    ..
+                })
+            ));
+        }
+        for name in [
+            "autoLift",
+            "pp.oneline",
+            "pp.unicode",
+            "pp.unicode.fun",
+            "pp.piBinderTypes",
+        ] {
+            assert!(matches!(
+                admitted(name, DataValue::OfNat(1)),
+                Err(OptionRefusal::WrongType {
+                    expected: "Bool",
+                    ..
+                })
+            ));
+        }
         assert!(matches!(
             admitted("autoLift", DataValue::OfString("true".into())),
             Err(OptionRefusal::WrongType { .. })
@@ -1165,17 +1231,19 @@ mod tests {
                 .and_then(|rest| rest.trim().strip_prefix(":="))
                 .map(|value| value.trim().trim_end_matches(',').to_owned())
                 .unwrap_or_else(|| panic!("{}: no defValue", row.declared_at));
-            // `maxRecDepth`'s default is a named constant; read it where the pin defines it.
-            let value = if value == "defaultMaxRecDepth" {
-                let prelude = std::fs::read_to_string(sources.join("Init/Prelude.lean")).unwrap();
-                let at = prelude
-                    .find("def defaultMaxRecDepth")
-                    .expect("Init.Prelude defines defaultMaxRecDepth");
-                prelude[at..]
-                    .split(":=")
-                    .nth(1)
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .expect("its value")
+            // Resolve named defaults where the pin defines them.
+            let definition = match value.as_str() {
+                "defaultMaxRecDepth" => Some("Init/Prelude.lean"),
+                "defWidth" => Some("Init/Data/Format/Basic.lean"),
+                _ => None,
+            };
+            let value = if let Some(path) = definition {
+                let source = std::fs::read_to_string(sources.join(path)).unwrap();
+                source
+                    .split_once(&format!("def {value}"))
+                    .and_then(|(_, rest)| rest.split_once(":="))
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .unwrap_or_else(|| panic!("{path}: missing definition of {value}"))
                     .to_owned()
             } else {
                 value
@@ -1229,16 +1297,19 @@ mod tests {
         // `pp.numericTypes`, `pp.fullNames`, `pp.privateNames` and `pp.tagAppFns` in
         // `Printer::application`, `Printer::numeric_literal` and `Printer::constant_head`;
         // `pp.proofs` and `pp.beta` in `Printer::doc`; `pp.funBinderTypes` in
-        // `Printer::typed_lambda`; `pp.piBinderNames`, `pp.piBinderNames.hygienic` and
+        // `Printer::typed_lambda`; `pp.piBinderTypes`, `pp.piBinderNames`, `pp.piBinderNames.hygienic` and
         // `pp.foralls` in `Printer::pi`; `pp.letVarTypes` in `Printer::let_type`;
         // `pp.structureInstances` and `pp.structureInstanceTypes` in
         // `Printer::structure_instance`; `pp.fieldNotation`, `pp.instances` and
         // `pp.instanceTypes` in `Printer::explicit_application`; `pp.match` in
         // `Printer::builtin_unreproduced`. Applications and matches share `should_show_motive`
         // for `pp.motives.*`. `bound_name_avoiding` reads `pp.safeShadowing`.
+        // `Printer::finish_doc` applies `pp.oneline` at `format.width`. The printer selects
+        // syntax tokens under `pp.unicode` and `pp.unicode.fun` before layout.
         // `fln-cli`'s `source_check_pp_options` tests these
         // settings against the pin, and `pretty::options`' unit test reads `pp.all`'s defaults.
-        // `source_tactic_match_letrec` checks `pp.mvars false` on a captured goal.
+        // `open_query_variables` reads `pp.mvars` and `pp.mvars.anonymous`. Sorts
+        // and constant universes use `pp.mvars.levels`.
         assert_eq!(
             honored,
             [
@@ -1280,8 +1351,12 @@ mod tests {
                 "linter.checkUnivs",
                 "warn.sorry",
                 "warn.classDefReducibility",
+                "format.width",
+                "pp.oneline",
                 "pp.all",
                 "pp.notation",
+                "pp.unicode",
+                "pp.unicode.fun",
                 "pp.match",
                 "pp.motives.pi",
                 "pp.motives.nonConst",
@@ -1292,6 +1367,7 @@ mod tests {
                 "pp.fullNames",
                 "pp.privateNames",
                 "pp.funBinderTypes",
+                "pp.piBinderTypes",
                 "pp.piBinderNames",
                 "pp.piBinderNames.hygienic",
                 "pp.foralls",
@@ -1306,6 +1382,8 @@ mod tests {
                 "pp.tagAppFns",
                 "pp.instances",
                 "pp.instanceTypes",
+                "pp.mvars.anonymous",
+                "pp.mvars.levels",
                 "pp.mvars",
                 "pp.explicit",
                 "pp.proofs",

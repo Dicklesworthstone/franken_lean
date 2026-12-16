@@ -111,6 +111,19 @@ impl Format {
         renderer.render(self, width)?;
         Ok(renderer.out)
     }
+
+    /// Lean's `OneLine.pretty`. Use the normal layout decisions up to the first
+    /// break. Neither the indentation nor the omitted tail is emitted.
+    pub(super) fn first_line(
+        &self,
+        width: usize,
+        limits: FormatRenderLimits,
+    ) -> RenderResult<Self> {
+        let mut renderer = Renderer::new(limits);
+        renderer.first_line = true;
+        renderer.render(self, width)?;
+        Ok(Self::Text(renderer.out))
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -373,6 +386,7 @@ struct Renderer {
     out: String,
     column: usize,
     meter: Meter,
+    first_line: bool,
 }
 
 impl Renderer {
@@ -381,6 +395,7 @@ impl Renderer {
             out: String::new(),
             column: 0,
             meter: Meter { limits, work: 0 },
+            first_line: false,
         }
     }
 
@@ -436,7 +451,13 @@ impl Renderer {
         Ok(())
     }
 
-    fn push_newline(&mut self, indent: i64) -> RenderResult<()> {
+    /// True once the one-line continuation has completed the document.
+    fn push_newline(&mut self, indent: i64) -> RenderResult<bool> {
+        if self.first_line {
+            const CONTINUATION: &str = " [...]";
+            self.push_output(CONTINUATION, CONTINUATION.len())?;
+            return Ok(true);
+        }
         let indent =
             usize::try_from(indent.max(0)).map_err(|_| FormatRenderError::ArithmeticOverflow)?;
         let added = indent
@@ -448,7 +469,7 @@ impl Renderer {
             self.out.push(' ');
         }
         self.column = indent;
-        Ok(())
+        Ok(false)
     }
 
     fn pad_to(&mut self, column: usize) -> RenderResult<()> {
@@ -524,7 +545,9 @@ impl Renderer {
         let Some(rest) = rest else {
             return Ok(gs);
         };
-        self.push_newline(indent)?;
+        if self.push_newline(indent)? {
+            return Ok(Vec::new());
+        }
         let mut current = gs.pop().expect("a current group");
         self.meter.push(
             &mut current.items,
@@ -542,11 +565,8 @@ impl Renderer {
     }
 
     fn be<'a>(&mut self, w: usize, mut gs: Vec<WorkGroup<'a>>) -> RenderResult<()> {
-        loop {
+        while let Some(group) = gs.last_mut() {
             self.meter.work(1)?;
-            let Some(group) = gs.last_mut() else {
-                return Ok(());
-            };
             let Some(item) = group.items.pop() else {
                 gs.pop();
                 continue;
@@ -587,7 +607,11 @@ impl Renderer {
                 Format::Text(text) => gs = self.text(text, indent, gs, w)?,
                 Format::Line => match flb {
                     Behavior::AllOrNone if fla.should_flatten() => self.push_output(" ", 1)?,
-                    Behavior::AllOrNone => self.push_newline(indent)?,
+                    Behavior::AllOrNone => {
+                        if self.push_newline(indent)? {
+                            return Ok(());
+                        }
+                    }
                     Behavior::Fill => {
                         let current = gs.pop().expect("a current group");
                         // If the preceding fill item fit on its line, try to fit the next one.
@@ -609,7 +633,9 @@ impl Renderer {
                                 gs = trial;
                             }
                             _ => {
-                                self.push_newline(indent)?;
+                                if self.push_newline(indent)? {
+                                    return Ok(());
+                                }
                                 gs = self.push_group(Behavior::Fill, current.items, gs, w)?;
                             }
                         }
@@ -621,8 +647,8 @@ impl Renderer {
                             .map_err(|_| FormatRenderError::ArithmeticOverflow)?;
                         if self.column < target {
                             self.pad_to(target)?;
-                        } else {
-                            self.push_newline(indent)?;
+                        } else if self.push_newline(indent)? {
+                            return Ok(());
                         }
                     }
                 }
@@ -641,6 +667,7 @@ impl Renderer {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -654,6 +681,39 @@ mod tests {
 
     fn cat(parts: Vec<Format>) -> Format {
         parts.into_iter().fold(Format::Nil, Format::then)
+    }
+
+    #[test]
+    fn first_line_stops_before_indent_and_tail_and_charges_the_continuation() {
+        let limits = FormatRenderLimits {
+            max_work: 128,
+            max_output_bytes: 9,
+        };
+        let soft = t("λ").then(Format::Line).then(t("ab"));
+        for doc in [
+            soft.clone().group(),
+            soft.clone().fill(),
+            soft.nest(i64::MAX),
+            t("λ").then(Format::Align(true)),
+            t(&format!("λ\n{}", "z".repeat(1024))),
+        ] {
+            assert_eq!(doc.first_line(3, limits), Ok(t("λ [...]")));
+        }
+        assert_eq!(
+            t("λ")
+                .then(Format::Line)
+                .then(t("ab"))
+                .fill()
+                .first_line(4, limits),
+            Ok(t("λ ab"))
+        );
+        assert_eq!(
+            t("long\ntail").first_line(0, limits),
+            Err(FormatRenderError::OutputLimit {
+                limit: 9,
+                requested: 10,
+            })
+        );
     }
 
     /// Each expected string is the pinned v4.32.0's `Format.pretty` of the same `Format`

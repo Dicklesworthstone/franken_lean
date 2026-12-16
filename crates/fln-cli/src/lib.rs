@@ -20916,7 +20916,7 @@ mod tests {
                 "execution",
                 true,
                 1,
-                "the value is not a Nat",
+                r"set_option value type mismatch: The value\n  true\nhas type\n  Bool\nbut the option `maxRecDepth` expects a value of type\n  Nat",
             ),
         ] {
             let source = root.join(name);

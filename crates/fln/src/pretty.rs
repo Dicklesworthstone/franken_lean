@@ -115,6 +115,13 @@ const INFIXES: &[Infix] = &[
         right: false,
     },
     Infix {
+        function: "Membership.mem",
+        arity: 5,
+        symbol: "∈",
+        precedence: 50,
+        right: false,
+    },
+    Infix {
         function: "BEq.beq",
         arity: 4,
         symbol: "==",
@@ -247,14 +254,24 @@ pub(crate) enum LetMode {
     AsIs,
     /// The value is a safe definition's whose type is not a proposition: the pin has turned
     /// each nondependent `let` into `have`. One whose body never uses its variable is
-    /// certainly nondependent; for any other this door does not decide dependence.
+    /// certainly nondependent. For a used variable, require a positive opaque-local
+    /// check from the elaborator before changing the keyword.
     ToHave,
     /// The value may have had `letToHave` applied or not: no `let` prints.
     Refuse,
 }
 
-fn let_keyword(non_dep: bool) -> &'static str {
-    if non_dep { "have" } else { "let" }
+/// The spaces before the binder and the value are legal breaks in `letIdDecl`.
+/// Keep the semicolon with the value when deciding if it fits on the line.
+fn let_binding(non_dep: bool, shown: String, declared: Format, value: Format) -> Format {
+    Format::text(if non_dep { "have" } else { "let" })
+        .then(Format::Line)
+        .then(Format::text(shown))
+        .then(declared)
+        .then(Format::text(" :="))
+        .then(Format::Line)
+        .then(value)
+        .then(Format::text(";"))
 }
 
 fn strip_mdata(mut e: &Expr) -> &Expr {
@@ -414,24 +431,6 @@ fn char_literal(c: char) -> String {
         c => c.to_string(),
     };
     format!("'{inner}'")
-}
-
-fn string_literal(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// A level as the pin prints it, at application-argument precedence when `argument`.
@@ -1147,7 +1146,7 @@ impl<'a> Printer<'a> {
         }
         let levels = levels
             .iter()
-            .map(|l| level(l, false, self.pp.mvars))
+            .map(|l| level(l, false, self.pp.mvars_levels))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(format!("{shown}.{{{}}}", levels.join(", ")))
     }
@@ -1543,7 +1542,36 @@ impl<'a> Printer<'a> {
         // The root is always grouped (`formatCategory` is `fill (nest 2 …)` with no
         // `isUngrouped` check), so a `fun` that is ungrouped as a child is grouped here.
         let lambda = matches!(root.node(), ExprNode::Lam { .. }) && outer == 0;
-        printed.map(|doc| if lambda { node(doc) } else { doc })
+        let doc = printed?;
+        self.finish_doc(if lambda { node(doc) } else { doc })
+    }
+
+    /// Lean applies OneLine.pretty to a formatter result, before the enclosing
+    /// message combines the independently formatted terms.
+    fn finish_doc(&self, doc: Format) -> Doc {
+        if !self.pp.oneline {
+            return Ok(doc);
+        }
+        doc.first_line(
+            self.pp.width,
+            format::FormatRenderLimits {
+                max_work: 10_000_000,
+                max_output_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .map_err(|_| Unsupported("one-line term rendering resource limit"))
+    }
+
+    fn lambda_arrow(&self) -> Format {
+        Format::text(if self.pp.unicode && self.pp.unicode_fun {
+            " ↦"
+        } else {
+            " =>"
+        })
+    }
+
+    fn pi_arrow(&self) -> Format {
+        Format::text(if self.pp.unicode { " →" } else { " ->" })
     }
 
     fn subterm(&mut self, e: &Expr, outer: u32) -> Doc {
@@ -1569,7 +1597,7 @@ impl<'a> Printer<'a> {
             ExprNode::MVar { .. } if !self.pp.mvars => Ok(Format::text("?_")),
             ExprNode::MVar { .. } => Err(Unsupported("a metavariable")),
             ExprNode::Sort { level } => {
-                let text = sort(level, self.pp.mvars)?;
+                let text = sort(level, self.pp.mvars_levels)?;
                 let atomic = !text.contains(' ');
                 let doc = Format::text(text);
                 Ok(if atomic {
@@ -1623,7 +1651,7 @@ impl<'a> Printer<'a> {
             )),
             ExprNode::Lit { literal } => Ok(Format::text(match literal {
                 Literal::Nat(value) => nat_decimal(value),
-                Literal::Str(text) => string_literal(text),
+                Literal::Str(text) => fln_syntax::literal::quote_string(text),
             })),
             ExprNode::MData { expr, .. } => self.doc(expr, outer),
             ExprNode::App { .. } => self.application(e, outer),
@@ -1716,7 +1744,7 @@ impl<'a> Printer<'a> {
                     binders = binders.then(Format::Line).then(piece);
                 }
                 let fun = Format::text("fun")
-                    .then(node(binders.then(Format::text(" =>"))))
+                    .then(node(binders.then(self.lambda_arrow())))
                     .then(Format::Line)
                     .then(printed?);
                 // `fun` parses at `maxPrec`: the parenthesizer brackets it as an argument and
@@ -1751,7 +1779,7 @@ impl<'a> Printer<'a> {
                 if internal_name(name) {
                     return Err(INTERNAL_BINDER);
                 }
-                let non_dep = &self.nondependent(body, *non_dep)?;
+                let non_dep = self.nondependent(body, *non_dep)?;
                 let declared = self.let_type(type_)?;
                 let value = self.doc(value, 0)?;
                 let shown = self.bound_name(name, body);
@@ -1769,11 +1797,8 @@ impl<'a> Printer<'a> {
                 } else {
                     printed
                 };
-                Ok(Format::text(format!("{} {shown}", let_keyword(*non_dep)))
-                    .then(declared)
-                    .then(Format::text(" := "))
-                    .then(value)
-                    .then(Format::text(";\n"))
+                Ok(node(let_binding(non_dep, shown, declared, value))
+                    .then(Format::text("\n"))
                     .then(printed))
             }
             // Nested, a `let` (`have` when nondependent) is `let x := v;`, the hard line of
@@ -1790,7 +1815,7 @@ impl<'a> Printer<'a> {
                 if internal_name(name) {
                     return Err(INTERNAL_BINDER);
                 }
-                let non_dep = &self.nondependent(body, *non_dep)?;
+                let non_dep = self.nondependent(body, *non_dep)?;
                 let declared = self.let_type(type_)?;
                 let value = self.doc(value, 0)?;
                 let shown = self.bound_name(name, body);
@@ -1798,19 +1823,14 @@ impl<'a> Printer<'a> {
                 self.bind(shown.clone(), type_);
                 let printed = self.doc(body, 0);
                 self.unbind_to(depth);
-                let head = Format::text(format!("{} {shown}", let_keyword(*non_dep)))
-                    .then(declared)
-                    .then(Format::text(" := "));
+                let head = let_binding(non_dep, shown, declared, value);
                 if outer < MAX_PREC {
                     // Unbracketed, the term is its own node, `fill (nest 2 …)`, with the body
                     // under `ppDedent` (`nest (-2)`): its hard line is inside a group, so an
                     // enclosing `fill` breaks before it (`n =⏎  have k := …;⏎  k * k`).
-                    return Ok(node(
-                        head.then(value)
-                            .then(Format::text(";\n").then(printed?).nest(-2)),
-                    ));
+                    return Ok(node(head.then(Format::text("\n").then(printed?).nest(-2))));
                 }
-                let doc = head.then(value).then(Format::text(";\n")).then(printed?);
+                let doc = head.then(Format::text("\n")).then(printed?);
                 Ok(paren_doc(doc, MAX_PREC - 1, outer))
             }
             ExprNode::Proj { idx, expr, .. } => Ok(node(
@@ -1827,7 +1847,7 @@ impl<'a> Printer<'a> {
             return Ok(Format::Nil);
         }
         let type_ = self.with_trailing(false, |printer| printer.doc(type_, 0))?;
-        Ok(Format::text(" : ").then(type_))
+        Ok(Format::text(" :").then(Format::Line).then(type_))
     }
 
     /// Whether a `let` with this body prints as `have`, under [`Printer::lets`].
@@ -2587,8 +2607,15 @@ impl<'a> Printer<'a> {
                 .iter()
                 .find(|infix| infix.function == text && infix.arity == args.len())
                 .filter(|infix| unexpanding && self.registered(infix.function))
+                && let [.., a, b] = args.as_slice()
             {
-                let (lhs_prec, rhs_prec) = if infix.right {
+                // `notation:50 a:50 " ∈ " b:50 => Membership.mem b a` (Init.Notation).
+                // Both operands admit precedence 50, unlike a nonassociative infix.
+                let membership = infix.function == "Membership.mem";
+                let (left, right) = if membership { (b, a) } else { (a, b) };
+                let (lhs_prec, rhs_prec) = if membership {
+                    (infix.precedence, infix.precedence)
+                } else if infix.right {
                     (infix.precedence + 1, infix.precedence)
                 } else if matches!(infix.symbol, "=" | "≠" | "==" | "<" | "≤" | ">" | "≥" | "↔")
                 {
@@ -2597,28 +2624,33 @@ impl<'a> Printer<'a> {
                     (infix.precedence, infix.precedence + 1)
                 };
                 // `infixl:65 " + "`: the token's trailing space is a line.
-                let lhs = self
-                    .with_trailing(true, |printer| printer.doc(&args[args.len() - 2], lhs_prec))?;
+                let lhs = self.with_trailing(true, |printer| printer.doc(left, lhs_prec))?;
                 // A right operand that is a bare `fun` would absorb a token after the
                 // operation: the parenthesizer brackets the operation whole there,
                 // `(id = fun x => x) ∧ True`, as it does an application ending so. A `fun`
                 // operand that nothing follows is left bare, as an application's last argument
                 // is (`argument`): the pin prints `(fun x => x) = fun x => x`.
-                let bare_fun = matches!(
-                    strip_mdata(&args[args.len() - 1]).node(),
-                    ExprNode::Lam { .. }
-                );
-                let open = self.trailing && infix.precedence >= outer && bare_fun;
+                let bare_fun = matches!(strip_mdata(right).node(), ExprNode::Lam { .. });
+                // A second ∈ at the same precedence would bind inside the right operand.
+                let open = self.trailing
+                    && infix.precedence >= outer
+                    && (bare_fun || (membership && outer == infix.precedence));
                 let trailing = self.trailing && infix.precedence >= outer && !open;
                 let rhs = if !trailing && bare_fun {
-                    self.with_trailing(false, |printer| printer.doc(&args[args.len() - 1], 0))?
+                    self.with_trailing(false, |printer| printer.doc(right, 0))?
                 } else {
-                    self.with_trailing(trailing, |printer| {
-                        printer.doc(&args[args.len() - 1], rhs_prec)
-                    })?
+                    self.with_trailing(trailing, |printer| printer.doc(right, rhs_prec))?
+                };
+                // Only the four infixes with paired spellings in Init.Notation.
+                let symbol = match (self.pp.unicode, infix.symbol) {
+                    (false, "≤") => "<=",
+                    (false, "≥") => ">=",
+                    (false, "∧") => "/\\",
+                    (false, "∨") => "\\/",
+                    (_, symbol) => symbol,
                 };
                 let doc = node(
-                    lhs.then(Format::text(format!(" {}", infix.symbol)))
+                    lhs.then(Format::text(format!(" {symbol}")))
                         .then(Format::Line)
                         .then(rhs),
                 );
@@ -3358,7 +3390,7 @@ impl<'a> Printer<'a> {
             return Ok(paren_doc(
                 node(
                     domain
-                        .then(Format::text(" →"))
+                        .then(self.pi_arrow())
                         .then(Format::Line)
                         .then(codomain?),
                 ),
@@ -3394,13 +3426,20 @@ impl<'a> Printer<'a> {
             if internal_name(name) {
                 break Err(INTERNAL_BINDER);
             }
-            let type_doc = self.doc(binder_type, 0)?;
-            let type_text = flat(&type_doc);
+            let omit_type =
+                proposition && *binder_info == BinderInfo::Default && !self.pp.pi_binder_types;
+            let type_doc = if omit_type {
+                None
+            } else {
+                Some(self.doc(binder_type, 0)?)
+            };
             let hidden = !dependent && !accessible(name);
             let mut names = vec![self.bound_name(name, body)];
             self.bind(names[0].clone(), binder_type);
             let mut next = body;
-            // The pin groups a following binder with the same kind and the same type.
+            // Compare adjacent domains in the same context (shouldGroupWithNext).
+            // This also works when the domain itself is never delaborated.
+            let mut previous_type = binder_type;
             while let ExprNode::ForallE {
                 binder_name: other,
                 binder_type: other_type,
@@ -3416,16 +3455,28 @@ impl<'a> Printer<'a> {
                 if other_info != binder_info || !other_dependent {
                     break;
                 }
-                let same = !other_type.has_loose_bvar(0)
-                    && self.flat_type(other_type) == Some(type_text.clone());
-                if !same || proposition && *binder_info == BinderInfo::InstImplicit {
+                if *binder_info == BinderInfo::InstImplicit
+                    || !previous_type
+                        .lift_loose(0, 1)
+                        .is_ok_and(|lifted| lifted == *other_type)
+                {
                     break;
                 }
+                previous_type = other_type;
                 let shown = self.bound_name(other, other_body);
                 names.push(shown.clone());
                 self.bind(shown, other_type);
                 next = other_body;
             }
+            let Some(type_doc) = type_doc else {
+                // A bare group can follow bracketed binders, but ends this
+                // quantifier. A further group starts a fresh universal.
+                groups.extend(names.into_iter().map(Format::text));
+                self.spine_names = spine && matches!(next.node(), ExprNode::ForallE { .. });
+                let rest = self.pi_tail(next);
+                self.spine_names = false;
+                break rest;
+            };
             groups.push(self.binder_group(*binder_info, &names, type_doc, hidden, None));
             current = next;
             if proposition {
@@ -3439,12 +3490,7 @@ impl<'a> Printer<'a> {
             self.unbind_to(depth);
             let group = groups.pop().expect("one binder group");
             return Ok(paren_doc(
-                node(
-                    group
-                        .then(Format::text(" →"))
-                        .then(Format::Line)
-                        .then(rest?),
-                ),
+                node(group.then(self.pi_arrow()).then(Format::Line).then(rest?)),
                 ARROW_PREC,
                 outer,
             ));
@@ -3452,7 +3498,7 @@ impl<'a> Printer<'a> {
         self.unbind_to(depth);
         let body = result?;
         // `∀` ++ (ppSpace binder)* ++ ", " ++ term (vendored `Parser/Term.lean`, `forall`).
-        let mut doc = Format::text("∀");
+        let mut doc = Format::text(if self.pp.unicode { "∀" } else { "forall" });
         for group in groups {
             doc = doc.then(Format::Line).then(group);
         }
@@ -3580,7 +3626,7 @@ impl<'a> Printer<'a> {
             binders = binders.then(Format::Line).then(binder);
         }
         let fun = Format::text("fun")
-            .then(node(binders.then(Format::text(" =>"))))
+            .then(node(binders.then(self.lambda_arrow())))
             .then(Format::Line)
             .then(printed);
         Ok(if outer >= MAX_PREC || self.trailing {
@@ -3597,6 +3643,14 @@ impl<'a> Printer<'a> {
     /// `#check c` for a constant: `c binders : type` (`delabConstWithSignature`), the
     /// leading binders with accessible names shown before the colon, grouped.
     pub fn signature(&mut self, name: &Name, type_: &Expr) -> Printed {
+        // ppSignature wraps the name, binders and result in one formatter call.
+        let oneline = std::mem::take(&mut self.pp.oneline);
+        let doc = self.signature_doc(name, type_);
+        self.pp.oneline = oneline;
+        Ok(self.finish_doc(doc?)?.pretty(WIDTH))
+    }
+
+    fn signature_doc(&mut self, name: &Name, type_: &Expr) -> Doc {
         if self.pp.private_names && is_private(name) {
             return Err(Unsupported("a private name under `pp.privateNames`"));
         }
@@ -3698,7 +3752,9 @@ impl<'a> Printer<'a> {
         for group in groups {
             doc = doc.then(Format::Line).then(group);
         }
-        Ok(node(doc.then(Format::text(" :")).then(Format::Line).then(rest?)).pretty(WIDTH))
+        Ok(node(
+            doc.then(Format::text(" :")).then(Format::Line).then(rest?),
+        ))
     }
 }
 
@@ -3708,6 +3764,35 @@ mod tests {
 
     fn name(parts: &[&str]) -> Name {
         Name::from_components(parts.iter().copied())
+    }
+
+    #[test]
+    fn level_metavariables_follow_anonymous_defaults_and_explicit_overrides() {
+        use fln_core::level::LMVarId;
+        use fln_core::options::DataValue;
+
+        let env = Environment::new();
+        let level = Level::mvar(LMVarId(Name::num(name(&["_uniq"]), 22)));
+        let sort = Expr::sort(level.clone());
+        let mut scope = fln_elab::source::scope::SourceScope::default();
+        for (key, value, expected) in [
+            ("pp.universes", true, "?u.22"),
+            ("pp.mvars.anonymous", false, "_"),
+            ("pp.mvars.levels", true, "?u.22"),
+            ("pp.mvars.levels", false, "_"),
+        ] {
+            scope.options.insert(
+                Name::from_components(key.split('.')),
+                DataValue::OfBool(value),
+            );
+            let mut printer = Printer::in_scope(&env, &scope);
+            assert_eq!(printer.expr(&sort, 0).unwrap(), format!("Sort {expected}"));
+            let levels = std::slice::from_ref(&level);
+            assert_eq!(
+                printer.constant_head(&name(&["PUnit"]), levels).unwrap(),
+                format!("PUnit.{{{expected}}}")
+            );
+        }
     }
 
     fn conditional_term(

@@ -13,12 +13,14 @@ use fln_elab::records::imported::ImportedStructures;
 use fln_elab::reducibility::{Reducibility, ReducibilityTable};
 use fln_elab::source::scope::simp::defeq;
 
-/// Whether `value` shows how this engine compiles a `match` or a recursive definition, which
-/// the pin's value does not. A recognized structural definition already has its display
+/// Refuse compiled artifacts and report whether a used let needs a dependence
+/// check. A recognized structural definition already has its display
 /// form here. Reject leftover recursors and elaboration's own binders. Those
 /// binders are named `_fln_…` or by a number; a recursor is one too in a definition's value
 /// (`recursors`), while a theorem's proof may reach it as the pin's would, by `induction`.
-fn compiled_artifact(env: &Environment, value: &Expr, recursors: bool) -> bool {
+fn inspect_value(env: &Environment, value: &Expr, recursors: bool) -> Result<bool, Unsupported> {
+    let compiled = Unsupported("a compiled `match` or recursion");
+    let mut needs_cleanup = false;
     let internal = internal_name;
     let mut pending = vec![value];
     while let Some(expr) = pending.pop() {
@@ -27,7 +29,7 @@ fn compiled_artifact(env: &Environment, value: &Expr, recursors: bool) -> bool {
                 if internal(name)
                     || (recursors && matches!(env.find(name), Some(ConstantInfo::Rec(_))))
                 {
-                    return true;
+                    return Err(compiled);
                 }
             }
             ExprNode::App { f, a } => pending.extend([f, a]),
@@ -44,7 +46,7 @@ fn compiled_artifact(env: &Environment, value: &Expr, recursors: bool) -> bool {
                 ..
             } => {
                 if internal(binder_name) {
-                    return true;
+                    return Err(compiled);
                 }
                 pending.extend([binder_type, body]);
             }
@@ -53,18 +55,19 @@ fn compiled_artifact(env: &Environment, value: &Expr, recursors: bool) -> bool {
                 type_,
                 value,
                 body,
-                ..
+                non_dep,
             } => {
                 if internal(decl_name) {
-                    return true;
+                    return Err(compiled);
                 }
+                needs_cleanup |= !non_dep && body.has_loose_bvar(0);
                 pending.extend([type_, value, body]);
             }
             ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
             _ => {}
         }
     }
-    false
+    Ok(needs_cleanup)
 }
 
 impl<'a> Printer<'a> {
@@ -131,9 +134,7 @@ impl<'a> Printer<'a> {
             None
         };
         let value = structural.as_ref().unwrap_or(value);
-        if compiled_artifact(self.env, value, kind == "def") {
-            return Err(Unsupported("a compiled `match` or recursion"));
-        }
+        let needs_cleanup = inspect_value(self.env, value, kind == "def")?;
         // The pin's `letToHaveValue` cleans a safe definition's value unless its type is a
         // proposition; a theorem's it leaves alone.
         let lets = match kind {
@@ -144,6 +145,25 @@ impl<'a> Printer<'a> {
             },
             "def" => LetMode::Refuse,
             _ => LetMode::AsIs,
+        };
+        // Only change the display copy. Lets that still require their values
+        // (or whose type was unknown) reach the usual conservative refusal.
+        let cleaned;
+        let value = if needs_cleanup && lets == LetMode::ToHave {
+            let info = self
+                .env
+                .find(name)
+                .ok_or(Unsupported("a missing definition"))?;
+            cleaned = fln_elab::source::scope::let_to_have(
+                self.env,
+                Budget::for_stack_bytes(2 * 1024 * 1024),
+                value,
+                &info.constant_val().level_params,
+            )
+            .map_err(|_| Unsupported("a stopped let dependence check"))?;
+            &cleaned
+        } else {
+            value
         };
         let outer = std::mem::replace(&mut self.lets, lets);
         let value = self.doc(value, 0);
