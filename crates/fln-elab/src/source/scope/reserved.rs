@@ -21,7 +21,7 @@
 //! match-to-conditional lemmas, method specs (`Meta/MethodSpecs.lean:221`), sparse `casesOn`
 //! (`Meta/Constructions/SparseCasesOnEq.lean:92`) and partial fixpoints
 //! (`Elab/PreDefinition/PartialFixpoint/Induction.lean:306`).
-use fln_core::expr::ExprNode;
+use fln_core::expr::{Expr, ExprNode};
 use fln_core::name::{LeafView, Name};
 use fln_env::constants::{ConstantInfo, DefinitionSafety};
 use fln_env::environment::Environment;
@@ -97,10 +97,14 @@ pub(in crate::source) fn structurally_recursive(env: &Environment, name: &Name) 
 }
 
 /// The constant at the head of a definition's value under leading lambdas, if any.
-fn body_head_const(mut expr: &fln_core::expr::Expr) -> Option<&Name> {
+fn body_head_const(mut expr: &Expr) -> Option<&Name> {
     while let ExprNode::Lam { body: inner, .. } = expr.node() {
         expr = inner;
     }
+    app_head_const(expr)
+}
+
+fn app_head_const(mut expr: &Expr) -> Option<&Name> {
     while let ExprNode::App { f, .. } = expr.node() {
         expr = f;
     }
@@ -221,6 +225,110 @@ pub(super) fn is_declared_auxiliary(env: &Environment, name: &Name) -> bool {
 }
 
 impl super::SourceScope {
+    /// The checked `brecOn` value for display, without the private typing
+    /// obligation. Only the standalone lowering with a final `owner._f`
+    /// argument has this form. Other lowerings need their own delaboration.
+    pub fn structural_recursor_value(env: &Environment, owner: &Name) -> Option<Expr> {
+        let Some(ConstantInfo::Defn(definition)) = env.find(owner) else {
+            return None;
+        };
+        if definition.safety != DefinitionSafety::Safe {
+            return None;
+        }
+        let mut binders = Vec::new();
+        let mut value = &definition.value;
+        while let ExprNode::Lam {
+            binder_name,
+            binder_type,
+            binder_info,
+            body,
+        } = value.node()
+        {
+            binders.push((binder_name.clone(), binder_type, binder_info));
+            value = body;
+        }
+        let ExprNode::LetE {
+            decl_name,
+            value: obligation,
+            body,
+            ..
+        } = value.node()
+        else {
+            return None;
+        };
+        let header = super::super::recursion::structural_obligation_parameters(decl_name)?;
+        if header > binders.len() || body.has_loose_bvar(0) {
+            return None;
+        }
+        let ExprNode::App { f, a: worker } = body.node() else {
+            return None;
+        };
+        let ExprNode::App { f, a: major } = f.node() else {
+            return None;
+        };
+        let ExprNode::App { f, a: motive } = f.node() else {
+            return None;
+        };
+        let recursor = app_head_const(f)?;
+        let Some(ConstantInfo::Induct(family)) = env.find(&recursor.parent()) else {
+            return None;
+        };
+        let functional = Name::str(owner.clone(), "_f");
+        if recursor.leaf_view() != LeafView::Str("brecOn")
+            || family.num_indices != 0
+            || family.num_nested != 0
+            || family.all.len() != 1
+            || !safe_definition(env, recursor)
+            || app_head_const(worker)? != &functional
+            || !safe_definition(env, &functional)
+        {
+            return None;
+        }
+        // Equation columns have a fresh numeric name in both the outer
+        // telescope and the motive. Give just this pair the pin's base name.
+        // The major is one binder deeper here because of the obligation.
+        let ExprNode::BVar { idx } = major.node() else {
+            return None;
+        };
+        let position = binders.len().checked_sub(usize::try_from(*idx).ok()?)?;
+        let (name, ..) = binders.get_mut(position)?;
+        let mut display = body.clone();
+        if name.parent().is_anonymous() && matches!(name.leaf_view(), LeafView::Num(_)) {
+            let ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = motive.node()
+            else {
+                return None;
+            };
+            if binder_name != name {
+                return None;
+            }
+            *name = Name::from_components(["x"]);
+            let motive = Expr::lam(
+                name.clone(),
+                binder_type.clone(),
+                body.clone(),
+                *binder_info,
+            );
+            display = Expr::app(
+                Expr::app(Expr::app(f.clone(), motive), major.clone()),
+                worker.clone(),
+            );
+        }
+        // Removing the unused binder still shifts every reference to an
+        // enclosing parameter by one, including references in the motive.
+        let mut result = display
+            .subst_loose(0, std::slice::from_ref(obligation))
+            .ok()?;
+        for (name, domain, info) in binders.into_iter().rev() {
+            result = Expr::lam(name, domain.clone(), result, *info);
+        }
+        Some(result)
+    }
+
     /// Recognize a smart-unfolding helper in a freshly elaborated source
     /// batch. Its parent must carry the structural recursion evidence and
     /// the checked helper must have the same telescope as that parent.

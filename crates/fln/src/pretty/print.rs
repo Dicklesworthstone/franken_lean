@@ -14,8 +14,8 @@ use fln_elab::reducibility::{Reducibility, ReducibilityTable};
 use fln_elab::source::scope::simp::defeq;
 
 /// Whether `value` shows how this engine compiles a `match` or a recursive definition, which
-/// the pin's value does not: its matchers, `brecOn` and `WellFounded.fix` print as `match`
-/// and recursion where this door would print recursors and elaboration's own binders. Those
+/// the pin's value does not. A recognized structural definition already has its display
+/// form here. Reject leftover recursors and elaboration's own binders. Those
 /// binders are named `_fln_…` or by a number; a recursor is one too in a definition's value
 /// (`recursors`), while a theorem's proof may reach it as the pin's would, by `induction`.
 fn compiled_artifact(env: &Environment, value: &Expr, recursors: bool) -> bool {
@@ -125,6 +125,12 @@ impl<'a> Printer<'a> {
         if signature_only {
             return Ok(header);
         }
+        let structural = if kind == "def" {
+            fln_elab::source::scope::SourceScope::structural_recursor_value(self.env, name)
+        } else {
+            None
+        };
+        let value = structural.as_ref().unwrap_or(value);
         if compiled_artifact(self.env, value, kind == "def") {
             return Err(Unsupported("a compiled `match` or recursion"));
         }

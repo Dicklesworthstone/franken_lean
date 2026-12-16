@@ -114,6 +114,21 @@ fn reference(source: &str, accepted: bool) {
 }
 
 #[test]
+fn displaying_the_checked_recursor_preserves_fixed_parameters() {
+    let checked = check(
+        "def steps (base : Nat) : Nat → Nat\n  | 0 => base\n  | n+1 => steps base n + 1\n\
+         theorem steps_three : steps 10 3 = 13 := rfl\n",
+    );
+    let env = checked.engine.environment();
+    let name = Name::from_components(["steps"]);
+    let printed = fln::pretty::Printer::new(env).print_constant(&name, false);
+    assert_eq!(
+        printed.as_deref(),
+        Ok("def steps : Nat → Nat → Nat :=\nfun base x => Nat.brecOn x (steps._f base)")
+    );
+}
+
+#[test]
 fn structural_functionals_follow_value_binders_and_keep_the_declared_interface() {
     use fln_core::expr::{BinderInfo, Expr, ExprNode};
     use fln_env::constants::ConstantInfo;

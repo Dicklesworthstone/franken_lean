@@ -725,6 +725,8 @@ pub struct Printer<'a> {
 /// `PrettyPrinter/Delaborator/Builtins.lean:160-213`).
 struct ParamKind {
     info: BinderInfo,
+    /// Only the exact parameter name `motive` gets the pin's special display rule.
+    is_motive: bool,
     /// Whether the domain is an `optParam`.
     optional: bool,
     /// For a parameter an argument supplies, its `optParam` default instantiated with the
@@ -784,8 +786,18 @@ fn needs_explicit(count: usize, kinds: &[ParamKind]) -> bool {
 enum Shown {
     Skip,
     Regular,
+    NamedMotive,
     /// Equal to its parameter's default: dropped when it, and all after it, are.
     Optional,
+}
+
+/// The default `pp.motives.pi` rule (`TopDownAnalyze.returnsPi`): inspect
+/// the body under the lambdas, without unfolding the result type.
+fn returns_pi(mut expr: &Expr) -> bool {
+    while let ExprNode::Lam { body, .. } = expr.node() {
+        expr = body;
+    }
+    matches!(expr.node(), ExprNode::ForallE { .. })
 }
 
 /// The imported `export` aliases, each declaration's aliases, and the `protected` names: what
@@ -1186,10 +1198,10 @@ impl<'a> Printer<'a> {
             let base = info.constant_val();
             let mut type_ = &base.type_;
             while let ExprNode::ForallE {
+                binder_name,
                 binder_type,
                 body,
                 binder_info,
-                ..
             } = type_.node()
             {
                 let index = kinds.len();
@@ -1213,6 +1225,8 @@ impl<'a> Printer<'a> {
                 });
                 kinds.push(ParamKind {
                     info: *binder_info,
+                    is_motive: binder_name.parent().is_anonymous()
+                        && binder_name.leaf_view() == LeafView::Str("motive"),
                     optional: annotation(binder_type, "optParam").is_some(),
                     default,
                     auto: annotation(binder_type, "autoParam").is_some(),
@@ -1223,6 +1237,7 @@ impl<'a> Printer<'a> {
         while kinds.len() < args.len() {
             kinds.push(ParamKind {
                 info: BinderInfo::Default,
+                is_motive: false,
                 optional: false,
                 default: None,
                 auto: false,
@@ -2098,6 +2113,8 @@ impl<'a> Printer<'a> {
             });
             kinds.push(ParamKind {
                 info: *binder_info,
+                is_motive: binder_name.parent().is_anonymous()
+                    && binder_name.leaf_view() == LeafView::Str("motive"),
                 optional: annotation(binder_type, "optParam").is_some(),
                 default,
                 auto: annotation(binder_type, "autoParam").is_some(),
@@ -2590,6 +2607,8 @@ impl<'a> Printer<'a> {
                         || kind.info == BinderInfo::Default
                     {
                         Shown::Regular
+                    } else if kind.is_motive && returns_pi(arg) {
+                        Shown::NamedMotive
                     } else {
                         Shown::Skip
                     }
@@ -2621,7 +2640,8 @@ impl<'a> Printer<'a> {
                 let mut open = false;
                 for (position, &index) in shown_args.iter().enumerate() {
                     let last = position + 1 == shown_args.len();
-                    let (printed, bare) = self.argument(&args[index], last)?;
+                    let (printed, bare) =
+                        self.implicit_argument(&args[index], kinds_shown[index], last)?;
                     shown = shown.then(Format::Line).then(printed);
                     open = bare;
                     applied = true;
@@ -2637,7 +2657,8 @@ impl<'a> Printer<'a> {
             let mut open = false;
             for (position, &index) in shown_args.iter().enumerate() {
                 let last = position + 1 == shown_args.len();
-                let (printed, bare) = self.argument(&args[index], last)?;
+                let (printed, bare) =
+                    self.implicit_argument(&args[index], kinds_shown[index], last)?;
                 shown = shown.then(Format::Line).then(printed);
                 open = bare;
                 applied = true;
@@ -2799,6 +2820,27 @@ impl<'a> Printer<'a> {
         } else {
             Ok((self.doc(arg, MAX_PREC)?, false))
         }
+    }
+
+    fn implicit_argument(
+        &mut self,
+        arg: &Expr,
+        shown: Shown,
+        last: bool,
+    ) -> Result<(Format, bool), Unsupported> {
+        if shown != Shown::NamedMotive {
+            return self.argument(arg, last);
+        }
+        let body = self.with_trailing(false, |printer| printer.doc(arg, 0))?;
+        Ok((
+            node(
+                Format::text("(motive :=")
+                    .then(Format::Line)
+                    .then(body)
+                    .then(Format::text(")")),
+            ),
+            false,
+        ))
     }
 
     /// `paren_doc` for an application at `outer`, also bracketed when it ends in a bare `fun`

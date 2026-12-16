@@ -16,6 +16,63 @@ const HEADER: &str = "prelude\nimport Init.Data.Repr\nimport Init.Data.List.Basi
 /// Programs the pin accepts, and its stdout.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        "structural_recursion",
+        "def len : List Nat → Nat\n  | [] => 0\n  | _ :: t => len t + 1\n#print len\n",
+        "def len : List Nat → Nat :=\nfun x => List.brecOn x len._f\n",
+    ),
+    (
+        "structural_parameters",
+        "def count : Nat → Nat
+  | 0 => 0
+  | n+1 => count n + 1
+#print count
+def collect (n : Nat) : Nat := match n with
+  | 0 => 0
+  | k+1 => collect k
+#print collect
+def size {α : Type u} : List α → Nat
+  | [] => 0
+  | _ :: t => size t + 1
+#print size
+def sumFrom (base : Nat) : List Nat → Nat
+  | [] => base
+  | x :: xs => x + sumFrom base xs
+#print sumFrom
+",
+        "def count : Nat → Nat :=
+fun x => Nat.brecOn x count._f
+def collect : Nat → Nat :=
+fun n => Nat.brecOn n collect._f
+def size.{u} : {α : Type u} → List α → Nat :=
+fun {α} x => List.brecOn x size._f
+def sumFrom : Nat → List Nat → Nat :=
+fun base x => List.brecOn x (sumFrom._f base)
+",
+    ),
+    (
+        "structural_names",
+        "def walk (x : Nat) : Nat → Nat
+  | 0 => x
+  | n+1 => walk x n + 1
+#print walk
+def skip (xs : List Nat) (base : Nat) : Nat := match xs with
+  | [] => base
+  | _ :: tail => skip tail base
+#print skip
+def addN (n : Nat) : Nat → Nat := match n with
+  | 0 => fun k => k
+  | m+1 => fun k => addN m k + 1
+#print addN
+",
+        "def walk : Nat → Nat → Nat :=
+fun x x_1 => Nat.brecOn x_1 (walk._f x)
+def skip : List Nat → Nat → Nat :=
+fun xs base => List.brecOn xs (skip._f base)
+def addN : Nat → Nat → Nat :=
+fun n => Nat.brecOn (motive := fun n => Nat → Nat) n addN._f
+",
+    ),
+    (
         "printing_definitions_by_matching",
         "def pred' : Nat → Nat
   | 0 => 0
@@ -527,11 +584,11 @@ const CONFLICTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Programs the pin accepts whose `match` this engine still compiles to recursor applications:
-/// a recursive definition's own `#print`. Refused with the capability exit.
+/// A varying accumulator reapplies the result of `brecOn` to other equation
+/// columns. Keep the refusal until those binders can be recovered faithfully.
 const COMPILED: &[(&str, &str, &str)] = &[(
-    "structural_recursion",
-    "def len : List Nat → Nat\n  | [] => 0\n  | _ :: t => len t + 1\n#print len\n",
+    "varying_accumulator",
+    "def acc : List Nat → Nat → Nat\n  | [], n => n\n  | x :: xs, n => acc xs (x + n)\n#print acc\n",
     "#print cannot print a compiled `match` or recursion the way the pin does",
 )];
 
