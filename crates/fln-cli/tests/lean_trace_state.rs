@@ -6,6 +6,14 @@ use std::{
 };
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 fn lean(source: &str) -> Output {
+    // Init.Tactics declares trace_state and trace, and imports the
+    // #guard_msgs syntax from Init.Notation.
+    run(&format!(
+        "prelude\nimport Init.Tactics\ninductive Fact : Prop | mk\n{source}"
+    ))
+}
+
+fn run(source: &str) -> Output {
     let dir = std::env::temp_dir().join(format!(
         "fln-traces-{}-{}",
         std::process::id(),
@@ -13,14 +21,12 @@ fn lean(source: &str) -> Output {
     ));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("Main.lean");
-    // A source-defined prelude makes this installed-binary test independent of
-    // an external Init.olean installation. It is checked, not a fabricated seed.
-    let source = format!("prelude\ninductive Fact : Prop | mk\n{source}");
-    std::fs::write(&path, &source).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_lean"))
-        .arg(&path)
-        .output()
-        .unwrap();
+    std::fs::write(&path, source).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lean"));
+    if let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB") {
+        command.env("LEAN_PATH", lib);
+    }
+    let result = command.arg(&path).output().unwrap();
     assert_eq!(std::fs::read_to_string(path).unwrap(), source);
     result
 }
@@ -31,9 +37,23 @@ fn success(source: &str, expected: &str) {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
 }
 #[test]
+fn bare_prelude_does_not_introduce_trace_state() {
+    let output = run(
+        "prelude\ninductive Fact : Prop | mk\nexample (h : Fact) : Fact := by trace_state; exact h",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .ends_with("Main.lean:3:33: error: unknown tactic\n"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn raw_trace_prints_goals_and_empty_state_in_original_command_order() {
     success(
-        "#check Fact\nexample (a b : Fact) : Fact := by\n  trace_state\n  exact a\n  trace_state\n#check Fact.mk",
+        "#check Fact\nexample (a b : Fact) : Fact := by\n  trace_state\n  exact (fun (_ : Fact) => a) b\n  trace_state\n#check Fact.mk",
         "Fact : Prop\na b : Fact\n⊢ Fact\n\nFact.mk : Fact\n",
     );
 }
@@ -64,7 +84,7 @@ fn guard_filter_drops_trace_without_disabling_proof_checking() {
     assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
     let diagnostic = String::from_utf8_lossy(&rejected.stdout);
     assert!(
-        diagnostic.ends_with("Main.lean:4:0: error: no constructor applies to the current goal\n"),
+        diagnostic.ends_with("Main.lean:5:0: error: no constructor applies to the current goal\n"),
         "{rejected:?}"
     );
     assert!(
@@ -83,7 +103,7 @@ fn later_bad_proof_retains_only_completed_command_traces() {
     assert!(diagnostic.starts_with("⊢ Fact\n"), "{output:?}");
     assert_eq!(diagnostic.matches("⊢ Fact\n").count(), 1, "{output:?}");
     assert!(
-        diagnostic.ends_with("Main.lean:4:0: error: no constructor applies to the current goal\n"),
+        diagnostic.ends_with("Main.lean:5:0: error: no constructor applies to the current goal\n"),
         "{output:?}"
     );
     assert!(output.stderr.is_empty(), "{output:?}");
