@@ -117,7 +117,9 @@ fn simple_fields(fields: &[Syntax]) -> Result<Vec<(Syntax, BinderInfo)>, NatDefi
         )?;
         expect_atom(&parts[1], open, "structure field opening bracket")?;
         expect_atom(&parts[count - 1], close, "structure field closing bracket")?;
-        let (signature, default) = if style == BinderInfo::Default {
+        // Explicit groups already carry optDeclSig, including when the
+        // default alone determines the type. Implicit groups carry declSig.
+        let (field_decl, default) = if style == BinderInfo::Default {
             (parts[3].clone(), parts[4].clone())
         } else {
             let signature = expect_node(
@@ -148,7 +150,7 @@ fn simple_fields(fields: &[Syntax]) -> Result<Vec<(Syntax, BinderInfo)>, NatDefi
                     vec![
                         parts[0].clone(),
                         name.clone(),
-                        signature.clone(),
+                        field_decl.clone(),
                         default.clone(),
                     ],
                 ),
@@ -677,13 +679,22 @@ fn elaborate_record_in_world(
             &sig[0]
         };
         let saved = context.txn.lctx.clone();
+        let annotation = optional_type_syntax(&sig[1])?;
         // A field's own signature auto-binds as a declaration's header does: `l : x → foo x`
         // is `l : {x : Prop} → x → foo x` (`withAutoBoundImplicit` around the field).
         let (autos, (arguments, domain)) = context.with_auto_bound_implicits(&own, |context| {
             let arguments = context.bind_parameters(arguments)?;
-            let annotation = optional_type_syntax(&sig[1])?
-                .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
-            let domain = context.type_term(annotation)?;
+            let domain = match annotation {
+                Some(ty) => context.type_term(ty)?,
+                // An ordinary default can constrain its field's type. Create
+                // the hole under the method binders, before the field itself
+                // is in scope. A quoted tactic supplies no such constraint.
+                None if default.is_some() && !is_tactic_default => {
+                    let sort = context.type_expected()?;
+                    context.hole(sort)?
+                }
+                None => return Err(failure(SourceInferenceError::ExpectedType)),
+            };
             Ok((arguments, domain))
         })?;
         let auto_count = autos.len();
@@ -738,6 +749,11 @@ fn elaborate_record_in_world(
                 value: term.value,
                 type_: default_domain,
             })?;
+            if annotation.is_none() {
+                // Solving the hole can expose inherited field aliases. Only
+                // the physical constructor type should expand them here.
+                domain = context.expand_record_aliases(term.type_.clone(), &inheritance.aliases)?;
+            }
             // Leave aliases open until record_flat_defaults can substitute
             // their actual fields. Close the parameters, physical fields and
             // method arguments now. Section dependencies are selected across

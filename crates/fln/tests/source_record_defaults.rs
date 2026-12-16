@@ -34,6 +34,50 @@ fn omitted_defaults_use_actual_preceding_values_and_updates_preserve_copies() {
     );
 }
 #[test]
+fn ordinary_defaults_infer_field_and_method_types_under_their_binders() {
+    check(
+        &engine(),
+        r#"
+structure G (n : Nat) where
+  m := n
+
+structure Package (α : Type) where
+  base : α
+  copy := base
+  id' (x : α) := x
+
+def fromN : G 3 := {}
+def customN : G 3 := { m := 2 }
+def pkg : Package Nat := { base := 42 }
+theorem first : fromN.m = 3 := by rfl
+theorem second : customN.m = 2 := by rfl
+theorem third : pkg.copy = 42 := by rfl
+theorem fourth : pkg.id' 17 = 17 := by rfl
+"#,
+    );
+}
+#[test]
+fn inferred_defaults_preserve_inherited_types_and_grouped_field_overrides() {
+    check(
+        &engine(),
+        r#"
+structure Parent where
+  carrier : Type
+  base : carrier
+structure Child extends Parent where
+  copy := base
+def child : Child := { carrier := Nat, base := 9 }
+theorem copied : child.copy = (9 : Nat) := by rfl
+
+structure Pair where
+  (x y := 4)
+def pair : Pair := { y := 1 }
+theorem left : pair.x = 4 := by rfl
+theorem right : pair.y = 1 := by rfl
+"#,
+    );
+}
+#[test]
 fn dependent_types_proofs_and_method_parameters_are_closed_in_order() {
     check(
         &engine(),
@@ -373,6 +417,9 @@ fn forward_defaults_missing_required_fields_and_unresolved_values_refuse() {
         "structure Bad where\n  x : Nat := later\n  later : Nat := 3",
         "structure Bad where\n  x : Nat := _",
         "structure Bad where\n  x : Nat := x",
+        "structure Bad where\n  x := _",
+        "structure Bad where\n  x := x",
+        "structure Bad (n : Nat) where\n  m := n\ndef wrong : Bad 3 := { m := true }",
         "structure Needs where\n  first : Nat\n  second : Nat := first\ndef incomplete : Needs := {}",
     ] {
         assert!(
