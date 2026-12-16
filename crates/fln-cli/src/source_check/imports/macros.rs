@@ -357,6 +357,20 @@ fn read_failure(error: BoundedReadFailure) -> Failure {
     Failure::new(error.class(), &error.to_string(), false, error.exit_code())
 }
 
+/// Both parts of a macro module are optional on disk. Only a missing
+/// path counts as absent. Reject a non-file at the selected provider.
+fn macro_artifact_present(path: &Path, kind: &str) -> Result<bool, Failure> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(Failure::input(format!(
+            "{} is not a regular imported-macro {kind} file",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Failure::io(path, error)),
+    }
+}
+
 fn policy_failure(detail: impl Into<String>) -> Failure {
     let detail = detail.into();
     Failure::new("policy-refusal", &detail, false, 1)
@@ -520,38 +534,25 @@ impl Loaded {
         let mut total = 0usize;
         for artifact in self.oleans()? {
             let path = artifact.artifact_path.with_extension("ir");
-            let metadata = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(Failure::io(&path, error)),
-            };
-            if !metadata.is_file() {
-                return Err(Failure::input(format!(
-                    "{} is not a regular imported-macro IR file",
-                    path.display()
-                )));
+            if !macro_artifact_present(&path, "IR")? {
+                continue;
             }
             let remaining = config.max_bytes.saturating_sub(total);
             let bytes =
-                read_bounded(&path, remaining, "imported-macro IR").map_err(read_failure)?;
-            total += bytes.len();
+                read_bounded_cumulative(&path, &mut total, config.max_bytes, "imported-macro IR")
+                    .map_err(read_failure)?;
             let sig_path = artifact.artifact_path.with_extension("ir.sig");
-            let sig = match std::fs::symlink_metadata(&sig_path) {
-                Ok(metadata) if metadata.is_file() => {
-                    let sig_remaining = config.max_bytes.saturating_sub(total);
-                    let sig_bytes = read_bounded(&sig_path, sig_remaining, "imported-macro IR sig")
-                        .map_err(read_failure)?;
-                    total += sig_bytes.len();
-                    Some(sig_bytes)
-                }
-                Ok(_) => {
-                    return Err(Failure::input(format!(
-                        "{} is not a regular imported-macro IR signature file",
-                        sig_path.display()
-                    )));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(Failure::io(&sig_path, error)),
+            let sig = if macro_artifact_present(&sig_path, "IR signature")? {
+                let sig_bytes = read_bounded_cumulative(
+                    &sig_path,
+                    &mut total,
+                    config.max_bytes,
+                    "imported-macro IR sig",
+                )
+                .map_err(read_failure)?;
+                Some(sig_bytes)
+            } else {
+                None
             };
             let module =
                 fln::imported_ir::decode_ir_artifact_with_sig(&bytes, sig.as_deref(), remaining)

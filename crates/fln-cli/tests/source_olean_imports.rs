@@ -189,19 +189,14 @@ fn lean_refuses_unparseable_source_before_admitting_its_init_closure() {
     // probe runs.
     let empty_lean_path = tmp.join("j8p6_empty_lean_path");
     std::fs::create_dir_all(&empty_lean_path).expect("create empty LEAN_PATH");
-    for (label, binary, args) in [
-        (
-            "fln check-source",
-            env!("CARGO_BIN_EXE_fln"),
-            vec!["check-source", "--json"],
-        ),
-        ("lean", env!("CARGO_BIN_EXE_lean"), Vec::new()),
-    ] {
-        let run = |lean_path: &std::path::Path| {
+    let mut check = Command::new(env!("CARGO_BIN_EXE_fln"));
+    check.args(["check-source", "--json"]);
+    let lean = Command::new(env!("CARGO_BIN_EXE_lean"));
+    for (label, mut command) in [("fln check-source", check), ("lean", lean)] {
+        command.arg(fixture("unparseable"));
+        let mut run = |lean_path: &std::path::Path| {
             let started = Instant::now();
-            let output = Command::new(binary)
-                .args(&args)
-                .arg(fixture("unparseable"))
+            let output = command
                 .env("LEAN_PATH", lean_path)
                 .output()
                 .unwrap_or_else(|error| panic!("run {label}: {error}"));
@@ -773,6 +768,39 @@ fn imported_macro_checking_runs_the_real_companion_and_keeps_admission_authority
         "{zero:?}"
     );
 
+    // The provider imports only Init.Prelude. Both modules and their
+    // signature companions share one --macro-max-bytes budget.
+    let total = [
+        library.join("Init/Prelude.ir"),
+        provider.join("AdmittedSourceMacro.ir"),
+    ]
+    .into_iter()
+    .flat_map(|path| [path.with_extension("ir.sig"), path])
+    .map(|path| usize::try_from(std::fs::metadata(path).unwrap().len()).unwrap())
+    .sum::<usize>();
+    assert!(stdout.contains(&format!("\"irBytes\":{total}")), "{stdout}");
+    let limited = macro_check(&entry, &search, &partition, &cache, Some(total - 1));
+    assert_eq!(limited.status.code(), Some(3), "{limited:?}");
+    assert!(limited.stdout.is_empty());
+    let stderr = String::from_utf8(limited.stderr).unwrap();
+    let expected = format!(
+        "imported-macro IR sig exceeded the {}-byte input limit after reading {total} bytes",
+        total - 1
+    );
+    assert!(stderr.contains(&expected), "{stderr}");
+    // Match the first run's cold cache so the entire receipt, including
+    // the admission path, must agree byte for byte.
+    let exact = macro_check(
+        &entry,
+        &search,
+        &partition,
+        &root.join("exact-reuse"),
+        Some(total),
+    );
+    assert!(exact.status.success(), "{exact:?}");
+    assert!(exact.stderr.is_empty());
+    assert_eq!(String::from_utf8(exact.stdout).unwrap(), stdout);
+
     let corrupt_partition = root.join("corrupt-partition.tsv");
     let mut policy = std::fs::read(&partition).unwrap();
     policy.extend_from_slice(b"\n");
@@ -858,6 +886,19 @@ fn imported_macro_checking_runs_the_real_companion_and_keeps_admission_authority
     std::fs::copy(
         foreign.join("AdmittedSourceMacro.ir"),
         shadow.join("AdmittedSourceMacro.ir"),
+    )
+    .unwrap();
+    // This generated IR needs its own signature. The later provider must
+    // not supply one, and a decode failure cannot test helper ownership.
+    let unpaired = macro_check(&entry, &shadow_search, &partition, &cache, None);
+    assert_eq!(unpaired.status.code(), Some(1), "{unpaired:?}");
+    assert!(unpaired.stdout.is_empty());
+    let diagnostic = String::from_utf8(unpaired.stderr).unwrap();
+    assert!(diagnostic.contains("\"outcome\":\"codec\""), "{diagnostic}");
+    assert!(diagnostic.contains("\"authority\":false"), "{diagnostic}");
+    std::fs::copy(
+        foreign.join("AdmittedSourceMacro.ir.sig"),
+        shadow.join("AdmittedSourceMacro.ir.sig"),
     )
     .unwrap();
     let unowned = macro_check(&entry, &shadow_search, &partition, &cache, None);

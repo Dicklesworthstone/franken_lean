@@ -4138,11 +4138,8 @@ fn inspect_ir(path: &Path, max_bytes: usize, json: bool, declarations: bool) -> 
     let sig_path = PathBuf::from(sig_os);
     let sig = match std::fs::symlink_metadata(&sig_path) {
         Ok(metadata) if metadata.is_file() => {
-            match read_bounded(
-                &sig_path,
-                max_bytes.saturating_sub(bytes.len()),
-                ".ir.sig artifact",
-            ) {
+            let mut total = bytes.len();
+            match read_bounded_cumulative(&sig_path, &mut total, max_bytes, ".ir.sig artifact") {
                 Ok(sig) => Some(sig),
                 Err(error) => return ir_inspect_failure(IrInspectFailure::Read(error), json),
             }
@@ -5024,11 +5021,12 @@ fn diff_olean(left: &Path, right: &Path, max_bytes: usize, json: bool) -> Multip
         Ok(bytes) => bytes,
         Err(error) => return olean_diff_failure(OleanDiffFailure::Read(error), json),
     };
-    let remaining = max_bytes.saturating_sub(left_bytes.len());
-    let right_bytes = match read_bounded(right, remaining, "right .olean artifact") {
-        Ok(bytes) => bytes,
-        Err(error) => return olean_diff_failure(OleanDiffFailure::Read(error), json),
-    };
+    let mut total = left_bytes.len();
+    let right_bytes =
+        match read_bounded_cumulative(right, &mut total, max_bytes, "right .olean artifact") {
+            Ok(bytes) => bytes,
+            Err(error) => return olean_diff_failure(OleanDiffFailure::Read(error), json),
+        };
     diff_olean_bytes(&left_bytes, &right_bytes, max_bytes, json)
 }
 
@@ -23378,6 +23376,30 @@ mod tests {
         // Strictly larger than A.olean alone, strictly smaller than A + B.
         let limit = a_bytes.len() + 16;
         let expected_fragment = format!("exceeded the {limit}-byte input limit");
+
+        let compare = |limit: usize| {
+            run([
+                OsString::from("olean"),
+                OsString::from("diff"),
+                OsString::from("--json"),
+                OsString::from("--max-bytes"),
+                OsString::from(limit.to_string()),
+                dir.join("A.olean").into_os_string(),
+                dir.join("B.olean").into_os_string(),
+            ])
+        };
+        let total = a_bytes.len() + b_bytes.len();
+        let diff = compare(total - 1);
+        assert_eq!(diff.exit_code, 3, "{}", diff.stderr);
+        assert!(diff.stdout.is_empty());
+        let expected = format!(
+            "right .olean artifact exceeded the {}-byte input limit after reading {total} bytes",
+            total - 1
+        );
+        assert!(diff.stderr.contains(&expected), "{}", diff.stderr);
+        let exact = compare(total);
+        assert_eq!(exact.exit_code, 0, "{}", exact.stderr);
+        assert!(exact.stdout.contains("\"byteIdentity\":true"));
 
         let audit = run([
             OsString::from("audit"),

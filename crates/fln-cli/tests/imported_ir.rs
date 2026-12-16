@@ -69,6 +69,49 @@ fn installed_command_executes_pinned_ir_and_reports_its_producer() {
 }
 
 #[test]
+fn paired_ir_inputs_report_the_combined_budget_for_inspection_and_execution() {
+    let Some(policy) = partition() else {
+        return;
+    };
+    let path = fln_core::checked_workspace_root!()
+        .join("crates/fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir");
+    let total = std::fs::metadata(&path).unwrap().len()
+        + std::fs::metadata(path.with_extension("ir.sig"))
+            .unwrap()
+            .len();
+    for (verb, subject, result) in [
+        ("inspect", ".ir.sig artifact", "\"declarations\":34,"),
+        ("run", "IR signature companion", "\"value\":9,"),
+    ] {
+        let invoke = |limit: u64| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_fln"));
+            cmd.args(["ir", verb, "--json", "--max-bytes", &limit.to_string()]);
+            if verb == "run" {
+                cmd.args(["--entry", "Nat.min", "--nat", "42", "--nat", "9"])
+                    .arg("--partition")
+                    .arg(&policy);
+            }
+            cmd.arg(&path).output().unwrap()
+        };
+        let limited = invoke(total - 1);
+        assert_eq!(limited.status.code(), Some(3));
+        assert!(limited.stdout.is_empty());
+        let stderr = String::from_utf8(limited.stderr).unwrap();
+        assert!(stderr.contains("\"class\":\"resource\""), "{stderr}");
+        let expected = format!(
+            "{subject} exceeded the {}-byte input limit after reading {total} bytes",
+            total - 1
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
+        let exact = invoke(total);
+        assert!(exact.status.success(), "{exact:?}");
+        assert!(exact.stderr.is_empty());
+        let stdout = String::from_utf8(exact.stdout).unwrap();
+        assert!(stdout.contains(result), "{stdout}");
+    }
+}
+
+#[test]
 fn installed_float_entries_report_exact_bits_for_both_precisions() {
     let Some(policy) = partition() else {
         return;
@@ -405,6 +448,16 @@ fn module_discovery_cannot_replace_the_pinned_execution_partition() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("policy-refusal"));
 }
 
+// The generated declarations may reference the sibling signature even
+// when the selected entry has no exported signature of its own.
+fn generated_ir(path: &Path) -> fln_olean::ir::IrModule {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let body = std::fs::read(path).unwrap();
+    let signature = std::fs::read(path.with_extension("ir.sig")).unwrap();
+    assert!(body.len().saturating_add(signature.len()) <= LIMIT);
+    fln::imported_ir::decode_ir_artifact_with_sig(&body, Some(&signature), LIMIT).unwrap()
+}
+
 fn live_output_reference() -> Option<PathBuf> {
     let reference = std::env::var_os("FLN_REFERENCE_LEAN")
         .map(PathBuf::from)
@@ -478,8 +531,7 @@ fn installed_capture_runs_pinned_io_preserving_output_raw_return_and_stopped_pre
         String::from_utf8_lossy(&generated.stderr),
     );
     let artifact = root.join("NativeOutputModule.ir");
-    let module =
-        fln::decode_ir_artifact(&std::fs::read(&artifact).unwrap(), 32 * 1024 * 1024).unwrap();
+    let module = generated_ir(&artifact);
     let users: Vec<_> = module
         .decls
         .iter()
@@ -626,8 +678,7 @@ fn installed_named_globals_execute_their_dependency_closure_only_when_requested(
         String::from_utf8_lossy(&generated.stderr)
     );
     let artifact = root.join("InitializedGlobalsCli.ir");
-    let module =
-        fln::decode_ir_artifact(&std::fs::read(&artifact).unwrap(), 32 * 1024 * 1024).unwrap();
+    let module = generated_ir(&artifact);
     let users: Vec<_> = module
         .decls
         .iter()
@@ -749,8 +800,7 @@ fn installed_module_startup_preserves_journal_order_and_exact_user_names() {
         String::from_utf8_lossy(&generated.stderr)
     );
     let artifact = root.join("ModuleStartupCli.ir");
-    let module =
-        fln::decode_ir_artifact(&std::fs::read(&artifact).unwrap(), 32 * 1024 * 1024).unwrap();
+    let module = generated_ir(&artifact);
     assert_eq!(module.initializers.len(), 4);
     let users: Vec<_> = module
         .decls

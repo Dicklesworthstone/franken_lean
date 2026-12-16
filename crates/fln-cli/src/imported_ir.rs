@@ -527,32 +527,36 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
     let mut bytes_read = 0usize;
     if arguments.modules.is_empty() {
         for path in &arguments.paths {
+            // Decode this pair within its remaining allowance, but report
+            // read failures against the budget for the whole invocation.
             let remaining = arguments.max_bytes.saturating_sub(bytes_read);
-            let bytes = match read_bounded(path, remaining, "IR module") {
+            let bytes = match read_bounded_cumulative(
+                path,
+                &mut bytes_read,
+                arguments.max_bytes,
+                "IR module",
+            ) {
                 Ok(bytes) => bytes,
-                Err(error) => return failure(error.class(), &error.to_string(), arguments.json, 3),
+                Err(error) => {
+                    return failure(error.class(), &error.to_string(), arguments.json, 3);
+                }
             };
-            bytes_read = bytes_read.saturating_add(bytes.len());
             let mut sig_os = path.as_os_str().to_os_string();
             sig_os.push(".sig");
             let sig_path = PathBuf::from(sig_os);
             let sig = match std::fs::symlink_metadata(&sig_path) {
                 Ok(metadata) if metadata.is_file() => {
-                    let sig_remaining = arguments.max_bytes.saturating_sub(bytes_read);
-                    let sig_bytes =
-                        match read_bounded(&sig_path, sig_remaining, "IR signature companion") {
-                            Ok(sig_bytes) => sig_bytes,
-                            Err(error) => {
-                                return failure(
-                                    error.class(),
-                                    &error.to_string(),
-                                    arguments.json,
-                                    3,
-                                );
-                            }
-                        };
-                    bytes_read = bytes_read.saturating_add(sig_bytes.len());
-                    Some(sig_bytes)
+                    match read_bounded_cumulative(
+                        &sig_path,
+                        &mut bytes_read,
+                        arguments.max_bytes,
+                        "IR signature companion",
+                    ) {
+                        Ok(sig_bytes) => Some(sig_bytes),
+                        Err(error) => {
+                            return failure(error.class(), &error.to_string(), arguments.json, 3);
+                        }
+                    }
                 }
                 Ok(_) => {
                     return failure(
