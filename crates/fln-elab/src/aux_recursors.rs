@@ -260,16 +260,18 @@ impl AuxRecursors {
     }
 }
 
-/// One elaboration's validated set. Definition applications read the set once
-/// until either its journal content or the admitted constant population changes.
-/// Errors are not cached; restoring an elaboration snapshot may discard this
-/// cache without changing semantics.
+/// An elaboration can branch into equally large declaration maps and can bind
+/// the same journal to different private implementations. Retain the snapshot
+/// that validated the names so both identities survive a clone or rollback.
 #[derive(Clone, Default)]
 pub(crate) struct AuxRecursorCache {
-    last: std::cell::RefCell<Option<(CacheKey, std::sync::Arc<AuxRecursors>)>>,
+    last: std::cell::RefCell<Option<std::sync::Arc<ValidatedTags>>>,
 }
 
-type CacheKey = (Option<[u8; 32]>, usize);
+struct ValidatedTags {
+    env: Environment,
+    names: AuxRecursors,
+}
 
 impl AuxRecursorCache {
     pub(crate) fn contains(
@@ -277,15 +279,17 @@ impl AuxRecursorCache {
         env: &Environment,
         name: &Name,
     ) -> Result<bool, AuxRecursorError> {
-        let key = (journal_digest(env), env.len());
-        if let Some((cached, names)) = self.last.borrow().as_ref()
-            && *cached == key
+        if let Some(cached) = self.last.borrow().as_ref()
+            && cached.env.has_same_snapshot(env)
         {
-            return Ok(names.contains(name));
+            return Ok(cached.names.contains(name));
         }
-        let names = std::sync::Arc::new(AuxRecursors::read(env)?);
+        let names = AuxRecursors::read(env)?;
         let contains = names.contains(name);
-        *self.last.borrow_mut() = Some((key, names));
+        *self.last.borrow_mut() = Some(std::sync::Arc::new(ValidatedTags {
+            env: env.clone(),
+            names,
+        }));
         Ok(contains)
     }
 }
@@ -359,6 +363,52 @@ mod tests {
         );
         assert!(cache.contains(&twice, &n("Generated.recOn")).is_err());
         assert!(cache.contains(&tagged, &n("Generated.recOn")).unwrap());
+    }
+
+    #[test]
+    fn cached_tags_revalidate_equal_size_branches_and_private_bindings() {
+        let name = n("Generated.recOn");
+        let tagged = register_module(&declarations(), std::slice::from_ref(&name)).unwrap();
+        let payload = tagged
+            .extension(&journal_name())
+            .unwrap()
+            .entries()
+            .next()
+            .unwrap()
+            .payload
+            .clone();
+        let mut sibling = Environment::new();
+        for label in ["Generated.recOn", "User.casesOn"] {
+            sibling = sibling
+                .add_decl(ConstantInfo::Axiom(AxiomVal {
+                    base: ConstantVal {
+                        name: n(label),
+                        level_params: vec![],
+                        type_: Expr::sort(Level::one()),
+                    },
+                    is_unsafe: false,
+                }))
+                .unwrap();
+        }
+        let sibling = sibling
+            .register_extension(descriptor())
+            .unwrap()
+            .push_extension_entry(&journal_name(), payload)
+            .unwrap();
+        let unbound = tagged.with_imported_metadata_validation(&Environment::new());
+        let cache = AuxRecursorCache::default();
+        for (env, failure) in [
+            (&sibling, AuxRecursorError::NotDefinition(name.clone())),
+            (&unbound, AuxRecursorError::UnknownDeclaration(name.clone())),
+        ] {
+            assert_eq!(env.len(), tagged.len());
+            assert_eq!(journal_digest(env), journal_digest(&tagged));
+            assert_eq!(AuxRecursors::read(env), Err(failure.clone()));
+            assert_eq!(cache.contains(&tagged, &name), Ok(true));
+            assert_eq!(cache.clone().contains(env, &name), Err(failure.clone()));
+            assert_eq!(cache.contains(env, &name), Err(failure));
+            assert_eq!(cache.contains(&tagged, &name), Ok(true));
+        }
     }
 
     #[test]
