@@ -86,16 +86,23 @@ inductive Rose where
 #[test]
 fn mutual_structural_routes_nested_children_to_their_own_motive() {
     for hint in ["", "\n termination_by structural value"] {
-        let source = format!(
-            r#"{NESTED_ROSE}
-mutual
- def roseSize (value : Rose) : Nat := match value with
+        let rose = format!(
+            r#" def roseSize (value : Rose) : Nat := match value with
   | .node children => childrenSize children + 1
-{hint}
- def childrenSize (value : Children Rose) : Nat := match value with
+{hint}"#
+        );
+        let children = format!(
+            r#" def childrenSize (value : Children Rose) : Nat := match value with
   | .nil => 0
   | .cons child rest => roseSize child + childrenSize rest
-{hint}
+{hint}"#
+        );
+        for (first, second) in [(&rose, &children), (&children, &rose)] {
+            let source = format!(
+                r#"{NESTED_ROSE}
+mutual
+{first}
+{second}
 end
 example (xs : Children Rose) : roseSize (.node xs) = childrenSize xs + 1 := rfl
 example (x : Rose) (xs : Children Rose) :
@@ -103,13 +110,14 @@ example (x : Rose) (xs : Children Rose) :
 example : childrenSize .nil = 0 := rfl
 example : roseSize (.node (.cons (.node .nil) .nil)) = 2 := rfl
 "#
-        );
-        let base = check_below(&source);
-        run(
-            &base,
-            "#eval roseSize (.node (.cons (.node .nil) .nil))",
-            "2",
-        );
+            );
+            let base = check_below(&source);
+            run(
+                &base,
+                "#eval roseSize (.node (.cons (.node .nil) .nil))",
+                "2",
+            );
+        }
     }
 }
 
@@ -207,30 +215,32 @@ example (f : α → β) (x : RTree α) (xs : Branches (RTree α)) :
 
 #[test]
 fn nested_dictionary_cannot_authorize_a_reconstructed_parent() {
-    let source = format!(
-        r#"{NESTED_ROSE}
-mutual
- def badRose (value : Rose) : Nat := match value with
+    let rose = r#" def badRose (value : Rose) : Nat := match value with
   | .node children => badChildren children
- termination_by structural value
- def badChildren (value : Children Rose) : Nat := badRose (.node value)
- termination_by structural value
-end
-"#
-    );
-    oracle(&source, false);
+ termination_by structural value"#;
+    let children = r#" def badChildren (value : Children Rose) : Nat := badRose (.node value)
+ termination_by structural value"#;
     let (base, limits) = below_engine();
     let before = base.logical_root(&KVMap::new());
-    let result = base.check_source_files(
-        &[source.as_bytes()],
-        &KVMap::new(),
-        SourceCheckLimits::new(limits),
-    );
-    let error = result.expect_err("a reconstructed parent must be refused");
-    assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
-    assert_eq!(base.logical_root(&KVMap::new()), before);
-    for label in ["badRose", "badChildren", "badRose._mutual"] {
-        assert!(!base.environment().contains(&name(label)));
+    for (first, second) in [(rose, children), (children, rose)] {
+        let source = format!("{NESTED_ROSE}\nmutual\n{first}\n{second}\nend\n");
+        oracle(&source, false);
+        let result = base.check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        );
+        let error = result.expect_err("a reconstructed parent must be refused");
+        assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+        for label in [
+            "badRose",
+            "badChildren",
+            "badRose._mutual",
+            "badChildren._mutual",
+        ] {
+            assert!(!base.environment().contains(&name(label)));
+        }
     }
 }
 

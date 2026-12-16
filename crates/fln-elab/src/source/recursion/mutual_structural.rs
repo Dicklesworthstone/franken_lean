@@ -24,6 +24,15 @@ pub(in crate::source) struct StructuralPlan {
     families: Vec<StructuralFamily>,
 }
 
+/// A source member's decreasing argument in its own opened telescope.
+struct StructuralMajor {
+    prefix: Vec<LocalDecl>,
+    domain: Expr,
+    family: InductiveVal,
+    arguments: Vec<Expr>,
+    levels: Vec<Level>,
+}
+
 /// A motive's telescope, opened at the common parameters of the block.
 /// A nested occurrence has its own indices, independent of its owner's.
 struct StructuralDomain {
@@ -240,6 +249,59 @@ impl Context {
         self.match_apply(constructor, right)
     }
 
+    fn structural_major(
+        &mut self,
+        type_: &Expr,
+        decreasing: usize,
+    ) -> Result<StructuralMajor, NatDefinitionElabError> {
+        let (prefix, rest) = self.structural_fixed_locals(type_, decreasing)?;
+        let ExprNode::ForallE { binder_type, .. } = rest.node() else {
+            return Err(unsupported("a structural argument"));
+        };
+        // As in Structural.getRecArgInfo, the major may have any binder style.
+        let domain = self.whnf(binder_type)?;
+        let (head, arguments) = self.course_spine(&domain)?;
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Err(unsupported("one inductive family after the fixed prefix"));
+        };
+        let Some(ConstantInfo::Induct(family)) = self.txn.env.find(name) else {
+            return Err(unsupported("one inductive family after the fixed prefix"));
+        };
+        Ok(StructuralMajor {
+            prefix,
+            domain,
+            family: family.clone(),
+            arguments,
+            levels: levels.clone(),
+        })
+    }
+
+    /// A container such as List Tree may come before Tree in source order.
+    /// Only Tree.brecOn has motives for both. Keep the source slots intact and
+    /// let the block planner check each full domain against those motives.
+    fn structural_block_major(
+        &mut self,
+        types: &[Expr],
+        decreasing: usize,
+    ) -> Result<StructuralMajor, NatDefinitionElabError> {
+        let (first, rest) = types.split_first().ok_or_else(scope)?;
+        let outer = self.txn.lctx.clone();
+        let first = self.structural_major(first, decreasing)?;
+        if first.family.num_params == 0 || first.family.num_nested != 0 || rest.is_empty() {
+            return Ok(first);
+        }
+        let first_context = self.txn.lctx.clone();
+        for type_ in rest {
+            self.txn.lctx = outer.clone();
+            let candidate = self.structural_major(type_, decreasing)?;
+            if candidate.family.num_nested != 0 {
+                return Ok(candidate);
+            }
+        }
+        self.txn.lctx = first_context;
+        Ok(first)
+    }
+
     /// Construct a shared motive over one inductive family. Independent local indices may
     /// occur between the common fixed prefix and the major; the motive abstracts them in
     /// family order. Other arguments in that prefix are quantified inside each component,
@@ -266,30 +328,15 @@ impl Context {
         self.explicit_levels = level_params.len();
         let saved = self.txn.lctx.clone();
         let result = (|| {
-            let (prefix_locals, first) = self.structural_fixed_locals(&types[0], decreasing)?;
-            let fixed_locals = &prefix_locals[..fixed];
-            let ExprNode::ForallE {
-                binder_type: domain,
-                ..
-            } = first.node()
-            else {
-                return Err(unsupported("a structural argument"));
-            };
-            // The pin's Structural.getRecArgInfo considers every telescope local,
-            // regardless of binder style. Only the shared motive's major is explicit;
-            // the member types and wrappers retain their original binder information.
-            let domain = self.whnf(domain)?;
-            let (head, parameters) = self.course_spine(&domain)?;
-            let ExprNode::Const {
-                name: family_name,
+            let StructuralMajor {
+                prefix: prefix_locals,
+                domain,
+                family,
+                arguments: parameters,
                 levels,
-            } = head.node()
-            else {
-                return Err(unsupported("one inductive family after the fixed prefix"));
-            };
-            let Some(ConstantInfo::Induct(family)) = self.txn.env.find(family_name).cloned() else {
-                return Err(unsupported("one inductive family after the fixed prefix"));
-            };
+            } = self.structural_block_major(&types, decreasing)?;
+            let family_name = &family.base.name;
+            let fixed_locals = &prefix_locals[..fixed];
             if family.all.len() > 1 || family.num_nested != 0 {
                 return self.mutual_inductive_structural_plan(
                     StructuralPlan {
@@ -305,7 +352,7 @@ impl Context {
                     &prefix_locals,
                     &family,
                     &parameters,
-                    levels,
+                    &levels,
                 );
             }
             if family.all.len() != 1
