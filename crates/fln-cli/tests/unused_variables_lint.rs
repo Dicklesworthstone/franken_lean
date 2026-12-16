@@ -351,7 +351,10 @@ fn pinned_toolchain() -> Option<PathBuf> {
                     .join("lib/lean")
             })
         })
-        .filter(|lib| lib.join("Init/Core.olean").is_file());
+        .filter(|lib| lib.join("Init/Core.olean").is_file())
+        // Both binaries run from a scratch directory. Resolve a relative
+        // FLN_REFERENCE_LIB before changing the child's working directory.
+        .map(|lib| std::path::absolute(lib).expect("resolve the Reference library"));
     assert!(
         lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
         "the pinned Reference library is required"
@@ -390,8 +393,8 @@ fn outputs_under(
 ) -> (String, String) {
     let entry = format!("{name}.lean");
     std::fs::write(root.join(&entry), format!("{header}{program}")).unwrap();
-    let run = |binary: &Path| {
-        let output = Command::new(binary)
+    let run = |mut command: Command| {
+        let output = command
             .arg("-j1")
             .arg(&entry)
             .current_dir(root)
@@ -403,7 +406,7 @@ fn outputs_under(
             output.status.code(),
             Some(0),
             "{name}: {}\n{}",
-            binary.display(),
+            Path::new(command.get_program()).display(),
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).expect("UTF-8 output")
@@ -413,7 +416,10 @@ fn outputs_under(
         .and_then(Path::parent)
         .map(|toolchain| toolchain.join("bin/lean"))
         .expect("the pinned toolchain's lean");
-    (run(Path::new(env!("CARGO_BIN_EXE_lean"))), run(&pinned))
+    (
+        run(Command::new(env!("CARGO_BIN_EXE_lean"))),
+        run(Command::new(pinned)),
+    )
 }
 
 /// The output's messages, each a `FILE:LINE:COL: severity: …` line with its continuation lines.
@@ -910,6 +916,41 @@ example : Nat := (fun (e : Nat) => 3) 2
         7,
         "{ours}"
     );
+}
+
+#[test]
+fn lambda_shadowing_does_not_count_as_an_outer_reference() {
+    let Some(lib) = pinned_toolchain() else {
+        return;
+    };
+    let root = workspace();
+    let program = "set_option pp.raw true
+#check fun (x : Nat) => fun x : Nat => x
+#check fun (x : Nat) => fun (x : x = x) => x
+#check fun (x : Nat) => (x, fun x : Nat => x)
+#check fun (x : Nat) => fun (x : Nat) => 0
+#check fun (x : Nat) (x : Nat) => x
+#check fun (x x : Nat) => x
+#check fun (x : Nat) => fun x : x = x => x
+#check fun (x : Nat) => fun (x y : x = x) => y
+#check fun (x : Nat) => fun x y : x = x => y
+#check fun (x : Nat) => fun {x y : x = x} => y
+#check fun (x : Nat) => fun (y x : x = x) => y
+set_option linter.unusedVariables false in
+#check fun (x : Nat) => fun x : Nat => x
+set_option pp.raw false
+#check fun (x : Nat) => id fun x : Nat => x
+#check fun (x : Nat) => fun (y : Nat) => x
+";
+    let (ours, pinned) = outputs_under(
+        &lib,
+        &root,
+        "Shadowed",
+        "prelude\nimport Init.Core\n",
+        program,
+    );
+    assert_eq!(ours, pinned, "{program}");
+    assert_eq!(ours.matches("is not explicitly referenced").count(), 8);
 }
 
 /// Named instance binders (`[i : T]`) in `∀`, `fun`, dependent arrows, structure-instance

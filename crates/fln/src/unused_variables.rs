@@ -396,6 +396,15 @@ fn referenced_except(scope: &Syntax, name: &Name, binders: &[usize]) -> bool {
                     return true;
                 }
             }
+            Syntax::Node { args, .. } if is_kind(node, &["Term", "basicFun"]) => {
+                if let Some(terms) = visible_fun_terms(args, name, binders) {
+                    pending.extend(terms);
+                } else {
+                    // Pattern binders may require constructor resolution. Keep
+                    // counting ambiguous references rather than invent a lint.
+                    pending.extend(args);
+                }
+            }
             Syntax::Node { .. }
                 if is_kind(node, &["Term", "doSeqIndent"])
                     || is_kind(node, &["Term", "doSeqBracketed"]) =>
@@ -1338,8 +1347,13 @@ pub(crate) fn unused_pattern_variables(
     unused
 }
 
-/// The binders a `fun`'s binder list names, paired with whether `linter.unusedVariables.funArgs
-/// false` ignores them, or `None` when one has a form not read here.
+struct FunBinder<'a> {
+    name: Option<(Name, usize)>,
+    domain: &'a Syntax,
+    ignored_when_fun_args_off: bool,
+}
+
+/// One entry per argument, including holes whose domains can use earlier names.
 ///
 /// The pin's `BodyInfo` holds only a declaration's signature parameters as unabstracted free
 /// variables (`Lean/Linter/UnusedVariables.lean:399-448`): a `fun`'s binders (including named
@@ -1348,80 +1362,123 @@ pub(crate) fn unused_pattern_variables(
 /// binder `_`. Under `funArgs false`, the pin ignores only a bare identifier or single-identifier
 /// type ascription directly under `basicFun` (`:273-276`), not implicit, strict-implicit, grouped,
 /// or instance binders.
-fn fun_binders(
-    binders: &[Syntax],
-    constructors: &Constructors,
-) -> Option<Vec<(Name, usize, bool)>> {
+fn fun_binders<'a>(
+    parts: &'a [Syntax],
+    constructors: Option<&Constructors>,
+) -> Option<Vec<FunBinder<'a>>> {
+    let [groups, annotation, _, _] = parts else {
+        return None;
+    };
     // A binder name, a hole, or `x y` written as an application of names.
-    fn idents(syntax: &Syntax) -> Option<Vec<(Name, usize)>> {
-        let parts: Vec<&Syntax> = if is_kind(syntax, &["Term", "app"]) {
-            std::iter::once(args(syntax).first()?)
-                .chain(args(args(syntax).get(1)?))
-                .collect()
-        } else {
-            vec![syntax]
-        };
-        let mut names = Vec::new();
-        for part in parts {
-            match part {
-                Syntax::Ident { val, .. } => names.push((val.clone(), original_pos(part)?)),
-                _ if is_kind(part, &["Term", "hole"]) => {}
+    let mut slots = Vec::new();
+    for binder in args(groups) {
+        let mut push = |part: &Syntax, domain, ignored_when_fun_args_off| {
+            let name = match part {
+                Syntax::Ident { val, .. } => Some((val.clone(), original_pos(part)?)),
+                _ if is_kind(part, &["Term", "hole"]) => None,
                 _ => return None,
-            }
-        }
-        Some(names)
-    }
-    let mut names = Vec::new();
-    for binder in binders {
+            };
+            slots.push(FunBinder {
+                name,
+                domain,
+                ignored_when_fun_args_off,
+            });
+            Some(())
+        };
         if matches!(binder, Syntax::Ident { .. }) || is_kind(binder, &["Term", "hole"]) {
-            names.extend(idents(binder)?.into_iter().map(|(n, at)| (n, at, true)));
+            push(binder, annotation, true)?;
         } else if is_kind(binder, &["Term", "tuple"]) || is_kind(binder, &["Term", "anonymousCtor"])
         {
             // `fun (x, y) => …` matches on its argument: its names are pattern variables. Under
             // an indexed constructor the match may alias some (`unused_pattern_variables`), and
             // the argument's type is not read here.
+            let constructors = constructors?;
             if !indexed_sites(binder, constructors).is_empty() {
                 return None;
             }
             for declared in declarations(&[binder], constructors)? {
                 if let Declared::Named { name, at, .. } = declared {
-                    names.push((name, at, true));
+                    slots.push(FunBinder {
+                        name: Some((name, at)),
+                        domain: annotation,
+                        ignored_when_fun_args_off: true,
+                    });
                 }
             }
         } else if is_kind(binder, &["Term", "typeAscription"])
             || is_kind(binder, &["Term", "paren"])
         {
             let inner = args(binder).get(1)?;
-            let single_ident = matches!(inner, Syntax::Ident { .. });
-            names.extend(
-                idents(inner)?
-                    .into_iter()
-                    .map(|(n, at)| (n, at, single_ident)),
-            );
+            let domain = args(binder).get(3).unwrap_or(annotation);
+            if is_kind(inner, &["Term", "app"]) {
+                push(args(inner).first()?, domain, false)?;
+                for next in args(args(inner).get(1)?) {
+                    push(next, domain, false)?;
+                }
+            } else {
+                push(inner, domain, true)?;
+            }
         } else if is_kind(binder, &["Term", "implicitBinder"])
             || is_kind(binder, &["Term", "strictImplicitBinder"])
         {
             for name in args(args(binder).get(1)?) {
-                names.extend(idents(name)?.into_iter().map(|(n, at)| (n, at, false)));
+                push(name, args(binder).get(2)?, false)?;
             }
         } else if is_kind(binder, &["Term", "instBinder"]) {
             match args(args(binder).get(1)?) {
-                [] => {}
-                [name, _colon] => {
-                    names.extend(idents(name)?.into_iter().map(|(n, at)| (n, at, false)));
-                }
+                [] => slots.push(FunBinder {
+                    name: None,
+                    domain: args(binder).get(2)?,
+                    ignored_when_fun_args_off: false,
+                }),
+                [name, _colon] => push(name, args(binder).get(2)?, false)?,
                 _ => return None,
             }
         } else {
             return None;
         }
     }
-    Some(names)
+    Some(slots)
+}
+
+/// Only a binder's later domains and body can refer to it. Conversely, the
+/// annotation of a new `x` can still refer to an outer `x`. In `(x y : x = x)`
+/// the second elaboration of the shared domain sees the newly bound `x`.
+fn visible_fun_terms<'a>(
+    parts: &'a [Syntax],
+    name: &Name,
+    binders: &[usize],
+) -> Option<Vec<&'a Syntax>> {
+    let mut terms: Vec<&Syntax> = Vec::new();
+    let mut visible = true;
+    for slot in fun_binders(parts, None)? {
+        // Scan each shared syntax tree just once in this scope.
+        if visible
+            && terms
+                .last()
+                .is_none_or(|&last| !std::ptr::eq(last, slot.domain))
+        {
+            terms.push(slot.domain);
+        }
+        if let Some((bound, at)) = slot.name
+            && bound == *name
+        {
+            visible = binders.contains(&at);
+            if visible {
+                // Earlier occurrences referred to a different binding.
+                terms.clear();
+            }
+        }
+    }
+    if visible {
+        terms.push(parts.last()?);
+    }
+    Some(terms)
 }
 
 /// The unused binders of `command`'s `fun` terms, in source order. Inside a declaration
 /// body the pin counts only elaborated references to them (the recorded body abstracts
-/// them), and an identifier with the name anywhere in the `fun` over-approximates those.
+/// them). Scan the scope of each name, including references in later domains.
 pub(crate) fn unused_fun_binders(
     command: &Syntax,
     options: &KVMap,
@@ -1436,14 +1493,14 @@ pub(crate) fn unused_fun_binders(
     });
     let mut unused = Vec::new();
     for (function, ()) in functions {
-        let Some(binders) = args(function).first() else {
+        let Some(slots) = fun_binders(args(function), Some(constructors)) else {
             continue;
         };
-        let Some(names) = fun_binders(args(binders), constructors) else {
-            continue;
-        };
-        for (name, at, ignored_when_fun_args_off) in names {
-            if (ignored_when_fun_args_off && !fun_args_enabled)
+        for slot in slots {
+            let Some((name, at)) = slot.name else {
+                continue;
+            };
+            if (slot.ignored_when_fun_args_off && !fun_args_enabled)
                 || matches!(name.leaf_view(), LeafView::Str(text) if text.starts_with('_'))
             {
                 continue;
