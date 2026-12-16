@@ -474,6 +474,48 @@ fn field_methods_stay_functions_and_preserve_application_precedence() {
     );
 }
 #[test]
+fn inherited_methods_follow_resolution_order_and_project_the_selected_receiver() {
+    // East precedes the shared Root in the resolution order, even though
+    // West is the first parent. Both.toEast is a computed parent view.
+    let checked = check(
+        &engine(),
+        r#"structure Root (α : Type) where
+  x : α
+structure West extends Root Nat where
+  y : Nat
+structure East extends Root Nat where
+  z : Nat
+structure Both extends West, East
+def Root.read {α : Type} (r : Root α) : α := r.x
+def Root.deep {α : Type} (r : Root α) : α := r.x
+def Root.choose (r : Root Nat) : Nat := r.x
+def East.choose (r : East) : Nat := r.z
+def West.first (r : West) : Nat := r.y
+def East.first (r : East) : Nat := r.z
+def Both.read (r : Both) : Nat := r.z
+theorem viaParent (v : West) : v.read = v.x := by rfl
+theorem viaSibling (v : Both) : v.choose = v.z := by rfl
+theorem earlier (v : Both) : v.first = v.y := by rfl
+theorem localWins (v : Both) : v.read = v.z := by rfl
+theorem viaGrandparent (v : Both) : v.deep = v.x := by rfl
+def Both.choose (n : Nat) : Nat := n"#,
+    );
+    // Finding a child declaration ends lookup, even when its receiver is
+    // unusable. Retrying East.choose here would turn this into a valid term.
+    let e = checked.engine;
+    let root = e.logical_root(&KVMap::new());
+    assert!(
+        e.check_source_files(
+            &[b"def bad (v : Both) : Nat := v.choose"],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .is_err()
+    );
+    assert_eq!(e.logical_root(&KVMap::new()), root);
+}
+
+#[test]
 fn explicit_class_receiver_is_not_replaced_by_an_ambient_instance() {
     check(
         &engine(),

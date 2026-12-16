@@ -1574,6 +1574,44 @@ impl Context {
         Err(malformed())
     }
 
+    /// A method call must retain the registered projection constants. Opening
+    /// their bodies as for a constructor default would lose field notation.
+    pub(super) fn method_parent_receiver(
+        &mut self,
+        structures: &ImportedStructures,
+        mut receiver: Typed,
+        root: &Name,
+        parent: &Name,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        for projection in self.imported_parent_path(structures, root, parent)? {
+            self.require_private_member_access(&projection.name)?;
+            let target = self.whnf(&receiver.type_)?;
+            let (levels, parameters) = self.projection_parameters(&target, &projection.owner)?;
+            receiver =
+                self.apply_field_projection(receiver, projection.name, levels, parameters, parent)?;
+        }
+        Ok(receiver)
+    }
+
+    fn projection_parameters<'a>(
+        &mut self,
+        target: &'a Expr,
+        owner: &Name,
+    ) -> Result<(&'a [Level], Vec<Expr>), NatDefinitionElabError> {
+        let mut parameters = Vec::new();
+        let mut head = target;
+        while let ExprNode::App { f, a } = head.node() {
+            self.tick()?;
+            parameters.push(a.clone());
+            head = f;
+        }
+        parameters.reverse();
+        match head.node() {
+            ExprNode::Const { name, levels } if name == owner => Ok((levels, parameters)),
+            _ => Err(malformed()),
+        }
+    }
+
     fn imported_project_path(
         &mut self,
         mut receiver: Typed,
@@ -1582,20 +1620,8 @@ impl Context {
         for projection in path {
             self.tick()?;
             let target = self.whnf(&receiver.type_)?;
-            let mut parameters = Vec::new();
-            let mut head = &target;
-            while let ExprNode::App { f, a } = head.node() {
-                self.tick()?;
-                parameters.push(a.clone());
-                head = f;
-            }
-            parameters.reverse();
-            let ExprNode::Const { name, levels } = head.node() else {
-                return Err(malformed());
-            };
-            if name != &projection.owner {
-                return Err(malformed());
-            }
+            let (levels, mut parameters) =
+                self.projection_parameters(&target, &projection.owner)?;
             let (value, projected_type) = match self.txn.env.find(&projection.name).cloned() {
                 Some(ConstantInfo::Defn(definition))
                     if definition.safety == DefinitionSafety::Safe =>
@@ -1627,7 +1653,7 @@ impl Context {
                     if base.level_params.len() != levels.len() {
                         return Err(malformed());
                     }
-                    let mut value = Expr::const_(projection.name.clone(), levels.clone());
+                    let mut value = Expr::const_(projection.name.clone(), levels.to_vec());
                     let mut type_ =
                         self.instantiate_params(&base.type_, &base.level_params, levels)?;
                     parameters.push(receiver.value);

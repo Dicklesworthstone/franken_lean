@@ -1529,13 +1529,12 @@ impl Context {
             // not merely the type to which it could unfold after a missed lookup.
             let mut lookup = self.source_scope.clone();
             lookup.namespace = Name::anonymous();
-            let method = lookup.user_name(&method);
-            for _ in 0..lookup
+            let lookup_cost = lookup
                 .opened
                 .len()
                 .saturating_add(1)
-                .saturating_mul(lookup.import_all_modules.len().saturating_add(1))
-            {
+                .saturating_mul(lookup.import_all_modules.len().saturating_add(1));
+            for _ in 0..lookup_cost {
                 self.tick()?;
             }
             let aliases = self
@@ -1546,15 +1545,50 @@ impl Context {
                 .protected_cache
                 .read(&self.txn.env)
                 .map_err(|_| failure(SourceInferenceError::Scope))?;
-            match lookup.resolve_with_aliases(
-                &method,
-                |name| self.txn.env.contains(name) && self.private_member_accessible(name),
-                &aliases,
-                &protected,
-            ) {
+            let resolve = |ctx: &Self, name: &Name| {
+                lookup.resolve_with_aliases(
+                    &lookup.user_name(name),
+                    |name| ctx.txn.env.contains(name) && ctx.private_member_accessible(name),
+                    &aliases,
+                    &protected,
+                )
+            };
+            let mut selected = resolve(self, &method);
+            let mut inherited = None;
+            // Lean.Elab.App.findMethod? consults the structure resolution
+            // order only after a miss in the receiver's own namespace.
+            // Select the method before testing its receiver parameter.
+            if matches!(selected, Ok(None)) && matches!(definition, Some(ConstantInfo::Induct(_))) {
+                let structures = ImportedStructures::read(&self.txn.env)
+                    .map_err(|problem| failure(SourceInferenceError::Record(problem)))?;
+                if structures
+                    .get(&base)
+                    .is_some_and(|row| !row.parents.is_empty())
+                {
+                    let order = self.imported_parent_order(&structures, &base, None)?;
+                    for parent in order.into_iter().skip(1) {
+                        for _ in 0..lookup_cost {
+                            self.tick()?;
+                        }
+                        selected = resolve(self, &parent.append_core(field));
+                        if !matches!(selected, Ok(None)) {
+                            inherited = Some((structures, parent));
+                            break;
+                        }
+                    }
+                }
+            }
+            match selected {
                 Ok(Some(method)) => {
                     self.require_private_member_access(&method)?;
                     self.note_deprecated(&method, span)?;
+                    let (base, receiver) = if let Some((structures, parent)) = inherited {
+                        let projected =
+                            self.method_parent_receiver(&structures, receiver, &base, &parent)?;
+                        (parent, projected)
+                    } else {
+                        (base, receiver)
+                    };
                     return Ok(FieldResolution::Method {
                         function: self.constant(&method)?,
                         receiver,
@@ -1830,6 +1864,17 @@ impl Context {
         if check_access {
             self.require_private_member_access(&projection_name)?;
         }
+        self.apply_field_projection(receiver, projection_name, levels, params, field)
+    }
+
+    fn apply_field_projection(
+        &mut self,
+        receiver: Typed,
+        projection_name: Name,
+        levels: &[Level],
+        mut params: Vec<Expr>,
+        field: &Name,
+    ) -> Result<Typed, NatDefinitionElabError> {
         let projection = match self.txn.env.find(&projection_name).cloned() {
             Some(ConstantInfo::Defn(projection)) if projection.safety == DefinitionSafety::Safe => {
                 projection.base
@@ -1845,7 +1890,7 @@ impl Context {
             return Err(error(RecordTermError::UnknownField(field.clone())));
         }
         let mut term = Typed {
-            value: Expr::const_(projection_name, levels.clone()),
+            value: Expr::const_(projection_name, levels.to_vec()),
             type_: self.instantiate_params(&projection.type_, &projection.level_params, levels)?,
         };
         params.push(receiver.value);
