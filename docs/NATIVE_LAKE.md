@@ -68,6 +68,45 @@ EOF
 LEAN_PATH="$PWD/.lake/build/lib/lean" fln check-source consumer/Use.lean
 ```
 
+### Build a local toolchain with a small native base library
+
+From the repository root after the [source build](../README.md#installation),
+choose a new output directory. The builder uses the four local binaries and
+the vendored Lean sources. It runs Lake with an isolated home, binary search
+path and import store. It checks the resulting library again under the release
+policy before installing the binaries into the prefix.
+
+```bash
+bash scripts/build_local_toolchain.sh target/release ./local-build
+export FLN_BIN="$PWD/local-build/toolchain/bin"
+unset LEAN_PATH LEAN_SYSROOT
+cd local-build
+mkdir client
+cd client
+cat > Answer.lean <<'EOF'
+prelude
+import Init.Prelude
+
+def increment (n : Nat) : Nat := Nat.succ n
+theorem correct : Eq (increment 41) 42 := Eq.refl 42
+def answer : Nat := increment 41
+EOF
+"$FLN_BIN/lean" Answer.lean
+"$FLN_BIN/fln" run --emit-flbc answer.flbc --emit-sidecar answer.meta Answer.lean
+"$FLN_BIN/fln" flbc run --json --sidecar answer.meta answer.flbc
+```
+
+The replay returns scalar `42`. You can move the whole `toolchain` directory.
+The sibling `build` directory contains the two Lake packages, import records
+and JSON reports. A failed build leaves its inputs there for inspection.
+
+The six modules are `Init.Prelude`, `Init.Coe`, `Init.Data.Cast`,
+`Init.Data.Option.Coe`, `Init.Data.OfScientific.Basic` and
+`Init.MethodSpecsSimp`. Use explicit imports after `prelude`. Ordinary files
+with implicit `Init` still need a full library on `LEAN_PATH`. This development
+prefix lacks the full compiler signatures, macro census, native headers and
+link libraries required for general Lean development.
+
 The native loader validates a plain package version such as `v!"0.1.0"` in
 a declarative package header. This covers the generated Lean project templates.
 Interpolation, computed versions, and earlier Lean declarations that could
@@ -404,11 +443,14 @@ import request. These queries read headers without elaborating the body.
 They can be mixed with artifact requests. The compiler uses the captured
 source bytes and only the artifact requests become build roots.
 
-`Library:modules` lists the selected library's modules in dependency order.
-It follows imports belonging to that library from its configured roots or
-explicitly named modules. Imports from other libraries and unreachable files
-are omitted. Directory globs such as `Lib.*` and `Lib.+` are unsupported for
-this query.
+`Library:modules` follows the selected library's imports in dependency order.
+It visits the configured roots or globs in order and emits each module once.
+`Lib.*` selects `Lib.lean` and all Lean sources under `Lib/`. `Lib.+` selects
+only the descendants. Both require the directory to exist. As in Lake,
+directory entries are visited depth first in filesystem order, which can
+vary across copies of a project. Imports from other libraries are omitted.
+The query refuses symlinks and limits discovery to 32,768 directory entries
+per invocation, 128 name components and 256 source modules.
 
 `lake build +Proofs:lean` checks the source file exists. A bare build with
 no configured default targets succeeds with a warning unless `--allow-empty`
