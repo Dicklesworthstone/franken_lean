@@ -95,10 +95,18 @@ fn coverage_follows_the_type_of_a_pattern_variable_but_not_the_reverse() {
     let locals = [alpha, x];
     // Knowing x also determines alpha. Knowing alpha cannot produce x.
     context
-        .check_grind_coverage(&locals, 2, &std::collections::HashSet::from([0]))
+        .check_grind_coverage(&locals, 2, true, &std::collections::HashSet::from([0]))
         .unwrap();
     assert!(matches!(
-        context.check_grind_coverage(&locals, 2, &std::collections::HashSet::from([1])),
+        context.check_grind_coverage(&locals, 2, true, &std::collections::HashSet::from([1])),
+        Err(NatDefinitionElabError::Inference(
+            SourceInferenceError::GrindPattern(GrindPatternError::Invalid(_))
+        ))
+    ));
+    // A covered prefix cannot stand in for the whole telescope when data
+    // parameters may also follow proofs. The missing x still matters.
+    assert!(matches!(
+        context.check_grind_coverage(&locals, 1, false, &std::collections::HashSet::from([1])),
         Err(NatDefinitionElabError::Inference(
             SourceInferenceError::GrindPattern(GrindPatternError::Invalid(_))
         ))
@@ -113,7 +121,7 @@ fn repeated_support_variables_are_captured_once_and_reimported_without_fake_cons
     let mut context = Context::new(&env, budget());
     context.level_params = vec![n("u")];
     let (captured, found) = context
-        .capture_grind_patterns(&[raw.clone(), raw.clone()])
+        .capture_grind_patterns(&[raw.clone(), raw.clone()], false)
         .unwrap();
     assert_eq!(found, std::collections::HashSet::from([0, 1]));
     assert_eq!(
@@ -148,7 +156,7 @@ fn ground_wrappers_and_symbol_order_come_from_registration_not_a_later_match() {
     let raw = pattern(Level::one(), c("Nat"), c("value"));
     let mut context = Context::new(&env, budget());
     let (captured, found) = context
-        .capture_grind_patterns(std::slice::from_ref(&raw))
+        .capture_grind_patterns(std::slice::from_ref(&raw), false)
         .unwrap();
     assert!(found.is_empty());
     assert_eq!(
@@ -179,7 +187,7 @@ fn ground_wrappers_and_symbol_order_come_from_registration_not_a_later_match() {
         c("Nat"),
         Expr::lit(Literal::Nat(NatLit::from_u64(7))),
     );
-    let (capture, _) = context.capture_grind_patterns(&[literal]).unwrap();
+    let (capture, _) = context.capture_grind_patterns(&[literal], false).unwrap();
     assert_eq!(capture.symbols, [n("tag")]);
     import_captured(
         &env,
@@ -204,7 +212,7 @@ fn a_parameter_headed_pattern_is_invalid_only_at_the_root() {
     let mut context = Context::new(&env, budget());
     for raw in [b(0), Expr::app(b(1), b(0))] {
         assert_eq!(
-            context.capture_grind_patterns(std::slice::from_ref(&raw)),
+            context.capture_grind_patterns(std::slice::from_ref(&raw), false),
             Err(registry_error(GrindPatternError::Invalid(
                 "invalid pattern, (non-forbidden) application expected"
             ))),
@@ -213,7 +221,7 @@ fn a_parameter_headed_pattern_is_invalid_only_at_the_root() {
     }
     let nested = pattern(Level::param(n("u")), b(1), Expr::app(b(2), b(0)));
     assert_eq!(
-        context.capture_grind_patterns(std::slice::from_ref(&nested)),
+        context.capture_grind_patterns(std::slice::from_ref(&nested), false),
         Err(unsupported("a captured pattern without a constant head"))
     );
 }
@@ -225,7 +233,7 @@ fn forged_proof_counts_symbols_and_application_types_are_invalid_not_deferred() 
     let raw = pattern(u.clone(), b(1), b(0));
     let mut context = Context::new(&env, budget());
     let (capture, _) = context
-        .capture_grind_patterns(std::slice::from_ref(&raw))
+        .capture_grind_patterns(std::slice::from_ref(&raw), false)
         .unwrap();
     let proof = Expr::const_(n("rule"), vec![u]);
     let malformed = registry_error(GrindPatternError::Malformed);
