@@ -349,6 +349,8 @@ fn nondecreasing_and_escaping_calls_are_failure_atomic_even_when_unused() {
         "def loop (n : Nat) : Nat := match n with | .zero => loop n | .succ k => 1",
         "def loop (n : Nat) : Nat := match n with | .zero => 0 | .succ k => let unused := loop n; 0",
         "def loop (n : Nat) : Nat := match n with | .zero => 0 | .succ k => let escaped := loop; escaped k",
+        "def loop (n : Nat) : Nat := match n with | .zero => 0 | .succ k => let escaped := loop; escaped n",
+        "def loop (n : Nat) : Nat := match n with | .zero => 0 | .succ k => let unused := loop; k",
     ];
     for text in invalid {
         assert!(

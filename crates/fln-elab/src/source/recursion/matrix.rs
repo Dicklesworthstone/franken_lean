@@ -332,22 +332,22 @@ impl Context {
                             child(body),
                             *binder_info,
                         ),
+                        // Preserve the initializer even when the body does not use it.
+                        // Substituting a bare self-reference here would turn an escaping
+                        // function into a direct recursive call, or erase it altogether.
                         ExprNode::LetE {
                             decl_name,
                             type_,
                             value,
                             body,
                             non_dep,
-                        } => {
-                            let v = child(value);
-                            let b = child(body);
-                            if self.expr_mentions_deferred_marker(&v)? {
-                                let reduced = self.substitute(&b, &v)?;
-                                self.lower_deferred_matrix_calls(&reduced)?
-                            } else {
-                                Expr::let_e(decl_name.clone(), child(type_), v, b, *non_dep)
-                            }
-                        }
+                        } => Expr::let_e(
+                            decl_name.clone(),
+                            child(type_),
+                            child(value),
+                            child(body),
+                            *non_dep,
+                        ),
                         ExprNode::MData { data, expr } => Expr::mdata(data.clone(), child(expr)),
                         ExprNode::Proj {
                             struct_name,

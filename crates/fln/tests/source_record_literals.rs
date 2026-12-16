@@ -160,27 +160,56 @@ fn dependent_wrong_type_is_vetoed_instead_of_retyping_the_field() {
 }
 #[test]
 fn resource_nonanswers_are_preserved_for_literal_declarations() {
+    use fln_elab::constraint::unify::UnificationError;
+    use fln_elab::source::SourceInferenceError;
+
     let base = check(&engine(), "structure Point where\n  x : Nat").engine;
+    // Alpha-equivalent types need no conversion query. The numeral now reaches
+    // K1 first during assignment. A field with a reducible alias still needs
+    // conversion. Preserve the exact nonanswer from each path at admission.
+    let literal = b"def p : Point := { x := 1 }";
+    check_literal_stop(&base, literal, |error| match error {
+        SourceInferenceError::Unification(error) => match *error {
+            UnificationError::AssignmentCheck { outcome, .. } => *outcome,
+            other => panic!("expected K1 assignment check: {other:?}"),
+        },
+        other => panic!("expected assignment: {other:?}"),
+    });
+    check(
+        &base,
+        "def p : Point := { x := 1 }\ntheorem recovered : p.x = 1 := by rfl",
+    );
+    let base = check(&base, "abbrev Coord := Nat").engine;
+    let converted = "def q : Point := { x := (Nat.zero : Coord) }";
+    check_literal_stop(&base, converted.as_bytes(), |error| match error {
+        SourceInferenceError::TypeObligation(outcome) => *outcome,
+        other => panic!("expected K1 conversion: {other:?}"),
+    });
+    check(&base, converted);
+}
+
+fn check_literal_stop(
+    base: &Engine,
+    source: &[u8],
+    extract: impl FnOnce(
+        fln_elab::source::SourceInferenceError,
+    ) -> Outcome<fln_kernel::verdict::Verdict>,
+) {
     let root = base.logical_root(&KVMap::new());
     let mut limited = limits();
     limited.kernel = limited.kernel.narrowed(0, limited.kernel.depth);
-    let source = b"def p : Point := { x := 1 }";
     let parsed = fln_parse::parse_definition(source).unwrap();
-    // With no kernel steps, the declared type is checked before any field
-    // assignment. Preserve that exact elaboration-time K1 nonanswer at admission.
     let raw = fln_elab::elaborate_definition_in_with_budget(
         parsed.syntax(),
         base.environment(),
         limited.kernel,
     )
     .unwrap_err();
-    let fln_elab::NatDefinitionElabError::Inference(
-        fln_elab::source::SourceInferenceError::TypeObligation(outcome),
-    ) = raw
-    else {
-        panic!("expected the declared type to reach K1: {raw:?}");
+    let fln_elab::NatDefinitionElabError::Inference(error) = raw else {
+        panic!("expected inference to reach K1: {raw:?}");
     };
-    let Outcome::Inconclusive(expected) = *outcome else {
+    let outcome = extract(error);
+    let Outcome::Inconclusive(expected) = outcome else {
         panic!("expected a kernel resource stop: {outcome:?}");
     };
     assert!(matches!(
@@ -195,10 +224,6 @@ fn resource_nonanswers_are_preserved_for_literal_declarations() {
     };
     assert_eq!(actual, expected);
     assert_eq!(base.logical_root(&KVMap::new()), root);
-    check(
-        &base,
-        "def p : Point := { x := 1 }\ntheorem recovered : p.x = 1 := by rfl",
-    );
 }
 
 #[test]

@@ -127,17 +127,21 @@ fn dependent_hypotheses_are_specialized_and_reintroduced() {
 }
 /// `| zero | succ k => t` is one alternative with two left-hand sides (`inductionAltLHS+`): `t`
 /// runs on each constructor's goal, so a body that fails on one of them is refused. An
-/// alternative without `=>`, whose goal the enclosing sequence would take, is refused too.
+/// alternative without `=>` leaves its goal for the enclosing sequence (Lean v4.36.0).
 #[test]
 fn shared_alternatives_run_their_body_on_each_constructor() {
     check("theorem self (n : Nat) : n = n := by\n  cases n with\n  | zero | succ k => rfl");
     check("theorem self (b : Bool) : b = b := by cases b with | false | true => rfl");
+    check(
+        "theorem bodiless (n : Nat) : n = n := by\n  cases n with\n  | zero => rfl\n  | succ k\n  rfl",
+    );
     let base = engine();
     for source in [
         // The `succ k` goal is `k + 1 = 0`.
         "theorem bad (n : Nat) : n = 0 := by\n  cases n with\n  | zero | succ k => rfl",
         "theorem bad (n : Nat) : n = n := by\n  cases n with\n  | zero | zero => rfl",
-        "theorem bodiless (n : Nat) : n = n := by\n  cases n with\n  | zero => rfl\n  | succ k\n  rfl",
+        "theorem unfinished (n : Nat) : n = n := by\n  cases n with\n  | zero => rfl\n  | succ k",
+        "theorem wrong (n : Nat) : n = 0 := by\n  cases n with\n  | zero => rfl\n  | succ k\n  rfl",
     ] {
         assert!(
             !matches!(
