@@ -958,6 +958,14 @@ impl Context {
         let motive_type = self
             .known_type(&args[motive])?
             .ok_or_else(|| error(RecursionError::NotDecreasing))?;
+        // A local result type (for example an auto-bound α) can still
+        // carry the metavariable for its sort in the local context. Read
+        // existing assignments before checking the telescope's exact arity.
+        let motive_type = if motive_type.has_expr_mvar() {
+            self.instantiate(&motive_type)?
+        } else {
+            motive_type
+        };
         // A nested family's telescope belongs to the motive, not the
         // inductive that owns below_i. Require the entire indexed key.
         let mut result = &motive_type;
