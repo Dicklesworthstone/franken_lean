@@ -291,6 +291,10 @@ impl ReducibilityTable {
     /// The table the journal records. A row naming a declaration the environment
     /// does not hold is refused, never kept.
     pub fn read(env: &Environment) -> Result<Self, ReducibilityError> {
+        Self::read_from(env, None)
+    }
+
+    fn read_from(env: &Environment, previous: Option<Cached>) -> Result<Self, ReducibilityError> {
         let Some(extension) = env.extension(&extension_name()) else {
             return Ok(Self::default());
         };
@@ -300,11 +304,21 @@ impl ReducibilityTable {
         if extension.len() > MAX_ROWS {
             return Err(ReducibilityError::Limit);
         }
-        let mut table = Self::default();
-        for (entry, validation) in env.metadata_validation_entries(&extension_name()) {
+        let (mut table, start) = previous
+            .and_then(|cached| cached.into_prefix(env))
+            .unwrap_or_default();
+        for (entry, validation) in env
+            .metadata_validation_entries(&extension_name())
+            .skip(start)
+        {
             let (declaration, status) = read_entry(&entry.payload)?;
             if !validation.contains(&declaration) {
                 return Err(ReducibilityError::UnknownDeclaration(declaration));
+            }
+            // A checked implementation can validate a row hidden by the public
+            // projection. No status for that name may be visible in this table.
+            if !std::ptr::eq(validation, env) && !env.contains(&declaration) {
+                continue;
             }
             if let Some(status) = status {
                 if status == Reducibility::Irreducible {
@@ -320,8 +334,6 @@ impl ReducibilityTable {
                     .or_insert(Reducibility::Semireducible);
             }
         }
-        table.statuses.retain(|name, _| env.contains(name));
-        table.opaque_definitions.retain(|name| env.contains(name));
         Ok(table)
     }
 
@@ -330,15 +342,23 @@ impl ReducibilityTable {
     /// `instance` command gives it (`Lean/Meta/Instances.lean:330`).
     pub fn effective(env: &Environment) -> Result<Self, ReducibilityError> {
         let mut table = Self::read(env)?;
+        table.add_instances(env)?;
+        Ok(table)
+    }
+
+    fn add_instances(&mut self, env: &Environment) -> Result<Vec<Name>, ReducibilityError> {
         let registry =
             crate::instances::InstanceRegistry::read(env).map_err(ReducibilityError::Instances)?;
+        let mut inferred = Vec::new();
         for name in registry.native_instances() {
-            table
-                .statuses
-                .entry(name.clone())
-                .or_insert(Reducibility::InstanceReducible);
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                self.statuses.entry(name.clone())
+            {
+                inferred.push(name.clone());
+                slot.insert(Reducibility::InstanceReducible);
+            }
         }
-        Ok(table)
+        Ok(inferred)
     }
 
     /// `declaration`'s status: `Semireducible`, the pin's default, when none is
@@ -372,12 +392,47 @@ impl ReducibilityTable {
     }
 }
 
+struct Cached {
+    env: Environment,
+    table: Arc<ReducibilityTable>,
+    inferred: Vec<Name>,
+}
+
+impl Cached {
+    /// Module activation appends journals while the admitted constants stay fixed.
+    /// The same payload allocations in the same order also preserve the exact
+    /// validation prefix selected by Environment::metadata_validation_entries.
+    /// A branch, a different implementation, or a live reader forces a fresh fold.
+    fn into_prefix(self, env: &Environment) -> Option<(ReducibilityTable, usize)> {
+        if !self.env.has_same_declarations(env) || !self.env.has_same_metadata_validation(env) {
+            return None;
+        }
+        let name = extension_name();
+        let old = self.env.extension(&name)?;
+        let new = env.extension(&name)?;
+        let mut table = Arc::try_unwrap(self.table).ok()?;
+        if old.len() > new.len()
+            || !old
+                .entries()
+                .zip(new.entries())
+                .all(|(a, b)| Arc::ptr_eq(&a.payload, &b.payload))
+        {
+            return None;
+        }
+        // Instance defaults were filled *after* reading the journal. Remove
+        // just those additions before replaying a suffix or changing registries.
+        for name in self.inferred {
+            table.statuses.remove(&name);
+        }
+        Some((table, old.len()))
+    }
+}
+
 thread_local! {
     /// One thread's last table. Unification consults statuses on every unfold,
     /// so the table is re-read only when what it reads can have changed. A failed
     /// read is never kept.
-    static LAST: std::cell::RefCell<Option<(Environment, Arc<ReducibilityTable>)>> =
-        const { std::cell::RefCell::new(None) };
+    static LAST: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The environment's effective table, read once per change of what it reads.
@@ -385,13 +440,19 @@ pub fn table(env: &Environment) -> Result<Arc<ReducibilityTable>, ReducibilityEr
     if let Some(table) = LAST.with(|last| {
         last.borrow()
             .as_ref()
-            .filter(|(cached, _)| cached.has_same_snapshot(env))
-            .map(|(_, table)| Arc::clone(table))
+            .filter(|cached| cached.env.has_same_snapshot(env))
+            .map(|cached| Arc::clone(&cached.table))
     }) {
         return Ok(table);
     }
-    let table = Arc::new(ReducibilityTable::effective(env)?);
-    LAST.with(|last| *last.borrow_mut() = Some((env.clone(), Arc::clone(&table))));
+    let mut table = ReducibilityTable::read_from(env, LAST.take())?;
+    let inferred = table.add_instances(env)?;
+    let table = Arc::new(table);
+    LAST.set(Some(Cached {
+        env: env.clone(),
+        table: Arc::clone(&table),
+        inferred,
+    }));
     Ok(table)
 }
 
@@ -515,6 +576,110 @@ mod tests {
             register_default(&env, &n("missing")),
             Err(ReducibilityError::UnknownDeclaration(n("missing")))
         );
+    }
+
+    #[test]
+    fn replay_extends_only_an_exact_validated_prefix() {
+        let base = with_axiom(&with_axiom(&Environment::new(), "a"), "b");
+        let opaque = register(&base, &n("a"), Reducibility::Irreducible).unwrap();
+        let sibling = register(&base, &n("b"), Reducibility::Reducible).unwrap();
+        let extended = register_default(&opaque, &n("b")).unwrap();
+        let changed = register(&extended, &n("a"), Reducibility::Reducible).unwrap();
+        drop(table(&opaque).unwrap());
+        let (prefix, count) = LAST.take().unwrap().into_prefix(&changed).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(prefix, ReducibilityTable::read(&opaque).unwrap());
+        for env in [&opaque, &sibling, &extended, &changed, &opaque] {
+            let actual = table(env).unwrap();
+            assert_eq!(*actual, ReducibilityTable::effective(env).unwrap());
+        }
+        let retained = table(&opaque).unwrap();
+        let updated = table(&changed).unwrap();
+        assert!(retained.opaque_definitions().contains(&n("a")));
+        assert!(updated.opaque_definitions().is_empty());
+        assert_eq!(updated.get(&n("b")), Some(Reducibility::Semireducible));
+        drop(updated);
+        let malformed = changed
+            .push_extension_entry(&extension_name(), Vec::new())
+            .unwrap();
+        assert_eq!(table(&malformed), Err(ReducibilityError::Malformed));
+        assert!(LAST.take().is_none());
+        assert_eq!(
+            *table(&extended).unwrap(),
+            ReducibilityTable::read(&extended).unwrap()
+        );
+    }
+
+    #[test]
+    fn replay_rechecks_visibility_and_the_validation_environment() {
+        let complete = with_axiom(&Environment::new(), "hidden");
+        let journal = register(&complete, &n("hidden"), Reducibility::Irreducible).unwrap();
+        let row = journal
+            .extension(&extension_name())
+            .unwrap()
+            .entries()
+            .next()
+            .unwrap();
+        let public = Environment::new()
+            .register_extension(descriptor())
+            .unwrap()
+            .push_extension_entry(&extension_name(), Arc::clone(&row.payload))
+            .unwrap();
+        let bound = public.with_imported_metadata_validation(&complete);
+        let unbound = public.with_imported_metadata_validation(&Environment::new());
+        let visible = with_axiom(&bound, "hidden");
+        assert!(table(&bound).unwrap().is_empty());
+        assert!(
+            table(&visible)
+                .unwrap()
+                .opaque_definitions()
+                .contains(&n("hidden"))
+        );
+        assert!(table(&bound).unwrap().opaque_definitions().is_empty());
+        for invalid in [
+            unbound,
+            bound
+                .push_extension_entry(&extension_name(), Arc::clone(&row.payload))
+                .unwrap(),
+        ] {
+            assert!(table(&bound).unwrap().is_empty());
+            assert_eq!(
+                table(&invalid),
+                Err(ReducibilityError::UnknownDeclaration(n("hidden")))
+            );
+        }
+    }
+
+    #[test]
+    fn replay_refreshes_only_inferred_instance_statuses() {
+        use crate::instances::{register_class, register_instance};
+
+        let base = with_axiom(&Environment::new(), "C")
+            .add_decl(ConstantInfo::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("i"),
+                    level_params: Vec::new(),
+                    type_: Expr::const_(n("C"), Vec::new()),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap();
+        let base = register_default(&base, &n("C")).unwrap();
+        let class = register_class(&base, &n("C")).unwrap();
+        let instance = register_instance(&class, &n("i"), 1000).unwrap();
+        let default = register_default(&instance, &n("i")).unwrap();
+        let explicit = register(&class, &n("i"), Reducibility::InstanceReducible).unwrap();
+        for (env, expected) in [
+            (&instance, Some(Reducibility::InstanceReducible)),
+            (&class, None),
+            (&instance, Some(Reducibility::InstanceReducible)),
+            (&default, Some(Reducibility::Semireducible)),
+            (&explicit, Some(Reducibility::InstanceReducible)),
+        ] {
+            let actual = table(env).unwrap();
+            assert_eq!(actual.get(&n("i")), expected);
+            assert_eq!(*actual, ReducibilityTable::effective(env).unwrap());
+        }
     }
 
     #[test]
