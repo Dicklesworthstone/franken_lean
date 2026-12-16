@@ -475,7 +475,8 @@ mod tests {
                 vec![n("manualWf")],
             ))
             .unwrap()
-            // Mutual structural: all = [meven, modd], meven._mutual starts with LetE.
+            // The structural wrappers project the result of the shared
+            // recursor. The member list alone does not identify a wrapper.
             .add_decl(defn(
                 "meven._mutual",
                 structural_mutual,
@@ -485,16 +486,23 @@ mod tests {
             .unwrap()
             .add_decl(defn(
                 "meven",
-                sort.clone(),
+                Expr::proj(n("PProd"), 0, Expr::const_(n("meven._mutual"), vec![])),
                 DefinitionSafety::Safe,
                 vec![n("meven"), n("modd")],
             ))
             .unwrap()
             .add_decl(defn(
                 "modd",
-                sort.clone(),
+                Expr::proj(n("PProd"), 1, Expr::const_(n("meven._mutual"), vec![])),
                 DefinitionSafety::Safe,
                 vec![n("meven"), n("modd")],
+            ))
+            .unwrap()
+            .add_decl(defn(
+                "detached",
+                sort.clone(),
+                DefinitionSafety::Safe,
+                vec![n("meven"), n("detached")],
             ))
             .unwrap()
             // Mutual well-founded: all = [mwfA, mwfB], mwfA._mutual is WellFounded.Nat.fix.
@@ -564,6 +572,9 @@ mod tests {
             );
         }
         for non_aux in [
+            "detached._f",
+            "detached._sunfold",
+            "detached._unsafe_rec",
             "wf._f",
             "wf._sunfold",
             "manualWf._f",

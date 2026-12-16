@@ -230,10 +230,22 @@ fn proof_conversion_does_not_erase_an_unsolved_proof() {
         let p = local(&mut txn, "P", prop());
         let first = hole(&mut txn, "proof", p.clone(), kind);
         let second = local(&mut txn, "second", p.clone());
-        let (_, _, lhs, rhs) = wrapped_equation(&mut txn, p, Expr::mvar(first), second);
+        let (f, g, lhs, rhs) = wrapped_equation(&mut txn, p, Expr::mvar(first.clone()), second);
         let before = txn.clone();
-        assert!(txn.unify(&lhs, &rhs, budget()).is_err());
-        assert_unchanged(&txn, &before);
+        let result = txn.unify(&lhs, &rhs, budget());
+        if kind == MetavarKind::Natural {
+            assert!(result.is_err());
+            assert_unchanged(&txn, &before);
+        } else {
+            // The pinned conversion can recover the head while the tactic
+            // still owns its opaque proof. Only the head may be assigned.
+            let report = result.unwrap();
+            assert_eq!(txn.mvars.get_assigned_expr(&f), Some(&g));
+            assert_eq!(report.expression_assignments, vec![f]);
+            assert!(report.kernel_checks >= 2);
+        }
+        assert!(txn.mvars.get_assigned_expr(&first).is_none());
+        assert!(txn.mvars.get_decl(&first).is_some());
     }
 }
 

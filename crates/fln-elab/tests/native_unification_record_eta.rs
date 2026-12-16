@@ -769,6 +769,8 @@ fn nested_parameterized_projection_chains_are_metered() {
     for _ in 0..32 {
         type_ = Expr::app(constant("Box"), type_);
     }
+    let mut cold = transaction();
+    local(&mut cold, "p", type_.clone());
     let mut value = local(&mut txn, "p", type_);
     for _ in 0..32 {
         value = proj("Box", 0, &value);
@@ -781,18 +783,29 @@ fn nested_parameterized_projection_chains_are_metered() {
     generous.max_steps = 2_000_000;
     generous.max_visited_nodes = 1_500_000;
     txn.budget.max_heartbeats = generous.max_steps;
+    cold.budget.max_heartbeats = generous.max_steps;
     let initial = txn.clone();
     let report = txn.unify(&record, &value, generous).unwrap();
     assert_eq!(report.kernel_checks, 0);
     unchanged(&txn, &initial);
-    let mut limited = generous;
-    limited.max_steps = report.unifier_steps - 1;
-    let mut stopped = initial.clone();
-    assert!(matches!(
-        stopped.unify(&record, &value, limited),
-        Err(UnificationError::StepLimit { .. })
-    ));
-    unchanged(&stopped, &initial);
+    // Clones share the local facts cache. Check one step below the
+    // measured cost separately for a fresh transaction and a warm clone.
+    let mut warm = initial.clone();
+    let warm_report = warm.unify(&record, &value, generous).unwrap();
+    unchanged(&warm, &initial);
+    for (mut stopped, steps) in [
+        (cold, report.unifier_steps),
+        (initial, warm_report.unifier_steps),
+    ] {
+        let before = stopped.clone();
+        let mut limited = generous;
+        limited.max_steps = steps - 1;
+        assert!(matches!(
+            stopped.unify(&record, &value, limited),
+            Err(UnificationError::StepLimit { limit }) if limit == steps - 1
+        ));
+        unchanged(&stopped, &before);
+    }
 }
 
 #[test]

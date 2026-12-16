@@ -260,16 +260,17 @@ fn ordinary_pattern_assignments_retain_priority() {
     let mut txn = transaction();
     let f = hole(&mut txn, "f", pi(nat(), nat()));
     let x = local(&mut txn, "x", nat());
-    txn.unify(
-        &Expr::app(Expr::mvar(f.clone()), x.clone()),
-        &Expr::app(succ(), x),
-        budget(),
-    )
-    .unwrap();
-    assert!(matches!(
-        txn.mvars.get_assigned_expr(&f).unwrap().node(),
-        ExprNode::Lam { .. }
-    ));
+    let lhs = Expr::app(Expr::mvar(f.clone()), x.clone());
+    let rhs = Expr::app(succ(), x);
+    // The pin eta-contracts the assignment for ?f x = Nat.succ x.
+    let mut simple = txn.clone();
+    simple.unify(&lhs, &rhs, budget()).unwrap();
+    assert_eq!(simple.mvars.get_assigned_expr(&f), Some(&succ()));
+
+    // Recovering just the application head would lose the inner successor.
+    txn.unify(&lhs, &Expr::app(succ(), rhs), budget()).unwrap();
+    let expected = lam(nat(), Expr::app(succ(), Expr::app(succ(), bvar(0))));
+    assert_eq!(txn.mvars.get_assigned_expr(&f), Some(&expected));
 }
 
 #[test]

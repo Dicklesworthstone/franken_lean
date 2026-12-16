@@ -892,7 +892,7 @@ fn a_late_mismatch_discards_the_reconstructed_record() {
 }
 
 #[test]
-fn applied_record_holes_are_solved_as_checked_lambda_patterns() {
+fn applied_record_holes_are_solved_as_checked_patterns() {
     let mut txn = transaction();
     let f = goal(
         &mut txn,
@@ -907,12 +907,8 @@ fn applied_record_holes_are_solved_as_checked_lambda_patterns() {
     let n = local(&mut txn, "n", constant("Nat"));
     let receiver = Expr::app(Expr::mvar(f.clone()), n.clone());
     let report = txn.unify(&proj("Box", 0, &receiver), &n, budget()).unwrap();
-    let expected = Expr::lam(
-        name("n"),
-        constant("Nat"),
-        mk("Box", [constant("Nat"), Expr::bvar(0).unwrap()]),
-        BinderInfo::Default,
-    );
+    // Lean's mkLambdaFVarsWithLetDeps contracts fun n => Box.mk Nat n.
+    let expected = mk("Box", [constant("Nat")]);
     assert_eq!(txn.mvars.get_assigned_expr(&f), Some(&expected));
     assert_eq!(report.kernel_checks, 2);
     assert!(report.residual_metavariables.is_empty());
