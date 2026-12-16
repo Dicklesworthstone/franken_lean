@@ -137,6 +137,9 @@ struct Obligation {
 enum Attempt {
     Complete(Typed),
     Repack(Vec<usize>),
+    /// Typed calls showed that this inferred parameter is fixed. Continue
+    /// with the next candidate without catching failures from the body.
+    FixedCandidate,
     /// Inference has already selected this measure. A final aggregate proof
     /// failure cannot authorize guessing a later measure.
     SelectedFailure(NatDefinitionElabError),
@@ -648,7 +651,7 @@ impl Context {
             )? {
                 Attempt::Complete(value) => Ok(value),
                 Attempt::SelectedFailure(problem) => Err(problem),
-                Attempt::Repack(_) | Attempt::Lexicographic(_) => {
+                Attempt::Repack(_) | Attempt::FixedCandidate | Attempt::Lexicographic(_) => {
                     Err(failure(SourceInferenceError::Scope))
                 }
             };
@@ -731,32 +734,29 @@ impl Context {
                     )? {
                         Attempt::Complete(value) => Ok(value),
                         Attempt::SelectedFailure(problem) => Err(problem),
-                        Attempt::Repack(_) | Attempt::Lexicographic(_) => {
-                            Err(failure(SourceInferenceError::Scope))
-                        }
+                        Attempt::Repack(_)
+                        | Attempt::FixedCandidate
+                        | Attempt::Lexicographic(_) => Err(failure(SourceInferenceError::Scope)),
                     };
                 }
                 Ok(Attempt::Repack(_)) => {
                     return Err(failure(SourceInferenceError::Scope));
                 }
-                Err(problem) => problem,
+                Ok(Attempt::FixedCandidate) => None,
+                Err(problem) => Some(problem),
             };
             let spent = self.txn.budget.heartbeats_consumed;
             let model_cache = self.txn.nat_sub_model_cache.clone();
             *self = snapshot.clone();
             self.txn.budget.heartbeats_consumed = spent;
             self.txn.nat_sub_model_cache = model_cache;
+            let Some(problem) = problem else {
+                continue;
+            };
             if !tactics::backtrack::recoverable(&problem) {
                 return Err(problem);
             }
-            if !matches!(
-                &problem,
-                NatDefinitionElabError::Inference(SourceInferenceError::Recursion(
-                    RecursionError::WellFoundedMeasureSearchFailed
-                ))
-            ) {
-                first_error.get_or_insert(problem);
-            }
+            first_error.get_or_insert(problem);
         }
         Err(first_error.unwrap_or_else(|| error(RecursionError::WellFoundedMeasureSearchFailed)))
     }
@@ -864,6 +864,7 @@ impl Context {
             )?;
             match result {
                 result @ (Attempt::Complete(_)
+                | Attempt::FixedCandidate
                 | Attempt::SelectedFailure(_)
                 | Attempt::Lexicographic(_)) => return Ok(result),
                 Attempt::Repack(next) => {
@@ -1034,7 +1035,7 @@ impl Context {
             }
             if let Some(index) = hint.inferred {
                 if !varying.contains(&index) {
-                    return Err(error(RecursionError::WellFoundedMeasureSearchFailed));
+                    return Ok(Attempt::FixedCandidate);
                 }
                 if hint.decreasing.is_some() {
                     // A supplied script can behave differently during single

@@ -37,6 +37,11 @@ const PROGRAMS: &[(&str, &str, &str)] = &[
         "fixedCandidate 42 1",
     ),
     (
+        "fixedPrefix",
+        "def fixedPrefix (a b n : Nat) : Nat := if h : 0 < n then fixedPrefix a b (n - 1) + a + b else 0",
+        "fixedPrefix 2 5 6",
+    ),
+    (
         "packedProof",
         "def packedProof (acc n : Nat) : Nat := if h : 0 < n then packedProof (acc + 1) (n - 1) else acc\ndecreasing_by exact Nat.sub_lt h (Nat.succ_pos 0)",
         "packedProof 0 42",
@@ -95,6 +100,8 @@ const PROGRAMS: &[(&str, &str, &str)] = &[
 
 const REFUSALS: &[&str] = &[
     "def bad (n : Nat) : Nat := if h : 0 < n then bad n else 0",
+    // Dropping fixed parameters cannot turn a non-decreasing call into a proof.
+    "def bad (a b n : Nat) : Nat := if h : 0 < n then bad a b (n + 1) else a + b",
     "def bad (n : Nat) : Nat := bad (n + 1)",
     // An explicit measure is not replaced by a better inferred one.
     "def bad (a n : Nat) : Nat := if h : 0 < n then bad (a + 1) (n - 1) else a\ntermination_by a",
