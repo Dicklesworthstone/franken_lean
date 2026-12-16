@@ -347,6 +347,48 @@ fn ours(lib: &Path, root: &Path, entry: &Path) -> (i32, String, String) {
 }
 
 #[test]
+fn record_updates_share_sources_and_preserve_left_to_right_field_choices() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    for (name, body, expected) in [
+        (
+            "ParentCopies",
+            include_str!("../../../vendor/lean4-src/tests/elab/structInstExtraEta.lean"),
+            "", // The three #guard_msgs commands check the complete definitions.
+        ),
+        (
+            "FieldOrder",
+            include_str!("../../../vendor/lean4-src/tests/elab/structInstSourcesLeftToRight.lean"),
+            "def foo : A → B → B :=
+fun a b => { x := a.x, y := b.y }
+def boo : A → B → B :=
+fun a b => b
+def baz : A → B → C :=
+fun a b => { toB := { x := a.x, y := b.y } }
+def biz : A → B → C :=
+fun a b => { toB := b }
+def faz : A → C → C :=
+fun a c => { toB := { x := a.x, y := c.y } }
+def fiz : A → C → C :=
+fun a c => c
+",
+        ),
+    ] {
+        let entry = root.join(format!("{name}.lean"));
+        let source = format!("prelude\nimport Init.Data.Repr\nimport Init.Data.List.Basic\n{body}");
+        std::fs::write(&entry, source).unwrap();
+        if let Some((code, stdout)) = pinned(&lib, &entry) {
+            assert_eq!((code, stdout.as_str()), (0, expected), "{name}");
+        }
+        let (code, stdout, stderr) = ours(&lib, &root, &entry);
+        assert_eq!(code, 0, "{name}: {stderr}");
+        assert_eq!(stdout, expected, "{name}: {stderr}");
+    }
+}
+
+#[test]
 fn structure_instances_print_as_the_pin_prints_them() {
     let Some(lib) = pinned_lib() else {
         return;

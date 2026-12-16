@@ -499,31 +499,101 @@ impl Context {
             .finish_explicit_term(state.frame.constructor.clone(), Some(&state.frame.expected))?;
         term.value = self.instantiate(&term.value)?;
         term.type_ = self.instantiate(&term.type_)?;
-        for local in state.frame.source_bindings.iter().rev() {
-            self.tick()?;
-            let type_ = self.instantiate(&local.type_)?;
-            let value = self.instantiate(local.value.as_ref().expect("record source is a let"))?;
-            term.value = term
-                .value
-                .abstract_fvar(&local.id, 0)
-                .map_err(|_| failure(SourceInferenceError::Scope))?;
-            let abstracted_type = term
-                .type_
-                .abstract_fvar(&local.id, 0)
-                .map_err(|_| failure(SourceInferenceError::Scope))?;
-            term.value = Expr::let_e(
-                Name::anonymous(),
-                type_.clone(),
-                value.clone(),
-                term.value,
-                false,
-            );
-            if abstracted_type != term.type_ {
-                term.type_ = Expr::let_e(Name::anonymous(), type_, value, abstracted_type, false);
-            }
+        if !state.frame.sources.is_empty() {
+            term.value = self.eta_record_update(&state.layout.structures, &term.value)?;
         }
-        self.txn.lctx = state.frame.saved_lctx.clone();
-        Ok(RecordStep::Complete(term))
+        self.close_record_sources(&state.frame, term)
+            .map(RecordStep::Complete)
+    }
+
+    /// The flat constructor rebuilds physical parent records from their
+    /// leaves. Contract those copies from the inside out (Meta.etaStruct?).
+    /// Visit only the subobject spine, leaving arbitrary field values alone.
+    fn eta_record_update(
+        &mut self,
+        structures: &ImportedStructures,
+        root: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let env = self.txn.env.clone();
+        let mut pending = vec![(root.clone(), false)];
+        let mut reduced = HashMap::<usize, Expr>::new();
+        while let Some((term, finish)) = pending.pop() {
+            self.tick()?;
+            let key = term.allocation_identity();
+            if reduced.contains_key(&key) {
+                continue;
+            }
+            let (head, mut args) = operators::spine(&term);
+            let ExprNode::Const { name, levels } = head.node() else {
+                continue;
+            };
+            let Some(ConstantInfo::Ctor(ctor)) = env.find(name) else {
+                continue;
+            };
+            let Some(record) = structures.get(&ctor.induct) else {
+                continue;
+            };
+            let n = ctor.num_params as usize;
+            if record.fields.is_empty()
+                || record.fields.len() != ctor.num_fields as usize
+                || args.len() != n + record.fields.len()
+            {
+                continue;
+            }
+            let (params, fields) = args.split_at_mut(n);
+            if !finish {
+                pending.push((term, true));
+                for (field, arg) in record.fields.iter().zip(fields) {
+                    if field.subobject.is_some() {
+                        pending.push((arg.clone(), false));
+                    }
+                }
+                continue;
+            }
+            let mut receiver = None;
+            let mut copy = true;
+            for (index, (field, arg)) in record.fields.iter().zip(fields).enumerate() {
+                self.tick()?;
+                if field.subobject.is_some()
+                    && let Some(parent) = reduced.get(&arg.allocation_identity())
+                {
+                    *arg = parent.clone();
+                }
+                if !copy {
+                    continue;
+                }
+                // Require the registered projection, its generated body, the
+                // exact parameters and a single common receiver. Mixed-source
+                // records and type-changing updates retain the constructor.
+                let (function, inputs) = operators::spine(arg);
+                if let ExprNode::Const { name, levels: us } = function.node()
+                    && name == &field.projection
+                    && us == levels
+                    && let Some((object, arguments)) = inputs.split_last()
+                    && arguments == params
+                    && receiver.as_ref().is_none_or(|old| old == object)
+                    && let Some(ConstantInfo::Defn(definition)) = env.find(name)
+                    && let Some(proj) =
+                        crate::records::projection::generated_projection(&env, definition, || {
+                            self.tick()
+                        })?
+                    && proj.structure == ctor.induct
+                    && proj.index == index as u64
+                    && proj.parameters == n
+                {
+                    receiver = Some(object.clone());
+                } else {
+                    copy = false;
+                }
+            }
+            let result = receiver
+                .filter(|_| copy)
+                .unwrap_or_else(|| args.into_iter().fold(head, Expr::app));
+            reduced.insert(key, result);
+        }
+        Ok(reduced
+            .remove(&root.allocation_identity())
+            .unwrap_or_else(|| root.clone()))
     }
 
     pub(super) fn accept_imported_record_field(

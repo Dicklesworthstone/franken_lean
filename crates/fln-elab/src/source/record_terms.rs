@@ -2380,8 +2380,8 @@ impl Context {
             .map(|field| registry.helper(name, field).cloned())
             .collect();
         let levels = levels.clone();
-        // Bind update sources exactly once. Even an unused source remains a
-        // checked let value, so an ill-typed update source cannot disappear.
+        // A local record is already shared. Bind every other source exactly
+        // once, even when unused (StructInst.expandNonAtomicExplicitSources).
         let saved_lctx = self.txn.lctx.clone();
         let mut source_bindings = Vec::new();
         let mut bound_sources = Vec::new();
@@ -2408,13 +2408,17 @@ impl Context {
             {
                 return Err(error(RecordTermError::ExpectedRecordType));
             }
+            if let ExprNode::FVar { id } = source.value.node()
+                && self.txn.lctx.find(id).is_some()
+            {
+                bound_sources.push(source);
+                continue;
+            }
             let id = FVarId(self.fresh_name()?);
-            self.txn.lctx.add_let(
-                id.clone(),
-                Name::anonymous(),
-                source.type_.clone(),
-                source.value,
-            );
+            let user_name = self.fresh_inaccessible(&Name::from_components(["__src"]))?;
+            self.txn
+                .lctx
+                .add_let(id.clone(), user_name, source.type_.clone(), source.value);
             source_bindings.push(
                 self.txn
                     .lctx
@@ -2655,6 +2659,41 @@ impl Context {
         }
     }
 
+    fn close_record_sources(
+        &mut self,
+        frame: &RecordFrame<'_>,
+        mut term: Typed,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        for local in frame.source_bindings.iter().rev() {
+            self.tick()?;
+            let type_ = self.instantiate(&local.type_)?;
+            let value = self.instantiate(local.value.as_ref().expect("record source is a let"))?;
+            let bind = |body| {
+                Expr::let_e(
+                    local.user_name.clone(),
+                    type_.clone(),
+                    value.clone(),
+                    body,
+                    false,
+                )
+            };
+            term.value = bind(
+                term.value
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+            );
+            let abstracted_type = term
+                .type_
+                .abstract_fvar(&local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            if abstracted_type != term.type_ {
+                term.type_ = bind(abstracted_type);
+            }
+        }
+        self.txn.lctx = frame.saved_lctx.clone();
+        Ok(term)
+    }
+
     fn next_physical_record_field<'a>(
         &mut self,
         state: &mut RecordFrame<'a>,
@@ -2668,32 +2707,9 @@ impl Context {
             let mut term = self.finish_term(state.constructor.clone(), Some(&state.expected))?;
             term.value = self.instantiate(&term.value)?;
             term.type_ = self.instantiate(&term.type_)?;
-            for local in state.source_bindings.iter().rev() {
-                self.tick()?;
-                let type_ = self.instantiate(&local.type_)?;
-                let value = self.instantiate(local.value.as_ref().expect("source is a let"))?;
-                term.value = term
-                    .value
-                    .abstract_fvar(&local.id, 0)
-                    .map_err(|_| failure(SourceInferenceError::Scope))?;
-                let abstracted_type = term
-                    .type_
-                    .abstract_fvar(&local.id, 0)
-                    .map_err(|_| failure(SourceInferenceError::Scope))?;
-                term.value = Expr::let_e(
-                    Name::anonymous(),
-                    type_.clone(),
-                    value.clone(),
-                    term.value,
-                    false,
-                );
-                if abstracted_type != term.type_ {
-                    term.type_ =
-                        Expr::let_e(Name::anonymous(), type_, value, abstracted_type, false);
-                }
-            }
-            self.txn.lctx = state.saved_lctx.clone();
-            return Ok(RecordStep::Complete(term));
+            return self
+                .close_record_sources(state, term)
+                .map(RecordStep::Complete);
         }
         let type_ = self.whnf(&state.constructor.type_)?;
         let ExprNode::ForallE {
