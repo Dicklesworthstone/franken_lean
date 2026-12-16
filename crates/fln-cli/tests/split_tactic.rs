@@ -2043,6 +2043,47 @@ OverappliedAndBackward.lean:23:0: warning: declaration uses `sorry`
 "#;
 
 #[test]
+fn literal_split_rebinds_both_earlier_exclusions_and_checks_the_third_branch() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let program = |third: u32| {
+        format!(
+            "prelude
+import Init.SimpLemmas
+def dispatchLit (x : Nat) : Nat :=
+  match x with
+  | 0 => 10
+  | 1 => 20
+  | 2 => {third}
+  | _ => 40
+
+theorem dispatchLit_split (x : Nat) : dispatchLit x ≥ 10 := by
+  unfold dispatchLit
+  split
+  next => decide
+  next => decide
+  next => decide
+  next => decide
+"
+        )
+    };
+    accepted(&lib, &root, "ThreeLit.lean", &program(30), "");
+    let name = "ThreeBad.lean";
+    std::fs::write(root.join(name), program(3)).unwrap();
+    if let Some((code, stdout)) = pinned(&lib, &root, name) {
+        assert_eq!(code, 1, "the pin moved: {stdout}");
+    }
+    let (code, stdout, stderr) = ours(&lib, &root, name);
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("decision did not reduce to a proof of the goal"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
 fn split_dite_inline_and_options_matches_the_pin() {
     let Some(lib) = pinned_lib() else {
         return;

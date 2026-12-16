@@ -1594,16 +1594,11 @@ impl Context {
         );
         let not_eq = Expr::app(constant("Not", Vec::new()), eq_x_v.clone());
 
-        // `else` branch: `fun (h_{i+1} : ¬(x = val_i)) => ...`.
-        let checkpoint = self.txn.lctx.len();
+        // CaseValues.caseValues clears earlier exclusions before substituting
+        // the next literal (tryClearMany hs). They never occur in the rows
+        // or goal. Bind the negative premise around the completed subtree so
+        // collect_dependent_locals cannot generalize it into Eq.ndrec_symm.
         let h_name = Name::from_components([format!("h_{}", index + 1).as_str()]);
-        let h_id = FVarId(self.fresh_name()?);
-        self.txn.lctx.add_param(
-            h_id.clone(),
-            h_name.clone(),
-            not_eq.clone(),
-            BinderInfo::Default,
-        );
         let else_body = if index + 1 < values.len() {
             self.compile_value_chain(plan, decl, values, index + 1, rest, rows, goal, depth)
         } else {
@@ -1621,7 +1616,6 @@ impl Context {
                 self.compile_match(plan, else_vars, else_rows, goal.clone(), depth + 1)
             }
         };
-        self.txn.lctx.truncate(checkpoint);
         let Some(else_body) = else_body? else {
             return Ok(None);
         };
@@ -1629,7 +1623,7 @@ impl Context {
             h_name,
             not_eq,
             else_body
-                .abstract_fvar(&h_id, 0)
+                .lift_loose(0, 1)
                 .map_err(|_| failure(SourceInferenceError::Scope))?,
             BinderInfo::Default,
         );
