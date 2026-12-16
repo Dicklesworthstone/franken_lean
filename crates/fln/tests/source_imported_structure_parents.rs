@@ -17,6 +17,9 @@ use std::path::PathBuf;
 
 const STACK: usize = 256 * 1024 * 1024;
 const BYTES: usize = 64 * 1024 * 1024;
+// Enumerating isStructure in Init.Prelude at v4.36.0 adds exactly Decidable
+// to the 101 structures from v4.32.0. Check its projections below as well.
+const PRELUDE_STRUCTURES: usize = 102;
 const SOURCE: &str = include_str!("source_imported_structure_parents.lean");
 const HEADER: &str = "prelude\nimport Init.Prelude\nimport Init.Tactics\n\n";
 const PROBES: [(&str, &str, &str); 27] = [
@@ -231,7 +234,7 @@ fn full_init_structure_registry_work_is_measured_from_pinned_artifacts() {
             }
         }));
     }
-    assert!(seen.len() > 1 && structures.len() > 101);
+    assert!(seen.len() > 1 && structures.len() > PRELUDE_STRUCTURES);
     let registered = fln_elab::records::imported::register(&environment, &structures).unwrap();
     let measured =
         fln_elab::records::imported::export::registrations(&Environment::new(), &registered, BYTES)
@@ -321,7 +324,7 @@ fn actual_prelude() -> Engine {
         .expect("K1 and independent checker both accept the complete real Prelude");
     assert_eq!(imported.modules.len(), 1);
     assert_eq!(imported.modules[0].module, module);
-    assert_eq!(imported.modules[0].structures, 101);
+    assert_eq!(imported.modules[0].structures, PRELUDE_STRUCTURES);
     assert_eq!(imported.checked.modules.len(), 1);
     let observed = &imported.checked.modules[0];
     assert!(matches!(
@@ -340,7 +343,7 @@ fn actual_prelude() -> Engine {
     assert_eq!(original.logical_root(&KVMap::new()), original_root);
     assert_eq!(original.environment().constants().count(), 0);
     eprintln!(
-        "FLN_IMPORTED_STRUCTURE_ADMISSION: {} real declarations; 101 original structure rows",
+        "FLN_IMPORTED_STRUCTURE_ADMISSION: {} real declarations; {PRELUDE_STRUCTURES} original structure rows",
         observed.declarations.len(),
     );
     imported.engine
@@ -349,7 +352,8 @@ fn actual_prelude() -> Engine {
 fn assert_interfaces(engine: &Engine) {
     let registry = ImportedStructures::read(engine.environment())
         .expect("the activated imported structure registry");
-    let cases: [(&str, &[&str], &[&str]); 8] = [
+    let cases: [(&str, &[&str], &[&str]); 9] = [
+        ("Decidable", &["decide", "reflects_decide"], &[]),
         ("Functor", &["map", "mapConst"], &[]),
         ("Pure", &["pure"], &[]),
         ("Bind", &["bind"], &[]),
@@ -409,11 +413,13 @@ fn assert_interfaces(engine: &Engine) {
         };
         assert_eq!(constructor.induct, name(root));
         for field in &expected.fields {
+            let projection = engine.environment().find(&field.projection);
             assert!(
-                matches!(
-                    engine.environment().find(&field.projection),
-                    Some(ConstantInfo::Defn(_))
-                ),
+                if field.projection == name("Decidable.reflects_decide") {
+                    matches!(projection, Some(ConstantInfo::Thm(_)))
+                } else {
+                    matches!(projection, Some(ConstantInfo::Defn(_)))
+                },
                 "the actual checked projection {} is present",
                 field.projection.to_display_string(),
             );
