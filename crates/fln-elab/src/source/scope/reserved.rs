@@ -227,7 +227,8 @@ pub(super) fn is_declared_auxiliary(env: &Environment, name: &Name) -> bool {
 impl super::SourceScope {
     /// The checked `brecOn` value for display, without the private typing
     /// obligation. In the standalone lowering the functional `owner._f`
-    /// follows the major premise and precedes any changing arguments.
+    /// follows the major premise. Each nested family adds a motive before
+    /// the indices and a functional before the changing arguments.
     pub fn structural_recursor_value(env: &Environment, owner: &Name) -> Option<Expr> {
         let Some(ConstantInfo::Defn(definition)) = env.find(owner) else {
             return None;
@@ -276,12 +277,17 @@ impl super::SourceScope {
         let (parameters, rest) = args.split_at_checked(family.num_params as usize)?;
         let (motive, applied) = rest.split_first()?;
         let mut motive = *motive;
+        // course.rs pairs each auxiliary family's constant motive with a
+        // functional returning PUnit.unit. Keep both in the displayed spine.
+        // Neither one corresponds to a parameter of the source definition.
+        let nested = family.num_nested as usize;
+        let (_, rest) = applied.split_at_checked(nested)?;
         let (inputs, rest) =
-            applied.split_at_checked((family.num_indices as usize).checked_add(1)?)?;
-        let (&worker, varying) = rest.split_first()?;
+            rest.split_at_checked((family.num_indices as usize).checked_add(1)?)?;
+        let (&worker, rest) = rest.split_first()?;
+        let (_, varying) = rest.split_at_checked(nested)?;
         let functional = Name::str(owner.clone(), "_f");
         if recursor.leaf_view() != LeafView::Str("brecOn")
-            || family.num_nested != 0
             || family.all.len() != 1
             || !safe_definition(env, recursor)
             || app_head_const(worker)? != &functional
@@ -321,7 +327,7 @@ impl super::SourceScope {
                 } if !lambda => (binder_name, binder_type, body, binder_info),
                 _ => return None,
             };
-            if outer != name {
+            if outer != name && super::super::recursion::course_binder_name(outer).ok()? != *name {
                 return None;
             }
             if outer.parent().is_anonymous() && matches!(outer.leaf_view(), LeafView::Num(_)) {

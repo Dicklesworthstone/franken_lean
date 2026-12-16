@@ -1641,8 +1641,7 @@ impl<'a> Printer<'a> {
                     && ctor.num_fields == 0
                     && self.structure_instances_for(ctor, levels)
                     && let Some(ConstantInfo::Induct(inductive)) = self.env.find(&ctor.induct)
-                    && self.structure_like(inductive)
-                    && self.tag_allows_structure_instance(&ctor.induct)? =>
+                    && self.is_structure(inductive)? =>
             {
                 let ctor = ctor.clone();
                 self.structure_instance(&ctor, levels, &[])
@@ -2701,8 +2700,7 @@ impl<'a> Printer<'a> {
                 && args.len() == (ctor.num_params + ctor.num_fields) as usize
                 && self.structure_instances_for(ctor, levels)
                 && let Some(ConstantInfo::Induct(inductive)) = self.env.find(&ctor.induct)
-                && self.structure_like(inductive)
-                && self.tag_allows_structure_instance(&ctor.induct)?
+                && self.is_structure(inductive)?
             {
                 let ctor = ctor.clone();
                 return self.structure_instance(&ctor, levels, &args);
@@ -2735,11 +2733,12 @@ impl<'a> Printer<'a> {
             let infos = self.binder_infos(name);
             // `delabAppImplicitCore`'s field notation: `pp.fieldNotation`, and a head without
             // universe levels or `pp.universes` off.
-            let receiver = if self.pp.field_notation && (levels.is_empty() || !self.pp.universes) {
-                self.field_receiver(name, &infos, &args)
-            } else {
-                None
-            };
+            let receiver =
+                if (levels.is_empty() || !self.pp.universes) && self.field_notation_for(name)? {
+                    self.field_receiver(name, &infos, &args)
+                } else {
+                    None
+                };
             // `delabAppImplicitCore`'s `mkArg`: an argument equal to its parameter's default is
             // optional, then the field-notation object and explicit arguments are shown; the
             // trailing optional arguments are dropped (`f 1` for `f 1 3`, `f n m := 3`).
@@ -3015,9 +3014,9 @@ impl<'a> Printer<'a> {
     ) -> Doc {
         let insert = needs_explicit(args.len(), kinds);
         let receiver = if !insert
-            && self.pp.field_notation
             && !self.pp.tag_app_fns
             && (levels.is_empty() || !self.pp.universes)
+            && self.field_notation_for(name)?
         {
             let infos = self.binder_infos(name);
             self.field_receiver(name, &infos, args)

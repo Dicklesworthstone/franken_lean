@@ -10,8 +10,8 @@
 //! syntactically equal to it is omitted and a literal that differs from a literal default is
 //! kept; any other comparison is refused, as is a default this structure only inherits through
 //! a parent this door does not resolve. So is a constructor that an `@[app_unexpander]` or a
-//! notation of this file prints, and a local type without fields: the pin prints `structure E`
-//! as `{ }` and `inductive E | mk` as `E.mk`, which this door cannot tell apart.
+//! notation of this file prints. The structure journal distinguishes `structure E`
+//! from `inductive E | mk` even when neither has fields.
 use super::*;
 use fln_elab::records::imported::ImportedStructures;
 use fln_elab::records::inheritance::RecordParents;
@@ -24,23 +24,33 @@ pub(super) struct StructureTables {
 }
 
 impl<'a> Printer<'a> {
-    /// The pin accepts the tag on any declaration, but only actual structures
-    /// may use anonymous-constructor notation. In particular a nullary inductive
-    /// must remain an ordinary constant despite the older shape heuristic.
-    pub(super) fn tag_allows_structure_instance(&self, name: &Name) -> Result<bool, Unsupported> {
-        let tags = self
-            .tags
-            .as_ref()
-            .ok_or(Unsupported("an unreadable delaborator tag journal"))?;
-        if !tags.anonymous_constructor(name) {
-            return Ok(true);
+    /// Both source and imported structures register their identity. A tag or
+    /// a definition with a projection's name can also exist on an inductive.
+    pub(super) fn is_structure(&mut self, value: &InductiveVal) -> Result<bool, Unsupported> {
+        if value.num_indices != 0 || value.ctors.len() != 1 {
+            return Ok(false);
         }
-        if let Some(tables) = &self.structures {
-            return Ok(tables.imported.get(name).is_some());
+        Ok(self
+            .structure_tables()?
+            .imported
+            .get(&value.base.name)
+            .is_some())
+    }
+
+    /// `fieldNotationCandidate?` considers projections before generalized
+    /// field notation. This includes parent projections without a stored field.
+    pub(super) fn field_notation_for(&mut self, name: &Name) -> Result<bool, Unsupported> {
+        if !self.pp.field_notation || self.pp.generalized_field_notation {
+            return Ok(self.pp.field_notation);
         }
-        let structures = ImportedStructures::read(self.env)
-            .map_err(|_| Unsupported("an unreadable imported structure journal"))?;
-        Ok(structures.get(name).is_some())
+        let Some(record) = self.structure_tables()?.imported.get(&name.parent()) else {
+            return Ok(false);
+        };
+        Ok(record.fields.iter().any(|field| &field.projection == name)
+            || record
+                .parents
+                .iter()
+                .any(|parent| &parent.projection == name))
     }
 
     /// `delabStructureInstance` for `ctor` at `levels` applied to `args`, its parameters and
@@ -80,16 +90,6 @@ impl<'a> Printer<'a> {
                 return self.ascribed(doc, &type_);
             }
             return Ok(doc);
-        }
-        self.structure_tables()?;
-        let imported = self
-            .structures
-            .as_ref()
-            .is_some_and(|tables| tables.imported.get(&ctor.induct).is_some());
-        if ctor.num_fields == 0 && !imported {
-            return Err(Unsupported(
-                "a type without fields, which may not be a structure",
-            ));
         }
         let mut fields = Vec::new();
         let root = Root {
@@ -152,7 +152,8 @@ impl<'a> Printer<'a> {
                 .ok_or(Unsupported("a structure instance missing a field"))?;
             values.push((name.clone(), value.clone()));
             let (head, parent_args) = spine(value);
-            if let Some(parent) = &subobjects[index]
+            if self.pp.flatten_structure_instances
+                && let Some(parent) = &subobjects[index]
                 && let ExprNode::Const {
                     name: parent_name, ..
                 } = head.node()
@@ -164,33 +165,22 @@ impl<'a> Printer<'a> {
                 self.structure_fields(root, &parent_ctor, &parent_args, values, out)?;
                 continue;
             }
-            // `getEffectiveDefaultFnForField?`: the printed structure's `_default` or
-            // `_inherited_default` helper for the field.
-            let helper = ["_default", "_inherited_default"]
-                .into_iter()
-                .map(|suffix| Name::str(root.name.append_core(name), suffix))
-                .find(|helper| self.env.find(helper).is_some());
-            match helper {
-                Some(helper) => {
-                    if self.default_matches(&helper, root, values, value)? {
+            if !self.pp.structure_defaults {
+                let helper = |record: &Name| {
+                    ["_default", "_inherited_default"]
+                        .into_iter()
+                        .map(|suffix| Name::str(record.append_core(name), suffix))
+                        .find(|helper| self.env.find(helper).is_some())
+                };
+                if let Some(default) = helper(root.name) {
+                    if self.default_matches(&default, root, values, value)? {
                         continue;
                     }
-                }
-                // A default the field's own structure declares, which the printed one inherits
-                // under a name this door does not resolve.
-                None if ["_default", "_inherited_default"]
-                    .into_iter()
-                    .any(|suffix| {
-                        self.env
-                            .find(&Name::str(ctor.induct.append_core(name), suffix))
-                            .is_some()
-                    }) =>
-                {
+                } else if helper(&ctor.induct).is_some() {
                     return Err(Unsupported(
                         "a structure field with an inherited default value",
                     ));
                 }
-                None => {}
             }
             // A `,` or `}` follows a field's value, which ends no term.
             let printed = self.with_trailing(false, |printer| printer.doc(value, 0))?;
@@ -274,7 +264,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn structure_tables(&mut self) -> Result<(), Unsupported> {
+    fn structure_tables(&mut self) -> Result<&StructureTables, Unsupported> {
         if self.structures.is_none() {
             let imported = ImportedStructures::read(self.env)
                 .map_err(|_| Unsupported("an unreadable imported structure journal"))?;
@@ -282,7 +272,9 @@ impl<'a> Printer<'a> {
                 .map_err(|_| Unsupported("an unreadable structure parent journal"))?;
             self.structures = Some(StructureTables { imported, local });
         }
-        Ok(())
+        self.structures
+            .as_ref()
+            .ok_or(Unsupported("an unreadable structure journal"))
     }
 
     /// For each of `record`'s `count` fields, the parent it is a subobject of, if any: from the
@@ -292,11 +284,7 @@ impl<'a> Printer<'a> {
         record: &Name,
         count: usize,
     ) -> Result<Vec<Option<Name>>, Unsupported> {
-        self.structure_tables()?;
-        let tables = self
-            .structures
-            .as_ref()
-            .ok_or(Unsupported("an unreadable structure journal"))?;
+        let tables = self.structure_tables()?;
         if let Some(entry) = tables.imported.get(record) {
             if entry.fields.len() != count {
                 return Err(Unsupported(

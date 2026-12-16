@@ -65,8 +65,14 @@ pub struct PpOptions {
     pub nat_lit: bool,
     /// `getPPFieldNotation`.
     pub field_notation: bool,
+    /// Use dot notation for methods in addition to structure projections.
+    pub generalized_field_notation: bool,
     /// `getPPStructureInstances`.
     pub structure_instances: bool,
+    /// Flatten parent subobjects into the enclosing structure.
+    pub flatten_structure_instances: bool,
+    /// Show fields whose values equal their defaults.
+    pub structure_defaults: bool,
     /// `getPPStructureInstanceType`: a structure instance as `{ x := a : T }`.
     pub structure_instance_types: bool,
     /// `getPPInstances`: an instance argument in explicit mode, or `_`.
@@ -135,7 +141,10 @@ impl PpOptions {
             numeric_types,
             nat_lit: get("pp.natLit", numeric_types && !all),
             field_notation: get("pp.fieldNotation", !all),
+            generalized_field_notation: get("pp.fieldNotation.generalized", true),
             structure_instances: get("pp.structureInstances", !all),
+            flatten_structure_instances: get("pp.structureInstances.flatten", true),
+            structure_defaults: get("pp.structureInstances.defaults", false),
             structure_instance_types: get("pp.structureInstanceTypes", all),
             instances: get("pp.instances", true),
             instance_types: get("pp.instanceTypes", false),
@@ -179,6 +188,8 @@ mod tests {
         assert!(!all.coercions && !all.notation && !all.field_notation);
         assert!(!all.structure_instances && all.structure_instance_types && !all.match_);
         for pp in [default, all] {
+            assert!(pp.generalized_field_notation && pp.flatten_structure_instances);
+            assert!(!pp.structure_defaults);
             assert!(!pp.raw);
             assert_eq!(pp.width, 120);
             assert!(!pp.oneline && pp.unicode && !pp.unicode_fun && pp.pi_binder_types);

@@ -451,6 +451,161 @@ fn explicit_universes_notation_coercions_and_literals_print_as_the_pin() {
 }
 
 #[test]
+fn nested_structural_recursion_keeps_auxiliaries_and_parameter_order() {
+    prints_as_the_pin(
+        "NestedArgs",
+        "prelude
+import Init.Data.Repr
+import Init.Data.List.Basic
+inductive Nested where
+  | leaf : Nat → Nested
+  | children : List Nested → Nested
+def Nested.walk (tree : Nested) : Nat := match tree with
+  | .leaf n => n
+  | .children .nil => 0
+  | .children (.cons t _) => Nested.walk t
+termination_by structural tree
+def Nested.count (offset : Nat) (tree : Nested) (acc : Nat) : Nat := match tree with
+  | .leaf n => n + acc + offset
+  | .children .nil => acc
+  | .children (.cons t _) => Nested.count offset t (acc + 1)
+termination_by structural tree
+#print Nested.walk
+set_option pp.fieldNotation false in
+#print Nested.count
+#print Nested.count
+",
+        "def Nested.walk : Nested → Nat :=
+fun tree => tree.brecOn Nested.walk._f fun t f => PUnit.unit
+def Nested.count : Nat → Nested → Nat → Nat :=
+fun offset tree acc => Nested.brecOn tree (Nested.count._f offset) (fun t f => PUnit.unit) acc
+def Nested.count : Nat → Nested → Nat → Nat :=
+fun offset tree acc => tree.brecOn (Nested.count._f offset) (fun t f => PUnit.unit) acc
+",
+    );
+}
+
+#[test]
+fn structural_functional_signatures_distinguish_equations_and_named_parameters() {
+    prints_as_the_pin(
+        "FunctionalSignatures",
+        "prelude
+import Init.Data.Repr
+import Init.Data.List.Basic
+def myAdd : Nat → Nat → Nat
+  | 0, m => m
+  | n+1, m => (myAdd n m).succ
+#check myAdd._f
+#print sig myAdd._f
+set_option pp.motives.pi false in
+#print sig myAdd._f
+#check @myAdd._f
+def addNames (x y : Nat) : Nat := match x with
+  | 0 => y
+  | n+1 => (addNames n y).succ
+#check addNames._f
+#print sig addNames._f
+#check addNames._f (x := 0) (y := 4)
+",
+        "myAdd._f (x✝ : Nat) (f : Nat.below (motive := fun x => Nat → Nat) x✝) : Nat → Nat
+@[reducible] def myAdd._f : (x : Nat) → Nat.below (motive := fun x => Nat → Nat) x → Nat → Nat
+@[reducible] def myAdd._f : (x : Nat) → Nat.below x → Nat → Nat
+myAdd._f : (x : Nat) → Nat.below (motive := fun x => Nat → Nat) x → Nat → Nat
+addNames._f (y x : Nat) (f : Nat.below x) : Nat
+@[reducible] def addNames._f : Nat → (x : Nat) → Nat.below x → Nat
+addNames._f 4 0 : Nat.below 0 → Nat
+",
+    );
+}
+
+#[test]
+fn structure_options_scope_parent_fields_defaults_and_generalized_methods() {
+    prints_as_the_pin(
+        "Fields",
+        "prelude
+import Init.Core
+structure Base where
+  x : Nat
+structure Child extends Base where
+  y : Nat
+structure Boxed where
+  toBase : Base
+#check ({ x := 1, y := 2 } : Child)
+set_option pp.structureInstances.flatten false in
+#check ({ x := 1, y := 2 } : Child)
+#check ({ x := 1, y := 2 } : Child)
+#check ({ toBase := { x := 1 } } : Boxed)
+structure Defaulted where
+  x : Nat := 3
+#check ({ x := 3 } : Defaulted)
+set_option pp.structureInstances.defaults true in
+#check ({ x := 3 } : Defaulted)
+set_option pp.structureInstances.defaults true in
+#check ({ x := 1 + 2 } : Defaulted)
+#check ({ x := 3 } : Defaulted)
+def Base.read (b : Base) : Nat := b.x
+variable (b : Base) (c : Child)
+#check Base.read b
+section
+set_option pp.fieldNotation.generalized false
+#check Base.read b
+#check Base.x b
+#check Child.toBase c
+#check Base.x (Child.toBase c)
+set_option pp.fieldNotation false in
+#check Base.x b
+end
+#check Base.read b
+",
+        "{ x := 1, y := 2 } : Child
+{ toBase := { x := 1 }, y := 2 } : Child
+{ x := 1, y := 2 } : Child
+{ toBase := { x := 1 } } : Boxed
+{ } : Defaulted
+{ x := 3 } : Defaulted
+{ x := 1 + 2 } : Defaulted
+{ } : Defaulted
+b.read : Nat
+Base.read b : Nat
+b.x : Nat
+c.toBase : Base
+c.x : Nat
+Base.x b : Nat
+b.read : Nat
+",
+    );
+}
+
+#[test]
+fn a_default_valued_pattern_keeps_its_constraint_and_restores_rhs_options() {
+    prints_as_the_pin(
+        "Pattern",
+        "prelude
+import Init.Core
+structure Switch where
+  on : Bool := true
+def classify (s : Switch) : Switch := match s with
+  | ⟨true⟩ => ⟨true⟩
+  | ⟨false⟩ => ⟨false⟩
+#print classify
+set_option pp.structureInstances.defaults true in
+#print classify
+",
+        "def classify : Switch → Switch :=
+fun s =>
+  match s with
+  | { on := true } => { }
+  | { on := false } => { on := false }
+def classify : Switch → Switch :=
+fun s =>
+  match s with
+  | { on := true } => { on := true }
+  | { on := false } => { on := false }
+",
+    );
+}
+
+#[test]
 fn motive_options_distinguish_local_dependencies_and_restore_defaults() {
     prints_as_the_pin(
         "Motives",

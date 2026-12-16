@@ -265,7 +265,12 @@ impl Printer<'_> {
             if index > 0 {
                 line = line.then(Format::text(", "));
             }
-            line = line.then(self.doc(pattern, 0)?);
+            // Defaults only apply when constructing a value. In a pattern
+            // omitting a field would turn a constraint into a wildcard.
+            let defaults = std::mem::replace(&mut self.pp.structure_defaults, true);
+            let printed = self.doc(pattern, 0);
+            self.pp.structure_defaults = defaults;
+            line = line.then(printed?);
         }
         let rhs = self.doc(&rhs, 0)?;
         Ok(line

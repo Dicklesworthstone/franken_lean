@@ -16,6 +16,22 @@ const HEADER: &str = "prelude\nimport Init.Data.Repr\nimport Init.Data.List.Basi
 /// Programs the pin accepts, and its stdout.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        "nested_recursion",
+        "inductive Nested where
+  | leaf : Nat → Nested
+  | children : List Nested → Nested
+def Nested.walk (tree : Nested) : Nat := match tree with
+  | .leaf n => n
+  | .children .nil => 0
+  | .children (.cons t _) => Nested.walk t
+termination_by structural tree
+#print Nested.walk
+",
+        "def Nested.walk : Nested → Nat :=
+fun tree => tree.brecOn Nested.walk._f fun t f => PUnit.unit
+",
+    ),
+    (
         "discriminant_and_pattern_shadowing",
         "set_option linter.unusedVariables false
 def shadowBranch (x x : Nat) :=
@@ -678,10 +694,10 @@ const CONFLICTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The secondary motives and functionals of nested recursion need their
-/// own display rules. Never leak the private typing obligation.
+/// The wrapper prints a reference to the functional. Its own compiled
+/// body still lacks the pin's matcher and must not leak private terms.
 const COMPILED: &[(&str, &str, &str)] = &[(
-    "nested_recursion",
+    "nested_functional",
     "inductive Nested where
   | leaf : Nat → Nested
   | children : List Nested → Nested
@@ -690,7 +706,7 @@ def Nested.walk (tree : Nested) : Nat := match tree with
   | .children .nil => 0
   | .children (.cons t _) => Nested.walk t
 termination_by structural tree
-#print Nested.walk
+#print Nested.walk._f
 ",
     "#print cannot print a compiled `match` or recursion the way the pin does",
 )];

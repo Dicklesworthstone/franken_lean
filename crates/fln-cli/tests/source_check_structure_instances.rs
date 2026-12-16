@@ -225,11 +225,38 @@ fun n => ↑n : Nat → Int
 co3 (n : Nat) : Int
 ";
 
-/// A local structure without fields: the pin prints its one instance as `{ }`.
-const EMPTY_STRUCTURE: &str = "prelude\nimport Init.Core\nstructure E\n#check ({ } : E)\n";
+/// A local empty structure, two nullary constructors and an inductive
+/// with a user definition that has the name of a projection.
+const EMPTY_STRUCTURE: &str = "prelude
+import Init.Core
+structure E
+#check ({ } : E)
+inductive Token where
+  | mk
+#check (Token.mk : Token)
+#print Token
+#check (PUnit.unit : PUnit.{1})
+inductive Bare where
+  | mk (v : Nat)
+def Bare.v (_ : Bare) : Nat := 0
+#check Bare.mk 3
+#print Bare
+";
 
 /// The pin's output for [`EMPTY_STRUCTURE`].
-const EMPTY_STRUCTURE_EXPECTED: &str = "{ } : E\n";
+const EMPTY_STRUCTURE_EXPECTED: &str = "{ } : E
+Token.mk : Token
+inductive Token : Type
+number of parameters: 0
+constructors:
+Token.mk : Token
+PUnit.unit : PUnit
+Bare.mk 3 : Bare
+inductive Bare : Type
+number of parameters: 0
+constructors:
+Bare.mk : Nat → Bare
+";
 
 /// What this door refuses rather than print another way: a field the pin compares with its
 /// default by a reducible `isDefEq` that is not decided here (`1 + 2` against `3`, which the pin

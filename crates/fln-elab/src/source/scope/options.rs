@@ -710,9 +710,27 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "pp.structureInstances.flatten",
+        Bool(true),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:147",
+        Honored,
+    ),
+    row(
+        "pp.structureInstances.defaults",
+        Bool(false),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:151",
+        Honored,
+    ),
+    row(
         "pp.fieldNotation",
         Bool(true),
         "Lean/PrettyPrinter/Delaborator/Options.lean:155",
+        Honored,
+    ),
+    row(
+        "pp.fieldNotation.generalized",
+        Bool(true),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:159",
         Honored,
     ),
     row(
@@ -1301,7 +1319,8 @@ mod tests {
         // `Printer::typed_lambda`; `pp.piBinderTypes`, `pp.piBinderNames`, `pp.piBinderNames.hygienic` and
         // `pp.foralls` in `Printer::pi`; `pp.letVarTypes` in `Printer::let_type`;
         // `pp.structureInstances` and `pp.structureInstanceTypes` in
-        // `Printer::structure_instance`; `pp.fieldNotation`, `pp.instances` and
+        // `Printer::structure_instance`, with `.flatten` and `.defaults` in `structure_fields`.
+        // `pp.fieldNotation` and `.generalized` in `field_notation_for`; `pp.instances` and
         // `pp.instanceTypes` in `Printer::explicit_application`; `pp.match` in
         // `Printer::builtin_unreproduced`. Applications and matches share `should_show_motive`
         // for `pp.motives.*`. `bound_name_avoiding` reads `pp.safeShadowing`.
@@ -1378,7 +1397,10 @@ mod tests {
                 "pp.numericTypes",
                 "pp.beta",
                 "pp.structureInstances",
+                "pp.structureInstances.flatten",
+                "pp.structureInstances.defaults",
                 "pp.fieldNotation",
+                "pp.fieldNotation.generalized",
                 "pp.structureInstanceTypes",
                 "pp.safeShadowing",
                 "pp.tagAppFns",

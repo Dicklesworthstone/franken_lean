@@ -32,6 +32,24 @@ enum CourseObligation<'a> {
     },
 }
 
+/// The equation expander uses a bare numeric name as the discriminant key.
+/// Its corresponding value binder is the inaccessible `x` of `@fun x =>`.
+/// Reuse the column's serial, so the motive and functional agree without
+/// consuming another fresh name or making `(x := ...)` a valid argument.
+pub(in crate::source) fn course_binder_name(name: &Name) -> Result<Name, NatDefinitionElabError> {
+    if name.parent().is_anonymous()
+        && let fln_core::name::LeafView::Num(serial) = name.leaf_view()
+    {
+        return fln_core::name::hygiene::add_macro_scope(
+            &Name::from_components(["_internal"]),
+            &Name::from_components(["x"]),
+            serial,
+        )
+        .map_err(|_| failure(SourceInferenceError::Scope));
+    }
+    Ok(name.clone())
+}
+
 impl Context {
     /// The pin builds the motive and the functional from the value's
     /// lambdas. Each equation column is an explicit `@fun`, even when its
@@ -247,6 +265,7 @@ impl Context {
         for parameter in &mut recursion.parameters {
             self.tick()?;
             parameter.binder_info = self.course_binder_info(parameter);
+            parameter.user_name = course_binder_name(&parameter.user_name)?;
         }
         let target = self.recursive_target_for(&expected, &recursion)?;
         let type_ = self
@@ -270,7 +289,7 @@ impl Context {
             type_: Expr::const_(Name::from_components(["PUnit"]), vec![universe.clone()]),
         };
         let mut motive = Expr::lam(
-            major.user_name.clone(),
+            course_binder_name(&major.user_name)?,
             family_type.clone(),
             target
                 .abstract_fvar(&major.id, 0)
@@ -282,7 +301,7 @@ impl Context {
         for index in indices.iter().rev() {
             self.tick()?;
             motive = Expr::lam(
-                index.user_name.clone(),
+                course_binder_name(&index.user_name)?,
                 self.instantiate(&index.type_)?,
                 motive
                     .abstract_fvar(&index.id, 0)
@@ -440,7 +459,7 @@ impl Context {
             );
         }
         value = Expr::lam(
-            Name::anonymous(),
+            Name::from_components(["f"]),
             below_type.clone(),
             value
                 .abstract_fvar(&below_id, 0)
@@ -448,7 +467,7 @@ impl Context {
             BinderInfo::Default,
         );
         value = Expr::lam(
-            major.user_name.clone(),
+            course_binder_name(&major.user_name)?,
             family_type,
             value
                 .abstract_fvar(&major.id, 0)
@@ -458,7 +477,7 @@ impl Context {
         for index in indices.iter().rev() {
             self.tick()?;
             value = Expr::lam(
-                index.user_name.clone(),
+                course_binder_name(&index.user_name)?,
                 self.instantiate(&index.type_)?,
                 value
                     .abstract_fvar(&index.id, 0)
@@ -533,17 +552,15 @@ impl Context {
         for _ in 0..prefix_binders {
             self.tick()?;
             let ExprNode::ForallE {
-                binder_name,
-                binder_type,
-                body,
-                ..
+                binder_type, body, ..
             } = cursor.node()
             else {
                 return Ok(type_.clone());
             };
-            // inferType fValue uses the actual lambda's style, even when
-            // brecOn itself takes an explicit major premise.
+            // inferType fValue uses the actual lambda's name and style.
+            // Inheriting brecOn's generic `t` changes named applications.
             let ExprNode::Lam {
+                binder_name,
                 binder_info,
                 body: rest,
                 ..
@@ -662,8 +679,9 @@ impl Context {
         let mut f_type = type_inst;
         for (local, domain) in xs.iter().rev() {
             self.tick()?;
+            let binder_name = course_binder_name(&local.user_name)?;
             f_value = Expr::lam(
-                local.user_name.clone(),
+                binder_name.clone(),
                 domain.clone(),
                 f_value
                     .abstract_fvar(&local.id, 0)
@@ -671,7 +689,7 @@ impl Context {
                 self.course_binder_info(local),
             );
             f_type = Expr::forall_e(
-                local.user_name.clone(),
+                binder_name,
                 domain.clone(),
                 f_type
                     .abstract_fvar(&local.id, 0)

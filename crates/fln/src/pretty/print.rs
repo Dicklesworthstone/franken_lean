@@ -215,7 +215,7 @@ impl<'a> Printer<'a> {
     /// `printInduct` (vendored `Lean/Elab/Print.lean:88-96`): the header, the number of
     /// parameters, and each constructor by its whole name with its type.
     fn print_inductive(&mut self, name: &Name, value: &InductiveVal) -> Doc {
-        if self.structure_like(value) {
+        if self.is_structure(value)? {
             return self.print_structure(name, value);
         }
         let mut doc = self
@@ -530,34 +530,6 @@ impl<'a> Printer<'a> {
             out.push((origin, ftype));
         }
         Ok(())
-    }
-
-    /// Whether `value` may be a structure, which `#print` prints with its fields
-    /// (`printStructure`). This door keeps no record of which inductives the `structure`
-    /// command made, so one constructor and no indices with either no fields or a projection
-    /// function for its first field is treated as one.
-    pub(super) fn structure_like(&self, value: &InductiveVal) -> bool {
-        let [ctor] = value.ctors.as_slice() else {
-            return false;
-        };
-        if value.num_indices != 0 {
-            return false;
-        }
-        let Some(info) = self.env.find(ctor) else {
-            return true;
-        };
-        let mut type_ = &info.constant_val().type_;
-        for _ in 0..value.num_params {
-            match type_.node() {
-                ExprNode::ForallE { body, .. } => type_ = body,
-                _ => return true,
-            }
-        }
-        let ExprNode::ForallE { binder_name, .. } = type_.node() else {
-            return true;
-        };
-        let projection = value.base.name.append_core(binder_name);
-        self.env.find(&projection).is_some()
     }
 
     /// `mkHeader` (vendored `Lean/Elab/Print.lean:26-68`) for a constant this source declared:

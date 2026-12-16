@@ -152,6 +152,34 @@ example : both 10 3 4 5 = 30 := rfl
 }
 
 #[test]
+fn course_functionals_preserve_named_arguments_and_hide_equation_columns() {
+    let source = r#"
+def addNames (x y : Nat) : Nat := match x with
+  | 0 => y
+  | n+1 => (addNames n y).succ
+def down : Nat → Nat
+  | 0 => 0
+  | n+1 => down n
+theorem named_zero (f : Nat.below (motive := fun _ => Nat) 0) :
+    addNames._f (x := 0) (y := 4) f = 4 := rfl
+"#;
+    let checked = check(source);
+    let root = checked.engine.logical_root(&KVMap::new());
+    for application in ["addNames._f (t := 0) (y := 4)", "down._f (x := 0)"] {
+        let wrong = format!("def bad := {application}\n");
+        assert!(
+            checked
+                .engine
+                .check_source_files(&[wrong.as_bytes()], &KVMap::new(), limits())
+                .is_err(),
+            "{application}"
+        );
+        reference(&format!("{source}{wrong}"), false);
+    }
+    assert_eq!(checked.engine.logical_root(&KVMap::new()), root);
+}
+
+#[test]
 fn structural_functionals_follow_value_binders_and_keep_the_declared_interface() {
     use fln_core::expr::{BinderInfo, Expr, ExprNode};
     use fln_env::constants::ConstantInfo;

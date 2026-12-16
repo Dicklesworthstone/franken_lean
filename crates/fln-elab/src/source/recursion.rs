@@ -19,7 +19,7 @@ mod mutual_structural;
 mod obligation;
 mod well_founded;
 pub(super) use constrained::ConstrainedBranch;
-pub(super) use course::Build as CourseBuild;
+pub(super) use course::{Build as CourseBuild, course_binder_name};
 pub(in crate::source) use mutual_structural::{StructuralMember, StructuralPlan};
 pub(super) use obligation::OriginalBody;
 use std::collections::{HashMap, HashSet};
