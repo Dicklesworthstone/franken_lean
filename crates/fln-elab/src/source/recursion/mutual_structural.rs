@@ -24,6 +24,13 @@ pub(in crate::source) struct StructuralPlan {
     families: Vec<StructuralFamily>,
 }
 
+/// A motive's telescope, opened at the common parameters of the block.
+/// A nested occurrence has its own indices, independent of its owner's.
+struct StructuralDomain {
+    indices: Vec<LocalDecl>,
+    major: LocalDecl,
+}
+
 struct StructuralFamily {
     /// Source member indices packed into this family's motive, in component order.
     members: Vec<usize>,
@@ -512,15 +519,15 @@ impl Context {
         Ok(())
     }
 
-    /// The extra motives of the admitted brecOn describe nested domains in
-    /// recursor order. For example, Rose's second motive may take List Rose,
-    /// even though List is absent from Rose's mutual inductive block.
-    fn nested_structural_domains(
+    /// Open every motive of the admitted brecOn in recursor order. For
+    /// example, Rose's second motive may take List Rose even though List
+    /// is absent from Rose's mutual inductive block.
+    fn structural_domains(
         &mut self,
         first: &InductiveVal,
         parameters: &[Expr],
         levels: &[Level],
-    ) -> Result<Vec<Expr>, NatDefinitionElabError> {
+    ) -> Result<Vec<StructuralDomain>, NatDefinitionElabError> {
         let owner = first.all.first().ok_or_else(scope)?;
         let brec = Name::str(owner.clone(), "brecOn");
         let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(&brec).cloned() else {
@@ -553,26 +560,26 @@ impl Context {
         let (motives, _) = self.structural_fixed_locals(&telescope, count)?;
         self.txn.lctx = saved;
         let mut domains = Vec::new();
-        for motive in &motives[first.all.len()..] {
-            self.tick()?;
-            let ExprNode::ForallE {
-                binder_type, body, ..
-            } = motive.type_.node()
-            else {
-                return Err(unsupported("a nested structural motive"));
-            };
-            if !matches!(body.node(), ExprNode::Sort { .. }) {
-                return Err(unsupported("nonindexed nested structural motives"));
+        for motive in &motives {
+            let mut result = &motive.type_;
+            let mut arity = 0;
+            while let ExprNode::ForallE { body, .. } = result.node() {
+                self.tick()?;
+                arity += 1;
+                result = body;
             }
-            domains.push(binder_type.clone());
+            if arity == 0 || !matches!(result.node(), ExprNode::Sort { .. }) {
+                return Err(unsupported("a structural motive ending in a sort"));
+            }
+            let (mut indices, _) = self.structural_fixed_locals(&motive.type_, arity)?;
+            let major = indices.pop().ok_or_else(scope)?;
+            domains.push(StructuralDomain { indices, major });
         }
         Ok(domains)
     }
 
     /// The pin packs source functions by inductive family, not into one motive for the
     /// whole component. Each sibling's brecOn receives the same complete motive vector.
-    /// This construction covers nonindexed mutual and nested blocks. The existing
-    /// single-family path retains its independently varying index support.
     fn mutual_inductive_structural_plan(
         &mut self,
         mut plan: StructuralPlan,
@@ -581,9 +588,10 @@ impl Context {
         parameters: &[Expr],
         levels: &[Level],
     ) -> Result<StructuralPlan, NatDefinitionElabError> {
-        if first.num_indices != 0 || parameters.len() != first.num_params as usize {
-            return Err(unsupported("nonindexed mutual inductive families"));
+        if parameters.len() != first.num_params as usize + first.num_indices as usize {
+            return Err(unsupported("a fully applied mutual inductive family"));
         }
+        let parameters = &parameters[..first.num_params as usize];
         let fixed = &prefix[..plan.fixed];
         let fixed_ids: HashSet<_> = fixed.iter().map(|local| local.id.clone()).collect();
         for parameter in parameters {
@@ -591,27 +599,21 @@ impl Context {
                 return Err(unsupported("family parameters in the common fixed prefix"));
             }
         }
-        let mut majors = Vec::new();
-        let mut domains = Vec::new();
+        let domains = self.structural_domains(first, parameters, levels)?;
         let mut auxiliaries = Vec::new();
-        for name in &first.all {
+        for (name, domain) in first.all.iter().zip(&domains) {
             self.tick()?;
             let Some(ConstantInfo::Induct(family)) = self.txn.env.find(name) else {
                 return Err(scope());
             };
             if family.all != first.all
                 || family.num_params != first.num_params
-                || family.num_indices != 0
+                || family.num_indices as usize != domain.indices.len()
                 || family.num_nested != first.num_nested
                 || family.is_unsafe
             {
-                return Err(unsupported("one safe nonindexed mutual inductive block"));
+                return Err(unsupported("one safe mutual inductive block"));
             }
-            let domain = parameters
-                .iter()
-                .cloned()
-                .fold(Expr::const_(name.clone(), levels.to_vec()), Expr::app);
-            domains.push(domain);
             auxiliaries.push((
                 Name::str(name.clone(), "brecOn"),
                 Name::str(name.clone(), "below"),
@@ -619,31 +621,14 @@ impl Context {
         }
         if first.num_nested != 0 {
             let owner = first.all.first().ok_or_else(scope)?;
-            for (index, domain) in self
-                .nested_structural_domains(first, parameters, levels)?
-                .into_iter()
-                .enumerate()
-            {
-                if !self.elimination_reads(&domain)?.is_subset(&fixed_ids) {
-                    return Err(unsupported("closed nested family parameters"));
-                }
-                let suffix = index + 1;
-                domains.push(domain);
+            for suffix in 1..=first.num_nested {
                 auxiliaries.push((
                     Name::str(owner.clone(), format!("brecOn_{suffix}")),
                     Name::str(owner.clone(), format!("below_{suffix}")),
                 ));
             }
         }
-        for domain in &domains {
-            let id = FVarId(self.fresh_name()?);
-            majors.push(
-                self.txn
-                    .lctx
-                    .add_param(id, Name::anonymous(), domain.clone(), BinderInfo::Default)
-                    .clone(),
-            );
-        }
+        let mut index_positions = vec![Vec::new(); domains.len()];
         let mut members = vec![Vec::new(); domains.len()];
         let mut components = vec![Vec::new(); domains.len()];
         for (member, type_) in plan.types.iter().enumerate() {
@@ -691,7 +676,7 @@ impl Context {
                 return Err(unsupported("a decreasing argument in every member"));
             };
             let domain = self.whnf(binder_type)?;
-            let (head, _) = self.course_spine(&domain)?;
+            let (head, arguments) = self.course_spine(&domain)?;
             let ExprNode::Const { name, .. } = head.node() else {
                 return Err(unsupported("a member of the shared mutual inductive block"));
             };
@@ -702,15 +687,54 @@ impl Context {
                 if first.all.get(index).is_some_and(|owner| owner != name) {
                     continue;
                 }
-                if self.defeq_guarded(binder_type, candidate)? {
-                    selected = Some(index);
+                let Some(start) = arguments.len().checked_sub(candidate.indices.len()) else {
+                    continue;
+                };
+                let template =
+                    self.structural_close(&candidate.major.type_, &candidate.indices, true)?;
+                let opened = self.structural_open(&template, &arguments[start..])?;
+                if self.defeq_guarded(binder_type, &opened)? {
+                    selected = Some((index, &arguments[start..]));
                     break;
                 }
             }
-            let family = selected
+            let (family, values) = selected
                 .ok_or_else(|| unsupported("a member of the shared mutual inductive block"))?;
-            let component = self.substitute(body, &Expr::fvar(majors[family].id.clone()))?;
-            components[family].push(self.structural_close(&component, &generalized, false)?);
+            let indices = match self.elimination_index_locals(values) {
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Match(
+                    matching::MatchError::UnrefinedIndices,
+                ))) => return Err(unsupported("distinct local structural indices")),
+                result => result?,
+            };
+            let domain = &domains[family];
+            let mut positions = Vec::new();
+            let mut preceding = fixed_ids.clone();
+            for local in &indices {
+                let Some(position) = generalized.iter().position(|item| item.id == local.id) else {
+                    return Err(unsupported("varying structural indices before the major"));
+                };
+                if !self.elimination_reads(&local.type_)?.is_subset(&preceding) {
+                    return Err(unsupported("structural index domains in family order"));
+                }
+                preceding.insert(local.id.clone());
+                positions.push(plan.fixed + position);
+            }
+            if !members[family].is_empty() && index_positions[family] != positions {
+                return Err(unsupported("consistent index positions within each family"));
+            }
+            index_positions[family] = positions;
+            generalized.retain(|local| !preceding.contains(&local.id));
+            // Quantify member-specific arguments before renaming the remaining
+            // indices. Their types can depend on those indices too.
+            let component = self.substitute(body, &Expr::fvar(domain.major.id.clone()))?;
+            let component = self.structural_close(&component, &generalized, false)?;
+            let component = self.structural_close(&component, &indices, true)?;
+            let canonical: Vec<_> = domain
+                .indices
+                .iter()
+                .map(|local| Expr::fvar(local.id.clone()))
+                .collect();
+            components[family].push(self.structural_open(&component, &canonical)?);
             members[family].push(member);
         }
         let mut products = Vec::new();
@@ -748,12 +772,13 @@ impl Context {
             type_: Expr::const_(Name::from_components(["PUnit"]), vec![universe.clone()]),
         };
         let mut motives = Vec::new();
-        for (product, major) in products.iter().zip(&majors) {
-            motives.push(self.structural_close(
+        for (product, domain) in products.iter().zip(&domains) {
+            let motive = self.structural_close(
                 product.as_ref().unwrap_or(&neutral.type_),
-                std::slice::from_ref(major),
+                std::slice::from_ref(&domain.major),
                 true,
-            )?);
+            )?;
+            motives.push(self.structural_close(&motive, &domain.indices, true)?);
         }
         for (index, (brec, below)) in auxiliaries.into_iter().enumerate() {
             if !self.is_auxiliary_recursor(&brec)? {
@@ -794,11 +819,15 @@ impl Context {
             }
             self.flush(true)?;
             let mut closed_components = Vec::new();
+            let domain = &domains[index];
             for component in &components[index] {
                 let component =
-                    self.structural_close(component, std::slice::from_ref(&majors[index]), true)?;
+                    self.structural_close(component, std::slice::from_ref(&domain.major), true)?;
+                let component = self.structural_close(&component, &domain.indices, true)?;
                 closed_components.push(self.structural_close(&component, fixed, true)?);
             }
+            let domain = self.structural_close(&domain.major.type_, &domain.indices, true)?;
+            let indices = std::mem::take(&mut index_positions[index]);
             let family = StructuralFamily {
                 members: members[index].clone(),
                 neutral: if members[index].is_empty() {
@@ -809,11 +838,13 @@ impl Context {
                 } else {
                     None
                 },
-                indices: Vec::new(),
-                generalized: (plan.fixed..plan.decreasing).collect(),
+                generalized: (plan.fixed..plan.decreasing)
+                    .filter(|position| !indices.contains(position))
+                    .collect(),
+                indices,
                 below,
                 family_parameters: first.num_params as usize,
-                domain: self.structural_close(&domains[index], fixed, true)?,
+                domain: self.structural_close(&domain, fixed, true)?,
                 recursor: self.structural_close(&recursor.value, fixed, true)?,
                 recursor_type: self.structural_close(&recursor.type_, fixed, true)?,
                 components: closed_components,
@@ -1169,6 +1200,7 @@ impl Context {
             &caller.below,
             target_index,
             family.family_parameters,
+            caller.indices.len(),
             &requested,
         )?;
         let mut result = project(entry, component_index, family.members.len());
@@ -1245,7 +1277,8 @@ impl Context {
     ) -> Result<(Vec<LocalDecl>, Expr), NatDefinitionElabError> {
         let mut domain = self.structural_open(&family.domain, fixed)?;
         let mut indices = Vec::new();
-        for _ in &family.indices {
+        // An unused sibling still has a full motive, but no source positions.
+        while matches!(domain.node(), ExprNode::Lam { .. }) {
             self.tick()?;
             let ExprNode::Lam {
                 binder_name,
@@ -1269,6 +1302,9 @@ impl Context {
                     .clone(),
             );
             domain = self.substitute(body, &Expr::fvar(id))?;
+        }
+        if family.neutral.is_none() && indices.len() != family.indices.len() {
+            return Err(scope());
         }
         Ok((indices, domain))
     }

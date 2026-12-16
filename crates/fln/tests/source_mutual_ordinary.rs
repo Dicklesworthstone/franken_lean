@@ -234,6 +234,122 @@ end
     }
 }
 
+const INDEXED_FOREST: &str = r#"
+mutual
+ inductive BTree : Nat → Type where
+  | leaf : BTree 0
+  | node {n : Nat} : BForest n → BTree (n+1)
+ inductive BForest : Nat → Type where
+  | nil : BForest 0
+  | cons {n : Nat} : BTree n → BForest n → BForest (n+1)
+end
+"#;
+
+#[test]
+fn indexed_mutual_siblings_reduce_on_their_own_indices() {
+    let source = format!(
+        "{INDEXED_FOREST}{}",
+        r#"
+mutual
+ def treeWeight {n : Nat} (x : BTree n) : Nat := match x with
+  | .leaf => 1
+  | .node xs => forestWeight xs + 1
+ termination_by structural x
+ def forestWeight {n : Nat} (x : BForest n) : Nat := match x with
+  | .nil => 0
+  | .cons t ts => treeWeight t + forestWeight ts
+ termination_by structural x
+end
+example : treeWeight (.node (.cons .leaf .nil)) = 2 := rfl
+example {n : Nat} (xs : BForest n) : treeWeight (.node xs) = forestWeight xs + 1 := rfl
+"#,
+    );
+    let base = check_below(&source);
+    run(&base, "#eval treeWeight (.node (.cons .leaf .nil))", "2");
+}
+
+#[test]
+fn indexed_sibling_without_source_members_still_binds_its_indices() {
+    let source = format!(
+        "{INDEXED_FOREST}{}",
+        r#"
+mutual
+ def firstDepth {n : Nat} (x : BTree n) : Nat := match x with
+  | .leaf => 1
+  | .node xs => match xs with
+   | .nil => 0
+   | .cons t _ => secondDepth t + 1
+ termination_by structural x
+ def secondDepth {n : Nat} (x : BTree n) : Nat := match x with
+  | .leaf => 2
+  | .node xs => match xs with
+   | .nil => 0
+   | .cons t _ => firstDepth t + 1
+ termination_by structural x
+end
+example : firstDepth (.node (.cons .leaf .nil)) = 3 := rfl
+"#,
+    );
+    check_below(&source);
+}
+
+#[test]
+fn indexed_dictionary_rejects_a_reconstructed_parent() {
+    let source = format!(
+        "{INDEXED_FOREST}{}",
+        r#"
+mutual
+ def badTree {n : Nat} (x : BTree n) : Nat := match x with
+  | .leaf => 0
+  | .node xs => badForest xs
+ termination_by structural x
+ def badForest {n : Nat} (xs : BForest n) : Nat := badTree (.node xs)
+ termination_by structural xs
+end
+"#,
+    );
+    oracle(&source, false);
+    let (base, limits) = below_engine();
+    let root = base.logical_root(&KVMap::new());
+    let error = base
+        .check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+        .expect_err("the parent is not an entry in its child's dictionary");
+    assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+}
+
+#[test]
+fn indexed_nested_motives_follow_the_recursor_telescope() {
+    check_below(
+        r#"
+inductive Items (A : Type u) : Nat → Bool → Type u where
+ | nil : Items A 0 false
+ | cons {n : Nat} {b : Bool} : A → Items A n b → Items A (n+1) true
+inductive Tree (A : Type u) : Bool → Nat → Type u where
+ | node (b : Bool) (n : Nat) : A → (Bool → Nat → Items (Tree A true 5) n b) → Tree A true (n+1)
+
+mutual
+ def Tree.size : Tree α b n → Nat
+  | .node _ _ _ f => 1 + sizeAux (f false 0)
+ termination_by structural x => x
+ def Tree.sizeAux : Items (Tree α true 5) n b → Nat
+  | .nil => 0
+  | .cons t ts => t.size + sizeAux ts
+ termination_by structural x => x
+end
+example (a : Nat) : Tree.size (.node false 0 a (fun _ _ => .nil)) = 1 := rfl
+example (b : Bool) (n : Nat) (a : Nat) (f : Bool → Nat → Items (Tree Nat true 5) n b) :
+ (Tree.node b n a f).size = 1 + Tree.sizeAux (f false 0) := Tree.size.eq_1 b n a f
+example (n : Nat) (b : Bool) (xs : Items (Tree Nat true 5) n b) (t : Tree Nat true 5) :
+ Tree.sizeAux (.cons t xs) = t.size + Tree.sizeAux xs := rfl
+"#,
+    );
+}
+
 #[test]
 fn mutual_structural_crosses_mutually_inductive_families() {
     for hint in ["", "\n termination_by structural value"] {

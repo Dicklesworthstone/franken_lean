@@ -253,6 +253,29 @@ theorem misuse {n : Nat} (a : Nat) (xs : V n) : hd (V.cons a xs) = a := hd.eq_1 
 /// `Lean.Meta.Match.MatchEqs` and the names `Lean.Meta.Split`'s `unifyEqs` leaves.
 const MATCHED: &[(&str, &str, &str)] = &[
     (
+        "earlier_fin_proof_refined_by_the_vector_pattern",
+        "inductive Vector' (α : Type u) : Nat → Type u where
+  | nil : Vector' α 0
+  | cons : α → Vector' α n → Vector' α (n+1)
+namespace Vector'
+def insert (a : α) : Fin (n+1) → Vector' α n → Vector' α (n+1)
+  | ⟨0, _⟩, xs => cons a xs
+  | ⟨i+1, h⟩, cons x xs => cons x (xs.insert a ⟨i, Nat.lt_of_succ_lt_succ h⟩)
+theorem zero (a : α) (xs : Vector' α n) : xs.insert a ⟨0, Nat.zero_lt_succ n⟩ = cons a xs := by
+  simp only [insert]
+#print sig insert.eq_1
+#print sig insert.eq_2
+theorem atZero (a : α) (xs : Vector' α n) : xs.insert a ⟨0, Nat.zero_lt_succ n⟩ = cons a xs := by
+  rw [insert]
+end Vector'
+",
+        "theorem Vector'.insert.eq_1.{u_1} : ∀ {α : Type u_1} {n : Nat} (a : α) (x : Vector' α n) (isLt : 0 < n + 1),
+  insert a ⟨0, isLt⟩ x = cons a x
+@[backward_defeq] theorem Vector'.insert.eq_2.{u_1} : ∀ {α : Type u_1} (a : α) (i n_2 : Nat) (h : i + 1 < n_2 + 1 + 1)
+  (x_2 : α) (xs : Vector' α n_2), insert a ⟨i.succ, h⟩ (cons x_2 xs) = cons x_2 (insert a ⟨i, ⋯⟩ xs)
+",
+    ),
+    (
         "simp_uses_a_nonreflexive_recursive_equation",
         "def down : Nat → Nat → Nat
   | 0, y => y
