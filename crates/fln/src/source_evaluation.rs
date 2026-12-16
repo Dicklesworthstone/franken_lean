@@ -30,6 +30,13 @@ pub enum EvaluationResultPresentation {
     /// The checked IO action maps its successful payload to `Std.Format`.
     /// Its exception result remains an exception and has no printable Format.
     IoFormat { width: usize },
+    /// The complete VM result is a checked `Lean.Expr` value produced by
+    /// `Lean.ToExpr.toExpr` when `Lean.MessageData.ofFormat` is in scope and
+    /// `eval.pp` is true.
+    Expr { width: usize },
+    /// The checked IO action maps its successful payload to `Lean.Expr` via
+    /// `Lean.ToExpr.toExpr`.
+    IoExpr { width: usize },
     /// The checked action's payload is definitionally Unit. Success is silent;
     /// the ordinary typed IO projection must still validate it or its exception.
     IoUnit,
@@ -49,16 +56,23 @@ pub(super) enum Entry {
 pub(super) struct ElaboratedEvaluation {
     pub declaration: Declaration,
     pub presentation: Option<EvaluationResultPresentation>,
+    /// Retained checked value type when `eval.type` is true (absent for Unit/Guard).
+    pub eval_type: Option<Expr>,
     /// A private checked predecessor for this evaluation only. Source module
     /// replay must not publish the derived helper or instance declarations.
     pub deriving: Option<DeclarationBatchAdmission>,
 }
 
 impl ElaboratedEvaluation {
-    fn plain(declaration: Declaration, presentation: Option<EvaluationResultPresentation>) -> Self {
+    fn plain(
+        declaration: Declaration,
+        presentation: Option<EvaluationResultPresentation>,
+        eval_type: Option<Expr>,
+    ) -> Self {
         Self {
             declaration,
             presentation,
+            eval_type,
             deriving: None,
         }
     }
@@ -122,6 +136,11 @@ impl DefinitionExecution {
     /// This does not execute an action or project its runtime representation.
     pub fn evaluation_presentation(&self) -> Option<EvaluationResultPresentation> {
         self.evaluation_presentation
+    }
+
+    /// The checked carrier type retained when `eval.type` is enabled.
+    pub fn evaluation_type(&self) -> Option<&Expr> {
+        self.evaluation_type.as_ref()
     }
 
     /// Ordered stdout and stderr from a pure or IO `#eval`, including native
@@ -230,7 +249,7 @@ pub(super) fn elaborate(
                 ),
             )? {
                 Outcome::Complete(declaration) => {
-                    Outcome::Complete(ElaboratedEvaluation::plain(declaration, None))
+                    Outcome::Complete(ElaboratedEvaluation::plain(declaration, None, None))
                 }
                 Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
                 Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
@@ -264,6 +283,7 @@ pub(super) fn elaborate(
         return Ok(Outcome::Complete(ElaboratedEvaluation::plain(
             prepared.into_raw(),
             Some(EvaluationResultPresentation::Guard),
+            None,
         )));
     }
     let mut preparation = runtime::Preparation::new(engine.environment(), limits.ingress)
@@ -274,6 +294,7 @@ pub(super) fn elaborate(
     let carrier = action
         .as_ref()
         .map_or_else(|| prepared.type_().clone(), |action| action.value.clone());
+    let eval_type = prepared.eval_type().then(|| carrier.clone());
     if presentation == EvaluationPresentation::PreferRaw
         && preparation
             .raw_evaluation_result_type(&carrier, action.is_some())
@@ -282,10 +303,14 @@ pub(super) fn elaborate(
         return Ok(Outcome::Complete(ElaboratedEvaluation::plain(
             prepared.into_raw(),
             None,
+            eval_type,
         )));
     }
+    // Lean's `MessageData.toString` renders top-level `Std.Format` at `defWidth = 120`,
+    // while `format.width` governs `pp.oneline` truncation in `Printer` (`Formatter.lean:657`).
+    let message_width = 120;
     let format = |prepared: &mut fln_elab::source::evaluation::PreparedEvaluation| {
-        use fln_elab::source::evaluation::PreparedIoEvaluation;
+        use fln_elab::source::evaluation::{PreparedFormat, PreparedIoEvaluation};
         if let Some(action) = &action {
             prepared
                 .io_presentation(action.monad.clone(), action.value.clone())
@@ -293,18 +318,39 @@ pub(super) fn elaborate(
                     PreparedIoEvaluation::Unit(declaration) => ElaboratedEvaluation::plain(
                         declaration,
                         Some(EvaluationResultPresentation::IoUnit),
+                        None,
                     ),
                     PreparedIoEvaluation::Format(declaration) => ElaboratedEvaluation::plain(
                         declaration,
-                        Some(EvaluationResultPresentation::IoFormat { width: 120 }),
+                        Some(EvaluationResultPresentation::IoFormat {
+                            width: message_width,
+                        }),
+                        eval_type.clone(),
+                    ),
+                    PreparedIoEvaluation::Expr(declaration) => ElaboratedEvaluation::plain(
+                        declaration,
+                        Some(EvaluationResultPresentation::IoExpr {
+                            width: message_width,
+                        }),
+                        eval_type.clone(),
                     ),
                 })
         } else {
-            prepared.format().map(|declaration| {
-                ElaboratedEvaluation::plain(
+            prepared.format().map(|printed| match printed {
+                PreparedFormat::Format(declaration) => ElaboratedEvaluation::plain(
                     declaration,
-                    Some(EvaluationResultPresentation::Format { width: 120 }),
-                )
+                    Some(EvaluationResultPresentation::Format {
+                        width: message_width,
+                    }),
+                    eval_type.clone(),
+                ),
+                PreparedFormat::Expr(declaration) => ElaboratedEvaluation::plain(
+                    declaration,
+                    Some(EvaluationResultPresentation::Expr {
+                        width: message_width,
+                    }),
+                    eval_type.clone(),
+                ),
             })
         }
     };
