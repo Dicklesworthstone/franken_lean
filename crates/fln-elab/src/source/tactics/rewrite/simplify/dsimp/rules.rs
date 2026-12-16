@@ -86,16 +86,18 @@ impl Context {
         for (rule_idx, rule) in rules.into_iter().enumerate() {
             // Dsimp retains the sets' sequence while classifying their rules;
             // boundaries and simp-only procedures carry no dsimp theorem or unfolding evidence.
-            if matches!(
-                rule,
-                SimpRule::SetBoundary(_)
-                    | SimpRule::Discharger(_)
-                    | SimpRule::LocalAssumption
-                    | SimpRule::Ac
-                    | SimpRule::Arith
-                    | SimpRule::Decide
-                    | SimpRule::Conditional { .. }
-            ) {
+            if rule.is_cleared_local()
+                || matches!(
+                    rule,
+                    SimpRule::SetBoundary(_)
+                        | SimpRule::Discharger(_)
+                        | SimpRule::LocalAssumption
+                        | SimpRule::Ac
+                        | SimpRule::Arith
+                        | SimpRule::Decide
+                        | SimpRule::Conditional { .. }
+                )
+            {
                 continue;
             }
             if let SimpRule::AutoUnfold(policy) = rule {

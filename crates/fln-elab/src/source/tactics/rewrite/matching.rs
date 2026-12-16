@@ -550,6 +550,7 @@ impl Context {
         holes: &[MVarId],
         selected_rules: &[SimpRule<'_>],
         post_index: Option<&super::simplify::PostRuleIndex>,
+        mut failed_discharges: Option<super::simplify::FailedDischargeCache<'_>>,
     ) -> Result<bool, NatDefinitionElabError> {
         loop {
             let before = self.txn.mvars.assignments().len();
@@ -599,7 +600,15 @@ impl Context {
                 if !matches!(universe.node(), ExprNode::Sort { level } if level.is_always_zero()) {
                     continue;
                 }
-                let value = self.simp_discharge_premise(id, &target, selected_rules, post_index)?;
+                let value = self.simp_discharge_premise(
+                    id,
+                    &target,
+                    selected_rules,
+                    post_index,
+                    failed_discharges
+                        .as_mut()
+                        .map(|(map, scope)| (&mut **map, *scope)),
+                )?;
                 if let Some(value) = value {
                     self.txn
                         .assign_mvar(
@@ -758,6 +767,7 @@ impl Context {
             Occurrences::Every,
             occs,
             None,
+            None,
         )
     }
 
@@ -868,6 +878,7 @@ impl Context {
 
     /// Try `rule` in the selected simplification phase at nodes admitted by
     /// its rewrite key (`simp_rule_node_key`), as in the pin's discrimination tree.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn instantiate_simp_rule(
         &mut self,
         rule: Typed,
@@ -876,6 +887,8 @@ impl Context {
         post: bool,
         selected_rules: &[SimpRule<'_>],
         node_key: Option<&super::simplify::SimpKey>,
+        post_index: Option<&super::simplify::PostRuleIndex>,
+        mut failed_discharges: Option<super::simplify::FailedDischargeCache<'_>>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         if let Some(conjuncts) = self.split_simp_conjunction(&rule)? {
             let saved_limit = self.simp_reach_limit;
@@ -899,7 +912,10 @@ impl Context {
                         Occurrences::Pre(None)
                     },
                     &RewriteOccs::All,
-                    None,
+                    post_index,
+                    failed_discharges
+                        .as_mut()
+                        .map(|(map, scope)| (&mut **map, *scope)),
                 )?;
                 self.charge_rewrite_trial(&trial);
                 if let Some(matched) = found {
@@ -943,7 +959,8 @@ impl Context {
                 Occurrences::Pre(node_key)
             },
             &RewriteOccs::All,
-            None,
+            post_index,
+            failed_discharges,
         )
     }
 
@@ -1023,6 +1040,7 @@ impl Context {
                     Occurrences::RootDeferred,
                     &RewriteOccs::All,
                     None,
+                    None,
                 )? {
                     *self = trial;
                     return Ok(Some(matched));
@@ -1040,6 +1058,7 @@ impl Context {
             Occurrences::RootDeferred,
             &RewriteOccs::All,
             None,
+            None,
         )
     }
 
@@ -1047,6 +1066,7 @@ impl Context {
     /// premises against `selected_rules` and checking no-change / level scope
     /// identically to `instantiate_simp_rule`, without re-traversing `node`'s
     /// children. Used by the node-first post-order dispatch in `simplify.rs`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn instantiate_simp_rule_at_node(
         &mut self,
         rule: Typed,
@@ -1054,6 +1074,7 @@ impl Context {
         reverse: bool,
         selected_rules: &[SimpRule<'_>],
         post_index: Option<&super::simplify::PostRuleIndex>,
+        mut failed_discharges: Option<super::simplify::FailedDischargeCache<'_>>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         if let Some(conjuncts) = self.split_simp_conjunction(&rule)? {
             for conjunct in conjuncts {
@@ -1068,6 +1089,9 @@ impl Context {
                     Occurrences::Root,
                     &RewriteOccs::All,
                     post_index,
+                    failed_discharges
+                        .as_mut()
+                        .map(|(map, scope)| (&mut **map, *scope)),
                 )?;
                 self.charge_rewrite_trial(&trial);
                 if let Some(matched) = found {
@@ -1088,6 +1112,7 @@ impl Context {
             Occurrences::Root,
             &RewriteOccs::All,
             post_index,
+            failed_discharges,
         )
     }
 
@@ -1111,6 +1136,7 @@ impl Context {
             },
             &RewriteOccs::All,
             None,
+            None,
         )
     }
 
@@ -1125,6 +1151,7 @@ impl Context {
         occurrences: Occurrences<'_>,
         occs: &RewriteOccs,
         post_index: Option<&super::simplify::PostRuleIndex>,
+        mut failed_discharges: Option<super::simplify::FailedDischargeCache<'_>>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         let global_index = inside_out && self.simp_uses_global_index(&rule.value)?;
         let root_only = matches!(
@@ -1301,7 +1328,12 @@ impl Context {
                         _ => !reducible(name),
                     },
                     ExprNode::FVar { id } => !matches!(
-                        target_head.node(), ExprNode::FVar { id: actual } if actual == id
+                        target_head.node(),
+                        ExprNode::FVar { id: actual }
+                            if actual == id
+                                || (template.has_matrix_aliases()
+                                    && template.resolve_matrix_alias_fvar(actual)
+                                        == template.resolve_matrix_alias_fvar(id))
                     ),
                     _ => false,
                 };
@@ -1356,7 +1388,7 @@ impl Context {
             let pattern = template.instantiate(&pattern)?;
             self.charge_rewrite_trial(&template);
             Some(match pattern.node() {
-                ExprNode::FVar { id } => RewriteKey::Local(id.clone()),
+                ExprNode::FVar { id } => RewriteKey::Local(self.resolve_matrix_alias_fvar(id)),
                 _ => RewriteKey::Head(self.rewrite_head_key(&pattern)?),
             })
         };
@@ -1547,7 +1579,14 @@ impl Context {
                 continue;
             }
             match &key {
-                Some(RewriteKey::Local(id)) if !matches!(term.node(), ExprNode::FVar { id: local } if local == id) =>
+                Some(RewriteKey::Local(id))
+                    if !matches!(
+                        term.node(),
+                        ExprNode::FVar { id: local }
+                            if local == id
+                                || (self.has_matrix_aliases()
+                                    && self.resolve_matrix_alias_fvar(local) == *id)
+                    ) =>
                 {
                     continue;
                 }
@@ -1655,7 +1694,14 @@ impl Context {
                 }
                 if inside_out
                     && !deferred
-                    && !trial.discharge_rewrite_premises(&holes, selected_rules, post_index)?
+                    && !trial.discharge_rewrite_premises(
+                        &holes,
+                        selected_rules,
+                        post_index,
+                        failed_discharges
+                            .as_mut()
+                            .map(|(map, scope)| (&mut **map, *scope)),
+                    )?
                 {
                     return Ok(None);
                 }
@@ -1679,7 +1725,9 @@ impl Context {
                     let (_, _, from, to) =
                         equality_target(&type_).expect("instantiated equality retains its shape");
                     let replacement = if reverse { from } else { to };
-                    if trial.rewrite_same(&occurrence, &replacement)? {
+                    if !trial.simp_allow_root_noop
+                        && trial.rewrite_same(&occurrence, &replacement)?
+                    {
                         return Ok(None);
                     }
                     // Ordered rewriting (`tryTheoremCore`, vendored
@@ -2065,7 +2113,10 @@ impl Context {
                     }
                 }
                 ExprNode::FVar { id } => {
-                    return Ok(Some((HeadIndex::Local(id.clone()), arguments)));
+                    return Ok(Some((
+                        HeadIndex::Local(self.resolve_matrix_alias_fvar(id)),
+                        arguments,
+                    )));
                 }
                 ExprNode::MVar { id } => return Ok(Some((HeadIndex::Hole(id.clone()), arguments))),
                 ExprNode::Const { name, .. } => {

@@ -70,7 +70,9 @@ impl Context {
         outer: &LocalContext,
         body: &Typed,
     ) -> Result<bool, NatDefinitionElabError> {
-        if locals.is_empty() || self.postponed_coercions.is_empty() {
+        if locals.is_empty()
+            || (self.postponed_coercions.is_empty() && self.postponed_substs.is_empty())
+        {
             return Ok(false);
         }
         let mut present = self.txn.mvars.collect_mvars(&body.value);
@@ -79,6 +81,11 @@ impl Context {
             .postponed_coercions
             .iter()
             .map(|record| record.hole.clone())
+            .chain(
+                self.postponed_substs
+                    .iter()
+                    .map(|record| record.hole().clone()),
+            )
             .collect();
         let mut assigned = false;
         for hole in holes {

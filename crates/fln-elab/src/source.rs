@@ -851,6 +851,7 @@ struct MatrixOwnership {
     next_id: u64,
     column_owner: std::collections::HashMap<Name, u64>,
     input_columns: std::collections::HashSet<Name>,
+    specialized_evidence: std::collections::HashMap<u64, std::collections::HashSet<FVarId>>,
 }
 
 /// A declaration binder whose type failed only because an auto-bound local
@@ -883,6 +884,35 @@ struct PostponedTactic {
     options: KVMap,
     syntax: Syntax,
     tactic_macro_terms: usize,
+}
+
+/// A ground, local-instance-free `SynthInstance` answer cached across calls
+/// within the same elaboration `Context` (mirroring Lean 4's
+/// `Meta.Cache.synthInstance`).
+#[derive(Clone)]
+struct CachedSynthAnswer {
+    value: Expr,
+    actual: Expr,
+    /// Non-let ambient free variables referenced transitively by
+    /// `(key, value, actual)` together with their exact types.
+    fvar_types: Vec<(FVarId, Expr)>,
+}
+
+type SynthCacheSnapshot = (
+    Environment,
+    crate::instances::scoped::ActiveScopes,
+    KVMap,
+    u64,
+    Option<UnificationTransparency>,
+    u64,
+    u64,
+);
+
+#[derive(Clone, Default)]
+struct SynthInstanceCache {
+    snapshot: Option<SynthCacheSnapshot>,
+    entries: std::collections::HashMap<Expr, Vec<CachedSynthAnswer>>,
+    count: usize,
 }
 
 #[derive(Clone)]
@@ -1040,6 +1070,11 @@ struct Context {
     // The instance registry, re-read only when it can have changed: every
     // numeric literal, operator and coercion asks it.
     registry_cache: crate::instances::RegistryCache,
+    // Bounded cross-call cache of ground, local-instance-free `SynthInstance`
+    // answers (mirroring Lean 4's `Meta.Cache.synthInstance`). Copy-on-write
+    // via `Arc::make_mut` so speculative `Context::clone()` is O(1) and
+    // rollback / control-vs-limited budget runs stay completely isolated.
+    synth_instance_cache: std::sync::Arc<SynthInstanceCache>,
     // Imported `export` aliases, re-read only when the journal or the constants
     // change: every unresolved identifier consults them.
     alias_cache: crate::aliases::AliasCache,
@@ -1190,6 +1225,19 @@ struct Context {
     // `Lean/Elab/BuiltinTerm.lean:208-209`), so every term elaborated against it, and every goal
     // made with it, goes without the implicit lambda.
     no_implicit_lambda_types: Vec<Expr>,
+    // Expected type hint for the leading `_` hole of a `calc` continuation step
+    // (`annotateFirstHoleWithType`, `Lean/Elab/Calc.lean:63-74`), keyed by the
+    // exact syntax node address so sibling `_` holes are unaffected.
+    calc_leading_hole: Option<(usize, Expr)>,
+    // Depth of default recursive `simp` premise discharging (`maxDischargeDepth = 2`).
+    simp_premise_depth: usize,
+    // Internal flag allowing `simp` root-matching to detect `noImplicitLambda`
+    // annotation-stripping no-op rules (`ge_iff_le` / `gt_iff_lt`).
+    simp_allow_root_noop: bool,
+    // Hypothesis local currently being simplified (`simp_all` / `simp at h`):
+    // excluded from `SimpRule::Local`, `simp_selected_proof`, and local premise
+    // discharge so `PostRuleIndex` stays aligned without cloning `rules`.
+    simp_excluded_local: Option<FVarId>,
     // Recursors the source names directly, which a compiled declaration may not apply
     // (`codegen.rs`). Rollback restores them with the rest of the context.
     source_recursors: Vec<Name>,
@@ -1347,6 +1395,7 @@ impl Context {
             matrix_ownership: None,
             pattern_typing_checks: std::collections::HashMap::new(),
             registry_cache,
+            synth_instance_cache: std::sync::Arc::new(SynthInstanceCache::default()),
             alias_cache: crate::aliases::AliasCache::default(),
             protected_cache: crate::protected_names::ProtectedCache::default(),
             auxiliary_cache: crate::aux_recursors::AuxRecursorCache::default(),
@@ -1403,6 +1452,10 @@ impl Context {
             pending_source_arguments: false,
             block_root_implicit_lambda: false,
             no_implicit_lambda_types: Vec::new(),
+            calc_leading_hole: None,
+            simp_premise_depth: 0,
+            simp_allow_root_noop: false,
+            simp_excluded_local: None,
             source_recursors: Vec::new(),
             native: None,
             auxiliary_declarations: Vec::new(),
@@ -1491,6 +1544,24 @@ impl Context {
         self.matrix_ownership
             .as_ref()
             .is_some_and(|state| state.input_columns.contains(name))
+    }
+
+    fn record_matrix_specialized_evidence(&mut self, owner: u64, id: FVarId) {
+        let state = self.matrix_ownership.get_or_insert_with(Box::default);
+        state
+            .specialized_evidence
+            .entry(owner)
+            .or_default()
+            .insert(id);
+    }
+
+    fn is_matrix_specialized_evidence(&self, owner: u64, id: &FVarId) -> bool {
+        self.matrix_ownership.as_ref().is_some_and(|state| {
+            state
+                .specialized_evidence
+                .get(&owner)
+                .is_some_and(|ids| ids.contains(id))
+        })
     }
 
     fn fresh_name(&mut self) -> Result<Name, NatDefinitionElabError> {
@@ -1823,15 +1894,27 @@ impl Context {
                     return Err(failure(SourceInferenceError::Scope));
                 };
                 expect_atom(hole, "_", "placeholder")?;
+                let calc_hint = self
+                    .calc_leading_hole
+                    .take_if(|(addr, _)| *addr == std::ptr::from_ref(syntax).addr())
+                    .map(|(_, ty)| ty);
                 if self.placeholders_are_goals() {
-                    return self.synthetic_proof_hole(None, expected);
+                    return self.synthetic_proof_hole(None, calc_hint.as_ref().or(expected));
                 }
-                let type_ = match expected {
-                    Some(type_) => type_.clone(),
-                    None => {
-                        let level = self.level()?;
-                        self.hole(Expr::sort(level))?
+                let type_ = match calc_hint {
+                    Some(hint) => {
+                        if let Some(expected) = expected {
+                            self.constrain_type(&hint, expected)?;
+                        }
+                        hint
                     }
+                    None => match expected {
+                        Some(type_) => type_.clone(),
+                        None => {
+                            let level = self.level()?;
+                            self.hole(Expr::sort(level))?
+                        }
+                    },
                 };
                 return Ok(Typed {
                     value: self.hole(type_.clone())?,
@@ -2504,7 +2587,16 @@ impl Context {
         budget: UnificationBudget,
     ) -> Result<Result<UnificationReport, UnificationError>, NatDefinitionElabError> {
         if self.synth_pending_depth > self.max_synth_pending_depth()
-            || (self.instance_goals.is_empty() && self.pending_synth_holes.is_empty())
+            || (self
+                .instance_goals
+                .iter()
+                .rev()
+                .all(|id| self.txn.mvars.is_assigned(id))
+                && self
+                    .pending_synth_holes
+                    .iter()
+                    .all(|id| self.txn.mvars.is_assigned(id))
+                && self.postponed_tactics.is_empty())
         {
             return Ok(self.txn.unify_many_with(pairs, budget, &|| false));
         }
@@ -3424,6 +3516,7 @@ impl Context {
         let pending_source_arguments = self.pending_source_arguments;
         let blocked = self.no_implicit_lambda_types.len();
         let macro_terms = self.tactic_macro_terms;
+        let saved_calc_hole = self.calc_leading_hole.take();
         let saved_tactic_base = self.postponed_tactic_base_lctx;
         if self.postponed_tactic_base_lctx.is_none() {
             self.postponed_tactic_base_lctx = Some(self.txn.lctx.len());
@@ -3433,6 +3526,7 @@ impl Context {
         self.pending_source_arguments = pending_source_arguments;
         self.no_implicit_lambda_types.truncate(blocked);
         self.tactic_macro_terms = macro_terms;
+        self.calc_leading_hole = saved_calc_hole;
         self.postponed_tactic_base_lctx = saved_tactic_base;
         result.and_then(TermResult::term)
     }
@@ -3587,7 +3681,7 @@ impl Context {
             DoPureValue(Option<Expr>),
             DoBlockResult(Expr),
             CalcNext(calc::Build<'a>),
-            CalcRelation(calc::Build<'a>),
+            CalcRelation(calc::Build<'a>, Option<(usize, Expr)>),
             CalcProof(calc::Build<'a>, Expr),
             /// A first calculation step without a proof: the term it starts from.
             CalcStart(calc::Build<'a>),
@@ -4154,7 +4248,14 @@ impl Context {
                                     // The pin elaborates a calc relation with
                                     // `elabType`; its result may inhabit any Sort.
                                     let expected = self.type_expected()?;
-                                    tasks.push(Task::CalcRelation(build));
+                                    let prev_calc_hole = self.calc_leading_hole.take();
+                                    if let Some(hole_addr) = calc::leading_hole_addr(relation)
+                                        && let Some(prev_ty) =
+                                            self.calculation_previous_rhs_type(&build)?
+                                    {
+                                        self.calc_leading_hole = Some((hole_addr, prev_ty));
+                                    }
+                                    tasks.push(Task::CalcRelation(build, prev_calc_hole));
                                     tasks.push(Task::Visit(relation, Some(expected), true));
                                 } else {
                                     let deferred = std::mem::take(&mut build.deferred);
@@ -4191,7 +4292,8 @@ impl Context {
                                 self.add_calculation_step(&mut build, relation, proof)?;
                                 tasks.push(Task::CalcNext(build));
                             }
-                            Task::CalcRelation(mut build) => {
+                            Task::CalcRelation(mut build, prev_calc_hole) => {
+                                self.calc_leading_hole = prev_calc_hole;
                                 let relation = values.pop().expect("calculation relation visit");
                                 let relation =
                                     self.prepare_calculation_step(&mut build, relation)?;
@@ -4246,6 +4348,61 @@ impl Context {
                                     }
                                 } else {
                                     self.constrain_type(&subject_type, &target_type)?;
+                                    let subject_type = self.instantiate(&subject_type)?;
+                                    let target_type = self.instantiate(&target_type)?;
+                                    if subject_type != target_type
+                                        && let ExprNode::FVar { id: subject_id } =
+                                            value.value.node()
+                                    {
+                                        let aliases: Vec<(FVarId, Name)> = self
+                                            .txn
+                                            .lctx
+                                            .decls()
+                                            .iter()
+                                            .filter(|decl| {
+                                                self.matrix_aliases.get(&decl.id).is_some_and(
+                                                    |expr| {
+                                                        matches!(
+                                                            expr.node(),
+                                                            ExprNode::FVar { id }
+                                                                if id == subject_id
+                                                        )
+                                                    },
+                                                )
+                                            })
+                                            .map(|decl| (decl.id.clone(), decl.user_name.clone()))
+                                            .collect();
+                                        for (old_id, alias_name) in aliases {
+                                            let saved = self.txn.lctx.clone();
+                                            let new_id = FVarId(self.fresh_name()?);
+                                            let typed_value = Typed {
+                                                value: value.value.clone(),
+                                                type_: target_type.clone(),
+                                            };
+                                            self.txn.lctx.add_let(
+                                                new_id.clone(),
+                                                alias_name.clone(),
+                                                target_type.clone(),
+                                                value.value.clone(),
+                                            );
+                                            self.matrix_aliases
+                                                .insert(new_id.clone(), value.value.clone());
+                                            if self.pattern_equality_aliases.contains(&old_id) {
+                                                self.pattern_equality_aliases
+                                                    .insert(new_id.clone());
+                                            }
+                                            if self.trace_pattern_aliases.contains(&old_id) {
+                                                self.trace_pattern_aliases.insert(new_id.clone());
+                                            }
+                                            tasks.push(Task::LetBody(
+                                                saved,
+                                                new_id,
+                                                alias_name,
+                                                typed_value,
+                                                LetKind::Let,
+                                            ));
+                                        }
+                                    }
                                 }
                                 tasks.push(Task::Visit(body, expected, finish));
                             }
@@ -4888,6 +5045,15 @@ impl Context {
                                         });
                                         continue;
                                     }
+                                    if kind == &Name::from_components(["Lean", "modCast"]) {
+                                        let term = self.mod_cast(args, expected.as_ref())?;
+                                        values.push(if finish {
+                                            self.finish_term(term, expected.as_ref())?
+                                        } else {
+                                            term
+                                        });
+                                        continue;
+                                    }
                                     if kind == &parser_kind(&["Term", "inferInstanceAs"]) {
                                         let term = self
                                             .elaborate_infer_instance_as(args, expected.as_ref())?;
@@ -4998,12 +5164,34 @@ impl Context {
                                         continue;
                                     }
                                     // `↑e` (`elabCoe`, vendored `Lean/Elab/BuiltinNotation.lean:21-27`):
-                                    // `e` elaborates without an expected type, then is made to have
-                                    // the expected type, a coercion inserted where the types differ.
+                                    // `tryPostponeIfNoneOrMVar expectedType?`, then elaborate `e`
+                                    // without an expected type and coerce to the expected type.
                                     if kind == &Name::from_components(["coeNotation"]) {
                                         let parts =
                                             expect_node(syntax, kind, 2, "coercion notation")?;
                                         expect_atom(&parts[0], "↑", "coercion arrow")?;
+                                        if self.overload_depth == 0
+                                            && let Some(exp) = &expected
+                                        {
+                                            let exp_inst = self.instantiate(exp)?;
+                                            if matches!(exp_inst.node(), ExprNode::MVar { .. }) {
+                                                let hole = self.hole(exp_inst.clone())?;
+                                                self.postponed_substs.push(
+                                                    subst::PostponedSubst::coe_notation(
+                                                        hole.clone(),
+                                                        exp_inst.clone(),
+                                                        parts.to_vec(),
+                                                        self.txn.lctx.clone(),
+                                                        self.txn.options.clone(),
+                                                    ),
+                                                );
+                                                values.push(Typed {
+                                                    value: hole,
+                                                    type_: exp_inst,
+                                                });
+                                                continue;
+                                            }
+                                        }
                                         tasks.push(Task::Coerced(expected));
                                         tasks.push(Task::Visit(&parts[1], None, true));
                                         continue;
@@ -9494,6 +9682,10 @@ impl Context {
                 )))
             })?;
         self.source_scope.instance_scopes = scope.instance_scopes;
+        self.source_scope.symm_scopes = scope.symm_scopes;
+        self.source_scope.ext_scopes = scope.ext_scopes;
+        self.source_scope.custom_eliminator_scopes = scope.custom_eliminator_scopes;
+        self.source_scope.named_simp = scope.named_simp;
         self.source_scope.local_reducibility = scope.local_reducibility;
         // Compiler availability is bound to the exact predecessor alongside
         // its declaration and metadata identities. Keep the public declaration

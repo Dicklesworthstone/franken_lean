@@ -6,7 +6,7 @@ use fln_env::constants::ReducibilityHints;
 use fln_env::environment::Environment;
 
 /// Opaque, unsafe and partial definitions are ineligible at every mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnificationTransparency {
     None,
     Abbreviations,

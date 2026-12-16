@@ -143,7 +143,7 @@ impl Context {
         self.rewrite_rule_sequence_with_occs(sequence, RewriteOccs::All)
     }
 
-    fn rewrite_rule_sequence_with_occs<'a>(
+    pub(super) fn rewrite_rule_sequence_with_occs<'a>(
         &mut self,
         sequence: &'a Syntax,
         occs: RewriteOccs,
@@ -537,12 +537,14 @@ impl Context {
         &mut self,
         premises: &mut Vec<ProofGoal>,
     ) -> Result<(), NatDefinitionElabError> {
-        if !self.postponed_tactics.is_empty() {
+        if !self.postponed_tactics.is_empty() || !self.postponed_substs.is_empty() {
             self.resolve_instances(false)?;
             self.flush(false)?;
-            self.resume_postponed_tactics_from(0, false)?;
-            self.resolve_instances(false)?;
-            self.flush(false)?;
+            if !self.postponed_tactics.is_empty() {
+                self.resume_postponed_tactics_from(0, false)?;
+                self.resolve_instances(false)?;
+                self.flush(false)?;
+            }
             premises.retain(|premise| !self.txn.mvars.is_assigned(&premise.id));
         }
         Ok(())
@@ -1032,7 +1034,18 @@ impl Context {
         occurrence: &Expr,
         replacement: &Expr,
     ) -> Result<(Expr, bool), NatDefinitionElabError> {
-        if matches!(occurrence.node(), ExprNode::FVar { .. }) {
+        if let ExprNode::FVar { id } = occurrence.node() {
+            if self.has_matrix_aliases() {
+                let target_id = self.resolve_matrix_alias_fvar(id);
+                return self.transform_subterms(target, |context, term| {
+                    let hit = matches!(
+                        term.node(),
+                        ExprNode::FVar { id: local }
+                            if local == id || context.resolve_matrix_alias_fvar(local) == target_id
+                    );
+                    Ok(hit.then(|| replacement.clone()))
+                });
+            }
             return self.rewrite_template(target, occurrence, replacement);
         }
         let key = self.rewrite_head_key(occurrence)?;
@@ -1886,16 +1899,23 @@ impl Context {
         left: &Expr,
         right: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
+        self.tick()?;
+        if left.allocation_identity() == right.allocation_identity() {
+            return Ok(true);
+        }
+        if left.hash() != right.hash() {
+            return Ok(false);
+        }
         let mut work = vec![(left, right)];
         let mut seen = HashSet::new();
         while let Some((a, b)) = work.pop() {
+            if a.allocation_identity() == b.allocation_identity() {
+                continue;
+            }
             if !seen.insert((a.allocation_identity(), b.allocation_identity())) {
                 continue;
             }
             self.tick()?;
-            if a.allocation_identity() == b.allocation_identity() {
-                continue;
-            }
             if a.hash() != b.hash() {
                 return Ok(false);
             }

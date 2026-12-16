@@ -19,9 +19,10 @@ use fln_env::constants::DefinitionVal;
 const MAX_CONDITION_DEPTH: usize = 64;
 const MAX_HEAD_REDUCTIONS: usize = 64;
 
+#[derive(Default)]
 pub(in crate::source::tactics::rewrite) struct Selections {
-    definitions: HashMap<Name, DefinitionVal>,
-    locals: HashMap<FVarId, Expr>,
+    pub(super) definitions: HashMap<Name, DefinitionVal>,
+    pub(super) locals: HashMap<FVarId, Expr>,
 }
 
 struct Conditional {
@@ -243,10 +244,11 @@ impl Context {
     /// `Decidable.falseTrueCases` head. Skipping `simp_conditional_evidence`
     /// and its binder walk when none is reachable avoids rebuilding
     /// `Selections` and unfolding unrelated definitions on every simp step.
-    pub(super) fn simp_target_may_contain_conditional(
+    pub(super) fn simp_target_may_contain_conditional_indexed(
         &mut self,
         target: &Expr,
         rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
         ite: bool,
         dite: bool,
     ) -> Result<bool, NatDefinitionElabError> {
@@ -264,7 +266,12 @@ impl Context {
         if !allow_ite && !allow_dite {
             return Ok(false);
         }
-        if rules
+        let matched_index = post_index.filter(|pi| pi.groups.len() == rules.len());
+        if let Some(pi) = matched_index {
+            if pi.has_auto_unfold {
+                return Ok(true);
+            }
+        } else if rules
             .iter()
             .any(|rule| matches!(rule, SimpRule::AutoUnfold(_)))
         {
@@ -277,34 +284,41 @@ impl Context {
         })?;
         // Collect only the names of selected unfoldable definitions in O(|rules|)
         // without allocating `DefinitionVal` clones or running type inference.
-        let mut selected_defs: HashSet<Name> = HashSet::new();
-        for rule in rules {
-            match rule {
-                SimpRule::Global(entry) if entry.proof.is_none() && !entry.reverse => {
-                    if let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&entry.declaration)
-                        && def.safety == DefinitionSafety::Safe
-                    {
-                        selected_defs.insert(entry.declaration.clone());
+        let owned_defs;
+        let selected_defs: &HashSet<Name> = if let Some(pi) = matched_index {
+            &pi.unfold_def_names
+        } else {
+            let mut defs: HashSet<Name> = HashSet::new();
+            for rule in rules {
+                match rule {
+                    SimpRule::Global(entry) if entry.proof.is_none() && !entry.reverse => {
+                        if let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&entry.declaration)
+                            && def.safety == DefinitionSafety::Safe
+                        {
+                            defs.insert(entry.declaration.clone());
+                        }
                     }
-                }
-                SimpRule::Explicit(explicit) if !explicit.reverse => {
-                    if let Some(name) = &explicit.global
-                        && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(name)
-                        && def.safety == DefinitionSafety::Safe
-                    {
-                        selected_defs.insert(name.clone());
-                    } else if let Syntax::Ident { val, .. } = explicit.syntax
-                        && self.txn.lctx.find_by_user_name(val).is_none()
-                        && let Some(resolved) = self.resolve_source_name(val)?
-                        && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&resolved)
-                        && def.safety == DefinitionSafety::Safe
-                    {
-                        selected_defs.insert(resolved);
+                    SimpRule::Explicit(explicit) if !explicit.reverse => {
+                        if let Some(name) = &explicit.global
+                            && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(name)
+                            && def.safety == DefinitionSafety::Safe
+                        {
+                            defs.insert(name.clone());
+                        } else if let Syntax::Ident { val, .. } = explicit.syntax
+                            && self.txn.lctx.find_by_user_name(val).is_none()
+                            && let Some(resolved) = self.resolve_source_name(val)?
+                            && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&resolved)
+                            && def.safety == DefinitionSafety::Safe
+                        {
+                            defs.insert(resolved);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
+            owned_defs = defs;
+            &owned_defs
+        };
         let ite_name = Name::from_components(["ite"]);
         let dite_name = Name::from_components(["dite"]);
         let dec_rec = Name::from_components(["Decidable", "rec"]);
@@ -369,13 +383,17 @@ impl Context {
         Ok(false)
     }
 
-    pub(super) fn simp_conditional_evidence(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn simp_conditional_evidence_indexed(
         &mut self,
         target: &Expr,
         rules: &[SimpRule<'_>],
         depth: usize,
         ite: bool,
         dite: bool,
+        post_index: Option<&PostRuleIndex>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+        scope_id: usize,
     ) -> Result<Option<(Typed, Expr, usize)>, NatDefinitionElabError> {
         let reach_limit = self.simp_reach_limit.take();
         // The seed has no imported simproc proof lemmas. It keeps its existing
@@ -393,7 +411,15 @@ impl Context {
         if !allow_ite && !allow_dite {
             return Ok(None);
         }
-        let selections = self.conditional_selections(rules)?;
+        let matched_index = post_index.filter(|pi| pi.groups.len() == rules.len());
+        let owned_selections;
+        let selections = match matched_index {
+            Some(pi) => &*pi.conditional_selections,
+            None => {
+                owned_selections = self.conditional_selections(rules)?;
+                &owned_selections
+            }
+        };
         let mut stack = vec![(target.clone(), false)];
         let mut seen = HashSet::new();
         let mut position = 0usize;
@@ -409,16 +435,40 @@ impl Context {
             // Binder-aware lifting opens these nodes under fresh locals; raw
             // bound variables must not escape into a condition's proof.
             if !term.has_loose_bvars() {
-                let (found, exposed) = self.conditional_head(&term, &selections)?;
+                let (found, exposed) = self.conditional_head(&term, selections)?;
                 if let Some(found) = found
                     && ((found.dependent && allow_dite) || (!found.dependent && allow_ite))
                 {
-                    let original = self.rewrite_trial();
-                    let evidence = self.simp_conditional_node(&term, found, rules, depth)?;
-                    if let Some(evidence) = evidence {
-                        return Ok(Some((evidence, term, position)));
+                    let can_cache = depth == 0
+                        && reach_limit.is_none()
+                        && !found.condition.has_expr_mvar()
+                        && !found.condition.has_level_mvar();
+                    if can_cache
+                        && no_match.as_deref().is_some_and(|cache| {
+                            cache.contains_cond_no_progress(
+                                scope_id,
+                                found.dependent,
+                                &found.condition,
+                            )
+                        })
+                    {
+                        if exposed {
+                            continue;
+                        }
+                    } else {
+                        let cond_dep = found.dependent;
+                        let cond_expr = found.condition.clone();
+                        let original = self.rewrite_trial();
+                        let evidence =
+                            self.simp_conditional_node(&term, found, rules, depth, matched_index)?;
+                        if let Some(evidence) = evidence {
+                            return Ok(Some((evidence, term, position)));
+                        }
+                        self.restore_simp_trial(original);
+                        if can_cache && let Some(cache) = no_match.as_deref_mut() {
+                            cache.insert_cond_no_progress(scope_id, cond_dep, cond_expr);
+                        }
                     }
-                    self.restore_simp_trial(original);
                 }
                 // A selected head can discard its arguments entirely. If its
                 // unfolding has no decidable conditional at the head, let the
@@ -444,6 +494,7 @@ impl Context {
         found: Conditional,
         rules: &[SimpRule<'_>],
         depth: usize,
+        post_index: Option<&PostRuleIndex>,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         if depth >= MAX_CONDITION_DEPTH {
             return Err(failure(SourceInferenceError::ResourceLimit));
@@ -459,7 +510,8 @@ impl Context {
                 rule => rule.clone(),
             })
             .collect();
-        let (condition, proof) = self.simp_expression_with_rules(&nested, &found.condition)?;
+        let (condition, proof) =
+            self.simp_expression_with_rules_indexed(&nested, &found.condition, post_index)?;
         let Some(yes) = truth(&condition) else {
             if !found.dependent
                 && let Some(condition_proof) = proof
@@ -467,25 +519,29 @@ impl Context {
             {
                 let lemma_name = Name::from_components(["ite_cond_congr"]);
                 if self.txn.env.contains(&lemma_name) {
-                    let dec_type = app(
-                        Expr::const_(Name::from_components(["Decidable"]), Vec::new()),
-                        [condition.clone()],
-                    );
                     let before = self.rewrite_trial();
                     let before_eqs = self.equations.len();
-                    let synthesized = (|| {
-                        let dec = self.instance_hole(dec_type)?;
-                        self.resolve_instances(false)?;
-                        self.flush(false)?;
-                        if self.equations.len() != before_eqs {
-                            return Ok(None);
-                        }
-                        let dec = self.instantiate(&dec)?;
-                        if dec.has_expr_mvar() || dec.has_level_mvar() {
-                            return Ok(None);
-                        }
+                    let synthesized = if let Some(dec) = self.try_canonical_decidable(&condition)? {
                         Ok(Some(dec))
-                    })();
+                    } else {
+                        let dec_type = app(
+                            Expr::const_(Name::from_components(["Decidable"]), Vec::new()),
+                            [condition.clone()],
+                        );
+                        (|| {
+                            let dec = self.instance_hole(dec_type)?;
+                            self.resolve_instances(false)?;
+                            self.flush(false)?;
+                            if self.equations.len() != before_eqs {
+                                return Ok(None);
+                            }
+                            let dec = self.instantiate(&dec)?;
+                            if dec.has_expr_mvar() || dec.has_level_mvar() {
+                                return Ok(None);
+                            }
+                            Ok(Some(dec))
+                        })()
+                    };
                     match synthesized {
                         Ok(Some(dec_c)) => {
                             let result = app(

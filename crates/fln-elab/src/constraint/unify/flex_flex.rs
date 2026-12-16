@@ -357,38 +357,18 @@ impl Engine<'_> {
         Ok(body)
     }
 
-    /// Reserve every known AND unknown identity in active terms/obligations.
-    /// Checking only declared IDs would silently declare an unrelated dangling
-    /// input hole when its name happened to match our deterministic namespace.
+    /// Reserve unknown identities appearing in active local context, fact cache,
+    /// and queued/awakened constraints. Identities already declared or referenced
+    /// anywhere in `self.work.mvars` (declaration types, captured local contexts,
+    /// or assignment values) are checked in O(1) via `MetavarStore::mentions_id`.
     pub(super) fn reserved_metavariables(&mut self) -> Result<HashSet<MVarId>, UnificationError> {
         let mut reserved = HashSet::new();
         let mut roots = Vec::new();
-        for (id, declaration) in self.work.mvars.decls() {
-            self.meter.node()?;
-            reserved.insert(id.clone());
-            roots.push(declaration.type_.clone());
-            for local in declaration.lctx.decls() {
-                self.meter.node()?;
-                roots.push(local.type_.clone());
-                roots.extend(local.value.iter().cloned());
-            }
-            if let Some(delayed) = &declaration.delayed {
-                roots.push(delayed.val.clone());
-            }
-        }
-        for assignment in self.work.mvars.assignments().values() {
-            self.meter.node()?;
-            roots.push(assignment.expr.clone());
-        }
         for local in self.work.lctx.decls() {
             self.meter.node()?;
             roots.push(local.type_.clone());
             roots.extend(local.value.iter().cloned());
         }
-        // `solve` scans active equations and saved contexts, not the whole
-        // metavariable store. Its cache is only an additional set of roots:
-        // an unrelated declaration can still contain a dangling input identity
-        // that declaring this residual must not silently adopt.
         for (expr, _) in self.fact_cache.values() {
             self.meter.node()?;
             roots.push(expr.clone());
@@ -463,7 +443,7 @@ impl Engine<'_> {
                 "_fln_unify_pruned",
                 suffix.as_str(),
             ]));
-            if !reserved.contains(&id) {
+            if !reserved.contains(&id) && !self.work.mvars.mentions_id(&id) {
                 return Ok(id);
             }
             ordinal = ordinal

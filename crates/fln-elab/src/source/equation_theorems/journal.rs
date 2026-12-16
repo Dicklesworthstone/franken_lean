@@ -340,6 +340,11 @@ fn binder_info(tag: u8) -> Result<BinderInfo, NatDefinitionElabError> {
 
 /// A closed expression as a DAG: every distinct node once, children before parents. Metadata
 /// is dropped (no printer or checker reads it); free variables and holes are refused.
+fn is_compiled_match_mdata(data: &KVMap) -> bool {
+    data.contains(&crate::source::matching::split_info::key())
+        || data.contains(&crate::source::matching::split_info::compiled_match_key())
+}
+
 pub(in crate::source) fn write_expr(
     root: &Expr,
     out: &mut Vec<u8>,
@@ -349,7 +354,9 @@ pub(in crate::source) fn write_expr(
     let mut stack: Vec<(&Expr, bool)> = vec![(root, false)];
     let child = |index: &HashMap<usize, u64>, expr: &Expr| -> Result<u64, NatDefinitionElabError> {
         let mut expr = expr;
-        while let ExprNode::MData { expr: inner, .. } = expr.node() {
+        while let ExprNode::MData { data, expr: inner } = expr.node()
+            && !is_compiled_match_mdata(data)
+        {
             expr = inner;
         }
         index
@@ -358,7 +365,9 @@ pub(in crate::source) fn write_expr(
             .ok_or_else(malformed)
     };
     while let Some((expr, ready)) = stack.pop() {
-        if let ExprNode::MData { expr: inner, .. } = expr.node() {
+        if let ExprNode::MData { data, expr: inner } = expr.node()
+            && !is_compiled_match_mdata(data)
+        {
             stack.push((inner, ready));
             continue;
         }
@@ -376,7 +385,7 @@ pub(in crate::source) fn write_expr(
             ExprNode::LetE {
                 type_, value, body, ..
             } => vec![type_, value, body],
-            ExprNode::Proj { expr, .. } => vec![expr],
+            ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => vec![expr],
             ExprNode::FVar { .. } | ExprNode::MVar { .. } => return Err(malformed()),
             _ => Vec::new(),
         };
@@ -470,6 +479,10 @@ pub(in crate::source) fn write_expr(
                 write_u64(*idx, &mut node);
                 write_u64(child(&index, inner)?, &mut node);
             }
+            ExprNode::MData { data, expr: inner } if is_compiled_match_mdata(data) => {
+                node.push(10);
+                write_u64(child(&index, inner)?, &mut node);
+            }
             ExprNode::MData { .. } | ExprNode::FVar { .. } | ExprNode::MVar { .. } => {
                 return Err(malformed());
             }
@@ -560,6 +573,15 @@ pub(in crate::source) fn read_expr(bytes: &mut &[u8]) -> Result<Expr, NatDefinit
                 let idx = read_u64(bytes)?;
                 let inner = get(&nodes, read_u64(bytes)?)?;
                 Expr::proj(name, idx, inner)
+            }
+            10 => {
+                let inner = get(&nodes, read_u64(bytes)?)?;
+                let mut data = KVMap::new();
+                data.insert(
+                    crate::source::matching::split_info::compiled_match_key(),
+                    fln_core::options::DataValue::OfBool(true),
+                );
+                Expr::mdata(data, inner)
             }
             _ => return Err(malformed()),
         };

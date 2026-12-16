@@ -395,6 +395,28 @@ impl Context {
             })
     }
 
+    /// Follow compiler-generated pattern-matrix alias `let`s (never user-written
+    /// `let`s) to their underlying local variable identity.
+    pub(in crate::source) fn resolve_matrix_alias_fvar(&self, id: &FVarId) -> FVarId {
+        if !self.has_matrix_aliases() {
+            return id.clone();
+        }
+        let mut current = id.clone();
+        let mut seen = HashSet::new();
+        while self.is_matrix_alias_fvar(&current)
+            && seen.insert(current.clone())
+            && let Some(value) = self
+                .txn
+                .lctx
+                .find(&current)
+                .and_then(|local| local.value.as_ref())
+            && let ExprNode::FVar { id: next } = value.node()
+        {
+            current = next.clone();
+        }
+        current
+    }
+
     /// Replace compiler-generated pattern-matrix aliases (`self.matrix_aliases` and
     /// numeric match-column FVar `let`s) with their underlying checked local column
     /// definitions, leaving all user-written `let` bindings untouched. At the pin a
@@ -807,6 +829,35 @@ impl Context {
                     && Self::extract_wf_packed_projections(fields[1], &snd, lam_count, out)
             }
         }
+    }
+
+    /// Mirror `Lean.Meta.unfold`'s `getSimpUnfoldContext` (`Lean/Meta/Tactic/Unfold.lean:14-17`):
+    /// preserve `let`/`have` bindings (`zeta := false`, `zeta_have := false`,
+    /// `zeta_unused := false`, `zeta_delta := false`) while still beta/iota/proj-reducing
+    /// the unfolded definition's arguments and matchers.
+    pub(super) fn with_unfold_tactic_reduction_config<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, NatDefinitionElabError>,
+    ) -> Result<T, NatDefinitionElabError> {
+        let saved_config = self.simp_reductions;
+        let saved_active = self.simp_active_reductions;
+        if saved_config.is_none() {
+            let preserve_lets = crate::source::reduce::SimpReductionConfig {
+                beta: true,
+                iota: true,
+                proj: true,
+                zeta: false,
+                zeta_have: false,
+                zeta_unused: false,
+                zeta_delta: false,
+            };
+            self.simp_reductions = Some(preserve_lets);
+            self.simp_active_reductions = Some(preserve_lets);
+        }
+        let result = run(self);
+        self.simp_reductions = saved_config;
+        self.simp_active_reductions = saved_active;
+        result
     }
 
     /// Normalize the RHS produced by `WellFounded.fix_eq` / `WellFounded.Nat.fix_eq`
@@ -1321,13 +1372,15 @@ impl Context {
         let eq_def_ref = eq_def_target
             .as_ref()
             .map(|(theorem, arity)| (theorem, *arity));
-        let result = self.unfold_selected_recording(
-            target,
-            selected.as_ref(),
-            Some(&mut calls),
-            eq_def_ref,
-            wf_target,
-        );
+        let result = self.with_unfold_tactic_reduction_config(|this| {
+            this.unfold_selected_recording(
+                target,
+                selected.as_ref(),
+                Some(&mut calls),
+                eq_def_ref,
+                wf_target,
+            )
+        });
         self.unfold_tactic = saved;
         let result = result?;
         if calls.is_empty() && (eq_def_target.is_some() || wf_target) {

@@ -102,24 +102,14 @@ fn nat_to_expr(n: &NatLit) -> Expr {
     )
 }
 
-impl Context {
-    /// Entrypoint for `Tactic.tacticNorm_cast__`: `norm_cast optConfig (location)?`.
-    pub(in crate::source) fn norm_cast_proof_goal(
-        &mut self,
-        proof: &mut ProofState<'_>,
-        initial: ProofGoal,
-        args: &[Syntax],
-    ) -> Result<(), NatDefinitionElabError> {
-        let [keyword, config, location] = args else {
-            return Err(error(TacticError::MalformedScript));
-        };
-        expect_atom(keyword, "norm_cast", "norm_cast keyword")?;
-        self.require_declared_tactic(&["Lean", "Parser", "Tactic", "tacticNorm_cast__"])?;
-        self.txn.lctx = initial.lctx.clone();
-        let mut simp_cfg = self.simp_config(config, false)?;
-        simp_cfg.fail_if_unchanged = false;
-        let locations = self.rewrite_locations(location)?;
+type NormCastRuleSets = (
+    Vec<SimpRule<'static>>,
+    Vec<SimpRule<'static>>,
+    Vec<SimpRule<'static>>,
+);
 
+impl Context {
+    fn load_norm_cast_rules(&self) -> Result<NormCastRuleSets, NatDefinitionElabError> {
         let up_set = Name::from_components([scope::simp::norm_cast::NORM_CAST_UP_SET]);
         let down_set = Name::from_components([scope::simp::norm_cast::NORM_CAST_DOWN_SET]);
         let squash_set = Name::from_components([scope::simp::norm_cast::NORM_CAST_SQUASH_SET]);
@@ -149,6 +139,208 @@ impl Context {
         let mut ctor_simproc = NatSimprocs::default();
         ctor_simproc.insert(NatSimproc::CtorEq);
         squash_rules.push(SimpRule::Simprocs(ctor_simproc));
+        Ok((up_rules, down_rules, squash_rules))
+    }
+
+    fn norm_cast_derive_default(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<(Expr, Option<Expr>), NatDefinitionElabError> {
+        let (up_rules, down_rules, squash_rules) = self.load_norm_cast_rules()?;
+        let simp_cfg = SimpConfig {
+            fail_if_unchanged: false,
+            ..Default::default()
+        };
+        self.with_simp_config(simp_cfg, |ctx| {
+            ctx.norm_cast_derive(expr, &up_rules, &down_rules, &squash_rules)
+        })
+    }
+
+    /// Entrypoint for `Lean.modCast`: `mod_cast e` (`Init/Notation.lean:621`,
+    /// `Lean/Elab/Tactic/NormCast.lean:218`).
+    pub(in crate::source) fn mod_cast(
+        &mut self,
+        args: &[Syntax],
+        expected: Option<&Expr>,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        self.mod_cast_now(args, expected.cloned(), true)
+    }
+
+    pub(in crate::source) fn mod_cast_now(
+        &mut self,
+        args: &[Syntax],
+        expected: Option<Expr>,
+        allow_postpone: bool,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        let [keyword, body] = args else {
+            return Err(failure(SourceInferenceError::Scope));
+        };
+        expect_atom(keyword, "mod_cast", "mod_cast keyword")?;
+        self.require_declared_tactic(&["Lean", "modCast"])?;
+        let expected = match expected {
+            Some(expected) => self.instantiate(&expected)?,
+            None => {
+                let sort = self.type_expected()?;
+                self.hole(sort)?
+            }
+        };
+        if allow_postpone && expected.has_expr_mvar() {
+            let hole = self.hole(expected.clone())?;
+            self.postponed_substs.push(subst::PostponedSubst::mod_cast(
+                hole.clone(),
+                expected.clone(),
+                args.to_vec(),
+                self.txn.lctx.clone(),
+                self.txn.options.clone(),
+            ));
+            return Ok(Typed {
+                value: hole,
+                type_: expected,
+            });
+        }
+        let (expected_norm, expected_eq) = self.norm_cast_derive_default(&expected)?;
+        let snapshot = Box::new(self.clone());
+        let term = match self.term(body, Some(expected_norm.clone())) {
+            Ok(term) => term,
+            Err(problem) if super::super::backtrack::recoverable(&problem) => {
+                let spent = self.txn.budget.heartbeats_consumed;
+                *self = (*snapshot).clone();
+                self.txn.budget.heartbeats_consumed = spent;
+                self.term(body, None)?
+            }
+            Err(problem) => return Err(problem),
+        };
+        self.resolve_instances(false)?;
+        self.flush(false)?;
+        let e_ty = self.instantiate(&term.type_)?;
+        if allow_postpone && e_ty.has_expr_mvar() {
+            let spent = self.txn.budget.heartbeats_consumed;
+            *self = *snapshot;
+            self.txn.budget.heartbeats_consumed = spent;
+            let hole = self.hole(expected.clone())?;
+            self.postponed_substs.push(subst::PostponedSubst::mod_cast(
+                hole.clone(),
+                expected.clone(),
+                args.to_vec(),
+                self.txn.lctx.clone(),
+                self.txn.options.clone(),
+            ));
+            return Ok(Typed {
+                value: hole,
+                type_: expected,
+            });
+        }
+        let (e_ty_norm, e_ty_eq) = self.norm_cast_derive_default(&e_ty)?;
+        self.constrain_type(&e_ty_norm, &expected_norm)?;
+        self.flush(false)?;
+        let mut val = self.instantiate(&term.value)?;
+        let e_ty = self.instantiate(&e_ty)?;
+        let e_ty_norm = self.instantiate(&e_ty_norm)?;
+        let expected = self.instantiate(&expected)?;
+        let expected_norm = self.instantiate(&expected_norm)?;
+        if let Some(eq1) = e_ty_eq {
+            let eq1 = self.instantiate(&eq1)?;
+            val = self.prop_eq_mp(&e_ty, &e_ty_norm, eq1, val)?;
+        }
+        if let Some(eq2) = expected_eq {
+            let eq2 = self.instantiate(&eq2)?;
+            val = self.prop_eq_mpr(&expected, &expected_norm, eq2, val)?;
+        }
+        Ok(Typed {
+            value: val,
+            type_: expected,
+        })
+    }
+
+    /// Entrypoint for `Tactic.tacticRw_mod_cast___`:
+    /// `rw_mod_cast optConfig rwRuleSeq (location)?` (`Init/TacticsExtra.lean:81`).
+    pub(in crate::source) fn rw_mod_cast_proof_goal<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        initial: ProofGoal,
+        args: &'a [Syntax],
+    ) -> Result<(), NatDefinitionElabError> {
+        let [keyword, config, sequence, location] = args else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        expect_atom(keyword, "rw_mod_cast", "rw_mod_cast keyword")?;
+        self.require_declared_tactic(&["Lean", "Parser", "Tactic", "tacticRw_mod_cast___"])?;
+        let occs = self.rewrite_config(config)?;
+        let rules = self.rewrite_rule_sequence_with_occs(sequence, occs)?;
+        let (up_rules, down_rules, squash_rules) = self.load_norm_cast_rules()?;
+        let simp_cfg = SimpConfig {
+            fail_if_unchanged: false,
+            ..Default::default()
+        };
+
+        let mut goal = initial;
+        let mut iter = rules.into_iter().peekable();
+        while let Some(rule) = iter.next() {
+            self.tick()?;
+            // Mirror `(norm_cast at *; rw $cfg [$rule] $[$loc]?)`.
+            goal = self.with_simp_config(simp_cfg, |ctx| {
+                let mut g =
+                    ctx.norm_cast_target(proof, goal, &up_rules, &down_rules, &squash_rules)?;
+                let hyp_ids = ctx.norm_cast_nondep_prop_hyps(&g)?;
+                for hyp_id in hyp_ids {
+                    ctx.tick()?;
+                    g = ctx.norm_cast_hypothesis(
+                        proof,
+                        g,
+                        &hyp_id,
+                        &up_rules,
+                        &down_rules,
+                        &squash_rules,
+                    )?;
+                }
+                Ok(g)
+            })?;
+            self.txn.lctx = goal.lctx.clone();
+            let snapshot = Box::new(self.clone());
+            match self.trivial_proof_goal(goal.clone()) {
+                Ok(()) => return Err(no_goals(Some(rule.syntax))),
+                Err(problem) if super::super::backtrack::recoverable(&problem) => {
+                    let spent = self.txn.budget.heartbeats_consumed;
+                    *self = *snapshot;
+                    self.txn.budget.heartbeats_consumed = spent;
+                }
+                Err(problem) => return Err(problem),
+            }
+            goal = self.rewrite_single_rule_at_location(proof, goal, rule, location)?;
+            self.txn.lctx = goal.lctx.clone();
+            if self.rewrite_reflexivity(&goal)? {
+                if let Some(next_rule) = iter.peek() {
+                    if let Some(Work::Goal(next_goal)) = proof.work.last().cloned() {
+                        proof.work.pop();
+                        goal = next_goal;
+                        continue;
+                    }
+                    return Err(no_goals(Some(next_rule.syntax)));
+                }
+                return Ok(());
+            }
+        }
+        proof.work.push(Work::Goal(goal));
+        Ok(())
+    }
+
+    /// Entrypoint for `Tactic.tacticNorm_cast__`: `norm_cast optConfig (location)?`.
+    pub(in crate::source) fn norm_cast_proof_goal(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        initial: ProofGoal,
+        args: &[Syntax],
+    ) -> Result<(), NatDefinitionElabError> {
+        let [keyword, config, location] = args else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        expect_atom(keyword, "norm_cast", "norm_cast keyword")?;
+        self.require_declared_tactic(&["Lean", "Parser", "Tactic", "tacticNorm_cast__"])?;
+        self.txn.lctx = initial.lctx.clone();
+        let mut simp_cfg = self.simp_config(config, false)?;
+        simp_cfg.fail_if_unchanged = false;
+        let locations = self.rewrite_locations(location)?;
+        let (up_rules, down_rules, squash_rules) = self.load_norm_cast_rules()?;
 
         let goal = self.with_simp_config(simp_cfg, |ctx| {
             let mut goal = initial;
@@ -995,10 +1187,18 @@ impl Context {
         let decls: Vec<LocalDecl> = self.txn.lctx.decls().to_vec();
         for local in decls.iter().rev() {
             self.tick()?;
-            if self.is_matrix_hypothesis(local) {
+            if self.is_matrix_hypothesis(local)
+                || self.simp_excluded_local.as_ref() == Some(&local.id)
+            {
                 continue;
             }
             let local_ty = self.instantiate(&local.type_)?;
+            if matches!(local_ty.node(), ExprNode::Sort { .. }) {
+                continue;
+            }
+            if self.rewrite_same(&local_ty, &target)? {
+                return Ok(Some(Expr::fvar(local.id.clone())));
+            }
             let mut trial = self.rewrite_trial();
             let matched = trial.proof_types_match_default(&local_ty, &target);
             self.charge_rewrite_trial(&trial);

@@ -999,8 +999,9 @@ impl Context {
         &mut self,
         root: &Expr,
         discharged: &mut Vec<(Expr, Option<(bool, Expr)>)>,
+        prop_locals: &[(FVarId, Expr)],
+        parameters: &mut HashMap<Name, Vec<Parameter>>,
     ) -> Result<Option<(Conditional, bool, Expr)>, NatDefinitionElabError> {
-        let mut parameters = HashMap::new();
         let mut visited = HashSet::new();
         let mut pending = vec![root.clone()];
         while let Some(expr) = pending.pop() {
@@ -1012,7 +1013,7 @@ impl Context {
                 if !found.condition.has_loose_bvars()
                     && !found.condition.has_expr_mvar()
                     && let Some((side, proof)) =
-                        self.split_discharge(&found.condition, discharged)?
+                        self.split_discharge(&found.condition, discharged, prop_locals)?
                 {
                     let decision = match &found.decision {
                         Decision::Dictionary(e) | Decision::Boolean(e) => e,
@@ -1053,7 +1054,7 @@ impl Context {
                     let infos = if head.has_loose_bvars() {
                         Vec::new()
                     } else {
-                        self.split_parameters(&head, &mut parameters)?
+                        self.split_parameters(&head, parameters)?
                     };
                     // The congruence `simp` builds: explicit arguments nothing depends on.
                     for (index, arg) in args.into_iter().enumerate() {
@@ -1077,22 +1078,175 @@ impl Context {
         Ok(None)
     }
 
+    fn split_prop_locals(&mut self) -> Result<Vec<(FVarId, Expr)>, NatDefinitionElabError> {
+        let non_prop_consts = [name(&["Nat"]), name(&["Int"]), name(&["Bool"])];
+        let known_prop_heads = [
+            name(&["Eq"]),
+            name(&["Ne"]),
+            name(&["And"]),
+            name(&["Or"]),
+            name(&["Iff"]),
+            name(&["Not"]),
+            name(&["True"]),
+            name(&["False"]),
+            name(&["LE", "le"]),
+            name(&["LT", "lt"]),
+            name(&["GE", "ge"]),
+            name(&["GT", "gt"]),
+            name(&["Dvd", "dvd"]),
+            name(&["Nat", "le"]),
+            name(&["Nat", "lt"]),
+            name(&["Int", "le"]),
+            name(&["Int", "lt"]),
+        ];
+        let mut locals = Vec::new();
+        for local in self.txn.lctx.decls().to_vec().into_iter().rev() {
+            self.tick()?;
+            if self.is_matrix_hypothesis(&local) || local.user_name.is_anonymous() {
+                continue;
+            }
+            let type_ = self.instantiate(&local.type_)?;
+            let (head, args) = spine(&type_);
+            if args.is_empty()
+                && (matches!(head.node(), ExprNode::Sort { .. })
+                    || matches!(head.node(), ExprNode::Const { name: n, .. } if non_prop_consts.contains(n)))
+            {
+                continue;
+            }
+            let obviously_prop = matches!(
+                head.node(),
+                ExprNode::Const { name: n, .. } if known_prop_heads.contains(n)
+            );
+            // `split_assumption` searches exclusively for proofs of a `Prop` condition;
+            // skip locals whose known sort is provably non-`Prop` (e.g. `a : Int`, `n : Nat`).
+            if !obviously_prop
+                && let Some(sort) = self.known_type(&type_)?
+                && matches!(
+                    self.whnf(&sort)?.node(),
+                    ExprNode::Sort { level } if !level.is_always_zero()
+                )
+            {
+                continue;
+            }
+            locals.push((local.id, type_));
+        }
+        Ok(locals)
+    }
+
+    /// Classify the rigid head of an elementary `Prop` expression (`Eq`, `And`,
+    /// `Or`, `Iff`, `True`, `False`, `Int` order -> `Int.NonNeg`, `Nat` order ->
+    /// `Nat.le`, `Nat`/`Int` divisibility -> `Exists`, and 1-layer `Not`/`Ne`),
+    /// returning `None` for any non-standard, flexible, or opaque shape.
+    fn split_rigid_prop_head(expr: &Expr) -> Option<u8> {
+        fn inner_head(e: &Expr) -> Option<u8> {
+            let (head, args) = spine(e);
+            let ExprNode::Const { name: h, .. } = head.node() else {
+                return None;
+            };
+            if h == &name(&["Eq"]) {
+                return Some(1);
+            }
+            if h == &name(&["And"]) {
+                return Some(2);
+            }
+            if h == &name(&["Or"]) {
+                return Some(3);
+            }
+            if h == &name(&["Iff"]) {
+                return Some(4);
+            }
+            if h == &name(&["True"]) {
+                return Some(5);
+            }
+            if h == &name(&["False"]) {
+                return Some(6);
+            }
+            if h == &name(&["Int", "le"]) || h == &name(&["Int", "lt"]) {
+                return Some(7);
+            }
+            if h == &name(&["Nat", "le"]) || h == &name(&["Nat", "lt"]) {
+                return Some(8);
+            }
+            if args.len() == 4
+                && (h == &name(&["LE", "le"])
+                    || h == &name(&["LT", "lt"])
+                    || h == &name(&["GE", "ge"])
+                    || h == &name(&["GT", "gt"]))
+            {
+                if matches!(args[0].node(), ExprNode::Const { name: n, .. } if n == &name(&["Int"]))
+                    && matches!(args[1].node(), ExprNode::Const { name: n, .. } if n == &name(&["Int", "instLEInt"]) || n == &name(&["Int", "instLTInt"]))
+                {
+                    return Some(7);
+                }
+                if matches!(args[0].node(), ExprNode::Const { name: n, .. } if n == &name(&["Nat"]))
+                    && matches!(args[1].node(), ExprNode::Const { name: n, .. } if n == &name(&["instLENat"]) || n == &name(&["instLTNat"]))
+                {
+                    return Some(8);
+                }
+            }
+            if h == &name(&["Dvd", "dvd"])
+                && args.len() == 4
+                && ((matches!(args[0].node(), ExprNode::Const { name: n, .. } if n == &name(&["Int"]))
+                    && matches!(args[1].node(), ExprNode::Const { name: n, .. } if n == &name(&["Int", "instDvd"])))
+                    || (matches!(args[0].node(), ExprNode::Const { name: n, .. } if n == &name(&["Nat"]))
+                        && matches!(args[1].node(), ExprNode::Const { name: n, .. } if n == &name(&["Nat", "instDvd"]))))
+            {
+                return Some(9);
+            }
+            None
+        }
+        let (head, args) = spine(expr);
+        if let ExprNode::Const { name: h, .. } = head.node() {
+            if h == &name(&["Not"]) && args.len() == 1 {
+                return Some(100 + inner_head(&args[0]).unwrap_or(0));
+            }
+            if h == &name(&["Ne"]) && args.len() == 3 {
+                return Some(101); // Not (Eq ...)
+            }
+        }
+        if let ExprNode::ForallE {
+            binder_type, body, ..
+        } = expr.node()
+            && !body.has_loose_bvars()
+            && matches!(body.node(), ExprNode::Const { name: n, .. } if n == &name(&["False"]))
+        {
+            return Some(100 + inner_head(binder_type).unwrap_or(0));
+        }
+        inner_head(expr)
+    }
+
+    fn split_rigid_heads_incompatible(a: Option<u8>, b: Option<u8>) -> bool {
+        let (Some(a), Some(b)) = (a, b) else {
+            return false;
+        };
+        if a == b {
+            return false;
+        }
+        // `100` is `Not(unknown)`, which may match any `Not(specific)` (`101..=109`),
+        // but never a non-`Not` inductive (`1..=9`).
+        if (a == 100 && b >= 100) || (b == 100 && a >= 100) {
+            return false;
+        }
+        true
+    }
+
     /// `SplitIf.discharge?` (`useDecide := false`): a hypothesis, newest first, whose type is
-    /// the condition (or, for `¬¬a`, `a`) at reducible transparency, else one for its negation.
+    /// the condition (or, for `¬¬a`, `a`) at default transparency, else one for its negation.
     fn split_discharge(
         &mut self,
         condition: &Expr,
         discharged: &mut Vec<(Expr, Option<(bool, Expr)>)>,
+        prop_locals: &[(FVarId, Expr)],
     ) -> Result<Option<(bool, Expr)>, NatDefinitionElabError> {
         for (known, result) in discharged.iter() {
             if self.rewrite_same(known, condition)? {
                 return Ok(result.clone());
             }
         }
-        let result = if let Some(proof) = self.split_assumption(condition)? {
+        let result = if let Some(proof) = self.split_assumption(condition, prop_locals)? {
             Some((true, proof))
         } else {
-            self.split_assumption(&negation(condition.clone()))?
+            self.split_assumption(&negation(condition.clone()), prop_locals)?
                 .map(|proof| (false, proof))
         };
         discharged.push((condition.clone(), result.clone()));
@@ -1102,6 +1256,7 @@ impl Context {
     fn split_assumption(
         &mut self,
         proposition: &Expr,
+        prop_locals: &[(FVarId, Expr)],
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         // `Expr.notNot?`: `a` for `¬¬a`.
         let not = |e: &Expr| {
@@ -1116,21 +1271,41 @@ impl Context {
         let doubled = not(proposition)
             .and_then(|inner| not(&inner))
             .filter(|_| self.txn.env.contains(&name(&["not_not_intro"])));
-        for local in self.txn.lctx.decls().to_vec().into_iter().rev() {
+        let prop_ground = !proposition.has_expr_mvar() && !proposition.has_level_mvar();
+        let prop_head = prop_ground
+            .then(|| Self::split_rigid_prop_head(proposition))
+            .flatten();
+        let doubled_ground = doubled
+            .as_ref()
+            .is_some_and(|inner| !inner.has_expr_mvar() && !inner.has_level_mvar());
+        let doubled_head = doubled
+            .as_ref()
+            .filter(|_| doubled_ground)
+            .and_then(Self::split_rigid_prop_head);
+        for (id, type_) in prop_locals {
             self.tick()?;
-            if self.is_matrix_hypothesis(&local) || local.user_name.is_anonymous() {
-                continue;
-            }
-            let type_ = self.instantiate(&local.type_)?;
-            if self.proof_types_match(proposition, &type_)? {
-                return Ok(Some(Expr::fvar(local.id)));
+            let type_ground = !type_.has_expr_mvar() && !type_.has_level_mvar();
+            let type_head = type_ground
+                .then(|| Self::split_rigid_prop_head(type_))
+                .flatten();
+            // Fast syntactic/reducible match first, preserving newest-first priority.
+            if (prop_ground && type_ground && self.rewrite_same(proposition, type_)?)
+                // Mirror `SplitIf.discharge?` (`Lean/Meta/Tactic/SplitIf.lean:187,192`),
+                // which calls `Meta.isDefEq` at default transparency so definitionally
+                // equal conditions (e.g. `b.succ ∣ a + 1` vs `b + 1 ∣ a + 1`) reduce together.
+                || (!Self::split_rigid_heads_incompatible(prop_head, type_head)
+                    && self.proof_types_match_default(proposition, type_)?)
+            {
+                return Ok(Some(Expr::fvar(id.clone())));
             }
             if let Some(inner) = &doubled
-                && self.proof_types_match(inner, &type_)?
+                && ((doubled_ground && type_ground && self.rewrite_same(inner, type_)?)
+                    || (!Self::split_rigid_heads_incompatible(doubled_head, type_head)
+                        && self.proof_types_match_default(inner, type_)?))
             {
                 return Ok(Some(apps(
                     constant("not_not_intro", vec![]),
-                    [inner.clone(), Expr::fvar(local.id)],
+                    [inner.clone(), Expr::fvar(id.clone())],
                 )));
             }
         }
@@ -1146,10 +1321,14 @@ impl Context {
         subject: &Subject,
     ) -> Result<(Expr, Vec<Expr>), NatDefinitionElabError> {
         let level = self.split_sort_level(subject_type)?;
+        let prop_locals = self.split_prop_locals()?;
+        let mut parameters = HashMap::new();
         let mut current = subject_type.clone();
         let mut transports = Vec::new();
         let mut discharged = Vec::new();
-        while let Some((site, side, proof)) = self.split_decided(&current, &mut discharged)? {
+        while let Some((site, side, proof)) =
+            self.split_decided(&current, &mut discharged, &prop_locals, &mut parameters)?
+        {
             if transports.len() >= MAX_REDUCTIONS {
                 return Err(failure(SourceInferenceError::ResourceLimit));
             }
@@ -1166,6 +1345,7 @@ impl Context {
                 side,
                 &proof,
                 &Expr::fvar(marker.id.clone()),
+                &mut parameters,
             )?;
             if reduced.allocation_identity() == current.allocation_identity() {
                 return Err(failure(SourceInferenceError::Scope));
@@ -1178,7 +1358,7 @@ impl Context {
         }
         if matches!(subject, Subject::Target) {
             while let Some((reduced, transport)) =
-                self.split_decided_cast_step(&current, &mut discharged)?
+                self.split_decided_cast_step(&current, &mut discharged, &prop_locals)?
             {
                 if transports.len() >= MAX_REDUCTIONS {
                     return Err(failure(SourceInferenceError::ResourceLimit));
@@ -1199,6 +1379,7 @@ impl Context {
         &mut self,
         root: &Expr,
         discharged: &mut Vec<(Expr, Option<(bool, Expr)>)>,
+        prop_locals: &[(FVarId, Expr)],
     ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
         struct DecidedCastCandidate {
             cond_expr: Expr,
@@ -1231,7 +1412,7 @@ impl Context {
                     && !found.condition.has_loose_bvars()
                     && !found.condition.has_expr_mvar()
                     && let Some((side, proof)) =
-                        self.split_discharge(&found.condition, discharged)?
+                        self.split_discharge(&found.condition, discharged, prop_locals)?
                 {
                     let (thm_name, rhs) = match (found.form, side) {
                         (Form::Ite, true) => (name(&["if_pos"]), args[3].clone()),
@@ -1430,8 +1611,8 @@ impl Context {
         side: bool,
         proof: &Expr,
         marker: &Expr,
+        parameters: &mut HashMap<Name, Vec<Parameter>>,
     ) -> Result<(Expr, Expr), NatDefinitionElabError> {
-        let mut parameters = HashMap::new();
         let mut reaches = HashMap::<(usize, Reach), Vec<Option<Reach>>>::new();
         let mut done = HashMap::<(usize, Reach), (Expr, Expr)>::new();
         let mut work = vec![(root.clone(), Reach::Simp, false)];
@@ -1443,7 +1624,7 @@ impl Context {
             self.tick()?;
             let parts = children(&expr);
             if !exit {
-                let plan = self.split_reaches(&expr, reach, &mut parameters)?;
+                let plan = self.split_reaches(&expr, reach, parameters)?;
                 work.push((expr, reach, true));
                 for (part, part_reach) in parts.into_iter().zip(&plan) {
                     if let Some(part_reach) = part_reach {
@@ -1915,6 +2096,7 @@ impl Context {
             child.target = case_target;
             child.lctx = context;
             child.introduced = introduced;
+            child.no_implicit_lambda = goal.no_implicit_lambda;
             let applied = Expr::app(hole, Expr::fvar(case.local.id.clone()));
             let value = match subject {
                 Subject::Target => case

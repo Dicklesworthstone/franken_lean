@@ -646,7 +646,8 @@ impl Context {
                 continue;
             }
             if let Syntax::Node { kind, args, .. } = syntax {
-                if kind == &parser_kind(&["Term", "flnIntNatCast"])
+                if (kind == &parser_kind(&["Term", "flnIntNatCast"])
+                    || kind == &parser_kind(&["Term", "flnIntNegNatCast"]))
                     && let [inner] = args.as_slice()
                 {
                     pending.push((inner, Some(Name::from_components(["Nat"]))));
@@ -765,6 +766,13 @@ impl Context {
                             == Some(&parser_kind(&["Term", "typeAscription"]))
                         {
                             self.expand_coercion_pattern(&syntax, &target_ty, target_family, &tags)?
+                        } else if syntax.kind() == Some(&Name::from_components(["term-_"])) {
+                            self.expand_neg_coercion_pattern(
+                                &syntax,
+                                &target_ty,
+                                target_family,
+                                &tags,
+                            )?
                         } else if let Some(name) = resolved.as_ref()
                             && let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(name).cloned()
                             && ctor.induct != *target_family
@@ -829,13 +837,16 @@ impl Context {
                             continue;
                         }
                         let int_nat_cast_kind = parser_kind(&["Term", "flnIntNatCast"]);
+                        let int_neg_nat_cast_kind = parser_kind(&["Term", "flnIntNegNatCast"]);
                         let propagate = kind == parser_kind(&["Term", "paren"])
                             || kind == parser_kind(&["Term", "typeAscription"])
                             || kind == parser_kind(&["Term", "namedPattern"]);
                         pending.push(Task::Build(info, kind.clone(), values.len()));
                         pending.extend(args.into_iter().enumerate().rev().map(|(i, arg)| {
                             let visit = child_is_pattern(&kind, i);
-                            let fam = if visit && kind == int_nat_cast_kind {
+                            let fam = if visit
+                                && (kind == int_nat_cast_kind || kind == int_neg_nat_cast_kind)
+                            {
                                 Some(Name::from_components(["Nat"]))
                             } else if visit && propagate {
                                 family.clone()
@@ -1221,6 +1232,172 @@ impl Context {
         }
     }
 
+    /// Expand a negated coerced `Nat` successor pattern (e.g. `-(n + 1 : Nat)`
+    /// or `-(Nat.succ n)` on `Int`) when `CoeT` followed by `Neg.neg` reduces
+    /// to a constructor pattern tree (such as `Int.negSucc n`).
+    pub(in crate::source) fn expand_neg_coercion_pattern(
+        &mut self,
+        syntax: &Syntax,
+        target_ty: &Expr,
+        target_family: &Name,
+        tags: &BTreeSet<Name>,
+    ) -> Result<Option<Syntax>, NatDefinitionElabError> {
+        if syntax.kind() != Some(&Name::from_components(["term-_"])) {
+            return Ok(None);
+        }
+        let Syntax::Node { args, .. } = syntax else {
+            return Ok(None);
+        };
+        let [Syntax::Atom { val, .. }, operand] = args.as_slice() else {
+            return Ok(None);
+        };
+        if val != "-" {
+            return Ok(None);
+        }
+        let mut operand = operand;
+        while let Some(inner) = parenthesized_inner(operand)? {
+            operand = inner;
+        }
+        let nat_name = Name::from_components(["Nat"]);
+        let nat_succ_name = Name::from_components(["Nat", "succ"]);
+        let offset_succ_kind = parser_kind(&["Term", "flnOffsetSucc"]);
+        let (source_ty, mut body) = if let Some((inner, Some(ty_stx))) =
+            named::typed_pattern_parts(operand)?
+        {
+            let Some(ascribed_ty) = self.pattern_column_trial(|trial| trial.type_term(ty_stx))?
+            else {
+                return Ok(None);
+            };
+            if self.inductive_family_of_type(&ascribed_ty)? != Some(nat_name.clone()) {
+                return Ok(None);
+            }
+            (ascribed_ty, inner)
+        } else {
+            (Expr::const_(nat_name.clone(), Vec::new()), operand)
+        };
+        if self.inductive_family_of_type(&source_ty)? == Some(target_family.clone()) {
+            return Ok(None);
+        }
+        let mut succ_count = 0usize;
+        let mut used_offset_succ = false;
+        loop {
+            self.tick()?;
+            while let Some(inner) = parenthesized_inner(body)? {
+                body = inner;
+            }
+            if body.kind() == Some(&offset_succ_kind)
+                && let Syntax::Node { args, .. } = body
+                && let [inner] = args.as_slice()
+            {
+                succ_count += 1;
+                used_offset_succ = true;
+                body = inner;
+                continue;
+            }
+            let (head, arguments, _) = application_parts(body)?;
+            if arguments.len() == 1
+                && self.pattern_head_constant(head)? == Some(nat_succ_name.clone())
+            {
+                succ_count += 1;
+                body = arguments[0];
+                continue;
+            }
+            break;
+        }
+        if succ_count == 0
+            || !self.has_coercion_class("CoeT")?
+            || !self
+                .txn
+                .env
+                .contains(&Name::from_components(["Neg", "neg"]))
+        {
+            return Ok(None);
+        }
+        let id = FVarId(self.fresh_name()?);
+        let negated = self.pattern_column_trial(|trial| {
+            let Some(sort) = trial.known_type(target_ty)? else {
+                return Err(invalid());
+            };
+            let sort = trial.whnf(&sort)?;
+            let ExprNode::Sort { level } = sort.node() else {
+                return Err(invalid());
+            };
+            let fln_core::level::LevelView::Succ(target_u) = level.view() else {
+                return Err(invalid());
+            };
+            let target_u = target_u.clone();
+            trial.txn.lctx.add_param(
+                id.clone(),
+                Name::from_components(["_fln_coe_pat"]),
+                source_ty.clone(),
+                BinderInfo::Default,
+            );
+            let mut nat_expr = Expr::fvar(id.clone());
+            let succ_const = Expr::const_(nat_succ_name.clone(), Vec::new());
+            for _ in 0..succ_count {
+                trial.tick()?;
+                nat_expr = Expr::app(succ_const.clone(), nat_expr);
+            }
+            let coerced = trial.coerce_expected(
+                Typed {
+                    value: nat_expr,
+                    type_: source_ty.clone(),
+                },
+                target_ty,
+            )?;
+            let neg_class = Expr::app(
+                Expr::const_(Name::from_components(["Neg"]), vec![target_u.clone()]),
+                target_ty.clone(),
+            );
+            let neg_inst = trial.instance_hole(neg_class)?;
+            let neg_expr = Expr::app(
+                Expr::app(
+                    Expr::app(
+                        Expr::const_(Name::from_components(["Neg", "neg"]), vec![target_u]),
+                        target_ty.clone(),
+                    ),
+                    neg_inst,
+                ),
+                coerced.value,
+            );
+            trial.resolve_instances(false)?;
+            trial.flush(false)?;
+            trial.instantiate(&neg_expr)
+        })?;
+        let Some(value) = negated else {
+            return Ok(None);
+        };
+        if value.has_expr_mvar() || value.has_level_mvar() {
+            return Ok(None);
+        }
+        let mut symbols = HashMap::new();
+        symbols.insert(
+            id.clone(),
+            Symbol {
+                source: Some(self.copy_pattern_syntax(body)?),
+                accessible: true,
+                used: false,
+            },
+        );
+        let wrap_neg_nat_cast =
+            target_family == &Name::from_components(["Int"]) && succ_count == 1 && used_offset_succ;
+        match self.rebuild_constructor_pattern(value, &mut symbols, tags) {
+            Ok(rebuilt) if symbols.get(&id).is_some_and(|s| s.used) => {
+                Ok(Some(if wrap_neg_nat_cast {
+                    wrap_int_neg_nat_cast_pattern(rebuilt)
+                } else {
+                    rebuilt
+                }))
+            }
+            Ok(_) => Ok(None),
+            Err(NatDefinitionElabError::Inference(SourceInferenceError::Match(
+                matching::MatchError::UnsupportedDefinitionPattern(_)
+                | matching::MatchError::InaccessiblePatternVariable,
+            ))) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn rebuild_constructor_pattern(
         &mut self,
         value: Expr,
@@ -1448,6 +1625,30 @@ fn wrap_int_nat_cast_pattern(rebuilt: Syntax) -> Syntax {
         && arg.kind() != Some(&parser_kind(&["Term", "namedArgument"]))
     {
         return Syntax::node(parser_kind(&["Term", "flnIntNatCast"]), vec![arg.clone()]);
+    }
+    rebuilt
+}
+
+fn wrap_int_neg_nat_cast_pattern(rebuilt: Syntax) -> Syntax {
+    if let Syntax::Node { kind, args, .. } = &rebuilt
+        && *kind == parser_kind(&["Term", "app"])
+        && let [
+            Syntax::Ident { val, .. },
+            Syntax::Node {
+                kind: args_kind,
+                args: app_args,
+                ..
+            },
+        ] = args.as_slice()
+        && *val == Name::from_components(["_root_", "Int", "negSucc"])
+        && *args_kind == Name::from_components(["null"])
+        && let [arg] = app_args.as_slice()
+        && arg.kind() != Some(&parser_kind(&["Term", "namedArgument"]))
+    {
+        return Syntax::node(
+            parser_kind(&["Term", "flnIntNegNatCast"]),
+            vec![arg.clone()],
+        );
     }
     rebuilt
 }

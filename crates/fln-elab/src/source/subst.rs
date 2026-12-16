@@ -21,16 +21,67 @@ use super::*;
 mod fallback;
 mod operand;
 
-/// `h ▸ e` waiting for metavariables in its expected type to settle
-/// (`tryPostponeIfHasMVars?`, `Lean/Elab/BuiltinNotation.lean:458`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostponedKind {
+    Subst,
+    ModCast,
+    CoeNotation,
+}
+
+/// `h ▸ e` or `mod_cast e` waiting for metavariables in its expected type to settle
+/// (`tryPostponeIfHasMVars?`, `Lean/Elab/BuiltinNotation.lean:458`,
+/// `Lean/Elab/Tactic/NormCast.lean:222`).
 #[derive(Clone)]
 pub(in crate::source) struct PostponedSubst {
+    kind: PostponedKind,
     hole: Expr,
     expected: Expr,
     wait_heq_type: Option<Expr>,
     args: Vec<Syntax>,
     lctx: LocalContext,
     options: KVMap,
+}
+
+impl PostponedSubst {
+    pub(in crate::source) fn hole(&self) -> &Expr {
+        &self.hole
+    }
+
+    pub(in crate::source) fn mod_cast(
+        hole: Expr,
+        expected: Expr,
+        args: Vec<Syntax>,
+        lctx: LocalContext,
+        options: KVMap,
+    ) -> Self {
+        Self {
+            kind: PostponedKind::ModCast,
+            hole,
+            expected,
+            wait_heq_type: None,
+            args,
+            lctx,
+            options,
+        }
+    }
+
+    pub(in crate::source) fn coe_notation(
+        hole: Expr,
+        expected: Expr,
+        args: Vec<Syntax>,
+        lctx: LocalContext,
+        options: KVMap,
+    ) -> Self {
+        Self {
+            kind: PostponedKind::CoeNotation,
+            hole,
+            expected,
+            wait_heq_type: None,
+            args,
+            lctx,
+            options,
+        }
+    }
 }
 
 /// Why `▸` was refused: the pin's messages' first lines.
@@ -164,6 +215,7 @@ impl Context {
                 if expected.has_expr_mvar() {
                     let hole = self.hole(expected.clone())?;
                     self.postponed_substs.push(PostponedSubst {
+                        kind: PostponedKind::Subst,
                         hole: hole.clone(),
                         expected: expected.clone(),
                         wait_heq_type: None,
@@ -207,14 +259,29 @@ impl Context {
                     continue;
                 }
             }
-            if expected.has_expr_mvar() {
+            let still_waiting = match record.kind {
+                PostponedKind::CoeNotation => matches!(expected.node(), ExprNode::MVar { .. }),
+                PostponedKind::Subst | PostponedKind::ModCast => expected.has_expr_mvar(),
+            };
+            if still_waiting {
                 waiting.push(record);
                 continue;
             }
             let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
             let saved_options = std::mem::replace(&mut self.txn.options, record.options);
             let result = (|| {
-                let term = self.substitution_now(&record.args, Some(expected.clone()), false)?;
+                let term = match record.kind {
+                    PostponedKind::Subst => {
+                        self.substitution_now(&record.args, Some(expected.clone()), false)?
+                    }
+                    PostponedKind::ModCast => {
+                        self.mod_cast_now(&record.args, Some(expected.clone()), false)?
+                    }
+                    PostponedKind::CoeNotation => {
+                        let inner = self.term(&record.args[1], None)?;
+                        self.finish_term(inner, Some(&expected))?
+                    }
+                };
                 self.constrain(&record.hole, &term.value)?;
                 self.constrain_type(&term.type_, &expected)?;
                 Ok(())
@@ -247,7 +314,18 @@ impl Context {
             let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
             let saved_options = std::mem::replace(&mut self.txn.options, record.options);
             let result = (|| {
-                let term = self.substitution_now(&record.args, chosen_expected, false)?;
+                let term = match record.kind {
+                    PostponedKind::Subst => {
+                        self.substitution_now(&record.args, chosen_expected, false)?
+                    }
+                    PostponedKind::ModCast => {
+                        self.mod_cast_now(&record.args, Some(expected.clone()), false)?
+                    }
+                    PostponedKind::CoeNotation => {
+                        let inner = self.term(&record.args[1], None)?;
+                        self.finish_term(inner, Some(&expected))?
+                    }
+                };
                 self.constrain(&record.hole, &term.value)?;
                 self.constrain_type(&term.type_, &expected)?;
                 Ok(())
@@ -286,7 +364,18 @@ impl Context {
             let saved_lctx = std::mem::replace(&mut self.txn.lctx, record.lctx);
             let saved_options = std::mem::replace(&mut self.txn.options, record.options);
             let result = (|| {
-                let term = self.substitution_now(&record.args, chosen_expected, false)?;
+                let term = match record.kind {
+                    PostponedKind::Subst => {
+                        self.substitution_now(&record.args, chosen_expected, false)?
+                    }
+                    PostponedKind::ModCast => {
+                        self.mod_cast_now(&record.args, Some(expected.clone()), false)?
+                    }
+                    PostponedKind::CoeNotation => {
+                        let inner = self.term(&record.args[1], None)?;
+                        self.finish_term(inner, Some(&expected))?
+                    }
+                };
                 self.constrain(&record.hole, &term.value)?;
                 self.constrain_type(&term.type_, &expected)?;
                 Ok(())
@@ -344,6 +433,7 @@ impl Context {
                         };
                         let hole = self.hole(expected_type.clone())?;
                         self.postponed_substs.push(PostponedSubst {
+                            kind: PostponedKind::Subst,
                             hole: hole.clone(),
                             expected: expected_type.clone(),
                             wait_heq_type: Some(reduced),

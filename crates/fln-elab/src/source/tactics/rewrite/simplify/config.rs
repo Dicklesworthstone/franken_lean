@@ -118,6 +118,22 @@ impl Context {
         config: &Syntax,
         dsimp: bool,
     ) -> Result<SimpConfig, NatDefinitionElabError> {
+        self.simp_config_with_default(config, dsimp, false)
+    }
+
+    /// Parse `config` starting from `Simp.Config` (`default_contextual = false`)
+    /// or `Simp.ConfigCtx` (`default_contextual = true`, matching `simp_all`'s
+    /// `elabSimpConfigCtxCore` in `Lean/Elab/Tactic/Simp.lean:81,194`).
+    pub(super) fn simp_config_with_default(
+        &mut self,
+        config: &Syntax,
+        dsimp: bool,
+        default_contextual: bool,
+    ) -> Result<SimpConfig, NatDefinitionElabError> {
+        let base = SimpConfig {
+            contextual: !dsimp && default_contextual,
+            ..SimpConfig::default()
+        };
         let items = match config {
             Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Tactic", "optConfig"]) => {
                 let [items] = args.as_slice() else {
@@ -127,11 +143,11 @@ impl Context {
             }
             _ => {
                 expect_empty_null(config, EXPECTED)?;
-                return Ok(SimpConfig::default());
+                return Ok(base);
             }
         };
         let fields = if dsimp { DSIMP_FIELDS } else { SIMP_FIELDS };
-        let mut config = SimpConfig::default();
+        let mut config = base;
         for item in items {
             self.tick()?;
             let [item] = expect_node(item, &parser_kind(&["Tactic", "configItem"]), 1, EXPECTED)?
@@ -172,7 +188,7 @@ impl Context {
                     return Err(unsupported());
                 }
                 if field == &Name::from_components(["config"]) {
-                    config = SimpConfig::default();
+                    config = base;
                     for (field, value) in structure_fields(value).ok_or_else(unsupported)? {
                         self.tick()?;
                         set_field(&mut config, fields, &field, value)?;

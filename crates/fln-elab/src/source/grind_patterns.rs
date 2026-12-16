@@ -10,7 +10,15 @@ pub use import::import_captured;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatternScope {
+    Global,
+    Local,
+    Scoped,
+}
+
 pub struct Request<'a> {
+    scope: PatternScope,
     declaration: &'a Syntax,
     patterns: Vec<&'a Syntax>,
     constraints: Vec<&'a Syntax>,
@@ -54,9 +62,30 @@ pub fn command(syntax: &Syntax) -> Result<Request<'_>, NatDefinitionElabError> {
     else {
         return Err(unsupported("malformed command scope"));
     };
-    if !expect_null_args(kind, "global grind_pattern")?.is_empty() {
-        return Err(unsupported("local or scoped registration"));
-    }
+    let scope = match expect_null_args(kind, "grind_pattern scope")? {
+        [] => PatternScope::Global,
+        [syntax] if syntax.kind() == Some(&parser_kind(&["Term", "local"])) => {
+            let parts = expect_node(
+                syntax,
+                &parser_kind(&["Term", "local"]),
+                1,
+                "local grind_pattern scope",
+            )?;
+            expect_atom(&parts[0], "local", "local grind_pattern keyword")?;
+            PatternScope::Local
+        }
+        [syntax] if syntax.kind() == Some(&parser_kind(&["Term", "scoped"])) => {
+            let parts = expect_node(
+                syntax,
+                &parser_kind(&["Term", "scoped"]),
+                1,
+                "scoped grind_pattern scope",
+            )?;
+            expect_atom(&parts[0], "scoped", "scoped grind_pattern keyword")?;
+            PatternScope::Scoped
+        }
+        _ => return Err(unsupported("malformed command scope")),
+    };
     expect_atom(keyword, "grind_pattern", "grind_pattern keyword")?;
     match expect_null_args(attribute, "grind registry selection")? {
         [] => {}
@@ -113,6 +142,7 @@ pub fn command(syntax: &Syntax) -> Result<Request<'_>, NatDefinitionElabError> {
         }
     }
     Ok(Request {
+        scope,
         declaration,
         patterns,
         constraints: where_constraints,
@@ -138,22 +168,30 @@ pub fn compile_command(
     kernel: Budget,
     request: &Request<'_>,
 ) -> Result<Option<GrindPattern>, NatDefinitionElabError> {
+    if request.scope == PatternScope::Scoped && scope.namespace.is_anonymous() {
+        return Err(registry_error(GrindPatternError::Invalid(
+            "scoped `grind_pattern` must be declared inside a namespace",
+        )));
+    }
     let constrained = !request.constraints.is_empty();
     let row = compile_inner(env, scope, kernel, request, constrained)?;
-    if !constrained {
+    if !constrained && request.scope == PatternScope::Global {
         Ok(Some(row))
     } else {
         Ok(None)
     }
 }
 
-/// Compile an unconstrained `grind_pattern` command into a native row.
+/// Compile an unconstrained global `grind_pattern` command into a native row.
 pub fn compile(
     env: &Environment,
     scope: &SourceScope,
     kernel: Budget,
     request: &Request<'_>,
 ) -> Result<GrindPattern, NatDefinitionElabError> {
+    if request.scope != PatternScope::Global {
+        return Err(unsupported("local or scoped registration"));
+    }
     if !request.constraints.is_empty() {
         return Err(unsupported("where constraints"));
     }

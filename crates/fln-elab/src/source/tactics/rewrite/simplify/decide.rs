@@ -101,6 +101,9 @@ impl Context {
         &mut self,
         term: &Expr,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if let Some(instance) = self.try_canonical_decidable(term)? {
+            return Ok(Some(instance));
+        }
         let registry = self
             .registry_cache
             .read_with_scopes(&self.txn.env, &self.source_scope.instance_scopes)

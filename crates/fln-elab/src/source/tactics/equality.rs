@@ -515,7 +515,7 @@ impl Context {
                     self.matrix_aliases
                         .get(&selected.id)
                         .and_then(|expr| match expr.node() {
-                            ExprNode::FVar { id } => Some(id.clone()),
+                            ExprNode::FVar { id } => Some(self.resolve_matrix_alias_fvar(id)),
                             _ => None,
                         });
                 // evalSubst reverts the let and its dependents, zeta-reduces
@@ -935,6 +935,12 @@ impl Context {
                 .map(|value| self.specialize_locals(value, &replacements))
                 .transpose()?;
             let id = FVarId(self.fresh_name()?);
+            if self.matrix_aliases.contains_key(&local.id)
+                && let Some(alias) = &value
+                && matches!(alias.node(), ExprNode::FVar { .. })
+            {
+                self.matrix_aliases.insert(id.clone(), alias.clone());
+            }
             let fresh = LocalDecl {
                 id: id.clone(),
                 user_name: name,

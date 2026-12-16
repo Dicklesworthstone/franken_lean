@@ -151,6 +151,10 @@ pub(in crate::source) enum SimpRule<'a> {
     AutoUnfold(Arc<AutoUnfold>),
 }
 
+pub(in crate::source::tactics::rewrite) type FailedDischargeCache<'a> =
+    (&'a mut HashMap<(usize, Expr), usize>, usize);
+type SimpTargetStep = (usize, (ProofGoal, Expr));
+
 struct SimpRuleSelection<'a> {
     rules: Vec<SimpRule<'a>>,
     erased: HashSet<Name>,
@@ -165,6 +169,10 @@ impl SimpRule<'_> {
             Self::Conditional { .. } => false,
             _ => true,
         }
+    }
+
+    pub(super) fn is_cleared_local(&self) -> bool {
+        matches!(self, Self::Local(id) if id.0.is_anonymous())
     }
 
     fn reverse(&self) -> bool {
@@ -199,7 +207,9 @@ impl Context {
         for syntax in names {
             self.tick()?;
             self.unfold_tactic = true;
-            let unfolded = self.unfold_simp_term(syntax, false, &current);
+            let unfolded = self.with_unfold_tactic_reduction_config(|this| {
+                this.unfold_simp_term(syntax, false, &current)
+            });
             self.unfold_tactic = false;
             match unfolded? {
                 UnfoldResult::NotDefinition => {
@@ -815,67 +825,100 @@ impl Context {
         }
         // Mirror Lean 4's `elabSimpTheorem` (`abstractMVars`): abstract fresh
         // unassigned placeholder metavariables (such as `_` in
-        // `simp [(Nat.succ_ne_self _).symm]`) into implicit binders so the rule
-        // is closed, indexed by head in `PostRuleIndex`, and never re-elaborated
+        // `simp [(Nat.succ_ne_self _).symm]` or dependent instance holes like
+        // `[NeZero ?b]` in `simp [Int.mul_ediv_cancel _ (NeZero.ne _)]`) into
+        // implicit/instance-implicit binders in dependency order so the rule is
+        // closed, indexed by head in `PostRuleIndex`, and never re-elaborated
         // from syntax at every subterm.
         let term = if term.value.has_expr_mvar() || term.type_.has_expr_mvar() {
             let mut mvar_set = trial.txn.mvars.collect_mvars(&term.type_);
             mvar_set.extend(trial.txn.mvars.collect_mvars(&term.value));
-            let mut mvars: Vec<MVarId> = mvar_set.into_iter().collect();
-            mvars.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut binders: Vec<(FVarId, Name, Expr)> = Vec::new();
-            for id in mvars {
-                if self.txn.mvars.get_decl(&id).is_some() {
+            let mut pending_collect: Vec<MVarId> = mvar_set.iter().cloned().collect();
+            while let Some(id) = pending_collect.pop() {
+                self.tick()?;
+                if let Some(raw_ty) = trial.txn.mvars.get_decl(&id).map(|decl| decl.type_.clone()) {
+                    let decl_ty = trial.instantiate(&raw_ty)?;
+                    for dep in trial.txn.mvars.collect_mvars(&decl_ty) {
+                        if mvar_set.insert(dep.clone()) {
+                            pending_collect.push(dep);
+                        }
+                    }
+                }
+            }
+            let mut remaining: Vec<MVarId> = mvar_set.into_iter().collect();
+            remaining.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut binders: Vec<(FVarId, Name, Expr, BinderInfo)> = Vec::new();
+            let mut abstracted_fvars: HashSet<FVarId> = HashSet::new();
+            while !remaining.is_empty() {
+                self.tick()?;
+                let mut next_remaining = Vec::new();
+                let mut progressed = false;
+                for id in remaining {
+                    self.tick()?;
+                    if self.txn.mvars.get_decl(&id).is_some() {
+                        return Ok(None);
+                    }
+                    let Some(decl) = trial.txn.mvars.get_decl(&id).cloned() else {
+                        return Ok(None);
+                    };
+                    let is_instance = trial.instance_goals.contains(&id);
+                    if (decl.kind == MetavarKind::SyntheticOpaque && !is_instance)
+                        || decl.delayed.is_some()
+                    {
+                        return Ok(None);
+                    }
+                    let mvar_type = trial.instantiate(&decl.type_)?;
+                    if mvar_type.has_level_mvar() {
+                        return Ok(None);
+                    }
+                    if mvar_type.has_expr_mvar() {
+                        next_remaining.push(id);
+                        continue;
+                    }
+                    if !collect_expr_fvars(&[&mvar_type]).iter().all(|fvar| {
+                        self.txn.lctx.find(fvar).is_some() || abstracted_fvars.contains(fvar)
+                    }) {
+                        return Ok(None);
+                    }
+                    let binder_info = if is_instance {
+                        BinderInfo::InstImplicit
+                    } else {
+                        BinderInfo::Implicit
+                    };
+                    let fresh = FVarId(trial.fresh_name()?);
+                    if trial
+                        .txn
+                        .assign_mvar(
+                            id,
+                            Expr::fvar(fresh.clone()),
+                            AssignmentJustification::Tactic {
+                                tactic_name: Name::from_components(["simp_abstract_mvars"]),
+                            },
+                        )
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    abstracted_fvars.insert(fresh.clone());
+                    binders.push((fresh, decl.user_name, mvar_type, binder_info));
+                    progressed = true;
+                }
+                if !progressed {
                     return Ok(None);
                 }
-                let Some(decl) = trial.txn.mvars.get_decl(&id).cloned() else {
-                    return Ok(None);
-                };
-                if decl.kind == MetavarKind::SyntheticOpaque || decl.delayed.is_some() {
-                    return Ok(None);
-                }
-                let mvar_type = trial.instantiate(&decl.type_)?;
-                if mvar_type.has_expr_mvar() || mvar_type.has_level_mvar() {
-                    return Ok(None);
-                }
-                if !collect_expr_fvars(&[&mvar_type])
-                    .iter()
-                    .all(|fvar| self.txn.lctx.find(fvar).is_some())
-                {
-                    return Ok(None);
-                }
-                let fresh = FVarId(trial.fresh_name()?);
-                if trial
-                    .txn
-                    .assign_mvar(
-                        id,
-                        Expr::fvar(fresh.clone()),
-                        AssignmentJustification::Tactic {
-                            tactic_name: Name::from_components(["simp_abstract_mvars"]),
-                        },
-                    )
-                    .is_err()
-                {
-                    return Ok(None);
-                }
-                binders.push((fresh, decl.user_name, mvar_type));
+                remaining = next_remaining;
             }
             let mut value = trial.instantiate(&term.value)?;
             let mut type_ = trial.instantiate(&term.type_)?;
-            for (fresh, user_name, mvar_type) in binders.into_iter().rev() {
+            for (fresh, user_name, mvar_type, binder_info) in binders.into_iter().rev() {
                 let Ok(abs_val) = value.abstract_fvar(&fresh, 0) else {
                     return Ok(None);
                 };
                 let Ok(abs_ty) = type_.abstract_fvar(&fresh, 0) else {
                     return Ok(None);
                 };
-                value = Expr::lam(
-                    user_name.clone(),
-                    mvar_type.clone(),
-                    abs_val,
-                    BinderInfo::Implicit,
-                );
-                type_ = Expr::forall_e(user_name, mvar_type, abs_ty, BinderInfo::Implicit);
+                value = Expr::lam(user_name.clone(), mvar_type.clone(), abs_val, binder_info);
+                type_ = Expr::forall_e(user_name, mvar_type, abs_ty, binder_info);
             }
             if value.has_expr_mvar()
                 || value.has_level_mvar()
@@ -936,7 +979,12 @@ impl Context {
         if matches!(
             rule,
             SimpRule::Discharger(_) | SimpRule::LocalAssumption | SimpRule::SetBoundary(_)
-        ) {
+        ) || rule.is_cleared_local()
+            || matches!(
+                rule,
+                SimpRule::Local(id) if self.simp_excluded_local.as_ref() == Some(id)
+            )
+        {
             return Ok(false);
         }
         let Some(type_) = self.registered_simp_type(rule)? else {
@@ -965,7 +1013,12 @@ impl Context {
         if matches!(
             rule,
             SimpRule::Discharger(_) | SimpRule::LocalAssumption | SimpRule::SetBoundary(_)
-        ) {
+        ) || rule.is_cleared_local()
+            || matches!(
+                rule,
+                SimpRule::Local(id) if self.simp_excluded_local.as_ref() == Some(id)
+            )
+        {
             return Ok(false);
         }
         let SimpRule::Global(entry) = rule else {
@@ -1048,7 +1101,8 @@ impl Context {
         if matches!(
             rule,
             SimpRule::Discharger(_) | SimpRule::LocalAssumption | SimpRule::SetBoundary(_)
-        ) {
+        ) || rule.is_cleared_local()
+        {
             return false;
         }
         if matches!(
@@ -1221,6 +1275,105 @@ impl Context {
             key.args.clear();
         }
         key
+    }
+
+    /// If `rule` is an unquantified local or explicit equality/iff/negation/fact
+    /// whose rewrite LHS is a bare non-let, non-proof `FVarId` (e.g. `h : a = -1`),
+    /// return that `FVarId` so `PostRuleIndex::by_fvar` avoids trying `rule` on
+    /// every unrelated subterm in `post_index.unkeyed`.
+    fn simp_local_fvar_lhs(&self, rule: &SimpRule<'_>) -> Option<FVarId> {
+        let (type_, reverse, allow_bare_prop) = match rule {
+            SimpRule::Local(id) => {
+                let local = self.txn.lctx.find(id)?;
+                (local.type_.clone(), false, true)
+            }
+            SimpRule::Explicit(RewriteRule {
+                preelaborated: Some(pre),
+                reverse,
+                ..
+            }) if self.preelaborated_simp_rule_valid(pre) => {
+                (pre.term.type_.clone(), *reverse, false)
+            }
+            SimpRule::Explicit(RewriteRule {
+                global: None,
+                syntax: Syntax::Ident { val, .. },
+                reverse,
+                ..
+            }) => {
+                if self
+                    .induction_specializations
+                    .iter()
+                    .any(|(raw, _)| raw == val)
+                {
+                    return None;
+                }
+                let local = self.txn.lctx.find_by_user_name(val)?;
+                (local.type_.clone(), *reverse, false)
+            }
+            _ => return None,
+        };
+        let type_ = if type_.has_expr_mvar() {
+            self.txn.mvars.instantiate(&type_)
+        } else {
+            type_
+        };
+        if type_.has_expr_mvar() {
+            return None;
+        }
+        // Only unquantified rules: peel MData and autoParam/optParam, never ForallE.
+        let named = |text: &[&str]| Name::from_components(text.iter().copied());
+        let mut inner = &type_;
+        loop {
+            match inner.node() {
+                ExprNode::MData { expr, .. } => inner = expr,
+                ExprNode::App { .. } => {
+                    let (head, args) = simp_key_spine(inner);
+                    if args.len() == 2
+                        && matches!(head.node(), ExprNode::Const { name, .. }
+                            if *name == named(&["autoParam"]) || *name == named(&["optParam"]))
+                    {
+                        inner = args[0];
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let (head, args) = simp_key_spine(inner);
+        let pattern = match head.node() {
+            ExprNode::Const { name, .. } if *name == named(&["Eq"]) && args.len() == 3 => {
+                if reverse { args[2] } else { args[1] }
+            }
+            ExprNode::Const { name, .. } if *name == named(&["Iff"]) && args.len() == 2 => {
+                if reverse {
+                    args[1]
+                } else {
+                    args[0]
+                }
+            }
+            ExprNode::Const { name, .. }
+                if !reverse && *name == named(&["Not"]) && args.len() == 1 =>
+            {
+                if let Some(lhs) = simp_bool_negated_eq_lhs(&self.txn.env, args[0]) {
+                    lhs
+                } else {
+                    args[0]
+                }
+            }
+            ExprNode::FVar { .. } if allow_bare_prop && !reverse && args.is_empty() => inner,
+            _ => return None,
+        };
+        let pattern = strip_outer_mdata(pattern);
+        if let ExprNode::FVar { id } = pattern.node()
+            && let Some(decl) = self.txn.lctx.find(id)
+            && decl.value.is_none()
+            && simp_type_is_definitely_non_prop(&self.txn.env, &decl.type_)
+        {
+            Some(id.clone())
+        } else {
+            None
+        }
     }
 
     /// Read a registered rule's memoized key in the environment `environment`
@@ -2277,15 +2430,17 @@ impl Context {
         };
         let simpa =
             matches!(keyword, Syntax::Atom { val, .. } if val == "simpa" || val == "simpa!");
+        let simp_all =
+            matches!(keyword, Syntax::Atom { val, .. } if val == "simp_all" || val == "simp_all!");
         let dsimp =
             matches!(keyword, Syntax::Atom { val, .. } if val == "dsimp" || val == "dsimp!");
         let auto_unfold = bang
-            || matches!(keyword, Syntax::Atom { val, .. } if val == "simp!" || val == "dsimp!");
-        if !matches!(keyword, Syntax::Atom { val, .. } if matches!(val.as_str(), "simp" | "simp!" | "dsimp" | "dsimp!" | "simpa" | "simpa!"))
+            || matches!(keyword, Syntax::Atom { val, .. } if val == "simp!" || val == "simp_all!" || val == "dsimp!");
+        if !matches!(keyword, Syntax::Atom { val, .. } if matches!(val.as_str(), "simp" | "simp!" | "simp_all" | "simp_all!" | "dsimp" | "dsimp!" | "simpa" | "simpa!"))
         {
             return Err(error(TacticError::MalformedScript));
         }
-        let mut config = self.simp_config(config, dsimp)?;
+        let mut config = self.simp_config_with_default(config, dsimp, simp_all)?;
         // The pin's bang macros append their setting after the user's config; `simpa!`
         // likewise sets it on the completed context. Even `-autoUnfold` cannot undo `!`.
         config.auto_unfold |= auto_unfold;
@@ -2969,13 +3124,28 @@ impl Context {
         &mut self,
         target: &Expr,
         rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
     ) -> Result<Expr, NatDefinitionElabError> {
         let mut target = target.clone();
         // A registered theorem never unfolds; only definitions take part here.
-        let unfoldable: Vec<_> = rules
-            .iter()
-            .filter(|rule| self.simp_rule_may_unfold(rule))
-            .collect();
+        let unfoldable: Vec<&SimpRule<'_>> = match post_index {
+            Some(pi) if pi.groups.len() == rules.len() => {
+                if pi.premise_unfold_rules.is_empty() {
+                    return Ok(target);
+                }
+                pi.premise_unfold_rules
+                    .iter()
+                    .map(|&idx| &rules[idx])
+                    .collect()
+            }
+            _ => rules
+                .iter()
+                .filter(|rule| self.simp_rule_may_unfold(rule))
+                .collect(),
+        };
+        if unfoldable.is_empty() {
+            return Ok(target);
+        }
         for _ in 0..MAX_SIMPLIFICATION_STEPS {
             let mut changed = false;
             // A registered definition that occurs nowhere in `target` unfolds nothing, and its
@@ -3127,11 +3297,48 @@ impl Context {
         &mut self,
         target: &Expr,
         rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         let index = self.simp_target_index(target)?;
+        let target_rigid_head = simp_strictly_rigid_const_head(&self.txn.env, target);
         for rule in rules {
+            if rule.is_cleared_local()
+                || matches!(
+                    rule,
+                    SimpRule::Local(id) if self.simp_excluded_local.as_ref() == Some(id)
+                )
+            {
+                continue;
+            }
             if !self.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Prove) {
                 continue;
+            }
+            if let SimpRule::Local(id) = rule {
+                let Some(local) = self.txn.lctx.find(id) else {
+                    continue;
+                };
+                let stripped = strip_outer_mdata(&local.type_);
+                // Quantifiers and negations (`Not`/`Ne`) are unconditionally skipped
+                // below (matching `SimpTheorems.preprocess`); skip before running
+                // `simp_premise_target` over every unfoldable definition.
+                if matches!(stripped.node(), ExprNode::ForallE { .. }) {
+                    continue;
+                }
+                let (lhead, largs) = simp_key_spine(stripped);
+                if let ExprNode::Const { name, .. } = lhead.node() {
+                    if (*name == Name::from_components(["Not"]) && largs.len() == 1)
+                        || (*name == Name::from_components(["Ne"]) && largs.len() == 3)
+                    {
+                        continue;
+                    }
+                    if *name != Name::from_components(["And"])
+                        && let Some(t_head) = target_rigid_head
+                        && simp_strictly_rigid_const_head(&self.txn.env, stripped)
+                            .is_some_and(|s_head| s_head != t_head)
+                    {
+                        continue;
+                    }
+                }
             }
             if let SimpRule::Global(entry) = rule
                 && let Some(info) = self
@@ -3160,7 +3367,7 @@ impl Context {
                 .unwrap_or_else(|| vec![selected]);
             for selected in candidates {
                 self.tick()?;
-                let type_ = self.simp_premise_target(&selected.type_, rules)?;
+                let type_ = self.simp_premise_target(&selected.type_, rules, post_index)?;
                 let reduced = self.whnf_with_transparency(
                     &type_,
                     UnificationTransparency::Abbreviations,
@@ -3205,6 +3412,7 @@ impl Context {
         target: &Expr,
         rules: &[SimpRule<'_>],
         post_index: Option<&PostRuleIndex>,
+        mut failed_discharges: Option<FailedDischargeCache<'_>>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         if let Some(body) = rules.iter().find_map(|rule| match rule {
             SimpRule::Discharger(body) => Some(*body),
@@ -3214,7 +3422,7 @@ impl Context {
             // a failing custom script cannot fall back to selected simp facts.
             return self.simp_tactic_discharge(body, target);
         }
-        let target = self.simp_premise_target(target, rules)?;
+        let target = self.simp_premise_target(target, rules, post_index)?;
         if rules
             .iter()
             .any(|rule| matches!(rule, SimpRule::LocalAssumption))
@@ -3222,7 +3430,7 @@ impl Context {
         {
             return Ok(Some(value));
         }
-        if let Some(value) = self.simp_selected_proof(&target, rules)? {
+        if let Some(value) = self.simp_selected_proof(&target, rules, post_index)? {
             return Ok(Some(value));
         }
         let goal = ProofGoal {
@@ -3238,10 +3446,49 @@ impl Context {
         if rules.is_empty() {
             return Ok(None);
         }
+        // Mirror Lean 4's default `maxDischargeDepth = 2` (`Simp/Rewrite.lean:40`):
+        // allow up to 2 levels of recursive premise discharging (e.g.
+        // `Int.mul_ediv_cancel_left` -> `Int.ne_of_gt` -> local `0 < b`).
+        const MAX_DEFAULT_DISCHARGE_DEPTH: usize = 2;
+        if self.simp_premise_depth >= MAX_DEFAULT_DISCHARGE_DEPTH {
+            return Ok(None);
+        }
+        let saved_depth = self.simp_premise_depth;
+        let ground = !goal.target.has_expr_mvar()
+            && !goal.target.has_level_mvar()
+            && !goal.target.has_loose_bvars();
+        if ground
+            && let Some((ref map, scope)) = failed_discharges
+            && map
+                .get(&(scope, goal.target.clone()))
+                .is_some_and(|&d| d <= saved_depth)
+        {
+            return Ok(None);
+        }
+        self.simp_premise_depth = saved_depth + 1;
         let original = self.rewrite_trial();
-        let value = self.rewrite_simp_premise(&goal.target, rules, post_index)?;
+        let value = self.rewrite_simp_premise(
+            &goal.target,
+            rules,
+            post_index,
+            failed_discharges
+                .as_mut()
+                .map(|(map, scope)| (&mut **map, *scope)),
+        );
+        self.simp_premise_depth = saved_depth;
+        let value = value?;
         if value.is_none() {
             self.restore_simp_trial(original);
+            if ground && let Some((map, scope)) = failed_discharges {
+                let key = (scope, goal.target);
+                if let Some(prev) = map.get_mut(&key) {
+                    if saved_depth < *prev {
+                        *prev = saved_depth;
+                    }
+                } else if map.len() < 4096 {
+                    map.insert(key, saved_depth);
+                }
+            }
         }
         Ok(value)
     }
@@ -3389,6 +3636,28 @@ impl Context {
         &mut self,
         rules: &[SimpRule<'_>],
     ) -> Result<PostRuleIndex, NatDefinitionElabError> {
+        let mut local_locations: HashMap<usize, LocalRuleLocation> = HashMap::new();
+        let mut local_permutes: HashSet<usize> = HashSet::new();
+        let mut global_permute = rules
+            .iter()
+            .any(|rule| matches!(rule, SimpRule::SetBoundary(_)));
+        let permute = self.simp_rules_permute(rules)?;
+        if permute && !global_permute {
+            let mut non_local_perm = false;
+            for (idx, rule) in rules.iter().enumerate() {
+                if rule.is_cleared_local() {
+                    continue;
+                }
+                if matches!(rule, SimpRule::Local(_)) {
+                    if self.simp_rules_permute(std::slice::from_ref(rule))? {
+                        local_permutes.insert(idx);
+                    }
+                } else if !non_local_perm && self.simp_rules_permute(std::slice::from_ref(rule))? {
+                    non_local_perm = true;
+                }
+            }
+            global_permute = non_local_perm;
+        }
         let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
             failure(SourceInferenceError::Unification(Box::new(
                 UnificationError::Reducibility(error),
@@ -3396,17 +3665,25 @@ impl Context {
         })?;
         let environment = simp_key_environment(&self.txn.env);
         let mut by_head: HashMap<Name, Vec<(usize, SimpKey)>> = HashMap::new();
+        let mut by_fvar: HashMap<FVarId, Vec<usize>> = HashMap::new();
         let mut unkeyed: Vec<(usize, usize)> = Vec::new();
         let mut unfold_rules = Vec::new();
+        let mut premise_unfold_rules = Vec::new();
         let mut procedure_rules = Vec::new();
         let mut pre_theorems: Vec<(usize, Option<SimpKey>)> = Vec::new();
         let mut conditionals: Vec<(bool, bool)> = Vec::new();
+        let mut conditional_rules: Vec<usize> = Vec::new();
+        let mut conditional_selections = conditional::Selections::default();
+        let mut unfold_def_names: HashSet<Name> = HashSet::new();
         let mut has_decide = false;
         let mut has_auto_unfold = false;
         let mut groups = Vec::with_capacity(rules.len());
         let mut group = 0usize;
         for (idx, rule) in rules.iter().enumerate() {
             groups.push(group);
+            if self.simp_rule_may_unfold(rule) {
+                premise_unfold_rules.push(idx);
+            }
             if matches!(rule, SimpRule::SetBoundary(_)) {
                 group += 1;
                 continue;
@@ -3416,9 +3693,43 @@ impl Context {
             }
             if let SimpRule::Conditional { ite, dite, .. } = rule {
                 conditionals.push((*ite, *dite));
+                conditional_rules.push(idx);
                 continue;
             }
+            if let SimpRule::Explicit(explicit) = rule
+                && !explicit.reverse
+            {
+                if let Some(name) = &explicit.global
+                    && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(name)
+                    && def.safety == DefinitionSafety::Safe
+                {
+                    unfold_def_names.insert(name.clone());
+                } else if let Syntax::Ident { val, .. } = explicit.syntax
+                    && self.txn.lctx.find_by_user_name(val).is_none()
+                    && let Some(resolved) = self.resolve_source_name(val)?
+                    && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&resolved)
+                    && def.safety == DefinitionSafety::Safe
+                {
+                    unfold_def_names.insert(resolved);
+                }
+            }
             if !rule.post() {
+                if self.simp_rule_may_unfold(rule)
+                    && !matches!(rule, SimpRule::Global(entry) if !self.txn.env.contains(&entry.declaration))
+                {
+                    match self.simp_unfold_selection_for_rule(rule)? {
+                        Some(unfold::Selection::Global(definition)) => {
+                            unfold_def_names.insert(definition.base.name.clone());
+                            conditional_selections
+                                .definitions
+                                .insert(definition.base.name.clone(), definition);
+                        }
+                        Some(unfold::Selection::Local(id, value)) => {
+                            conditional_selections.locals.insert(id, value);
+                        }
+                        Some(unfold::Selection::Automatic(_)) | None => {}
+                    }
+                }
                 let key = if let Some(entry) = simp_rule_entry(rule) {
                     self.with_simp_key(&entry, &environment, &table, SimpKeySide::Rewrite, |key| {
                         key.cloned()
@@ -3442,18 +3753,33 @@ impl Context {
                     has_auto_unfold = true;
                     continue;
                 }
-                SimpRule::Explicit(explicit)
-                    if explicit.preelaborated.is_none()
-                        && self
-                            .simp_unfold_selection_for_term(explicit.syntax, explicit.reverse)?
-                            .is_some() =>
-                {
-                    unfold_rules.push(idx);
-                    continue;
+                SimpRule::Explicit(explicit) if explicit.preelaborated.is_none() => {
+                    if let Some(selection) =
+                        self.simp_unfold_selection_for_term(explicit.syntax, explicit.reverse)?
+                    {
+                        match selection {
+                            unfold::Selection::Global(definition) => {
+                                unfold_def_names.insert(definition.base.name.clone());
+                                conditional_selections
+                                    .definitions
+                                    .insert(definition.base.name.clone(), definition);
+                            }
+                            unfold::Selection::Local(id, value) => {
+                                conditional_selections.locals.insert(id, value);
+                            }
+                            unfold::Selection::Automatic(_) => {}
+                        }
+                        unfold_rules.push(idx);
+                        continue;
+                    }
                 }
                 SimpRule::Global(entry) if entry.proof.is_none() && !entry.reverse => {
                     match self.txn.env.find(&entry.declaration) {
                         Some(ConstantInfo::Defn(def)) if def.safety == DefinitionSafety::Safe => {
+                            unfold_def_names.insert(entry.declaration.clone());
+                            conditional_selections
+                                .definitions
+                                .insert(def.base.name.clone(), def.clone());
                             unfold_rules.push(idx);
                             continue;
                         }
@@ -3484,25 +3810,166 @@ impl Context {
             } else {
                 None
             };
+            if rule.is_cleared_local() {
+                continue;
+            }
+            let is_local = matches!(rule, SimpRule::Local(_));
             match key {
-                Some(key) => by_head
-                    .entry(key.head.clone())
-                    .or_default()
-                    .push((idx, key)),
-                None => unkeyed.push((idx, self.simp_rule_flexible_arity(rule, &table))),
+                Some(key) => {
+                    if is_local {
+                        local_locations.insert(idx, LocalRuleLocation::Head(key.head.clone()));
+                    }
+                    by_head
+                        .entry(key.head.clone())
+                        .or_default()
+                        .push((idx, key));
+                }
+                None => {
+                    if let Some(fvar_id) = self.simp_local_fvar_lhs(rule) {
+                        if is_local {
+                            local_locations.insert(idx, LocalRuleLocation::FVar(fvar_id.clone()));
+                        }
+                        by_fvar.entry(fvar_id).or_default().push(idx);
+                    } else {
+                        if is_local {
+                            local_locations.insert(idx, LocalRuleLocation::Unkeyed);
+                        }
+                        unkeyed.push((idx, self.simp_rule_flexible_arity(rule, &table)));
+                    }
+                }
             }
         }
         Ok(PostRuleIndex {
+            permute,
+            global_permute,
             by_head,
+            by_fvar,
             unkeyed,
             unfold_rules,
+            premise_unfold_rules,
             procedure_rules,
             pre_theorems,
             conditionals,
+            conditional_rules,
+            conditional_selections: Arc::new(conditional_selections),
+            unfold_def_names,
             has_decide,
             has_auto_unfold,
             groups,
+            local_locations,
+            local_permutes,
         })
+    }
+
+    /// Incrementally remove a `SimpRule::Local` slot from `post_index` without
+    /// rebuilding the global `@[simp]` index.
+    pub(super) fn post_index_remove_local(&self, post_index: &mut PostRuleIndex, idx: usize) {
+        if let Some(location) = post_index.local_locations.remove(&idx) {
+            match location {
+                LocalRuleLocation::Head(head) => {
+                    if let Some(entries) = post_index.by_head.get_mut(&head) {
+                        entries.retain(|(i, _)| *i != idx);
+                    }
+                }
+                LocalRuleLocation::FVar(fvar_id) => {
+                    if let Some(entries) = post_index.by_fvar.get_mut(&fvar_id) {
+                        entries.retain(|i| *i != idx);
+                        if entries.is_empty() {
+                            post_index.by_fvar.remove(&fvar_id);
+                        }
+                    }
+                }
+                LocalRuleLocation::Unkeyed => {
+                    post_index.unkeyed.retain(|(i, _)| *i != idx);
+                }
+            }
+        }
+        post_index.local_permutes.remove(&idx);
+        post_index.permute = post_index.global_permute || !post_index.local_permutes.is_empty();
+    }
+
+    /// Incrementally re-index a single remapped `SimpRule::Local` slot in
+    /// `post_index` (in the current `self.txn.lctx`) without rebuilding the
+    /// global `@[simp]` index.
+    pub(super) fn post_index_update_local(
+        &mut self,
+        post_index: &mut PostRuleIndex,
+        idx: usize,
+        rule: &SimpRule<'_>,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.post_index_remove_local(post_index, idx);
+        if rule.is_cleared_local() {
+            return Ok(());
+        }
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        match self.simp_local_rule_key(rule, &table, SimpKeySide::Rewrite) {
+            Some(key) => {
+                let head = key.head.clone();
+                let entries = post_index.by_head.entry(head.clone()).or_default();
+                let pos = entries.partition_point(|(i, _)| *i < idx);
+                entries.insert(pos, (idx, key));
+                post_index
+                    .local_locations
+                    .insert(idx, LocalRuleLocation::Head(head));
+            }
+            None => {
+                if let Some(fvar_id) = self.simp_local_fvar_lhs(rule) {
+                    let entries = post_index.by_fvar.entry(fvar_id.clone()).or_default();
+                    let pos = entries.partition_point(|i| *i < idx);
+                    entries.insert(pos, idx);
+                    post_index
+                        .local_locations
+                        .insert(idx, LocalRuleLocation::FVar(fvar_id));
+                } else {
+                    let arity = self.simp_rule_flexible_arity(rule, &table);
+                    let pos = post_index.unkeyed.partition_point(|(i, _)| *i < idx);
+                    post_index.unkeyed.insert(pos, (idx, arity));
+                    post_index
+                        .local_locations
+                        .insert(idx, LocalRuleLocation::Unkeyed);
+                }
+            }
+        }
+        if self.simp_rules_permute(std::slice::from_ref(rule))? {
+            post_index.local_permutes.insert(idx);
+        }
+        post_index.permute = post_index.global_permute || !post_index.local_permutes.is_empty();
+        Ok(())
+    }
+
+    fn simp_pre_may_apply_kind(
+        &mut self,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: &PostRuleIndex,
+        target_index: Option<&SimpTargetIndex>,
+    ) -> Result<PreMayApply, NatDefinitionElabError> {
+        let pre_theorem_may_apply = match target_index {
+            None => !post_index.pre_theorems.is_empty(),
+            Some(index) => post_index
+                .pre_theorems
+                .iter()
+                .any(|(_, key)| key.as_ref().is_none_or(|key| index.admits(key))),
+        };
+        if pre_theorem_may_apply {
+            return Ok(PreMayApply::Full);
+        }
+        for &(ite, dite) in &post_index.conditionals {
+            if self.simp_target_may_contain_conditional_indexed(
+                target,
+                rules,
+                Some(post_index),
+                ite,
+                dite,
+            )? {
+                return Ok(PreMayApply::ConditionalOnly);
+            }
+        }
+        Ok(PreMayApply::None)
     }
 
     fn simp_pre_may_apply(
@@ -3512,20 +3979,59 @@ impl Context {
         post_index: &PostRuleIndex,
         target_index: Option<&SimpTargetIndex>,
     ) -> Result<bool, NatDefinitionElabError> {
-        for &(ite, dite) in &post_index.conditionals {
-            if self.simp_target_may_contain_conditional(target, rules, ite, dite)? {
-                return Ok(true);
-            }
-        }
-        let Some(index) = target_index else {
-            return Ok(!post_index.pre_theorems.is_empty());
+        Ok(
+            self.simp_pre_may_apply_kind(target, rules, post_index, target_index)?
+                != PreMayApply::None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simp_pre_goal_step(
+        &mut self,
+        goal: &ProofGoal,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        premise_rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+        pre_index: Option<&SimpTargetIndex>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<Option<SimpTargetStep>, NatDefinitionElabError> {
+        let premise_index = post_index.filter(|pi| pi.groups.len() == premise_rules.len());
+        let pre_kind = match post_index {
+            Some(pi) => self.simp_pre_may_apply_kind(target, rules, pi, pre_index)?,
+            None => PreMayApply::Full,
         };
-        for (_, key) in &post_index.pre_theorems {
-            if key.as_ref().is_none_or(|key| index.admits(key)) {
-                return Ok(true);
+        match pre_kind {
+            PreMayApply::None => Ok(None),
+            PreMayApply::ConditionalOnly => {
+                let pi = post_index.expect("ConditionalOnly requires post_index");
+                for &idx in &pi.conditional_rules {
+                    let rule = &rules[idx];
+                    self.tick()?;
+                    let mut trial = Box::new(self.rewrite_trial());
+                    let hit = trial.simp_step_indexed(
+                        goal,
+                        rule,
+                        premise_rules,
+                        None,
+                        false,
+                        premise_index,
+                        no_match.as_deref_mut(),
+                    );
+                    self.charge_rewrite_trial(&trial);
+                    if let Some((step, _)) = hit? {
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        *self = *trial;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        return Ok(Some((idx, step)));
+                    }
+                }
+                Ok(None)
             }
+            PreMayApply::Full => self.simp_pre_rewrite(rules, target, |this, rule| {
+                this.simp_step_indexed(goal, rule, premise_rules, None, false, premise_index, None)
+            }),
         }
-        Ok(false)
     }
 
     /// Node-first post-order dispatch over closed visited nodes of `expr`,
@@ -3641,6 +4147,11 @@ impl Context {
                 if !visited.insert((term.allocation_identity(), prefix_only)) {
                     continue;
                 }
+                if !term.has_loose_bvars()
+                    && fixed_point_nodes.is_some_and(|frozen| frozen.contains(term))
+                {
+                    continue;
+                }
                 if let Some(cache) = no_match.as_deref()
                     && cache.contains(scope_id, term, prefix_only)
                 {
@@ -3727,6 +4238,25 @@ impl Context {
                     candidates.push((rule_idx, None));
                 }
             }
+            if !post_index.by_fvar.is_empty() {
+                match simp_term_fvar_match_kind(&self.txn.env, &table, &self.txn.lctx, term) {
+                    FVarMatchKind::Exact(id) => {
+                        if let Some(bucket) = post_index.by_fvar.get(id) {
+                            for &rule_idx in bucket {
+                                candidates.push((rule_idx, None));
+                            }
+                        }
+                    }
+                    FVarMatchKind::None => {}
+                    FVarMatchKind::Any => {
+                        for bucket in post_index.by_fvar.values() {
+                            for &rule_idx in bucket {
+                                candidates.push((rule_idx, None));
+                            }
+                        }
+                    }
+                }
+            }
             for head in root_apps.keys() {
                 if let Some(bucket) = post_index.by_head.get(head) {
                     for (rule_idx, key) in bucket {
@@ -3777,6 +4307,14 @@ impl Context {
             let mut chosen: Option<ChosenNodeMatch> = None;
             for &(rule_idx, cand_key) in &candidates {
                 let rule = &rules[rule_idx];
+                if rule.is_cleared_local()
+                    || matches!(
+                        rule,
+                        SimpRule::Local(id) if self.simp_excluded_local.as_ref() == Some(id)
+                    )
+                {
+                    continue;
+                }
                 let rule_group = post_index.groups[rule_idx];
                 let rule_priority = match rule {
                     SimpRule::Global(entry) => entry.priority,
@@ -3807,12 +4345,16 @@ impl Context {
                 let mut trial = Box::new(self.rewrite_trial());
                 let matched = (|| {
                     let rule_term = trial.selected_simp_term(rule)?;
+                    let failed_discharges = no_match
+                        .as_deref_mut()
+                        .map(|cache| (&mut cache.failed_discharges, scope_id));
                     let Some(found) = trial.instantiate_simp_rule_at_node(
                         rule_term,
                         term,
                         rule.reverse(),
                         premise_rules,
                         (!premise_rules.is_empty()).then_some(post_index),
+                        failed_discharges,
                     )?
                     else {
                         return Ok(None);
@@ -3838,7 +4380,7 @@ impl Context {
                     let spent = self.txn.budget.heartbeats_consumed;
                     *self = *trial;
                     self.txn.budget.heartbeats_consumed = spent;
-                    return Ok(NodeFirstExpr::Matched(hit.0, hit.1, hit.2));
+                    return Ok(NodeFirstExpr::Matched(hit.0, hit.1, hit.2, Some(rule_idx)));
                 }
                 let earlier = match &chosen {
                     None => true,
@@ -3859,11 +4401,16 @@ impl Context {
                     chosen = Some((trial, rule_idx, rule_group, rule_priority, hit, place));
                 }
             }
-            if let Some((winner, _, _, _, (evidence, occurrence, reverse), _)) = chosen {
+            if let Some((winner, chosen_idx, _, _, (evidence, occurrence, reverse), _)) = chosen {
                 let spent = self.txn.budget.heartbeats_consumed;
                 *self = *winner;
                 self.txn.budget.heartbeats_consumed = spent;
-                return Ok(NodeFirstExpr::Matched(evidence, occurrence, reverse));
+                return Ok(NodeFirstExpr::Matched(
+                    evidence,
+                    occurrence,
+                    reverse,
+                    Some(chosen_idx),
+                ));
             }
             if let Some(cache) = no_match.as_deref_mut() {
                 cache.insert(scope_id, term.clone(), prefix_only);
@@ -3907,15 +4454,64 @@ impl Context {
                 continue;
             }
             // Expanding a definition can hide the left side of a higher
-            // priority rewrite under a stuck recursor. Use the ordered
-            // traversal when an earlier theorem targets this same head.
+            // priority rewrite under a stuck recursor. Try any earlier
+            // same-head theorems (such as the definition's own pattern
+            // equations) directly before unfolding, rather than demoting both
+            // below post-order child rewrites (which would rewrite e.g.
+            // `Int.negSucc n` inside `Int.not (Int.negSucc n)` before `Int.not`
+            // reduces, diverging from Lean 4's `visitPreContinue`).
             if let Some(entry) = simp_rule_entry(rule)
-                && post_index
-                    .by_head
-                    .get(&entry.declaration)
-                    .is_some_and(|theorems| theorems.iter().any(|(i, _)| *i < idx))
+                && let Some(theorems) = post_index.by_head.get(&entry.declaration)
             {
-                return Ok(NodeFirstStep::FallbackFull);
+                let mut earlier: Vec<(usize, &SimpKey)> = theorems
+                    .iter()
+                    .filter(|(i, _)| *i < idx)
+                    .map(|(i, key)| (*i, key))
+                    .collect();
+                if !earlier.is_empty() {
+                    if fixed_point_nodes.is_some_and(|frozen| !frozen.is_empty()) {
+                        return Ok(NodeFirstStep::FallbackFull);
+                    }
+                    if earlier.len() > 1 {
+                        let priority_of = |i: usize| match &rules[i] {
+                            SimpRule::Global(entry) => entry.priority,
+                            _ => 1000,
+                        };
+                        earlier.sort_unstable_by(|&(a_idx, a_key), &(b_idx, b_key)| {
+                            post_index.groups[a_idx]
+                                .cmp(&post_index.groups[b_idx])
+                                .then_with(|| priority_of(b_idx).cmp(&priority_of(a_idx)))
+                                .then_with(|| a_key.discr_cmp(b_key))
+                                .then_with(|| a_idx.cmp(&b_idx))
+                        });
+                        earlier.dedup_by_key(|(i, _)| *i);
+                    }
+                    for (rule_idx, _) in earlier {
+                        let earlier_rule = &rules[rule_idx];
+                        if !self.simp_rule_admitted(
+                            earlier_rule,
+                            target_index,
+                            SimpKeySide::Rewrite,
+                        ) || self.simp_definition_absent(earlier_rule, target_index)
+                        {
+                            continue;
+                        }
+                        self.tick()?;
+                        let mut trial = Box::new(self.rewrite_trial());
+                        let hit =
+                            trial.simp_step(goal, earlier_rule, premise_rules, target_index, false);
+                        self.charge_rewrite_trial(&trial);
+                        if let Some(((next_goal, child), _)) = hit? {
+                            let spent = self.txn.budget.heartbeats_consumed;
+                            *self = *trial;
+                            self.txn.budget.heartbeats_consumed = spent;
+                            if let Some(tag) = self.goal_tags.get(&goal.id).cloned() {
+                                self.goal_tags.entry(next_goal.id.clone()).or_insert(tag);
+                            }
+                            return Ok(NodeFirstStep::Matched(next_goal, child, None));
+                        }
+                    }
+                }
             }
             if !self.simp_rule_may_rewrite(rule, target)? {
                 continue;
@@ -3945,7 +4541,7 @@ impl Context {
         );
         self.charge_rewrite_trial(&trial);
         match hit? {
-            NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
                 let replacement = trial
                     .whnf(&evidence.type_)
                     .ok()
@@ -3990,7 +4586,7 @@ impl Context {
         );
         self.charge_rewrite_trial(&binder_trial);
         match binder_hit? {
-            NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
                 match binder_trial.rewrite_transport(goal, evidence, &occurrence, reverse, false) {
                     Ok((next_goal, value)) => {
                         self.charge_rewrite_trial(&binder_trial);
@@ -4021,166 +4617,206 @@ impl Context {
         target: &Expr,
         rules: &[SimpRule<'_>],
         post_index: Option<&PostRuleIndex>,
+        mut caller_failed_discharges: Option<FailedDischargeCache<'_>>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         let (root, mut goal) = self.proof_goal(target.clone())?;
         let mut parents = Vec::new();
         let mut history = vec![target.clone()];
         let mut step_rewrites: Vec<Option<(Expr, Expr)>> = Vec::new();
         let mut fixed_point_nodes: HashSet<Expr> = HashSet::new();
-        let permute = self.simp_rules_permute(rules)?;
+        let permute = match post_index {
+            Some(pi) => pi.permute,
+            None => self.simp_rules_permute(rules)?,
+        };
         let mut no_match = self
             .simp_can_cache_no_match(&goal.lctx, rules)?
             .then(SimpNoMatchCache::default);
-        let mut cached_lctx_len = goal.lctx.len();
-        loop {
-            self.tick()?;
-            self.txn.lctx = goal.lctx.clone();
-            if goal.lctx.len() != cached_lctx_len {
-                if let Some(cache) = no_match.as_mut() {
-                    cache.clear();
-                }
-                fixed_point_nodes.clear();
-                cached_lctx_len = goal.lctx.len();
-            }
-            let target = self.instantiate(&goal.target)?;
-            let pre_index = if post_index.is_some() {
-                self.simp_visited_target_index(&target)?
-            } else {
-                None
-            };
-            let run_pre = match post_index {
-                Some(pi) => self.simp_pre_may_apply(&target, rules, pi, pre_index.as_ref())?,
-                None => true,
-            };
-            let pre = if run_pre {
-                self.simp_pre_rewrite(rules, &target, |this, rule| {
-                    this.simp_step(&goal, rule, &[], None, false)
-                })?
-            } else {
-                None
-            };
-            let mut step_rewrite = None;
-            let transition = if pre.is_some() {
-                pre
-            } else {
-                let index = match pre_index {
-                    Some(idx) => Some(idx),
-                    None => self.simp_visited_target_index(&target)?,
-                };
-                let (node_hit, procedures_only) = if let Some(pi) = post_index {
-                    match self.simp_post_node_first_step(
-                        &goal,
-                        &target,
-                        rules,
-                        &[],
-                        pi,
-                        index.as_ref(),
-                        permute,
-                        no_match.as_mut(),
-                        Some(&fixed_point_nodes),
-                    )? {
-                        NodeFirstStep::Matched(next_goal, value, rw) => {
-                            step_rewrite = rw;
-                            (Some((0, (next_goal, value))), false)
-                        }
-                        NodeFirstStep::NoTheoremMatch => (None, true),
-                        NodeFirstStep::FallbackFull => (None, false),
-                    }
-                } else {
-                    (None, false)
-                };
-                match node_hit {
-                    Some(hit) => Some(hit),
-                    None if procedures_only => {
-                        let pi = post_index.expect("procedures_only requires post_index");
-                        if pi.procedure_rules.is_empty() {
-                            None
-                        } else {
-                            let proc_rules: Vec<SimpRule<'_>> = pi
-                                .procedure_rules
-                                .iter()
-                                .map(|&i| rules[i].clone())
-                                .collect();
-                            self.simp_first_rewrite(
-                                &proc_rules,
-                                permute,
-                                Some(&target),
-                                |_, _| Ok(true),
-                                |this, rule| {
-                                    this.simp_step(&goal, rule, &[], index.as_ref(), false)
-                                },
-                            )?
-                        }
-                    }
-                    None => self.simp_first_rewrite(
-                        rules,
-                        permute,
-                        Some(&target),
-                        |this, rule| {
-                            Ok(rule.post()
-                                && this.simp_rule_admitted(
-                                    rule,
-                                    index.as_ref(),
-                                    SimpKeySide::Rewrite,
-                                )
-                                && !this.simp_definition_absent(rule, index.as_ref()))
-                        },
-                        |this, rule| this.simp_step(&goal, rule, &[], index.as_ref(), false),
-                    )?,
-                }
-            };
-            if let Some((_, (next_goal, value))) = transition {
-                if parents.len() >= MAX_SIMPLIFICATION_STEPS {
-                    return Err(failure(SourceInferenceError::ResourceLimit));
-                }
-                let next_target = self.instantiate(&next_goal.target)?;
-                let mut cycle_index = None;
-                for (idx, previous) in history.iter().enumerate() {
-                    self.tick()?;
-                    if self.rewrite_same(previous, &next_target)? {
-                        cycle_index = Some(idx);
-                        break;
-                    }
-                }
-                if let Some(idx) = cycle_index {
-                    if let Some(frozen) =
-                        simp_proper_subterm_fixed_point(&step_rewrites, idx, step_rewrite.as_ref())
-                        && fixed_point_nodes.insert(frozen)
-                    {
-                        if let Some(cache) = no_match.as_mut() {
-                            cache.clear();
-                        }
-                        history.truncate(idx + 1);
-                        step_rewrites.truncate(idx);
-                        parents.push((goal, value));
-                        goal = next_goal;
-                        continue;
-                    }
-                    return Err(error(TacticError::SimplificationCycle));
-                }
-                step_rewrites.push(step_rewrite);
-                history.push(next_target);
-                parents.push((goal, value));
-                goal = next_goal;
-                continue;
-            }
-            if parents.is_empty() {
-                return Ok(None);
-            }
-            let value = match self.simp_selected_proof(&goal.target, rules)? {
-                Some(value) => Some(value),
-                None => self.simp_reflexivity(&goal, rules)?,
-            };
-            let Some(value) = value else {
-                return Ok(None);
-            };
-            self.close_proof_goal(goal, value)?;
-            while let Some((parent, value)) = parents.pop() {
-                self.tick()?;
-                self.close_proof_goal(parent, value)?;
-            }
-            return Ok(Some(self.instantiate(&root)?));
+        let mut swapped_failed = false;
+        if let (Some(cache), Some((caller_map, 0))) =
+            (no_match.as_mut(), caller_failed_discharges.as_mut())
+        {
+            std::mem::swap(&mut cache.failed_discharges, caller_map);
+            swapped_failed = true;
         }
+        let inner_premises: &[SimpRule<'_>] = if self.simp_premise_depth < 2 {
+            rules
+        } else {
+            &[]
+        };
+        let mut cached_lctx_len = goal.lctx.len();
+        let result = (|| -> Result<Option<Expr>, NatDefinitionElabError> {
+            loop {
+                self.tick()?;
+                self.txn.lctx = goal.lctx.clone();
+                if goal.lctx.len() != cached_lctx_len {
+                    if swapped_failed
+                        && let (Some(cache), Some((caller_map, 0))) =
+                            (no_match.as_mut(), caller_failed_discharges.as_mut())
+                    {
+                        std::mem::swap(&mut cache.failed_discharges, caller_map);
+                        swapped_failed = false;
+                    }
+                    if let Some(cache) = no_match.as_mut() {
+                        cache.clear();
+                    }
+                    fixed_point_nodes.clear();
+                    cached_lctx_len = goal.lctx.len();
+                }
+                let target = self.instantiate(&goal.target)?;
+                let pre_index = if post_index.is_some() {
+                    self.simp_visited_target_index(&target)?
+                } else {
+                    None
+                };
+                let pre = self.simp_pre_goal_step(
+                    &goal,
+                    &target,
+                    rules,
+                    inner_premises,
+                    post_index,
+                    pre_index.as_ref(),
+                    no_match.as_mut(),
+                )?;
+                let mut step_rewrite = None;
+                let transition = if pre.is_some() {
+                    pre
+                } else {
+                    let index = match pre_index {
+                        Some(idx) => Some(idx),
+                        None => self.simp_visited_target_index(&target)?,
+                    };
+                    let (node_hit, procedures_only) = if let Some(pi) = post_index {
+                        match self.simp_post_node_first_step(
+                            &goal,
+                            &target,
+                            rules,
+                            inner_premises,
+                            pi,
+                            index.as_ref(),
+                            permute,
+                            no_match.as_mut(),
+                            Some(&fixed_point_nodes),
+                        )? {
+                            NodeFirstStep::Matched(next_goal, value, rw) => {
+                                step_rewrite = rw;
+                                (Some((0, (next_goal, value))), false)
+                            }
+                            NodeFirstStep::NoTheoremMatch => (None, true),
+                            NodeFirstStep::FallbackFull => (None, false),
+                        }
+                    } else {
+                        (None, false)
+                    };
+                    match node_hit {
+                        Some(hit) => Some(hit),
+                        None if procedures_only => {
+                            let pi = post_index.expect("procedures_only requires post_index");
+                            if pi.procedure_rules.is_empty() {
+                                None
+                            } else {
+                                let proc_rules: Vec<SimpRule<'_>> = pi
+                                    .procedure_rules
+                                    .iter()
+                                    .map(|&i| rules[i].clone())
+                                    .collect();
+                                self.simp_first_rewrite(
+                                    &proc_rules,
+                                    permute,
+                                    Some(&target),
+                                    |_, _| Ok(true),
+                                    |this, rule| {
+                                        this.simp_step(
+                                            &goal,
+                                            rule,
+                                            inner_premises,
+                                            index.as_ref(),
+                                            false,
+                                        )
+                                    },
+                                )?
+                            }
+                        }
+                        None => self.simp_first_rewrite(
+                            rules,
+                            permute,
+                            Some(&target),
+                            |this, rule| {
+                                Ok(rule.post()
+                                    && this.simp_rule_admitted(
+                                        rule,
+                                        index.as_ref(),
+                                        SimpKeySide::Rewrite,
+                                    )
+                                    && !this.simp_definition_absent(rule, index.as_ref()))
+                            },
+                            |this, rule| {
+                                this.simp_step(&goal, rule, inner_premises, index.as_ref(), false)
+                            },
+                        )?,
+                    }
+                };
+                if let Some((_, (next_goal, value))) = transition {
+                    if parents.len() >= MAX_SIMPLIFICATION_STEPS {
+                        return Err(failure(SourceInferenceError::ResourceLimit));
+                    }
+                    let next_target = self.instantiate(&next_goal.target)?;
+                    let mut cycle_index = None;
+                    for (idx, previous) in history.iter().enumerate() {
+                        self.tick()?;
+                        if self.rewrite_same(previous, &next_target)? {
+                            cycle_index = Some(idx);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = cycle_index {
+                        if let Some(frozen) = simp_proper_subterm_fixed_point(
+                            &step_rewrites,
+                            idx,
+                            step_rewrite.as_ref(),
+                        ) && fixed_point_nodes.insert(frozen)
+                        {
+                            if let Some(cache) = no_match.as_mut() {
+                                cache.clear_entries_only();
+                            }
+                            history.truncate(idx + 1);
+                            step_rewrites.truncate(idx);
+                            parents.push((goal, value));
+                            goal = next_goal;
+                            continue;
+                        }
+                        return Err(error(TacticError::SimplificationCycle));
+                    }
+                    step_rewrites.push(step_rewrite);
+                    history.push(next_target);
+                    parents.push((goal, value));
+                    goal = next_goal;
+                    continue;
+                }
+                if parents.is_empty() {
+                    return Ok(None);
+                }
+                let value = match self.simp_selected_proof(&goal.target, rules, post_index)? {
+                    Some(value) => Some(value),
+                    None => self.simp_reflexivity(&goal, rules)?,
+                };
+                let Some(value) = value else {
+                    return Ok(None);
+                };
+                self.close_proof_goal(goal, value)?;
+                while let Some((parent, value)) = parents.pop() {
+                    self.tick()?;
+                    self.close_proof_goal(parent, value)?;
+                }
+                return Ok(Some(self.instantiate(&root)?));
+            }
+        })();
+        if swapped_failed
+            && let (Some(cache), Some((caller_map, 0))) =
+                (no_match.as_mut(), caller_failed_discharges.as_mut())
+        {
+            std::mem::swap(&mut cache.failed_discharges, caller_map);
+        }
+        result
     }
 
     fn simp_step(
@@ -4190,6 +4826,28 @@ impl Context {
         premise_rules: &[SimpRule<'_>],
         target_index: Option<&SimpTargetIndex>,
         binder_only: bool,
+    ) -> Result<SimpRewrite<(ProofGoal, Expr)>, NatDefinitionElabError> {
+        self.simp_step_indexed(
+            goal,
+            rule,
+            premise_rules,
+            target_index,
+            binder_only,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simp_step_indexed(
+        &mut self,
+        goal: &ProofGoal,
+        rule: &SimpRule<'_>,
+        premise_rules: &[SimpRule<'_>],
+        target_index: Option<&SimpTargetIndex>,
+        binder_only: bool,
+        post_index: Option<&PostRuleIndex>,
+        no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<SimpRewrite<(ProofGoal, Expr)>, NatDefinitionElabError> {
         let target = self.instantiate(&goal.target)?;
         if !self.simp_rule_may_rewrite(rule, &target)? {
@@ -4202,12 +4860,14 @@ impl Context {
                 Ok(Some(((next_goal, child), SimpPlace::of(SimpReach::Unfold))))
             }
             UnfoldResult::NotDefinition => {
-                let Some((term, occurrence, reverse, place)) = self.simp_rule_evidence(
+                let Some((term, occurrence, reverse, place)) = self.simp_rule_evidence_indexed(
                     &target,
                     rule,
                     premise_rules,
                     target_index,
                     binder_only,
+                    post_index,
+                    no_match,
                 )?
                 else {
                     return Ok(None);
@@ -4316,62 +4976,360 @@ impl Context {
         rules: &[SimpRule<'_>],
         expr: &Expr,
     ) -> Result<(Expr, Option<Expr>), NatDefinitionElabError> {
+        self.simp_expression_with_rules_indexed(rules, expr, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simp_post_node_first_expr_conv_step(
+        &mut self,
+        current: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: &PostRuleIndex,
+        target_index: Option<&SimpTargetIndex>,
+        permute: bool,
+        no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<NodeFirstExprConvStep, NatDefinitionElabError> {
+        if post_index.has_auto_unfold || current.has_expr_mvar() || current.has_level_mvar() {
+            return Ok(NodeFirstExprConvStep::FallbackFull);
+        }
+        if post_index.has_decide
+            && let Some((evidence, occurrence)) = self.simp_decide_evidence(current)?
+        {
+            let before = self.rewrite_trial();
+            match self.conv_congr_arg_step(current, evidence, &occurrence, false, false) {
+                Ok((next, step)) => return Ok(NodeFirstExprConvStep::Matched(next, Some(step))),
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                    TacticError::RewriteNoMatch,
+                ))) => {
+                    self.restore_simp_trial(before);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for &idx in &post_index.unfold_rules {
+            let rule = &rules[idx];
+            if self.simp_definition_absent(rule, target_index) {
+                continue;
+            }
+            if let Some(entry) = simp_rule_entry(rule)
+                && let Some(theorems) = post_index.by_head.get(&entry.declaration)
+            {
+                let mut earlier: Vec<(usize, &SimpKey)> = theorems
+                    .iter()
+                    .filter(|(i, _)| *i < idx)
+                    .map(|(i, key)| (*i, key))
+                    .collect();
+                if !earlier.is_empty() {
+                    if earlier.len() > 1 {
+                        let priority_of = |i: usize| match &rules[i] {
+                            SimpRule::Global(entry) => entry.priority,
+                            _ => 1000,
+                        };
+                        earlier.sort_unstable_by(|&(a_idx, a_key), &(b_idx, b_key)| {
+                            post_index.groups[a_idx]
+                                .cmp(&post_index.groups[b_idx])
+                                .then_with(|| priority_of(b_idx).cmp(&priority_of(a_idx)))
+                                .then_with(|| a_key.discr_cmp(b_key))
+                                .then_with(|| a_idx.cmp(&b_idx))
+                        });
+                        earlier.dedup_by_key(|(i, _)| *i);
+                    }
+                    for (rule_idx, _) in earlier {
+                        let earlier_rule = &rules[rule_idx];
+                        if !self.simp_rule_admitted(
+                            earlier_rule,
+                            target_index,
+                            SimpKeySide::Rewrite,
+                        ) || self.simp_definition_absent(earlier_rule, target_index)
+                        {
+                            continue;
+                        }
+                        self.tick()?;
+                        let mut trial = Box::new(self.rewrite_trial());
+                        let hit =
+                            (|| -> Result<Option<(Expr, Option<Expr>)>, NatDefinitionElabError> {
+                                if !trial.simp_rule_may_rewrite(earlier_rule, current)? {
+                                    return Ok(None);
+                                }
+                                let Some((evidence, occurrence, reverse, _)) = trial
+                                    .simp_rule_evidence(
+                                        current,
+                                        earlier_rule,
+                                        rules,
+                                        target_index,
+                                        false,
+                                    )?
+                                else {
+                                    return Ok(None);
+                                };
+                                let before = trial.rewrite_trial();
+                                match trial.conv_congr_arg_step(
+                                    current,
+                                    evidence,
+                                    &occurrence,
+                                    reverse,
+                                    false,
+                                ) {
+                                    Ok((next, step)) => Ok(Some((next, Some(step)))),
+                                    Err(NatDefinitionElabError::Inference(
+                                        SourceInferenceError::Tactic(TacticError::RewriteNoMatch),
+                                    )) => {
+                                        trial.restore_simp_trial(before);
+                                        Ok(None)
+                                    }
+                                    Err(error) => Err(error),
+                                }
+                            })();
+                        self.charge_rewrite_trial(&trial);
+                        if let Some((next, step)) = hit? {
+                            let spent = self.txn.budget.heartbeats_consumed;
+                            *self = *trial;
+                            self.txn.budget.heartbeats_consumed = spent;
+                            return Ok(NodeFirstExprConvStep::Matched(next, step));
+                        }
+                    }
+                }
+            }
+            if !self.simp_rule_may_rewrite(rule, current)? {
+                continue;
+            }
+            match self.unfold_simp_rule(rule, current)? {
+                UnfoldResult::Changed(next) => {
+                    return Ok(NodeFirstExprConvStep::Matched(next, None));
+                }
+                UnfoldResult::Unchanged | UnfoldResult::NotDefinition => {}
+            }
+        }
+        let mut trial = Box::new(self.rewrite_trial());
+        let hit = trial.simp_post_node_first_expr_cached(
+            current, rules, rules, post_index, permute, no_match, 0, None, true,
+        );
+        self.charge_rewrite_trial(&trial);
+        match hit? {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
+                match trial.conv_congr_arg_step(current, evidence, &occurrence, reverse, false) {
+                    Ok((next, step)) => {
+                        self.charge_rewrite_trial(&trial);
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        *self = *trial;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        return Ok(NodeFirstExprConvStep::Matched(next, Some(step)));
+                    }
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch,
+                    ))) => {
+                        self.charge_rewrite_trial(&trial);
+                        return Ok(NodeFirstExprConvStep::FallbackFull);
+                    }
+                    Err(error) => {
+                        self.charge_rewrite_trial(&trial);
+                        return Err(error);
+                    }
+                }
+            }
+            NodeFirstExpr::FallbackFull => return Ok(NodeFirstExprConvStep::FallbackFull),
+            NodeFirstExpr::NoClosedMatch => {}
+        }
+        if target_index.is_some_and(|idx| !idx.has_binder) {
+            return Ok(NodeFirstExprConvStep::NoTheoremMatch);
+        }
+        let mut binder_trial = Box::new(self.rewrite_trial());
+        let binder_hit =
+            binder_trial.simp_post_node_first_binder(current, rules, rules, post_index, permute);
+        self.charge_rewrite_trial(&binder_trial);
+        match binder_hit? {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
+                match binder_trial.conv_congr_arg_step(
+                    current,
+                    evidence,
+                    &occurrence,
+                    reverse,
+                    false,
+                ) {
+                    Ok((next, step)) => {
+                        self.charge_rewrite_trial(&binder_trial);
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        *self = *binder_trial;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        Ok(NodeFirstExprConvStep::Matched(next, Some(step)))
+                    }
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch,
+                    ))) => {
+                        self.charge_rewrite_trial(&binder_trial);
+                        Ok(NodeFirstExprConvStep::FallbackFull)
+                    }
+                    Err(error) => {
+                        self.charge_rewrite_trial(&binder_trial);
+                        Err(error)
+                    }
+                }
+            }
+            NodeFirstExpr::NoClosedMatch => Ok(NodeFirstExprConvStep::NoTheoremMatch),
+            NodeFirstExpr::FallbackFull => Ok(NodeFirstExprConvStep::FallbackFull),
+        }
+    }
+
+    pub(super) fn simp_expression_with_rules_indexed(
+        &mut self,
+        rules: &[SimpRule<'_>],
+        expr: &Expr,
+        passed_index: Option<&PostRuleIndex>,
+    ) -> Result<(Expr, Option<Expr>), NatDefinitionElabError> {
         let original = self.instantiate(expr)?;
         let mut current = original.clone();
         let mut proof: Option<Expr> = None;
         let mut history = vec![current.clone()];
         let mut steps = 0usize;
-        let permute = self.simp_rules_permute(rules)?;
+        let matched_passed = passed_index.filter(|pi| pi.groups.len() == rules.len());
+        let owned_index = if matched_passed.is_none() && !self.simp_single_pass {
+            Some(self.build_post_rule_index(rules)?)
+        } else {
+            None
+        };
+        let post_index = matched_passed.or(owned_index.as_ref());
+        let permute = match post_index {
+            Some(pi) => pi.permute,
+            None => self.simp_rules_permute(rules)?,
+        };
+        let lctx_snapshot = self.txn.lctx.clone();
+        let mut no_match = self
+            .simp_can_cache_no_match(&lctx_snapshot, rules)?
+            .then(SimpNoMatchCache::default);
         loop {
             self.tick()?;
-            let pre = self.simp_pre_rewrite(rules, &current, |this, rule| {
-                let Some((evidence, occurrence, reverse, place)) =
-                    this.simp_rule_evidence(&current, rule, rules, None, false)?
-                else {
-                    return Ok(None);
-                };
-                let before = this.rewrite_trial();
-                match this.conv_congr_arg_step(&current, evidence, &occurrence, reverse, false) {
-                    Ok((next, step)) => Ok(Some(((next, Some(step)), place))),
-                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
-                        TacticError::RewriteNoMatch,
-                    ))) => {
-                        this.restore_simp_trial(before);
-                        Ok(None)
-                    }
-                    Err(error) => Err(error),
+            let pre_index = if post_index.is_some() {
+                self.simp_visited_target_index(&current)?
+            } else {
+                None
+            };
+            let pre_kind = match post_index {
+                Some(pi) => {
+                    self.simp_pre_may_apply_kind(&current, rules, pi, pre_index.as_ref())?
                 }
-            })?;
+                None => PreMayApply::Full,
+            };
+            let pre = match pre_kind {
+                PreMayApply::None => None,
+                PreMayApply::ConditionalOnly => {
+                    let pi = post_index.expect("ConditionalOnly requires post_index");
+                    let mut found_step = None;
+                    for &idx in &pi.conditional_rules {
+                        let rule = &rules[idx];
+                        self.tick()?;
+                        let mut trial = Box::new(self.rewrite_trial());
+                        let hit =
+                            (|| -> Result<Option<(Expr, Option<Expr>)>, NatDefinitionElabError> {
+                                let Some((evidence, occurrence, reverse, _)) = trial
+                                    .simp_rule_evidence_indexed(
+                                        &current,
+                                        rule,
+                                        rules,
+                                        None,
+                                        false,
+                                        post_index,
+                                        no_match.as_mut(),
+                                    )?
+                                else {
+                                    return Ok(None);
+                                };
+                                let before = trial.rewrite_trial();
+                                match trial.conv_congr_arg_step(
+                                    &current,
+                                    evidence,
+                                    &occurrence,
+                                    reverse,
+                                    false,
+                                ) {
+                                    Ok((next, step)) => Ok(Some((next, Some(step)))),
+                                    Err(NatDefinitionElabError::Inference(
+                                        SourceInferenceError::Tactic(TacticError::RewriteNoMatch),
+                                    )) => {
+                                        trial.restore_simp_trial(before);
+                                        Ok(None)
+                                    }
+                                    Err(error) => Err(error),
+                                }
+                            })();
+                        self.charge_rewrite_trial(&trial);
+                        if let Some(step) = hit? {
+                            let spent = self.txn.budget.heartbeats_consumed;
+                            *self = *trial;
+                            self.txn.budget.heartbeats_consumed = spent;
+                            found_step = Some((idx, step));
+                            break;
+                        }
+                    }
+                    found_step
+                }
+                PreMayApply::Full => self.simp_pre_rewrite(rules, &current, |this, rule| {
+                    let Some((evidence, occurrence, reverse, place)) = this
+                        .simp_rule_evidence_indexed(
+                            &current, rule, rules, None, false, post_index, None,
+                        )?
+                    else {
+                        return Ok(None);
+                    };
+                    let before = this.rewrite_trial();
+                    match this.conv_congr_arg_step(&current, evidence, &occurrence, reverse, false)
+                    {
+                        Ok((next, step)) => Ok(Some(((next, Some(step)), place))),
+                        Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                            TacticError::RewriteNoMatch,
+                        ))) => {
+                            this.restore_simp_trial(before);
+                            Ok(None)
+                        }
+                        Err(error) => Err(error),
+                    }
+                })?,
+            };
             let next = if let Some((_, next)) = pre {
                 Some(next)
             } else if let Some(normalized) = self.simp_normalize(&current)? {
                 Some((normalized, None))
             } else {
-                let index = self.simp_visited_target_index(&current)?;
-                let post = self
-                    .simp_first_rewrite(
+                let index = match pre_index {
+                    Some(idx) => Some(idx),
+                    None => self.simp_visited_target_index(&current)?,
+                };
+                let (node_hit, procedures_only) = if let Some(pi) = post_index {
+                    match self.simp_post_node_first_expr_conv_step(
+                        &current,
                         rules,
+                        pi,
+                        index.as_ref(),
                         permute,
-                        Some(&current),
-                        |this, rule| {
-                            Ok(rule.post()
-                                && this.simp_rule_admitted(
-                                    rule,
-                                    index.as_ref(),
-                                    SimpKeySide::Rewrite,
-                                )
-                                && !this.simp_definition_absent(rule, index.as_ref()))
-                        },
-                        |this, rule| {
-                            if !this.simp_rule_may_rewrite(rule, &current)? {
-                                return Ok(None);
-                            }
-                            match this.unfold_simp_rule(rule, &current)? {
-                                UnfoldResult::Unchanged => Ok(None),
-                                UnfoldResult::Changed(next) => {
-                                    Ok(Some(((next, None), SimpPlace::of(SimpReach::Unfold))))
-                                }
-                                UnfoldResult::NotDefinition => {
+                        no_match.as_mut(),
+                    )? {
+                        NodeFirstExprConvStep::Matched(next, step) => (Some((next, step)), false),
+                        NodeFirstExprConvStep::NoTheoremMatch => (None, true),
+                        NodeFirstExprConvStep::FallbackFull => (None, false),
+                    }
+                } else {
+                    (None, false)
+                };
+                let post = match node_hit {
+                    Some(hit) => Some(hit),
+                    None if procedures_only => {
+                        let pi = post_index.expect("procedures_only requires post_index");
+                        if pi.procedure_rules.is_empty() {
+                            None
+                        } else {
+                            let proc_rules: Vec<SimpRule<'_>> = pi
+                                .procedure_rules
+                                .iter()
+                                .map(|&i| rules[i].clone())
+                                .collect();
+                            self.simp_first_rewrite(
+                                &proc_rules,
+                                permute,
+                                Some(&current),
+                                |_, _| Ok(true),
+                                |this, rule| {
+                                    if !this.simp_rule_may_rewrite(rule, &current)? {
+                                        return Ok(None);
+                                    }
                                     let Some((evidence, occurrence, reverse, place)) = this
                                         .simp_rule_evidence(
                                             &current,
@@ -4402,16 +5360,83 @@ impl Context {
                                         }
                                         Err(error) => Err(error),
                                     }
+                                },
+                            )?
+                            .map(|(_, found)| found)
+                        }
+                    }
+                    None => self
+                        .simp_first_rewrite(
+                            rules,
+                            permute,
+                            Some(&current),
+                            |this, rule| {
+                                Ok(rule.post()
+                                    && this.simp_rule_admitted(
+                                        rule,
+                                        index.as_ref(),
+                                        SimpKeySide::Rewrite,
+                                    )
+                                    && !this.simp_definition_absent(rule, index.as_ref()))
+                            },
+                            |this, rule| {
+                                if !this.simp_rule_may_rewrite(rule, &current)? {
+                                    return Ok(None);
                                 }
-                            }
-                        },
-                    )?
-                    .map(|(_, found)| found);
+                                match this.unfold_simp_rule(rule, &current)? {
+                                    UnfoldResult::Unchanged => Ok(None),
+                                    UnfoldResult::Changed(next) => {
+                                        Ok(Some(((next, None), SimpPlace::of(SimpReach::Unfold))))
+                                    }
+                                    UnfoldResult::NotDefinition => {
+                                        let Some((evidence, occurrence, reverse, place)) = this
+                                            .simp_rule_evidence(
+                                                &current,
+                                                rule,
+                                                rules,
+                                                index.as_ref(),
+                                                false,
+                                            )?
+                                        else {
+                                            return Ok(None);
+                                        };
+                                        let before = this.rewrite_trial();
+                                        match this.conv_congr_arg_step(
+                                            &current,
+                                            evidence,
+                                            &occurrence,
+                                            reverse,
+                                            false,
+                                        ) {
+                                            Ok((next, step)) => {
+                                                Ok(Some(((next, Some(step)), place)))
+                                            }
+                                            Err(NatDefinitionElabError::Inference(
+                                                SourceInferenceError::Tactic(
+                                                    TacticError::RewriteNoMatch,
+                                                ),
+                                            )) => {
+                                                this.restore_simp_trial(before);
+                                                Ok(None)
+                                            }
+                                            Err(error) => Err(error),
+                                        }
+                                    }
+                                }
+                            },
+                        )?
+                        .map(|(_, found)| found),
+                };
                 if post.is_some() {
                     post
                 } else {
-                    self.simp_congr_theorem_expr_step(&current, rules, None)?
-                        .map(|(next, step)| (next, Some(step)))
+                    self.simp_congr_theorem_expr_step(
+                        &current,
+                        rules,
+                        post_index,
+                        no_match.as_mut(),
+                    )?
+                    .map(|(next, step)| (next, Some(step)))
                 }
             };
             let Some((next, step)) = next else {
@@ -4483,20 +5508,38 @@ impl Context {
     fn simplify_goal_with_rules(
         &mut self,
         proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        rules: &[SimpRule<'_>],
+        steps: usize,
+        completion: Option<&SimpaCompletion>,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.simplify_goal_with_rules_indexed(proof, goal, rules, steps, completion, None)
+    }
+
+    fn simplify_goal_with_rules_indexed(
+        &mut self,
+        proof: &mut ProofState<'_>,
         mut goal: ProofGoal,
         rules: &[SimpRule<'_>],
         mut steps: usize,
         completion: Option<&SimpaCompletion>,
+        existing_post_index: Option<PostRuleIndex>,
     ) -> Result<(), NatDefinitionElabError> {
         let original_tag = self.goal_tags.get(&goal.id).cloned();
         let mut history = vec![self.instantiate(&goal.target)?];
         let mut step_rewrites: Vec<Option<(Expr, Expr)>> = Vec::new();
         let mut fixed_point_nodes: HashSet<Expr> = HashSet::new();
-        let permute = self.simp_rules_permute(rules)?;
         let post_index = if !self.simp_single_pass {
-            Some(self.build_post_rule_index(rules)?)
+            match existing_post_index {
+                Some(pi) if pi.groups.len() == rules.len() => Some(pi),
+                _ => Some(self.build_post_rule_index(rules)?),
+            }
         } else {
             None
+        };
+        let permute = match post_index.as_ref() {
+            Some(pi) => pi.permute,
+            None => self.simp_rules_permute(rules)?,
         };
         let mut no_match = self
             .simp_can_cache_no_match(&goal.lctx, rules)?
@@ -4520,17 +5563,15 @@ impl Context {
             } else {
                 None
             };
-            let run_pre = match post_index.as_ref() {
-                Some(pi) => self.simp_pre_may_apply(&target, rules, pi, pre_index.as_ref())?,
-                None => true,
-            };
-            let pre = if run_pre {
-                self.simp_pre_rewrite(rules, &target, |this, rule| {
-                    this.simp_step(&goal, rule, rules, None, false)
-                })?
-            } else {
-                None
-            };
+            let pre = self.simp_pre_goal_step(
+                &goal,
+                &target,
+                rules,
+                rules,
+                post_index.as_ref(),
+                pre_index.as_ref(),
+                no_match.as_mut(),
+            )?;
             if let Some((_, (next_goal, value))) = pre {
                 if steps >= MAX_SIMPLIFICATION_STEPS {
                     return Err(failure(SourceInferenceError::ResourceLimit));
@@ -4670,8 +5711,12 @@ impl Context {
                 continue;
             }
             if self.has_any_congr_theorems()
-                && let Some((next_goal, value)) =
-                    self.simp_congr_theorem_goal_step(&goal, rules, post_index.as_ref())?
+                && let Some((next_goal, value)) = self.simp_congr_theorem_goal_step(
+                    &goal,
+                    rules,
+                    post_index.as_ref(),
+                    no_match.as_mut(),
+                )?
             {
                 if steps >= MAX_SIMPLIFICATION_STEPS {
                     return Err(failure(SourceInferenceError::ResourceLimit));
@@ -4758,7 +5803,9 @@ impl Context {
             }
             if let Some(completion) = completion {
                 self.finish_simpa_completion(goal, completion)?;
-            } else if let Some(value) = self.simp_selected_proof(&goal.target, rules)? {
+            } else if let Some(value) =
+                self.simp_selected_proof(&goal.target, rules, post_index.as_ref())?
+            {
                 self.close_proof_goal(goal, value)?;
             } else if let Some(value) = self.simp_reflexivity(&goal, rules)? {
                 self.close_proof_goal(goal, value)?;
@@ -4769,11 +5816,133 @@ impl Context {
                     self.goal_tags.entry(goal.id.clone()).or_insert(tag);
                 }
                 proof.work.push(Work::Goal(goal));
+            } else if goal.no_implicit_lambda
+                && self.simp_strips_no_implicit_lambda(&target, rules, post_index.as_ref())?
+            {
+                // In Lean 4, `have`/`let`/`suffices` wrap the goal target in
+                // `MData { noImplicitLambda := true }`. A post-order simp rule
+                // matching the root with `rhs == target` (such as `ge_iff_le` on
+                // `a ≤ b` or `gt_iff_lt` on `a < b`) strips that outer `MData`,
+                // satisfying `failIfUnchanged` once while clearing the flag.
+                goal.no_implicit_lambda = false;
+                if let Some(tag) = original_tag {
+                    self.goal_tags.entry(goal.id.clone()).or_insert(tag);
+                }
+                proof.work.push(Work::Goal(goal));
             } else {
                 return Err(error(TacticError::SimplificationNoProgress));
             }
             return Ok(());
         }
+    }
+
+    fn simp_strips_no_implicit_lambda(
+        &mut self,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if target.has_expr_mvar() || target.has_level_mvar() {
+            return Ok(false);
+        }
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        let mut root_apps: HashMap<Name, Vec<Vec<SimpArgKey>>> = HashMap::new();
+        let candidates: Vec<usize> = if let Some(pi) = post_index
+            && self.simp_root_index_into(target, &table, &mut root_apps)?
+        {
+            let mut ids = Vec::new();
+            for &(rule_idx, min_arity) in &pi.unkeyed {
+                if min_arity == 0
+                    || !simp_rigid_app_arity(
+                        &self.txn.env,
+                        &table,
+                        &self.txn.lctx,
+                        target,
+                        min_arity,
+                    )
+                    .is_some_and(|arity| arity < min_arity)
+                {
+                    ids.push(rule_idx);
+                }
+            }
+            if !pi.by_fvar.is_empty() {
+                match simp_term_fvar_match_kind(&self.txn.env, &table, &self.txn.lctx, target) {
+                    FVarMatchKind::Exact(id) => {
+                        if let Some(bucket) = pi.by_fvar.get(id) {
+                            ids.extend(bucket.iter().copied());
+                        }
+                    }
+                    FVarMatchKind::None => {}
+                    FVarMatchKind::Any => {
+                        for bucket in pi.by_fvar.values() {
+                            ids.extend(bucket.iter().copied());
+                        }
+                    }
+                }
+            }
+            for head in root_apps.keys() {
+                if let Some(bucket) = pi.by_head.get(head) {
+                    for (rule_idx, key) in bucket {
+                        if SimpTargetIndex::admits_map(&root_apps, key) {
+                            ids.push(*rule_idx);
+                        }
+                    }
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        } else {
+            (0..rules.len())
+                .filter(|&i| {
+                    let rule = &rules[i];
+                    rule.post()
+                        && !rule.is_cleared_local()
+                        && !matches!(
+                            rule,
+                            SimpRule::SetBoundary(_)
+                                | SimpRule::Discharger(_)
+                                | SimpRule::LocalAssumption
+                                | SimpRule::Ac
+                                | SimpRule::Arith
+                                | SimpRule::Decide
+                                | SimpRule::Conditional { .. }
+                                | SimpRule::Simprocs(_)
+                                | SimpRule::AutoUnfold(_)
+                        )
+                })
+                .collect()
+        };
+        for rule_idx in candidates {
+            let rule = &rules[rule_idx];
+            if !self.simp_rule_may_rewrite(rule, target)? {
+                continue;
+            }
+            self.tick()?;
+            let mut trial = Box::new(self.rewrite_trial());
+            trial.simp_allow_root_noop = true;
+            let matched = (|| {
+                let rule_term = trial.selected_simp_term(rule)?;
+                let found = trial.instantiate_simp_rule_at_node(
+                    rule_term,
+                    target,
+                    rule.reverse(),
+                    rules,
+                    post_index,
+                    None,
+                )?;
+                Ok::<bool, NatDefinitionElabError>(found.is_some())
+            })();
+            self.charge_rewrite_trial(&trial);
+            if matched? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn finish_simpa_completion(
@@ -5126,6 +6295,8 @@ struct BinderScopeKey {
 #[derive(Default)]
 pub(super) struct SimpNoMatchCache {
     entries: HashSet<(usize, Expr, bool)>,
+    cond_no_progress: HashSet<(usize, bool, Expr)>,
+    pub(super) failed_discharges: HashMap<(usize, Expr), usize>,
     binder_scopes: HashMap<BinderScopeKey, (usize, FVarId)>,
     next_scope: usize,
 }
@@ -5139,6 +6310,27 @@ impl SimpNoMatchCache {
     pub(super) fn insert(&mut self, scope: usize, term: Expr, prefix_only: bool) {
         if self.entries.len() < 4096 {
             self.entries.insert((scope, term, prefix_only));
+        }
+    }
+
+    pub(super) fn contains_cond_no_progress(
+        &self,
+        scope: usize,
+        dependent: bool,
+        condition: &Expr,
+    ) -> bool {
+        self.cond_no_progress
+            .contains(&(scope, dependent, condition.clone()))
+    }
+
+    pub(super) fn insert_cond_no_progress(
+        &mut self,
+        scope: usize,
+        dependent: bool,
+        condition: Expr,
+    ) {
+        if self.cond_no_progress.len() < 4096 {
+            self.cond_no_progress.insert((scope, dependent, condition));
         }
     }
 
@@ -5176,10 +6368,16 @@ impl SimpNoMatchCache {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(super) fn clear_entries_only(&mut self) {
         self.entries.clear();
+        self.cond_no_progress.clear();
         self.binder_scopes.clear();
         self.next_scope = 0;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.clear_entries_only();
+        self.failed_discharges.clear();
     }
 }
 
@@ -5237,22 +6435,56 @@ fn simp_key_strictly_after_pattern(chosen_pattern: &Expr, cand_key: &SimpKey) ->
     false
 }
 
+enum LocalRuleLocation {
+    Head(Name),
+    FVar(FVarId),
+    Unkeyed,
+}
+
+enum FVarMatchKind<'a> {
+    Exact(&'a FVarId),
+    None,
+    Any,
+}
+
 /// Post-order theorem rules indexed by head symbol for O(node_candidates)
 /// node-first dispatch. Built once per `simplify_goal_with_rules` call.
 pub(super) struct PostRuleIndex {
+    permute: bool,
+    global_permute: bool,
     by_head: HashMap<Name, Vec<(usize, SimpKey)>>,
+    by_fvar: HashMap<FVarId, Vec<usize>>,
     unkeyed: Vec<(usize, usize)>,
     unfold_rules: Vec<usize>,
+    premise_unfold_rules: Vec<usize>,
     procedure_rules: Vec<usize>,
     pre_theorems: Vec<(usize, Option<SimpKey>)>,
     conditionals: Vec<(bool, bool)>,
+    conditional_rules: Vec<usize>,
+    conditional_selections: Arc<conditional::Selections>,
+    unfold_def_names: HashSet<Name>,
     has_decide: bool,
     has_auto_unfold: bool,
     groups: Vec<usize>,
+    local_locations: HashMap<usize, LocalRuleLocation>,
+    local_permutes: HashSet<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreMayApply {
+    None,
+    ConditionalOnly,
+    Full,
+}
+
+enum NodeFirstExprConvStep {
+    Matched(Expr, Option<Expr>),
+    NoTheoremMatch,
+    FallbackFull,
 }
 
 pub(super) enum NodeFirstExpr {
-    Matched(Typed, Expr, bool),
+    Matched(Typed, Expr, bool, Option<usize>),
     NoClosedMatch,
     FallbackFull,
 }
@@ -5307,16 +6539,17 @@ fn expr_strictly_contains_subterm(haystack: &Expr, needle: &Expr) -> bool {
 }
 
 /// Lean 4's `visitPostContinue` stops re-entering `simpLoop` when rewriting `e_0` to `e_1`
-/// and simplifying proper subterms of `e_1` yields back `e_0` (`e == r.expr`, vendored
-/// `Lean/Meta/Tactic/Simp/Main.lean:710`). Recognize that exact fixed point so we freeze
-/// `e_0` and move on to sibling/ancestor nodes while still refusing genuine root cycles
+/// and simplifying proper subterms of `e_1` yields back `e_0`, landing on `e_1`
+/// (`e == r.expr`, vendored `Lean/Meta/Tactic/Simp/Main.lean:710`) and caching `e_1`.
+/// Recognize that exact fixed point so we freeze `e_1` (on entry, skipping its proper
+/// subterms) and move on to sibling/ancestor nodes while still refusing genuine root cycles
 /// (such as `h : x = y`, `k : y = x`).
 fn simp_proper_subterm_fixed_point(
     step_rewrites: &[Option<(Expr, Expr)>],
     cycle_index: usize,
     closing_step: Option<&(Expr, Expr)>,
 ) -> Option<Expr> {
-    let (e0, e1) = step_rewrites.get(cycle_index)?.as_ref()?;
+    let (_e0, e1) = step_rewrites.get(cycle_index)?.as_ref()?;
     let mut prior_results: Vec<&Expr> = Vec::new();
     let mut count = 0usize;
     for step in step_rewrites[cycle_index + 1..]
@@ -5335,7 +6568,7 @@ fn simp_proper_subterm_fixed_point(
         prior_results.push(res);
         count += 1;
     }
-    (count > 0).then(|| e0.clone())
+    (count > 0).then(|| e1.clone())
 }
 
 /// A target's applications by rigid head, with the environment they were read in.
@@ -5600,9 +6833,20 @@ fn simp_type_keys(
                 (Some(args[0]), None)
             }
         }
-        ExprNode::Const { name, .. } if *name == named(&["Ne"]) && args.len() == 3 => {
+        ExprNode::Const { name, levels } if *name == named(&["Ne"]) && args.len() == 3 => {
             if let Some(lhs) = simp_bool_ne_lhs(env, args[0], args[1], args[2]) {
                 (Some(lhs), None)
+            } else if !reverse
+                && levels.len() == 1
+                && simp_type_definitely_not_bool(env, table, args[0])
+            {
+                let eq_expr = equality::equation(
+                    levels[0].clone(),
+                    args[0].clone(),
+                    args[1].clone(),
+                    args[2].clone(),
+                );
+                return [simp_pattern_key(env, table, &eq_expr), None];
             } else {
                 (None, None)
             }
@@ -5616,13 +6860,179 @@ fn simp_type_keys(
         // fact. Keying the whole reduced conclusion would then exclude its
         // actual rewrite lhs. Leave that classification to the checked matcher.
         ExprNode::Const { name, .. } if simp_key_unfolds(env, table, name) => (None, None),
-        ExprNode::Const { .. } if !propositional_only => (Some(body), None),
+        ExprNode::Const { name, .. }
+            if !propositional_only || simp_const_returns_prop(env, name, args.len()) =>
+        {
+            (Some(body), None)
+        }
         _ => (None, None),
     };
     let pattern = if reverse { backward } else { forward };
     let key =
         |pattern: Option<&Expr>| pattern.and_then(|pattern| simp_pattern_key(env, table, pattern));
     [key(pattern), key(forward)]
+}
+
+/// Whether `name`'s declared type in `env` peels exactly `applied_arity`
+/// leading `∀` binders to `Prop` (`Sort 0`). Lets `simp_local_rule_key` index
+/// propositional locals (`0 < b`, `0 ≤ a + 1`, `b ∣ a`, ...) by head constant
+/// while keeping non-Prop locals (`n : Nat`) unkeyed.
+fn simp_const_returns_prop(env: &Environment, name: &Name, applied_arity: usize) -> bool {
+    let Some(info) = env.find(name) else {
+        return false;
+    };
+    let mut ty = &info.constant_val().type_;
+    let mut binders = 0usize;
+    while binders <= applied_arity {
+        match ty.node() {
+            ExprNode::ForallE { body, .. } => {
+                ty = body;
+                binders += 1;
+            }
+            ExprNode::MData { expr, .. } => ty = expr,
+            ExprNode::Sort { level } => return binders == applied_arity && level.is_always_zero(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `alpha` is a concrete non-reducible type application that cannot
+/// reduce to `Bool` (so `Ne α a b` never fires `Bool.of_not_eq_true/false` and
+/// exclusively rewrites `Eq α a b` to `False`).
+fn simp_type_definitely_not_bool(
+    env: &Environment,
+    table: &crate::reducibility::ReducibilityTable,
+    alpha: &Expr,
+) -> bool {
+    let (head, _) = simp_key_spine(alpha);
+    match head.node() {
+        ExprNode::Const { name, .. } => {
+            *name != Name::from_components(["Bool"])
+                && !simp_key_unfolds(env, table, name)
+                && matches!(
+                    env.find(name),
+                    Some(
+                        ConstantInfo::Induct(_) | ConstantInfo::Axiom(_) | ConstantInfo::Opaque(_)
+                    )
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether `ty` is definitely a `Type u` (never `Prop`), so a non-let `FVar`
+/// of type `ty` is never subject to proof irrelevance and cannot unify with any
+/// distinct non-let `FVar`.
+fn simp_type_is_definitely_non_prop(env: &Environment, ty: &Expr) -> bool {
+    let ty = strip_outer_mdata(ty);
+    if matches!(ty.node(), ExprNode::Sort { .. }) {
+        return true;
+    }
+    let (head, _) = simp_key_spine(ty);
+    let ExprNode::Const { name, .. } = head.node() else {
+        return false;
+    };
+    let Some(info) = env.find(name) else {
+        return false;
+    };
+    // Exclude 1-constructor inductives (structures / unit-like types), since
+    // structure eta (`s =?= S.mk s.1 ...`) and unit-like eta (`u =?= Unit.unit`)
+    // allow a bare `FVar` LHS to unify with constructor applications.
+    let eligible = match info {
+        ConstantInfo::Induct(ind) => ind.ctors.len() != 1,
+        ConstantInfo::Axiom(_) | ConstantInfo::Opaque(_) => true,
+        _ => false,
+    };
+    if !eligible {
+        return false;
+    }
+    let mut sort = &info.constant_val().type_;
+    let mut depth = 0usize;
+    while depth < 64 {
+        match sort.node() {
+            ExprNode::ForallE { body, .. } => {
+                sort = body;
+                depth += 1;
+            }
+            ExprNode::MData { expr, .. } => sort = expr,
+            ExprNode::Sort { level } => return level.is_never_zero(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Classify whether `term` can match an unquantified bare non-let `FVar` LHS
+/// rule (at `Abbreviations` transparency).
+fn simp_term_fvar_match_kind<'a>(
+    env: &Environment,
+    table: &crate::reducibility::ReducibilityTable,
+    lctx: &LocalContext,
+    term: &'a Expr,
+) -> FVarMatchKind<'a> {
+    let stripped = strip_outer_mdata(term);
+    match stripped.node() {
+        ExprNode::FVar { id } => {
+            if lctx.find(id).is_some_and(|decl| decl.value.is_none()) {
+                return FVarMatchKind::Exact(id);
+            }
+            return FVarMatchKind::Any;
+        }
+        ExprNode::Lit { .. }
+        | ExprNode::Sort { .. }
+        | ExprNode::Lam { .. }
+        | ExprNode::ForallE { .. } => return FVarMatchKind::None,
+        _ => {}
+    }
+    let (head, _) = simp_key_spine(stripped);
+    match head.node() {
+        ExprNode::Const { name, .. } => match env.find(name) {
+            Some(
+                ConstantInfo::Induct(_)
+                | ConstantInfo::Ctor(_)
+                | ConstantInfo::Axiom(_)
+                | ConstantInfo::Opaque(_)
+                | ConstantInfo::Thm(_),
+            ) => FVarMatchKind::None,
+            Some(ConstantInfo::Defn(_)) if !simp_key_unfolds(env, table, name) => {
+                FVarMatchKind::None
+            }
+            _ => FVarMatchKind::Any,
+        },
+        ExprNode::FVar { id } => {
+            if lctx.find(id).is_some_and(|decl| decl.value.is_none()) {
+                FVarMatchKind::None
+            } else {
+                FVarMatchKind::Any
+            }
+        }
+        ExprNode::Lit { .. } | ExprNode::Sort { .. } | ExprNode::ForallE { .. } => {
+            FVarMatchKind::None
+        }
+        _ => FVarMatchKind::Any,
+    }
+}
+
+/// If `expr` is headed by a constant that cannot unfold at default transparency
+/// (`Induct`/`Ctor`/`Axiom`/`Opaque`/`Thm`), return its name. Two propositions
+/// headed by distinct strictly-rigid constants can never be definitionally equal.
+fn simp_strictly_rigid_const_head<'a>(env: &Environment, expr: &'a Expr) -> Option<&'a Name> {
+    let (head, _) = simp_key_spine(expr);
+    let ExprNode::Const { name, .. } = head.node() else {
+        return None;
+    };
+    matches!(
+        env.find(name),
+        Some(
+            ConstantInfo::Induct(_)
+                | ConstantInfo::Ctor(_)
+                | ConstantInfo::Axiom(_)
+                | ConstantInfo::Opaque(_)
+                | ConstantInfo::Thm(_)
+        )
+    )
+    .then_some(name)
 }
 
 /// Whether `env` declares the canonical `Bool.of_not_eq_true` / `Bool.of_not_eq_false`

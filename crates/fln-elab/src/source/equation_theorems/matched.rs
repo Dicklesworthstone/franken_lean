@@ -276,6 +276,28 @@ impl Context {
         let ExprNode::Const { name, .. } = head.node() else {
             return Head::Other;
         };
+        // Mirror `Match.SimpH`'s `isConstructorApp?` on canonical `Int` numerals
+        // (`@OfNat.ofNat Int k (@instOfNat k)` == `Int.ofNat k`) so overlapping
+        // equations like `Int.fmod.eq_2` simplify `Int.ofNat m = 0 → False` to
+        // `m = 0 → False` and drop impossible `Int.ofNat (m + 1) = 0` guards.
+        if *name == Name::from_components(["OfNat", "ofNat"])
+            && let [ty, literal, inst] = args.as_slice()
+            && matches!(ty.node(), ExprNode::Const { name, levels }
+                if *name == Name::from_components(["Int"]) && levels.is_empty())
+            && let Some(value) = nat_literal(literal)
+            && matches!(spine(inst).0.node(), ExprNode::Const { name, .. }
+                if *name == Name::from_components(["instOfNat"])
+                    || *name == Name::from_components(["Int", "instOfNat"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Int", "ofNat"]))
+        {
+            return Head::Constructor {
+                name: Name::from_components(["Int", "ofNat"]),
+                fields: vec![raw_nat(value)],
+            };
+        }
         let Some(ConstantInfo::Ctor(constructor)) = self.txn.env.find(name) else {
             return Head::Other;
         };
@@ -710,6 +732,10 @@ impl Context {
                 arguments,
             );
             let mut rhs = apply(self, &rhs, &substitution)?;
+            if super::compiled_match(&self.txn.env, &rhs) {
+                self.txn.lctx = saved;
+                return Err(refuse(Unsupported::MatchInStatement));
+            }
             loop {
                 rhs = match rhs.node() {
                     ExprNode::LetE { value, body, .. } => self.substitute(body, value)?,

@@ -1047,13 +1047,130 @@ impl Context {
         }
     }
 
+    fn lctx_has_decidable_local(&self) -> bool {
+        let decidable = Name::from_components(["Decidable"]);
+        let known_non_decidable = [
+            Name::from_components(["Not"]),
+            Name::from_components(["Ne"]),
+            Name::from_components(["LE", "le"]),
+            Name::from_components(["LT", "lt"]),
+            Name::from_components(["GE", "ge"]),
+            Name::from_components(["GT", "gt"]),
+            Name::from_components(["Dvd", "dvd"]),
+            Name::from_components(["Nat", "le"]),
+            Name::from_components(["Nat", "lt"]),
+            Name::from_components(["Int", "le"]),
+            Name::from_components(["Int", "lt"]),
+        ];
+        self.txn.lctx.decls().iter().any(|local| {
+            if matches!(local.binder_info, BinderInfo::InstImplicit) {
+                return true;
+            }
+            let mut cursor = &local.type_;
+            let mut depth = 0usize;
+            while depth < 64 {
+                depth += 1;
+                match cursor.node() {
+                    ExprNode::ForallE { body, .. } | ExprNode::MData { expr: body, .. } => {
+                        cursor = body;
+                    }
+                    _ => break,
+                }
+            }
+            let mut head = cursor;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                head = f;
+            }
+            match head.node() {
+                ExprNode::Sort { .. } => false,
+                ExprNode::Const { name, .. } => {
+                    if *name == decidable {
+                        return true;
+                    }
+                    match self.txn.env.find(name) {
+                        Some(
+                            fln_env::constants::ConstantInfo::Induct(_)
+                            | fln_env::constants::ConstantInfo::Ctor(_)
+                            | fln_env::constants::ConstantInfo::Axiom(_)
+                            | fln_env::constants::ConstantInfo::Opaque(_)
+                            | fln_env::constants::ConstantInfo::Thm(_)
+                            | fln_env::constants::ConstantInfo::Quot(_),
+                        ) => false,
+                        _ => !known_non_decidable.contains(name),
+                    }
+                }
+                _ => true,
+            }
+        })
+    }
+
+    /// Synthesize the exact canonical `Decidable` instance for ground elementary
+    /// propositions (`True`, `False`, `Nat`/`Int` comparisons and divisibility,
+    /// `Bool` equality, and propositional connectives) without running full
+    /// typeclass search, whenever no local, erased, scoped, or non-canonical
+    /// source-defined `Decidable*` instance could override it.
+    pub(in crate::source) fn try_canonical_decidable(
+        &mut self,
+        proposition: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if proposition.has_loose_bvars()
+            || proposition.has_expr_mvar()
+            || proposition.has_level_mvar()
+            || self.lctx_has_decidable_local()
+        {
+            return Ok(None);
+        }
+        let registry = self.instance_registry()?;
+        let classes = [
+            Name::from_components(["Decidable"]),
+            Name::from_components(["DecidableEq"]),
+            Name::from_components(["DecidableRel"]),
+            Name::from_components(["DecidablePred"]),
+        ];
+        if registry.has_scoped_override_for_classes(&self.source_scope.instance_scopes, &classes) {
+            return Ok(None);
+        }
+        let canonical_names = [
+            Name::from_components(["instDecidableTrue"]),
+            Name::from_components(["instDecidableFalse"]),
+            Name::from_components(["Nat", "decLe"]),
+            Name::from_components(["Nat", "decLt"]),
+            Name::from_components(["instDecidableEqNat"]),
+            Name::from_components(["Nat", "decidable_dvd"]),
+            Name::from_components(["Int", "decLe"]),
+            Name::from_components(["Int", "decLt"]),
+            Name::from_components(["Int", "instDecidableEq"]),
+            Name::from_components(["Int", "decidableDvd"]),
+            Name::from_components(["instDecidableEqBool"]),
+            Name::from_components(["instDecidableNot"]),
+            Name::from_components(["instDecidableAnd"]),
+            Name::from_components(["instDecidableOr"]),
+            Name::from_components(["instDecidableIff"]),
+        ];
+        for class in &classes {
+            if registry.candidates(class).iter().any(|entry| {
+                registry
+                    .imported_instance_parameters(&entry.declaration)
+                    .is_none()
+                    && !canonical_names.contains(&entry.declaration)
+            }) {
+                return Ok(None);
+            }
+        }
+        self.canonical_decidable_expr(proposition, Some(registry.as_ref()), 0)
+    }
+
     pub(in crate::source) fn decision_dictionary(
         &mut self,
         proposition: &Expr,
     ) -> Result<Expr, NatDefinitionElabError> {
+        if let Some(dictionary) = self.try_canonical_decidable(proposition)? {
+            return Ok(dictionary);
+        }
         let domain = Expr::app(constant("Decidable", vec![]), proposition.clone());
+        let inst_start = self.instance_goals.len();
         let dictionary = self.instance_hole(domain)?;
-        self.resolve_instances(false)?;
+        self.resolve_instances_from(inst_start, true, false)?;
         let hole_id = match dictionary.node() {
             ExprNode::MVar { id } => Some(id.clone()),
             _ => None,

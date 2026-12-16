@@ -45,31 +45,25 @@ impl Context {
     ) -> Result<T, NatDefinitionElabError> {
         let mut trial = self.clone();
         let result = (|| {
-            let mut declarations: Vec<_> = trial.txn.mvars.decls().keys().cloned().collect();
-            declarations.sort_by(|left, right| left.0.cmp(&right.0));
-            let mut holes = Vec::new();
-            for id in declarations {
+            let mut holes: Vec<MVarId> = trial
+                .txn
+                .mvars
+                .synthetic_opaque_ids()
+                .filter(|id| !trial.txn.mvars.is_assigned(id))
+                .cloned()
+                .collect();
+            holes.sort_by(|left, right| left.0.cmp(&right.0));
+            for id in &holes {
                 trial.tick()?;
-                if trial
-                    .txn
-                    .mvars
-                    .get_decl(&id)
-                    .expect("existing declaration")
-                    .kind
-                    != MetavarKind::SyntheticOpaque
-                {
-                    continue;
-                }
                 trial
                     .txn
                     .mvars
-                    .set_kind(&id, MetavarKind::Synthetic)
+                    .set_kind(id, MetavarKind::Synthetic)
                     .map_err(|e| {
                         failure(SourceInferenceError::Unification(Box::new(
                             UnificationError::Metavariable(e),
                         )))
                     })?;
-                holes.push(id);
             }
             let value = query(&mut trial)?;
             for id in &holes {

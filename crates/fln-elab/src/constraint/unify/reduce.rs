@@ -15,6 +15,8 @@ use super::*;
 use fln_env::constants::RecursorVal;
 pub(super) use nat::ClassOffset;
 
+type CasesOnCall<'b> = (Name, &'b Expr, Vec<&'b Expr>);
+
 struct DeltaCandidate {
     name: Name,
     parameters: Vec<Name>,
@@ -23,6 +25,7 @@ struct DeltaCandidate {
     arguments: Vec<Expr>,
     hints: ReducibilityHints,
     reducible: bool,
+    smart_step: Option<Expr>,
 }
 
 enum Continuation {
@@ -76,7 +79,9 @@ fn count(value: u32) -> Result<usize, UnificationError> {
     usize::try_from(value).map_err(|_| UnificationError::ExpressionScope)
 }
 
-fn recursor_positions(recursor: &RecursorVal) -> Result<(usize, usize), UnificationError> {
+pub(super) fn recursor_positions(
+    recursor: &RecursorVal,
+) -> Result<(usize, usize), UnificationError> {
     let parameters = count(recursor.num_params)?;
     let motives = count(recursor.num_motives)?;
     let minors = count(recursor.num_minors)?;
@@ -177,6 +182,16 @@ impl Engine<'_> {
                 return Ok(expr.clone());
             }
         }
+        if let Some(cached) = self.lookup_ground_whnf_top(
+            expr,
+            locals,
+            self.budget.transparency,
+            lazy_outer_delta,
+            lazy_projection_delta,
+        )? {
+            self.meter.tick()?;
+            return Ok(cached);
+        }
         let mut head = expr.clone();
         let mut args = Vec::new();
         let mut continuations = Vec::new();
@@ -211,8 +226,15 @@ impl Engine<'_> {
                             transparency = UnificationTransparency::Instances;
                             std::mem::swap(&mut memo, &mut instance_memo);
                         }
-                        (head, args, complete) =
-                            self.demand(expr.clone(), &mut memo, &mut continuations)?;
+                        (head, args, complete) = self.demand(
+                            expr.clone(),
+                            locals,
+                            transparency,
+                            lazy_outer_delta,
+                            lazy_projection_delta,
+                            &mut memo,
+                            &mut continuations,
+                        )?;
                     }
                     ExprNode::MData { expr, .. } => {
                         head = expr.clone();
@@ -282,8 +304,15 @@ impl Engine<'_> {
                                 operation,
                                 values: Vec::new(),
                             });
-                            (head, args, complete) =
-                                self.demand(operand, &mut memo, &mut continuations)?;
+                            (head, args, complete) = self.demand(
+                                operand,
+                                locals,
+                                transparency,
+                                lazy_outer_delta,
+                                lazy_projection_delta,
+                                &mut memo,
+                                &mut continuations,
+                            )?;
                             continue;
                         }
                         match self.work.env.find(name) {
@@ -327,8 +356,15 @@ impl Engine<'_> {
                                     });
                                     transparency = UnificationTransparency::Instances;
                                     std::mem::swap(&mut memo, &mut instance_memo);
-                                    (head, args, complete) =
-                                        self.demand(receiver, &mut memo, &mut continuations)?;
+                                    (head, args, complete) = self.demand(
+                                        receiver,
+                                        locals,
+                                        transparency,
+                                        lazy_outer_delta,
+                                        lazy_projection_delta,
+                                        &mut memo,
+                                        &mut continuations,
+                                    )?;
                                     continue;
                                 }
                                 let value = definition.value.clone();
@@ -337,12 +373,29 @@ impl Engine<'_> {
                                     break;
                                 }
                                 // Unfolding `Nat.add` or `Nat.sub` takes its smart-unfolding step instead.
-                                if let Some(step) = self.nat_literal_step(&head, &args, locals)? {
-                                    head = step;
-                                    args.clear();
-                                    continue;
+                                match self.nat_smart_step(&head, &args, locals)? {
+                                    nat::NatSmartStep::Reduced(step) => {
+                                        head = step;
+                                        args.clear();
+                                        continue;
+                                    }
+                                    nat::NatSmartStep::Folded => break,
+                                    nat::NatSmartStep::Plain => {}
                                 }
-                                self.scan(&value)?;
+                                if transparency == self.budget.transparency
+                                    && self
+                                        .is_stuck_matcher_application(name, &value, &args, locals)?
+                                {
+                                    break;
+                                }
+                                if value.has_fvar()
+                                    || value.has_expr_mvar()
+                                    || value.has_level_mvar()
+                                {
+                                    self.scan(&value)?;
+                                } else if parameters.is_empty() {
+                                    self.meter.node()?;
+                                }
                                 head = crate::universe::parameters::instantiate(
                                     || self.meter.node(),
                                     || UnificationError::ExpressionScope,
@@ -396,8 +449,15 @@ impl Engine<'_> {
                                     transparency = UnificationTransparency::Instances;
                                     std::mem::swap(&mut memo, &mut instance_memo);
                                 }
-                                (head, args, complete) =
-                                    self.demand(receiver, &mut memo, &mut continuations)?;
+                                (head, args, complete) = self.demand(
+                                    receiver,
+                                    locals,
+                                    transparency,
+                                    lazy_outer_delta,
+                                    lazy_projection_delta,
+                                    &mut memo,
+                                    &mut continuations,
+                                )?;
                             }
                             Some(ConstantInfo::Quot(_)) if self.budget.iota => {
                                 let Some(major) = self.quotient_major_index(&head, args.len())?
@@ -410,8 +470,15 @@ impl Engine<'_> {
                                     arguments: std::mem::take(&mut args),
                                     major,
                                 });
-                                (head, args, complete) =
-                                    self.demand(value, &mut memo, &mut continuations)?;
+                                (head, args, complete) = self.demand(
+                                    value,
+                                    locals,
+                                    transparency,
+                                    lazy_outer_delta,
+                                    lazy_projection_delta,
+                                    &mut memo,
+                                    &mut continuations,
+                                )?;
                             }
                             Some(ConstantInfo::Rec(recursor)) if self.budget.iota => {
                                 // Iota is independent of delta transparency. Do not
@@ -458,8 +525,15 @@ impl Engine<'_> {
                                     major,
                                     expanded_literal: false,
                                 });
-                                (head, args, complete) =
-                                    self.demand(value, &mut memo, &mut continuations)?;
+                                (head, args, complete) = self.demand(
+                                    value,
+                                    locals,
+                                    transparency,
+                                    lazy_outer_delta,
+                                    lazy_projection_delta,
+                                    &mut memo,
+                                    &mut continuations,
+                                )?;
                             }
                             _ => break,
                         }
@@ -476,8 +550,15 @@ impl Engine<'_> {
                     Continuation::KLeft { comparison, right } => {
                         let left = self.rebuild_application(head, args)?;
                         continuations.push(Continuation::KRight { comparison, left });
-                        (head, args, complete) =
-                            self.demand(right, &mut memo, &mut continuations)?;
+                        (head, args, complete) = self.demand(
+                            right,
+                            locals,
+                            transparency,
+                            lazy_outer_delta,
+                            lazy_projection_delta,
+                            &mut memo,
+                            &mut continuations,
+                        )?;
                         continue 'reduce;
                     }
                     Continuation::KRight {
@@ -532,12 +613,28 @@ impl Engine<'_> {
                                 }
                             }
                         }
-                        (head, args, complete) =
-                            self.resume_k_comparison(comparison, &mut memo, &mut continuations)?;
+                        (head, args, complete) = self.resume_k_comparison(
+                            comparison,
+                            locals,
+                            transparency,
+                            lazy_outer_delta,
+                            lazy_projection_delta,
+                            &mut memo,
+                            &mut continuations,
+                        )?;
                         continue 'reduce;
                     }
                     Continuation::Remember { subject } => {
-                        memo.remember(subject, &head, &args, &mut self.meter)?;
+                        memo.remember(subject.clone(), &head, &args, &mut self.meter)?;
+                        if let Some(key) = self.ground_whnf_key(
+                            &subject,
+                            locals,
+                            transparency,
+                            lazy_outer_delta,
+                            lazy_projection_delta,
+                        )? {
+                            self.remember_ground_whnf_demand(key, &head, &args);
+                        }
                     }
                     Continuation::Nat {
                         head: operation_head,
@@ -558,8 +655,15 @@ impl Engine<'_> {
                                     operation,
                                     values,
                                 });
-                                (head, args, complete) =
-                                    self.demand(head, &mut memo, &mut continuations)?;
+                                (head, args, complete) = self.demand(
+                                    head,
+                                    locals,
+                                    transparency,
+                                    lazy_outer_delta,
+                                    lazy_projection_delta,
+                                    &mut memo,
+                                    &mut continuations,
+                                )?;
                                 continue 'reduce;
                             }
                             if let Some(value) = self.evaluate_nat(operation, &values)? {
@@ -703,8 +807,16 @@ impl Engine<'_> {
                             args = outer;
                             continue 'reduce;
                         }
-                        let position = outer.len() - major - 1;
-                        outer[position] = self.rebuild_application(head, args)?;
+                        // Mirror Lean 4's `reduceRec` (`Lean/Meta/WHNF.lean:262`):
+                        // when iota fails on a multi-rule recursor (such as `Int.rec`
+                        // or `Nat.rec`) during lazy comparison WHNF, keep the original
+                        // un-expanded major premise intact so subsequent structural
+                        // equality and `ground_refused` hits see the compact term
+                        // rather than a deeply unfolded nested recursor tree.
+                        if !(lazy_outer_delta && reduced.is_none() && recursor.rules.len() > 1) {
+                            let position = outer.len() - major - 1;
+                            outer[position] = self.rebuild_application(head, args)?;
+                        }
                         let candidate = match reduced {
                             Some(candidate) => Some(candidate),
                             None => {
@@ -720,6 +832,10 @@ impl Engine<'_> {
                             });
                             (head, args, complete) = self.resume_k_comparison(
                                 comparison,
+                                locals,
+                                transparency,
+                                lazy_outer_delta,
+                                lazy_projection_delta,
                                 &mut memo,
                                 &mut continuations,
                             )?;
@@ -732,13 +848,28 @@ impl Engine<'_> {
                 // Unwind blocked majors without resubmitting the same
                 // expression to the reduction loop.
             }
-            return self.rebuild_application(head, args);
+            let result = self.rebuild_application(head, args)?;
+            if let Some(key) = self.ground_whnf_key(
+                expr,
+                locals,
+                self.budget.transparency,
+                lazy_outer_delta,
+                lazy_projection_delta,
+            )? {
+                self.remember_ground_whnf_top(key, result.clone());
+            }
+            return Ok(result);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resume_k_comparison(
         &mut self,
         mut comparison: Box<k::Comparison>,
+        locals: &LocalContext,
+        transparency: UnificationTransparency,
+        lazy_outer_delta: bool,
+        lazy_projection_delta: bool,
         memo: &mut memo::DemandMemo,
         continuations: &mut Vec<Continuation>,
     ) -> Result<(Expr, Vec<Expr>, bool), UnificationError> {
@@ -748,7 +879,15 @@ impl Engine<'_> {
                 continue;
             }
             continuations.push(Continuation::KLeft { comparison, right });
-            return self.demand(left, memo, continuations);
+            return self.demand(
+                left,
+                locals,
+                transparency,
+                lazy_outer_delta,
+                lazy_projection_delta,
+                memo,
+                continuations,
+            );
         }
         // A conversion match licenses exactly the admitted rule.
         // Arguments after the major still apply to its result.
@@ -840,7 +979,36 @@ impl Engine<'_> {
             arguments,
             hints,
             reducible: status == crate::reducibility::Reducibility::Reducible,
+            smart_step: None,
         }))
+    }
+
+    fn delta_candidate_with_locals(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<DeltaCandidate>, UnificationError> {
+        let Some(mut candidate) = self.delta_candidate(expr)? else {
+            return Ok(None);
+        };
+        let head = Expr::const_(candidate.name.clone(), candidate.levels.clone());
+        match self.nat_smart_step(&head, &candidate.arguments, locals)? {
+            nat::NatSmartStep::Reduced(step) => {
+                candidate.smart_step = Some(step);
+                return Ok(Some(candidate));
+            }
+            nat::NatSmartStep::Folded => return Ok(None),
+            nat::NatSmartStep::Plain => {}
+        }
+        if self.is_stuck_matcher_application(
+            &candidate.name,
+            &candidate.value,
+            &candidate.arguments,
+            locals,
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(candidate))
     }
 
     /// Whether [`Self::unfold_definition_step`] would unfold `expr`'s head at
@@ -884,7 +1052,7 @@ impl Engine<'_> {
         expr: &Expr,
         locals: &LocalContext,
     ) -> Result<Option<Expr>, UnificationError> {
-        let Some(candidate) = self.delta_candidate(expr)? else {
+        let Some(candidate) = self.delta_candidate_with_locals(expr, locals)? else {
             return Ok(None);
         };
         let permitted = self
@@ -895,22 +1063,55 @@ impl Engine<'_> {
         if !permitted {
             return Ok(None);
         }
-        self.unfold_delta(candidate, locals).map(Some)
+        self.unfold_delta(candidate).map(Some)
     }
 
-    fn unfold_delta(
+    /// Mirror Lean 4's `deltaBetaDefinition` (`Lean/Meta/WHNF.lean:424-431`):
+    /// immediately beta-reduce the leading lambdas exposed by unfolding a
+    /// definition against its applied arguments, avoiding an extra unreduced
+    /// `Lam` application round-trip through `compare`.
+    fn beta_apply_exposed(
         &mut self,
-        candidate: DeltaCandidate,
-        locals: &LocalContext,
+        mut head: Expr,
+        arguments: &mut Vec<Expr>,
     ) -> Result<Expr, UnificationError> {
-        // Default comparison delays outer delta until this rung. Use the same
-        // smart step as eager WHNF: unfolding the compiled recursor instead can
-        // expand a symbolic `n - k` before comparison ever sees its blocked head.
-        let head = Expr::const_(candidate.name.clone(), candidate.levels.clone());
-        if let Some(step) = self.nat_literal_step(&head, &candidate.arguments, locals)? {
+        while !arguments.is_empty() {
+            let ExprNode::Lam { body, .. } = head.node() else {
+                break;
+            };
+            self.meter.tick()?;
+            let mut values = vec![arguments.pop().expect("nonempty application spine")];
+            let mut body = body;
+            while let ExprNode::Lam { body: inner, .. } = body.node()
+                && arguments
+                    .last()
+                    .is_some_and(|argument| !argument.has_loose_bvars())
+                && !values[0].has_loose_bvars()
+            {
+                self.meter.tick()?;
+                values.push(arguments.pop().expect("checked nonempty"));
+                body = inner;
+            }
+            head = match values.as_slice() {
+                [value] => self.substitute(body, value)?,
+                values => self.substitute_many(body, values)?,
+            };
+        }
+        Ok(head)
+    }
+
+    fn unfold_delta(&mut self, candidate: DeltaCandidate) -> Result<Expr, UnificationError> {
+        if let Some(step) = candidate.smart_step {
             return Ok(step);
         }
-        self.scan(&candidate.value)?;
+        if candidate.value.has_fvar()
+            || candidate.value.has_expr_mvar()
+            || candidate.value.has_level_mvar()
+        {
+            self.scan(&candidate.value)?;
+        } else if candidate.parameters.is_empty() {
+            self.meter.node()?;
+        }
         let value = crate::universe::parameters::instantiate(
             || self.meter.node(),
             || UnificationError::ExpressionScope,
@@ -919,7 +1120,7 @@ impl Engine<'_> {
             &candidate.levels,
         )?;
         let mut arguments = candidate.arguments;
-        let value = self.apply_exposed_function(value, &mut arguments)?;
+        let value = self.beta_apply_exposed(value, &mut arguments)?;
         self.rebuild_application(value, arguments)
     }
 
@@ -947,9 +1148,10 @@ impl Engine<'_> {
         if !self.budget.proj || !(left.has_expr_mvar() || right.has_expr_mvar()) {
             return Ok(None);
         }
-        let (Some(left_candidate), Some(right_candidate)) =
-            (self.delta_candidate(left)?, self.delta_candidate(right)?)
-        else {
+        let (Some(left_candidate), Some(right_candidate)) = (
+            self.delta_candidate_with_locals(left, locals)?,
+            self.delta_candidate_with_locals(right, locals)?,
+        ) else {
             return Ok(None);
         };
         let left_projection = self.is_generated_projection(&left_candidate.name)?;
@@ -970,12 +1172,360 @@ impl Engine<'_> {
         {
             return Ok(None);
         }
-        let unfolded = self.unfold_delta(candidate, locals)?;
+        let unfolded = self.unfold_delta(candidate)?;
         Ok(Some(if unfold_left {
             (unfolded, right.clone())
         } else {
             (left.clone(), unfolded)
         }))
+    }
+
+    fn caseson_major_and_minors<'b>(
+        &self,
+        expr: &'b Expr,
+    ) -> Result<Option<CasesOnCall<'b>>, UnificationError> {
+        let mut head = expr;
+        let mut args = Vec::new();
+        loop {
+            match head.node() {
+                ExprNode::App { f, a } => {
+                    args.push(a);
+                    head = f;
+                }
+                ExprNode::MData { expr: inner, .. } => head = inner,
+                _ => break,
+            }
+        }
+        args.reverse();
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        match self.work.env.find(name) {
+            Some(ConstantInfo::Rec(recursor))
+                if !recursor.is_unsafe && recursor.all.len() == 1 && recursor.rules.len() > 1 =>
+            {
+                let Some(ind_name) = recursor.all.first() else {
+                    return Ok(None);
+                };
+                let Some(ConstantInfo::Induct(family)) = self.work.env.find(ind_name) else {
+                    return Ok(None);
+                };
+                if family.is_unsafe || family.num_nested != 0 || family.ctors.len() <= 1 {
+                    return Ok(None);
+                }
+                let (_, major_idx) = recursor_positions(recursor)?;
+                if major_idx >= args.len() {
+                    return Ok(None);
+                }
+                let minor_start = (recursor.num_params as usize) + (recursor.num_motives as usize);
+                let minor_end = minor_start + (recursor.num_minors as usize);
+                if minor_end > args.len() {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    ind_name.clone(),
+                    args[major_idx],
+                    args[minor_start..minor_end].to_vec(),
+                )))
+            }
+            Some(ConstantInfo::Defn(def))
+                if def.safety == DefinitionSafety::Safe
+                    && matches!(name.leaf_view(), fln_core::name::LeafView::Str("casesOn")) =>
+            {
+                let ind_name = name.parent();
+                let Some(ConstantInfo::Induct(family)) = self.work.env.find(&ind_name) else {
+                    return Ok(None);
+                };
+                if family.is_unsafe || family.num_nested != 0 || family.ctors.len() <= 1 {
+                    return Ok(None);
+                }
+                let major_idx = (family.num_params as usize) + 1 + (family.num_indices as usize);
+                let minor_start = major_idx + 1;
+                let minor_end = minor_start + family.ctors.len();
+                if args.len() < minor_end {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    ind_name,
+                    args[major_idx],
+                    args[minor_start..minor_end].to_vec(),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn caseson_major_and_first_minor<'b>(
+        &self,
+        expr: &'b Expr,
+    ) -> Result<Option<(&'b Expr, Option<&'b Expr>)>, UnificationError> {
+        if let Some((_, major, minors)) = self.caseson_major_and_minors(expr)? {
+            return Ok(Some((major, minors.first().copied())));
+        }
+        // Also recognize 1-hop wrapper definitions whose body directly calls a
+        // `*.match_<digits>` auxiliary (e.g. `Nat.pred` -> `Nat.pow.match_1`,
+        // `Int.neg` -> `Int.neg.match_1`, `Int.add` -> `Int.add.match_1`), so
+        // `same_head_stuck_caseson_refused` rejects stuck ground mismatches
+        // before unfolding into the matcher.
+        let mut head = expr;
+        let mut args = Vec::new();
+        loop {
+            match head.node() {
+                ExprNode::App { f, a } => {
+                    args.push(a);
+                    head = f;
+                }
+                ExprNode::MData { expr: inner, .. } => head = inner,
+                _ => break,
+            }
+        }
+        args.reverse();
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        if !crate::source::matcher::journal::matcher_shaped(name) {
+            return Ok(None);
+        }
+        let Some(ConstantInfo::Defn(def)) = self.work.env.find(name) else {
+            return Ok(None);
+        };
+        if def.safety != DefinitionSafety::Safe {
+            return Ok(None);
+        }
+        let mut mbody = &def.value;
+        let mut mk = 0usize;
+        while let ExprNode::Lam { body: inner, .. } = mbody.node() {
+            mbody = inner;
+            mk += 1;
+        }
+        if mk == 0 || args.len() < mk {
+            return Ok(None);
+        }
+        let Some((_, major_expr, _)) = self.caseson_major_and_minors(mbody)? else {
+            return Ok(None);
+        };
+        let ExprNode::BVar { idx } = major_expr.node() else {
+            return Ok(None);
+        };
+        let idx = *idx as usize;
+        if idx >= mk {
+            return Ok(None);
+        }
+        Ok(Some((args[mk - 1 - idx], None)))
+    }
+
+    /// Classify the constructor index of a reduced discriminant for `ind_name`
+    /// (`Some(cidx)` if it is a constructor/literal of `ind_name`, `None` if it is
+    /// stuck on a non-constructor).
+    fn ctor_index_for_inductive(&self, ind_name: &Name, reduced: &Expr) -> Option<usize> {
+        let mut head = reduced;
+        loop {
+            match head.node() {
+                ExprNode::App { f, .. } => head = f,
+                ExprNode::MData { expr: inner, .. } => head = inner,
+                _ => break,
+            }
+        }
+        match head.node() {
+            ExprNode::Lit {
+                literal: Literal::Nat(n),
+            } if *ind_name == Name::from_components(["Nat"]) => {
+                Some(usize::from(!n.limbs_le().is_empty()))
+            }
+            ExprNode::Lit {
+                literal: Literal::Str(_),
+            } if *ind_name == Name::from_components(["String"]) => Some(0),
+            ExprNode::Const { name, .. } => match self.work.env.find(name) {
+                Some(ConstantInfo::Ctor(ctor)) if &ctor.induct == ind_name => {
+                    usize::try_from(ctor.cidx).ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Mirrors Lean 4's `unfoldDefinition?` (`Lean/Meta/WHNF.lean:908-910`):
+    /// when `smartUnfolding` is enabled, a `*.match_<digits>` matcher whose ground
+    /// discriminant (or active nested discriminant) reduces to a non-constructor
+    /// stays folded rather than unfolding into `casesOn`/`rec` trees.
+    fn is_stuck_matcher_application(
+        &mut self,
+        name: &Name,
+        value: &Expr,
+        arguments: &[Expr],
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        const MAX_MATCHER_GUARD_DEPTH: u8 = 16;
+        if self.matcher_guard_depth >= MAX_MATCHER_GUARD_DEPTH
+            || !self.budget.beta
+            || !self.budget.iota
+            || !crate::source::matcher::journal::matcher_shaped(name)
+            || !self
+                .work
+                .options
+                .get_bool(&Name::from_components(["smartUnfolding"]), true)
+        {
+            return Ok(false);
+        }
+        let mut body = value;
+        let mut k = 0usize;
+        while let ExprNode::Lam { body: inner, .. } = body.node() {
+            body = inner;
+            k += 1;
+        }
+        let n = arguments.len();
+        if k == 0 || n < k {
+            return Ok(false);
+        }
+        let Some((ind_name, major_expr, minors)) = self.caseson_major_and_minors(body)? else {
+            return Ok(false);
+        };
+        let ExprNode::BVar { idx } = major_expr.node() else {
+            return Ok(false);
+        };
+        let idx = *idx as usize;
+        if idx >= k {
+            return Ok(false);
+        }
+        let disc = &arguments[n - k + idx];
+        self.matcher_guard_depth += 1;
+        let result = (|| -> Result<bool, UnificationError> {
+            let reduced = self.whnf(disc, locals)?;
+            let Some(cidx) = self.ctor_index_for_inductive(&ind_name, &reduced) else {
+                return Ok(true);
+            };
+            // Multi-discriminant matchers (e.g. `Int.add.match_1`): check whether
+            // the selected constructor's minor immediately branches on a second
+            // outer discriminant that is itself stuck on a non-constructor.
+            let Some(&minor_expr) = minors.get(cidx) else {
+                return Ok(false);
+            };
+            let mut minor = minor_expr;
+            let mut p = 0usize;
+            while let ExprNode::Lam { body: inner, .. } = minor.node() {
+                minor = inner;
+                p += 1;
+            }
+            let Some((ind2, major2, _)) = self.caseson_major_and_minors(minor)? else {
+                return Ok(false);
+            };
+            let ExprNode::BVar { idx: idx2 } = major2.node() else {
+                return Ok(false);
+            };
+            let idx2 = *idx2 as usize;
+            if idx2 < p || idx2 - p >= k {
+                return Ok(false);
+            }
+            let disc2 = &arguments[n - k + (idx2 - p)];
+            let reduced2 = self.whnf(disc2, locals)?;
+            Ok(self.ctor_index_for_inductive(&ind2, &reduced2).is_none())
+        })();
+        self.matcher_guard_depth -= 1;
+        result
+    }
+
+    fn is_non_ctor_whnf(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        if let ExprNode::FVar { id } = expr.node()
+            && locals.find(id).is_none_or(|local| local.value.is_none())
+        {
+            return Ok(true);
+        }
+        let reduced = self.whnf(expr, locals)?;
+        let mut head = &reduced;
+        loop {
+            match head.node() {
+                ExprNode::App { f, .. } => head = f,
+                ExprNode::MData { expr: inner, .. } => head = inner,
+                _ => break,
+            }
+        }
+        Ok(match head.node() {
+            ExprNode::Lit { .. } => false,
+            ExprNode::Const { name, .. } => {
+                !matches!(self.work.env.find(name), Some(ConstantInfo::Ctor(_)))
+            }
+            _ => true,
+        })
+    }
+
+    /// Detect when two ground applications of the same `casesOn`/`rec`-headed
+    /// definition (such as `Int.add.match_1`, `Int.neg.match_1`, `Int.casesOn`)
+    /// are guaranteed stuck on a multi-constructor inductive whose major premise
+    /// (or nested first-minor major premise when the outer major matches) is
+    /// already in `ground_refused`. Mirrors Lean 4's non-unfolding of stuck
+    /// matchers (`Lean/Meta/WHNF.lean:908-910`).
+    fn same_head_stuck_caseson_refused(
+        &mut self,
+        left_candidate: &DeltaCandidate,
+        right_candidate: &DeltaCandidate,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        if self.ground_refused.is_empty()
+            || left_candidate.arguments.len() != right_candidate.arguments.len()
+        {
+            return Ok(false);
+        }
+        let mut body = &left_candidate.value;
+        let mut k = 0usize;
+        while let ExprNode::Lam { body: inner, .. } = body.node() {
+            body = inner;
+            k += 1;
+        }
+        let n = left_candidate.arguments.len();
+        if k == 0 || n < k {
+            return Ok(false);
+        }
+        let Some((major_expr, first_minor)) = self.caseson_major_and_first_minor(body)? else {
+            return Ok(false);
+        };
+        let ExprNode::BVar { idx } = major_expr.node() else {
+            return Ok(false);
+        };
+        let idx = *idx as usize;
+        if idx >= k {
+            return Ok(false);
+        }
+        let rev_pos = n - k + idx;
+        let l_maj = &left_candidate.arguments[rev_pos];
+        let r_maj = &right_candidate.arguments[rev_pos];
+        if self.is_ground_refused(l_maj, r_maj, locals)?
+            && self.is_non_ctor_whnf(l_maj, locals)?
+            && self.is_non_ctor_whnf(r_maj, locals)?
+        {
+            return Ok(true);
+        }
+        if n == k
+            && let Some(mut minor) = first_minor
+            && self.same_up_to_assignment(l_maj, r_maj)?
+            && self.is_non_ctor_whnf(l_maj, locals)?
+        {
+            let mut p = 0usize;
+            while let ExprNode::Lam { body: inner, .. } = minor.node() {
+                minor = inner;
+                p += 1;
+            }
+            if let Some((minor_major, _)) = self.caseson_major_and_first_minor(minor)?
+                && let ExprNode::BVar { idx: idx2 } = minor_major.node()
+                && (*idx2 as usize) >= p
+                && (*idx2 as usize) - p < k
+            {
+                let rev_pos2 = n - k + ((*idx2 as usize) - p);
+                let l_maj2 = &left_candidate.arguments[rev_pos2];
+                let r_maj2 = &right_candidate.arguments[rev_pos2];
+                if self.is_ground_refused(l_maj2, r_maj2, locals)?
+                    && self.is_non_ctor_whnf(l_maj2, locals)?
+                    && self.is_non_ctor_whnf(r_maj2, locals)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The ordinary conversion rung from the pin's `isDefEqDelta` and
@@ -994,19 +1544,30 @@ impl Engine<'_> {
         if self.budget.transparency != UnificationTransparency::Default {
             return Ok(None);
         }
-        let left_candidate = self.delta_candidate(left)?;
-        let right_candidate = self.delta_candidate(right)?;
+        let left_candidate = self.delta_candidate_with_locals(left, locals)?;
+        let right_candidate = self.delta_candidate_with_locals(right, locals)?;
         let (left_candidate, right_candidate) = match (left_candidate, right_candidate) {
             (None, None) => return Ok(None),
             (Some(candidate), None) => {
-                return Ok(Some((self.unfold_delta(candidate, locals)?, right.clone())));
+                return Ok(Some((self.unfold_delta(candidate)?, right.clone())));
             }
             (None, Some(candidate)) => {
-                return Ok(Some((left.clone(), self.unfold_delta(candidate, locals)?)));
+                return Ok(Some((left.clone(), self.unfold_delta(candidate)?)));
             }
             (Some(left), Some(right)) => (left, right),
         };
         let same_name = left_candidate.name == right_candidate.name;
+        if same_name
+            && !left.has_expr_mvar()
+            && !right.has_expr_mvar()
+            && !left.has_level_mvar()
+            && !right.has_level_mvar()
+            && self.same_head_stuck_caseson_refused(&left_candidate, &right_candidate, locals)?
+        {
+            return Err(UnificationError::Deferred(
+                UnificationDeferred::UnsupportedEquation,
+            ));
+        }
         if !same_name {
             if let Some(unpacked_left) =
                 self.packed_instance_of(left, &right_candidate.name, locals)?
@@ -1058,24 +1619,22 @@ impl Engine<'_> {
             std::cmp::Ordering::Equal
         };
         match preference {
-            std::cmp::Ordering::Less => Ok(Some((
-                self.unfold_delta(left_candidate, locals)?,
-                right.clone(),
-            ))),
-            std::cmp::Ordering::Greater => Ok(Some((
-                left.clone(),
-                self.unfold_delta(right_candidate, locals)?,
-            ))),
+            std::cmp::Ordering::Less => {
+                Ok(Some((self.unfold_delta(left_candidate)?, right.clone())))
+            }
+            std::cmp::Ordering::Greater => {
+                Ok(Some((left.clone(), self.unfold_delta(right_candidate)?)))
+            }
             std::cmp::Ordering::Equal => {
                 // `unfoldComparingHeadsDefEq` (`Lean/Meta/ExprDefEq.lean:1727-1760`):
                 // when distinct definitions tie (or contain metavariables), prefer
                 // unfolding whichever side exposes the other side's head constant
                 // (e.g. `Nat.ble ?n ?m =?= Nat.blt x y` unfolds only `Nat.blt`).
-                let left_unfolded = self.unfold_delta(left_candidate, locals)?;
+                let left_unfolded = self.unfold_delta(left_candidate)?;
                 if !same_name && same_head_const(&left_unfolded, right) {
                     return Ok(Some((left_unfolded, right.clone())));
                 }
-                let right_unfolded = self.unfold_delta(right_candidate, locals)?;
+                let right_unfolded = self.unfold_delta(right_candidate)?;
                 if !same_name && same_head_const(left, &right_unfolded) {
                     return Ok(Some((left.clone(), right_unfolded)));
                 }
@@ -1093,17 +1652,19 @@ impl Engine<'_> {
         right: &Expr,
         locals: &LocalContext,
     ) -> Result<Option<(Expr, Expr)>, UnificationError> {
-        let (left_candidate, right_candidate) =
-            match (self.delta_candidate(left)?, self.delta_candidate(right)?) {
-                (None, None) => return Ok(None),
-                (Some(candidate), None) => {
-                    return Ok(Some((self.unfold_delta(candidate, locals)?, right.clone())));
-                }
-                (None, Some(candidate)) => {
-                    return Ok(Some((left.clone(), self.unfold_delta(candidate, locals)?)));
-                }
-                (Some(left), Some(right)) => (left, right),
-            };
+        let (left_candidate, right_candidate) = match (
+            self.delta_candidate_with_locals(left, locals)?,
+            self.delta_candidate_with_locals(right, locals)?,
+        ) {
+            (None, None) => return Ok(None),
+            (Some(candidate), None) => {
+                return Ok(Some((self.unfold_delta(candidate)?, right.clone())));
+            }
+            (None, Some(candidate)) => {
+                return Ok(Some((left.clone(), self.unfold_delta(candidate)?)));
+            }
+            (Some(left), Some(right)) => (left, right),
+        };
         let preference = match (left_candidate.hints, right_candidate.hints) {
             (ReducibilityHints::Abbrev, ReducibilityHints::Abbrev)
             | (ReducibilityHints::Opaque, ReducibilityHints::Opaque) => std::cmp::Ordering::Equal,
@@ -1118,17 +1679,15 @@ impl Engine<'_> {
             }
         };
         match preference {
-            std::cmp::Ordering::Less => Ok(Some((
-                self.unfold_delta(left_candidate, locals)?,
-                right.clone(),
-            ))),
-            std::cmp::Ordering::Greater => Ok(Some((
-                left.clone(),
-                self.unfold_delta(right_candidate, locals)?,
-            ))),
+            std::cmp::Ordering::Less => {
+                Ok(Some((self.unfold_delta(left_candidate)?, right.clone())))
+            }
+            std::cmp::Ordering::Greater => {
+                Ok(Some((left.clone(), self.unfold_delta(right_candidate)?)))
+            }
             std::cmp::Ordering::Equal => Ok(Some((
-                self.unfold_delta(left_candidate, locals)?,
-                self.unfold_delta(right_candidate, locals)?,
+                self.unfold_delta(left_candidate)?,
+                self.unfold_delta(right_candidate)?,
             ))),
         }
     }
@@ -1514,7 +2073,9 @@ impl Engine<'_> {
         let Some(rhs) = selected else {
             return Ok(None);
         };
-        self.scan(&rhs)?;
+        if rhs.has_fvar() || rhs.has_expr_mvar() || rhs.has_level_mvar() {
+            self.scan(&rhs)?;
+        }
         let mut result = crate::universe::parameters::instantiate(
             || self.meter.node(),
             || UnificationError::ExpressionScope,
@@ -1550,7 +2111,12 @@ impl Engine<'_> {
         if major >= arguments.len() {
             return Ok(None);
         }
-        self.scan(&recursor.base.type_)?;
+        if recursor.base.type_.has_fvar()
+            || recursor.base.type_.has_expr_mvar()
+            || recursor.base.type_.has_level_mvar()
+        {
+            self.scan(&recursor.base.type_)?;
+        }
         let mut telescope = crate::universe::parameters::instantiate(
             || self.meter.node(),
             || UnificationError::ExpressionScope,
@@ -1569,7 +2135,12 @@ impl Engine<'_> {
             return Ok(None);
         };
         let domain = self.instantiate(binder_type)?;
-        self.scan(&constructor.base.type_)?;
+        if constructor.base.type_.has_fvar()
+            || constructor.base.type_.has_expr_mvar()
+            || constructor.base.type_.has_level_mvar()
+        {
+            self.scan(&constructor.base.type_)?;
+        }
         let mut result = crate::universe::parameters::instantiate(
             || self.meter.node(),
             || UnificationError::ExpressionScope,

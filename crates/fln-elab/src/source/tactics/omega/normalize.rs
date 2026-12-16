@@ -419,6 +419,17 @@ impl Normalization {
                             continue;
                         }
                         if let Some((head, args)) = named_application(&argument)
+                            && head == Name::from_components(["Int", "natAbs"])
+                            && args.len() == 1
+                            && let Some(inner_nat) = super::int_defeq_of_nat(&args[0], 0)
+                        {
+                            // `Int.natAbs (↑n) = n` is definitional (`Int.natAbs_natCast`),
+                            // including cast sums such as `(↑b + 2 : Int).natAbs = b + 2`.
+                            work.push(Work::Rewrite(expression, None));
+                            work.push(Work::Visit(apply(constant("Int.ofNat"), [inner_nat])));
+                            continue;
+                        }
+                        if let Some((head, args)) = named_application(&argument)
                             && head == Name::from_components(["Nat", "succ"])
                             && args.len() == 1
                         {
@@ -966,7 +977,7 @@ fn nat_literal(
     Ok(None)
 }
 
-fn cast_argument(expression: &Expr) -> Option<Expr> {
+pub(super) fn cast_argument(expression: &Expr) -> Option<Expr> {
     let (head, arguments) = named_application(expression)?;
     if head == Name::from_components(["Int", "ofNat"]) && arguments.len() == 1 {
         Some(arguments[0].clone())

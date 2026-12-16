@@ -138,6 +138,7 @@ impl Engine<'_> {
         outer_pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
+            self.hit_congruence_depth_limit = true;
             return Ok(false);
         }
         let (left_head, left_arguments) = self.congruence_spine(left)?;
@@ -191,6 +192,7 @@ impl Engine<'_> {
             || left.has_level_mvar()
             || right.has_level_mvar();
         let try_regular = has_mvar
+            || crate::source::matcher::journal::matcher_shaped(name)
             || Self::is_non_trivial_regular(definition.hints, &definition.value, &mut self.meter)?;
 
         // Arguments precede universe levels, as at the pin. An early rigid
@@ -212,12 +214,35 @@ impl Engine<'_> {
         let mut implicit = Vec::new();
         for (i, (left, right)) in left_arguments.into_iter().zip(right_arguments).enumerate() {
             self.meter.node()?;
-            self.queue_argument(
-                binders.get(i).map(|(info, _)| info),
-                (left, right, locals.clone()),
-                &mut first,
-                &mut implicit,
-            );
+            if self.same_up_to_assignment(&left, &right)? {
+                continue;
+            }
+            if !has_mvar {
+                let binder = binders.get(i).map(|(info, _)| info);
+                let bump = !matches!(binder, None | Some(BinderInfo::Default))
+                    && (binder == Some(&BinderInfo::InstImplicit)
+                        || self.work.options.is_empty()
+                        || self.work.options.get_bool(
+                            &Name::from_components(["backward", "isDefEq", "implicitBump"]),
+                            true,
+                        ));
+                let target = if matches!(binder, None | Some(BinderInfo::Default)) {
+                    &mut first
+                } else {
+                    &mut implicit
+                };
+                target.push(ArgumentGroup {
+                    bump,
+                    equations: vec![(left, right, locals.clone())],
+                });
+            } else {
+                self.queue_argument(
+                    binders.get(i).map(|(info, _)| info),
+                    (left, right, locals.clone()),
+                    &mut first,
+                    &mut implicit,
+                );
+            }
         }
         for (left, right) in levels.iter().zip(right_levels) {
             self.meter.node()?;
@@ -385,8 +410,11 @@ impl Engine<'_> {
         if !matches!(
             self.budget.transparency,
             UnificationTransparency::Abbreviations | UnificationTransparency::Instances
-        ) || self.congruence_depth >= MAX_CONGRUENCE_DEPTH
-        {
+        ) {
+            return Ok(None);
+        }
+        if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
+            self.hit_congruence_depth_limit = true;
             return Ok(None);
         }
         let (left_head, left_arguments) = self.congruence_spine(left)?;
@@ -582,6 +610,7 @@ impl Engine<'_> {
             &mut self.postponed_levels,
             deferred_levels_out.is_some().then(Vec::new),
         );
+        let saved_hit_depth_limit = std::mem::replace(&mut self.hit_congruence_depth_limit, false);
         self.congruence_depth += 1;
         self.fail_fast = saved_fail_fast || fail_fast;
         self.defer_congruence_checks = true;
@@ -589,10 +618,26 @@ impl Engine<'_> {
         // A speculative same-definition comparison must roll back *both*
         // phases if an implicit argument refuses. Restore the caller's budget
         // before handling any result, including cancellation or exhaustion.
+        let mut failed_ground_eq = None;
         let mut result = if equations.is_empty() {
             Ok(())
         } else {
-            self.solve(equations, &[], &[])
+            let r = self.solve(equations, &[], &[]);
+            if equations.len() == 1
+                && matches!(
+                    &r,
+                    Err(UnificationError::Deferred(_) | UnificationError::NatOffsetMismatch)
+                )
+            {
+                let (l, r_expr, loc) = &equations[0];
+                failed_ground_eq = Some((
+                    l.clone(),
+                    r_expr.clone(),
+                    loc.clone(),
+                    self.ground_defeq_policy(),
+                ));
+            }
+            r
         };
         for group in groups {
             if result.is_err() {
@@ -604,6 +649,20 @@ impl Engine<'_> {
                 enable_implicit_reductions(&mut self.budget);
             }
             result = self.solve(&group.equations, &[], &[]);
+            if group.equations.len() == 1
+                && matches!(
+                    &result,
+                    Err(UnificationError::Deferred(_) | UnificationError::NatOffsetMismatch)
+                )
+            {
+                let (l, r_expr, loc) = &group.equations[0];
+                failed_ground_eq = Some((
+                    l.clone(),
+                    r_expr.clone(),
+                    loc.clone(),
+                    self.ground_defeq_policy(),
+                ));
+            }
             self.budget = saved_budget;
         }
         self.defer_congruence_checks = saved_defer_checks;
@@ -632,6 +691,8 @@ impl Engine<'_> {
         }
 
         self.congruence_depth -= 1;
+        let subtrial_hit_depth_limit = self.hit_congruence_depth_limit;
+        self.hit_congruence_depth_limit = saved_hit_depth_limit || subtrial_hit_depth_limit;
         self.fail_fast = saved_fail_fast;
         let mut used_pending = std::mem::replace(&mut self.pending, saved_pending);
         self.pending.restore_from_subtrial(&mut used_pending);
@@ -694,6 +755,11 @@ impl Engine<'_> {
                     for _ in 0..undone {
                         self.meter.node()?;
                     }
+                    if !subtrial_hit_depth_limit
+                        && let Some((lhs, rhs, loc, policy)) = failed_ground_eq
+                    {
+                        self.remember_ground_refused(&lhs, &rhs, &loc, policy)?;
+                    }
                     Ok(CongruenceResult::Refused { made_assignments })
                 } else {
                     Err(error)
@@ -714,6 +780,7 @@ impl Engine<'_> {
     ) -> Result<bool, UnificationError> {
         self.meter.node()?;
         if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
+            self.hit_congruence_depth_limit = true;
             return Ok(false);
         }
         let saved_budget = self.budget;
@@ -756,14 +823,20 @@ impl Engine<'_> {
         );
         let saved_postponed_levels = self.postponed_levels.take();
 
-        self.budget = query_budget;
+        let saved_hit_depth_limit = std::mem::replace(&mut self.hit_congruence_depth_limit, false);
+        let query_policy = {
+            self.budget = query_budget;
+            self.ground_defeq_policy()
+        };
         self.fail_fast = false;
         self.first_order_trial = false;
         self.congruence_depth += 1;
 
-        let result = self.solve(&[(left, right, locals)], &[], &[]);
+        let result = self.solve(&[(left.clone(), right.clone(), locals.clone())], &[], &[]);
 
         self.congruence_depth -= 1;
+        let subtrial_hit_depth_limit = self.hit_congruence_depth_limit;
+        self.hit_congruence_depth_limit = saved_hit_depth_limit || subtrial_hit_depth_limit;
         self.budget = saved_budget;
         self.fail_fast = saved_fail_fast;
         self.first_order_trial = saved_first_order;
@@ -798,11 +871,18 @@ impl Engine<'_> {
                 }
                 Ok(true)
             }
-            Err(UnificationError::Deferred(_))
-            | Err(UnificationError::NatOffsetMismatch)
+            Err(UnificationError::Deferred(_)) | Err(UnificationError::NatOffsetMismatch) => {
+                for _ in 0..undone {
+                    self.meter.node()?;
+                }
+                if !subtrial_hit_depth_limit {
+                    self.remember_ground_refused(&left, &right, &locals, query_policy)?;
+                }
+                Ok(false)
+            }
             // This zero is the query's deliberate freeze, not exhaustion of
             // the caller's assignment allowance.
-            | Err(UnificationError::AssignmentLimit { limit: 0 })
+            Err(UnificationError::AssignmentLimit { limit: 0 })
             | Err(UnificationError::Metavariable(MetavarError::OccursCheckFailed { .. })) => {
                 for _ in 0..undone {
                     self.meter.node()?;
@@ -821,6 +901,7 @@ impl Engine<'_> {
         equation: Equation,
     ) -> Result<bool, UnificationError> {
         if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
+            self.hit_congruence_depth_limit = true;
             return Ok(false);
         }
         let saved_budget = self.budget;
@@ -862,6 +943,7 @@ impl Engine<'_> {
         outer_pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
+            self.hit_congruence_depth_limit = true;
             return Ok(false);
         }
         let saved_budget = self.budget;

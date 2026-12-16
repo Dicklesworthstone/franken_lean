@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 const MAX_TABLE_EVENTS: usize = MAX_CANDIDATE_ATTEMPTS * 16;
 const MAX_TABLE_KEY_UNITS: usize = 65_536;
+const MAX_SYNTH_CACHE_ENTRIES: usize = 1024;
 
 struct Answer {
     value: Expr,
@@ -67,6 +68,9 @@ struct Search {
     /// unification of reflexive candidates (`instCoeT`, `instCoeHTCT`,
     /// `instCoeHTC`, `instCoeOTC`, `instCoeTC`, `HAppend`, etc.).
     reflexive_refuted: HashMap<(Expr, Expr), bool>,
+    /// Ground `(value, actual)` of a solved root query (`query == 0`), for
+    /// optional publication into `Context::synth_instance_cache`.
+    solved_root: Option<(Expr, Expr)>,
 }
 
 /// If `candidate` is a global instance whose conclusion applies the same
@@ -319,8 +323,16 @@ impl Search {
         }
         let value = context.instantiate(&value)?;
         if consumer.query == 0 {
-            let value = context.close_instance_answer(&frame, value)?;
-            context.assign_instance_answer(&frame, value)?;
+            let closed = context.close_instance_answer(&frame, value.clone())?;
+            context.assign_instance_answer(&frame, closed)?;
+            if frame.binders.is_empty()
+                && !value.has_expr_mvar()
+                && !value.has_level_mvar()
+                && !actual.has_expr_mvar()
+                && !actual.has_level_mvar()
+            {
+                self.solved_root = Some((value, actual));
+            }
             return Ok(Progress::Finished(SearchResult::Solved));
         }
 
@@ -451,7 +463,251 @@ impl Search {
     }
 }
 
+fn cacheable_root_key(key: &Expr) -> bool {
+    if key.has_expr_mvar() || key.has_level_mvar() {
+        return false;
+    }
+    let mut cursor = key;
+    while let ExprNode::App { f, a } = cursor.node() {
+        if !matches!(a.node(), ExprNode::BVar { idx: 0 }) && a.has_loose_bvars() {
+            return false;
+        }
+        cursor = f;
+    }
+    !cursor.has_loose_bvars()
+}
+
+/// Collect every `FVarId` transitively referenced by `roots` (including through
+/// local parameter types) and verify each is a ground non-`let` parameter in
+/// `ambient`. Returns `None` if any referenced local is missing, `let`-bound,
+/// or has open metavariables in its type.
+fn collect_ambient_fvar_types(
+    ambient: &LocalContext,
+    roots: &[&Expr],
+) -> Option<Vec<(FVarId, Expr)>> {
+    const MAX_FVAR_WALK: usize = 4096;
+    if roots.iter().all(|expr| !expr.has_fvar()) {
+        return Some(Vec::new());
+    }
+    let mut stack: Vec<Expr> = roots
+        .iter()
+        .filter(|expr| expr.has_fvar())
+        .map(|expr| (*expr).clone())
+        .collect();
+    let mut seen_expr = HashSet::new();
+    let mut seen_fvars = HashSet::new();
+    let mut result = Vec::new();
+    while let Some(expr) = stack.pop() {
+        if !expr.has_fvar() || !seen_expr.insert(expr.allocation_identity()) {
+            continue;
+        }
+        if seen_expr.len() > MAX_FVAR_WALK {
+            return None;
+        }
+        match expr.node() {
+            ExprNode::FVar { id } => {
+                if !seen_fvars.insert(id.clone()) {
+                    continue;
+                }
+                let local = ambient.find(id)?;
+                if local.value.is_some()
+                    || local.type_.has_expr_mvar()
+                    || local.type_.has_level_mvar()
+                {
+                    return None;
+                }
+                if local.type_.has_fvar() {
+                    stack.push(local.type_.clone());
+                }
+                result.push((id.clone(), local.type_.clone()));
+            }
+            ExprNode::App { f, a } => {
+                if a.has_fvar() {
+                    stack.push(a.clone());
+                }
+                if f.has_fvar() {
+                    stack.push(f.clone());
+                }
+            }
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => {
+                if body.has_fvar() {
+                    stack.push(body.clone());
+                }
+                if binder_type.has_fvar() {
+                    stack.push(binder_type.clone());
+                }
+            }
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => {
+                if body.has_fvar() {
+                    stack.push(body.clone());
+                }
+                if value.has_fvar() {
+                    stack.push(value.clone());
+                }
+                if type_.has_fvar() {
+                    stack.push(type_.clone());
+                }
+            }
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } if expr.has_fvar() => {
+                stack.push(expr.clone());
+            }
+            _ => {}
+        }
+    }
+    Some(result)
+}
+
 impl Context {
+    fn synth_cache_matches_snapshot(&self) -> bool {
+        let Some((
+            env,
+            scopes,
+            options,
+            max_result_size,
+            tactic_transparency,
+            max_synth_pending_depth,
+            synth_pending_depth,
+        )) = &self.synth_instance_cache.snapshot
+        else {
+            return false;
+        };
+        env.has_same_snapshot(&self.txn.env)
+            && scopes == &self.source_scope.instance_scopes
+            && options == &self.txn.options
+            && *max_result_size == self.instance_max_result_size()
+            && *tactic_transparency == self.tactic_transparency
+            && *max_synth_pending_depth == self.max_synth_pending_depth()
+            && *synth_pending_depth == self.synth_pending_depth
+    }
+
+    /// Conservatively check whether `ambient` contains any eligible local
+    /// instance for *any* class (root or prerequisite). Returning `true`
+    /// disables the cross-call ground cache for this query.
+    fn ambient_has_any_local_instance(
+        &mut self,
+        ambient: &LocalContext,
+        registry: &InstanceRegistry,
+    ) -> Result<bool, NatDefinitionElabError> {
+        for local in ambient.decls() {
+            self.tick()?;
+            if self.is_matrix_hypothesis(local)
+                || self.excluded_local_instances.contains(&local.id)
+                || (local.value.is_some() && self.is_matrix_input_column(&local.user_name))
+            {
+                continue;
+            }
+            if local.binder_info == BinderInfo::InstImplicit {
+                return Ok(true);
+            }
+            let mut head = &local.type_;
+            let mut under_forall = false;
+            loop {
+                match head.node() {
+                    ExprNode::ForallE { body, .. } => {
+                        under_forall = true;
+                        head = body;
+                    }
+                    ExprNode::MData { expr: body, .. } => head = body,
+                    ExprNode::App { f, .. } => {
+                        head = f;
+                        while let ExprNode::App { f, .. } = head.node() {
+                            head = f;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            match head.node() {
+                ExprNode::Const { name, .. } => {
+                    if registry.is_class(name) {
+                        return Ok(true);
+                    }
+                    if matches!(self.txn.env.find(name), Some(ConstantInfo::Defn(_))) {
+                        if under_forall {
+                            return Ok(true);
+                        }
+                        if self.local_instance_class(&local.type_, registry)?.is_some() {
+                            return Ok(true);
+                        }
+                    }
+                }
+                ExprNode::Sort { .. } | ExprNode::Lit { .. } => {}
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
+    fn lookup_synth_cache(&self, key: &Expr, ambient: &LocalContext) -> Option<(Expr, Expr)> {
+        if !self.synth_cache_matches_snapshot() {
+            return None;
+        }
+        let bucket = self.synth_instance_cache.entries.get(key)?;
+        for entry in bucket {
+            let compatible = entry.fvar_types.iter().all(|(id, ty)| {
+                ambient
+                    .find(id)
+                    .is_some_and(|local| local.value.is_none() && local.type_ == *ty)
+            });
+            if compatible {
+                return Some((entry.value.clone(), entry.actual.clone()));
+            }
+        }
+        None
+    }
+
+    fn remember_synth_cache(
+        &mut self,
+        key: Expr,
+        value: Expr,
+        actual: Expr,
+        ambient: &LocalContext,
+    ) {
+        let Some(fvar_types) = collect_ambient_fvar_types(ambient, &[&key, &value, &actual]) else {
+            return;
+        };
+        let snapshot_matches = self.synth_cache_matches_snapshot();
+        let max_result_size = self.instance_max_result_size();
+        let tactic_transparency = self.tactic_transparency;
+        let max_synth_pending_depth = self.max_synth_pending_depth();
+        let synth_pending_depth = self.synth_pending_depth;
+        let cache = std::sync::Arc::make_mut(&mut self.synth_instance_cache);
+        if !snapshot_matches {
+            cache.entries.clear();
+            cache.count = 0;
+            cache.snapshot = Some((
+                self.txn.env.clone(),
+                self.source_scope.instance_scopes.clone(),
+                self.txn.options.clone(),
+                max_result_size,
+                tactic_transparency,
+                max_synth_pending_depth,
+                synth_pending_depth,
+            ));
+        }
+        if cache.count >= MAX_SYNTH_CACHE_ENTRIES {
+            return;
+        }
+        let bucket = cache.entries.entry(key).or_default();
+        if bucket.iter().any(|entry| entry.fvar_types == fvar_types) {
+            return;
+        }
+        bucket.push(CachedSynthAnswer {
+            value,
+            actual,
+            fvar_types,
+        });
+        cache.count += 1;
+    }
+
     pub(super) fn search_instances_tabled(
         &mut self,
         root: MVarId,
@@ -470,6 +726,39 @@ impl Context {
         if !first.input_mvars.is_empty() {
             return Ok(None);
         }
+        let cache_key = (first.binders.is_empty()
+            && first.base.equations.is_empty()
+            && !first
+                .candidates
+                .iter()
+                .any(|c| matches!(c, Candidate::Local(_)))
+            && cacheable_root_key(&first.key)
+            && !self.ambient_has_any_local_instance(&ambient, registry)?)
+        .then(|| first.key.clone());
+        if let Some(ref key) = cache_key
+            && let Some((value, actual)) = self.lookup_synth_cache(key, &ambient)
+        {
+            self.tick()?;
+            self.txn.lctx = first.base.txn.lctx.clone();
+            let expected = self.instantiate(&first.expected)?;
+            let reconciled =
+                if !expected.has_expr_mvar() && !expected.has_level_mvar() && expected == actual {
+                    Ok(())
+                } else {
+                    self.reconcile_instance_outputs(&first, actual, expected)
+                };
+            match reconciled {
+                Ok(()) => {
+                    let value = self.close_instance_answer(&first, value)?;
+                    self.assign_instance_answer(&first, value)?;
+                    return Ok(Some(SearchResult::Solved));
+                }
+                Err(error) if nonmatch(&error) => {
+                    return Ok(Some(SearchResult::Failed));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let Some(key) = table::shared_key(self, &first, true)? else {
             return Ok(None);
         };
@@ -484,7 +773,15 @@ impl Context {
             self.tick()?;
             match search.step(self, registry, &ambient)? {
                 Progress::Continue => {}
-                Progress::Finished(result) => return Ok(Some(result)),
+                Progress::Finished(result) => {
+                    if result == SearchResult::Solved
+                        && let Some(key) = cache_key
+                        && let Some((value, actual)) = search.solved_root
+                    {
+                        self.remember_synth_cache(key, value, actual, &ambient);
+                    }
+                    return Ok(Some(result));
+                }
                 Progress::Unsupported => return Ok(None),
             }
         }

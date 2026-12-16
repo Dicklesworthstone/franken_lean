@@ -47,6 +47,28 @@ impl Context {
         target_index: Option<&SimpTargetIndex>,
         binder_only: bool,
     ) -> Result<Option<(Typed, Expr, bool, SimpPlace)>, NatDefinitionElabError> {
+        self.simp_rule_evidence_indexed(
+            target,
+            rule,
+            premises,
+            target_index,
+            binder_only,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn simp_rule_evidence_indexed(
+        &mut self,
+        target: &Expr,
+        rule: &SimpRule<'_>,
+        premises: &[SimpRule<'_>],
+        target_index: Option<&SimpTargetIndex>,
+        binder_only: bool,
+        post_index: Option<&PostRuleIndex>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<Option<(Typed, Expr, bool, SimpPlace)>, NatDefinitionElabError> {
         if matches!(rule, SimpRule::Discharger(_) | SimpRule::LocalAssumption) {
             return Ok(None);
         }
@@ -65,13 +87,28 @@ impl Context {
             return Ok(evidence.map(|evidence| (evidence, target.clone(), false, place)));
         }
         if let SimpRule::Conditional { depth, ite, dite } = rule {
-            if !self.simp_target_may_contain_conditional(target, premises, *ite, *dite)? {
+            if !self.simp_target_may_contain_conditional_indexed(
+                target, premises, post_index, *ite, *dite,
+            )? {
                 self.simp_reach_limit = None;
                 return Ok(None);
             }
-            if let Some((evidence, occurrence, position)) =
-                self.simp_conditional_evidence(target, premises, *depth, *ite, *dite)?
-            {
+            let target_ground = !target.has_expr_mvar() && !target.has_level_mvar();
+            let cache_for_call = if target_ground {
+                no_match.as_deref_mut()
+            } else {
+                None
+            };
+            if let Some((evidence, occurrence, position)) = self.simp_conditional_evidence_indexed(
+                target,
+                premises,
+                *depth,
+                *ite,
+                *dite,
+                post_index,
+                cache_for_call,
+                0,
+            )? {
                 return Ok(Some((
                     evidence,
                     occurrence,
@@ -82,8 +119,9 @@ impl Context {
             if limited {
                 return Ok(None);
             }
+            let binder_cache = if target_ground { no_match } else { None };
             return Ok(self
-                .simp_binder_rule(target, rule, premises)?
+                .simp_binder_rule_indexed(target, rule, premises, None, post_index, binder_cache)?
                 .map(|evidence| {
                     (
                         evidence,
@@ -139,6 +177,9 @@ impl Context {
         // target (for example, a generated equation for a matched definition).
         // Only instantiated premises go through simp_premise_target; the pin's
         // tryTheoremCore likewise matches the original lhs before discharge.
+        if rule.is_cleared_local() {
+            return Ok(None);
+        }
         let key = self.simp_rule_node_key(rule)?;
         let try_closed = !binder_only
             && match (target_index, key.as_ref()) {
@@ -147,6 +188,7 @@ impl Context {
             };
         if try_closed {
             let term = self.selected_simp_term(rule)?;
+            let failed_discharges = no_match.map(|cache| (&mut cache.failed_discharges, 0));
             if let Some(found) = self.instantiate_simp_rule(
                 term,
                 target,
@@ -154,6 +196,8 @@ impl Context {
                 rule.post(),
                 premises,
                 key.as_ref(),
+                post_index.filter(|pi| pi.groups.len() == premises.len()),
+                failed_discharges,
             )? {
                 assert!(
                     found.premises.is_empty(),
@@ -365,6 +409,20 @@ impl Context {
         premises: &[SimpRule<'_>],
         key: Option<&SimpKey>,
     ) -> Result<Option<(Expr, Typed)>, NatDefinitionElabError> {
+        self.simp_open_body_rule_indexed(body, rule, premises, key, None, None, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simp_open_body_rule_indexed(
+        &mut self,
+        body: &Expr,
+        rule: &SimpRule<'_>,
+        premises: &[SimpRule<'_>],
+        key: Option<&SimpKey>,
+        post_index: Option<&PostRuleIndex>,
+        no_match: Option<&mut SimpNoMatchCache>,
+        scope_id: usize,
+    ) -> Result<Option<(Expr, Typed)>, NatDefinitionElabError> {
         // Decision never opens a binder: its walk already reaches every closed proposition.
         if matches!(rule, SimpRule::Decide) {
             return Ok(None);
@@ -378,8 +436,9 @@ impl Context {
                 .map(Some);
         }
         if let SimpRule::Conditional { depth, ite, dite } = rule {
-            let Some((evidence, occurrence, _)) =
-                self.simp_conditional_evidence(body, premises, *depth, *ite, *dite)?
+            let Some((evidence, occurrence, _)) = self.simp_conditional_evidence_indexed(
+                body, premises, *depth, *ite, *dite, post_index, no_match, scope_id,
+            )?
             else {
                 return Ok(None);
             };
@@ -407,9 +466,20 @@ impl Context {
         // `simp_rule_evidence` and the pin's `tryTheoremCore`: unfolding
         // `.toUnfold` definitions into a theorem's statement before matching
         // erases patterns and burns work on every candidate rule under binders.
+        if rule.is_cleared_local() {
+            return Ok(None);
+        }
         let term = self.selected_simp_term(rule)?;
-        let Some(found) =
-            self.instantiate_simp_rule(term, body, rule.reverse(), rule.post(), premises, key)?
+        let Some(found) = self.instantiate_simp_rule(
+            term,
+            body,
+            rule.reverse(),
+            rule.post(),
+            premises,
+            key,
+            post_index.filter(|pi| pi.groups.len() == premises.len()),
+            None,
+        )?
         else {
             return Ok(None);
         };
@@ -664,6 +734,8 @@ impl Context {
         rule: &SimpRule<'_>,
         premises: &[SimpRule<'_>],
         precomputed_key: Option<Option<&SimpKey>>,
+        post_index: Option<&PostRuleIndex>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         let computed_key = match precomputed_key {
             Some(_) => None,
@@ -674,8 +746,17 @@ impl Context {
             None => computed_key.as_ref(),
         };
         let mut frames = Vec::<BinderFrame>::new();
+        let mut frame_scopes = Vec::<Option<usize>>::new();
+        let matched_index = post_index.filter(|pi| pi.groups.len() == premises.len());
+        let owned_conditional;
         let conditional = if !rule.post() {
-            Some(self.conditional_selections(premises)?)
+            Some(match matched_index {
+                Some(pi) => &*pi.conditional_selections,
+                None => {
+                    owned_conditional = self.conditional_selections(premises)?;
+                    &owned_conditional
+                }
+            })
         } else {
             None
         };
@@ -699,7 +780,7 @@ impl Context {
             if scan.term.has_loose_bvars() {
                 continue;
             }
-            if let Some(selections) = &conditional {
+            if let Some(selections) = conditional {
                 self.txn.lctx = match scan.parent {
                     Some(index) => frames[index].inner.clone(),
                     None => outer.clone(),
@@ -744,9 +825,32 @@ impl Context {
                     continue;
                 }
                 let enclosing = self.txn.lctx.clone();
-                let mut local = self.equality_local(binder_type.clone())?;
-                local.binder_info = binder_info;
-                local.value = value.cloned();
+                let parent_scope = match scan.parent {
+                    Some(index) => frame_scopes[index],
+                    None => Some(0),
+                };
+                let (local, child_scope) = if matches!(rule, SimpRule::Conditional { .. })
+                    && let Some(p_scope) = parent_scope
+                    && let Some((child_scope, id)) = no_match.as_deref_mut().and_then(|cache| {
+                        cache.open_binder(p_scope, binder_type, binder_info, value, &enclosing)
+                    }) {
+                    (
+                        LocalDecl {
+                            id: id.clone(),
+                            user_name: id.0,
+                            type_: binder_type.clone(),
+                            value: value.cloned(),
+                            binder_info,
+                            index: 0,
+                        },
+                        Some(child_scope),
+                    )
+                } else {
+                    let mut local = self.equality_local(binder_type.clone())?;
+                    local.binder_info = binder_info;
+                    local.value = value.cloned();
+                    (local, None)
+                };
                 // Generated names cannot capture a selected source lemma.
                 let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
                 eliminate::add_local(&mut self.txn.lctx, &local);
@@ -782,11 +886,24 @@ impl Context {
                     };
                     let index = frames.len();
                     frames.push(frame);
+                    frame_scopes.push(child_scope);
                     if top_admits
                         && !self.simp_open_body_cannot_match(&opened, is_forall, rule, key)?
                     {
+                        let (body_cache, body_scope) = match child_scope {
+                            Some(scope) => (no_match.as_deref_mut(), scope),
+                            None => (None, 0),
+                        };
                         let before = self.rewrite_trial();
-                        match self.simp_open_body_rule(&opened, rule, premises, key) {
+                        match self.simp_open_body_rule_indexed(
+                            &opened,
+                            rule,
+                            premises,
+                            key,
+                            matched_index,
+                            body_cache,
+                            body_scope,
+                        ) {
                             Ok(Some((mut next, mut evidence))) => {
                                 let mut current = Some(index);
                                 while let Some(at) = current {
@@ -859,6 +976,7 @@ impl Context {
                             outer: enclosing.clone(),
                             inner: enclosing,
                         });
+                        frame_scopes.push(parent_scope);
                         // Direct top-level occurrence matching skips dependent `ForallE` domains
                         // because rewriting them requires `forall_prop_congr_dom` (`Eq.substr`
                         // transport of the bound proof in the body). Try the rule on `binder_type`
@@ -866,8 +984,20 @@ impl Context {
                         if body.has_loose_bvars() && domain_top_admits {
                             self.txn.lctx = frames[domain_index].outer.clone();
                             if !self.simp_open_body_cannot_match(binder_type, true, rule, key)? {
+                                let (dom_cache, dom_scope) = match parent_scope {
+                                    Some(scope) => (no_match.as_deref_mut(), scope),
+                                    None => (None, 0),
+                                };
                                 let before = self.rewrite_trial();
-                                match self.simp_open_body_rule(binder_type, rule, premises, key) {
+                                match self.simp_open_body_rule_indexed(
+                                    binder_type,
+                                    rule,
+                                    premises,
+                                    key,
+                                    matched_index,
+                                    dom_cache,
+                                    dom_scope,
+                                ) {
                                     Ok(Some((mut next, mut evidence))) => {
                                         let mut current = Some(domain_index);
                                         while let Some(at) = current {
@@ -921,6 +1051,10 @@ impl Context {
                 };
                 if self.simp_known_proposition(&exists_domain)? {
                     let enclosing = self.txn.lctx.clone();
+                    let parent_scope = match scan.parent {
+                        Some(index) => frame_scopes[index],
+                        None => Some(0),
+                    };
                     let domain_index_map = match key {
                         Some(_) => self.simp_visited_target_index(&exists_domain)?,
                         None => None,
@@ -947,12 +1081,24 @@ impl Context {
                             outer: enclosing.clone(),
                             inner: enclosing,
                         });
+                        frame_scopes.push(parent_scope);
                         if domain_top_admits {
                             self.txn.lctx = frames[domain_index].outer.clone();
                             if !self.simp_open_body_cannot_match(&exists_domain, true, rule, key)? {
+                                let (dom_cache, dom_scope) = match parent_scope {
+                                    Some(scope) => (no_match.as_deref_mut(), scope),
+                                    None => (None, 0),
+                                };
                                 let before = self.rewrite_trial();
-                                match self.simp_open_body_rule(&exists_domain, rule, premises, key)
-                                {
+                                match self.simp_open_body_rule_indexed(
+                                    &exists_domain,
+                                    rule,
+                                    premises,
+                                    key,
+                                    matched_index,
+                                    dom_cache,
+                                    dom_scope,
+                                ) {
                                     Ok(Some((mut next, mut evidence))) => {
                                         let mut current = Some(domain_index);
                                         while let Some(at) = current {
@@ -1110,6 +1256,9 @@ impl Context {
                         }
                     }
                     for rule in &candidate_rules {
+                        if rule.is_cleared_local() {
+                            continue;
+                        }
                         let key = self.simp_rule_node_key(rule)?;
                         if self.simp_open_body_cannot_match(&opened, true, rule, key.as_ref())? {
                             continue;
@@ -1194,8 +1343,27 @@ impl Context {
         premises: &[SimpRule<'_>],
         precomputed_key: Option<Option<&SimpKey>>,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        self.simp_binder_rule_indexed(target, rule, premises, precomputed_key, None, None)
+    }
+
+    fn simp_binder_rule_indexed(
+        &mut self,
+        target: &Expr,
+        rule: &SimpRule<'_>,
+        premises: &[SimpRule<'_>],
+        precomputed_key: Option<Option<&SimpKey>>,
+        post_index: Option<&PostRuleIndex>,
+        no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
         let before = self.rewrite_trial();
-        let result = self.simp_binder_walk(target, rule, premises, precomputed_key);
+        let result = self.simp_binder_walk(
+            target,
+            rule,
+            premises,
+            precomputed_key,
+            post_index,
+            no_match,
+        );
         if !matches!(result, Ok(Some(_))) {
             self.restore_simp_trial(before);
         }
@@ -1277,7 +1445,7 @@ impl Context {
                 });
                 let before = self.rewrite_trial();
                 if let Some((evidence, occurrence)) =
-                    self.simp_congr_theorem_expr(&opened, strategy)?
+                    self.simp_congr_theorem_expr(&opened, strategy, None)?
                 {
                     match self.simp_occurrence_equality(&opened, &occurrence, evidence, false) {
                         Ok((mut next, mut evidence)) => {
@@ -1337,7 +1505,7 @@ impl Context {
                         self.txn.lctx = frames[domain_index].outer.clone();
                         let before = self.rewrite_trial();
                         if let Some((evidence, occurrence)) =
-                            self.simp_congr_theorem_expr(binder_type, strategy)?
+                            self.simp_congr_theorem_expr(binder_type, strategy, None)?
                         {
                             match self.simp_occurrence_equality(
                                 binder_type,
@@ -1530,7 +1698,7 @@ impl Context {
             fixed_point_nodes,
             true,
         )? {
-            NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
                 match self
                     .simp_occurrence_equality(&opened, &occurrence, evidence, reverse)
                     .and_then(|(next, evidence)| {
@@ -1538,7 +1706,12 @@ impl Context {
                     }) {
                     Ok(lifted) => {
                         self.txn.lctx = outer;
-                        return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                        return Ok(NodeFirstExpr::Matched(
+                            lifted,
+                            term.clone(),
+                            false,
+                            rule_idx,
+                        ));
                     }
                     Err(e) if is_simp_template_nonmatch(&e) => {
                         self.restore_simp_trial(before);
@@ -1549,7 +1722,7 @@ impl Context {
                         {
                             let lifted = self.simp_close_binder_equality(&frame, next, evidence)?;
                             self.txn.lctx = outer;
-                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false, None));
                         }
                         self.restore_simp_trial(retry);
                         return Ok(NodeFirstExpr::FallbackFull);
@@ -1570,7 +1743,7 @@ impl Context {
                     {
                         let lifted = self.simp_close_binder_equality(&frame, next, evidence)?;
                         self.txn.lctx = outer;
-                        return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                        return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false, None));
                     }
                     self.restore_simp_trial(retry);
                 }
@@ -1604,7 +1777,7 @@ impl Context {
                 fixed_point_nodes,
                 true,
             )? {
-                NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
                     match self
                         .simp_occurrence_equality(binder_type, &occurrence, evidence, reverse)
                         .and_then(|(next, evidence)| {
@@ -1612,7 +1785,12 @@ impl Context {
                         }) {
                         Ok(lifted) => {
                             self.txn.lctx = outer;
-                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                            return Ok(NodeFirstExpr::Matched(
+                                lifted,
+                                term.clone(),
+                                false,
+                                rule_idx,
+                            ));
                         }
                         Err(e) if is_simp_template_nonmatch(&e) => {
                             self.restore_simp_trial(before);
@@ -1624,7 +1802,12 @@ impl Context {
                                 let lifted =
                                     self.simp_close_binder_equality(&frame, next, evidence)?;
                                 self.txn.lctx = outer;
-                                return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                                return Ok(NodeFirstExpr::Matched(
+                                    lifted,
+                                    term.clone(),
+                                    false,
+                                    None,
+                                ));
                             }
                             self.restore_simp_trial(retry);
                             return Ok(NodeFirstExpr::FallbackFull);
@@ -1645,7 +1828,7 @@ impl Context {
                         {
                             let lifted = self.simp_close_binder_equality(&frame, next, evidence)?;
                             self.txn.lctx = outer;
-                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false));
+                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false, None));
                         }
                         self.restore_simp_trial(retry);
                     }
@@ -1744,22 +1927,23 @@ impl Context {
                     post_index,
                     permute,
                 )? {
-                    NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                    NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
                         let lifted_body = match self.simp_occurrence_equality(
                             &opened,
                             &occurrence,
                             evidence,
                             reverse,
                         ) {
-                            Ok(pair) => Some(pair),
+                            Ok(pair) => Some((pair, rule_idx)),
                             Err(e) if is_simp_template_nonmatch(&e) => {
                                 self.restore_simp_trial(before);
                                 self.txn.lctx = frames[frame_index].inner.clone();
                                 self.simp_try_open_congr(&opened, rules, Some(post_index))?
+                                    .map(|pair| (pair, None))
                             }
                             Err(e) => return Err(e),
                         };
-                        let Some((mut next, mut evidence)) = lifted_body else {
+                        let Some(((mut next, mut evidence), rule_idx)) = lifted_body else {
                             self.txn.lctx = outer;
                             return Ok(NodeFirstExpr::FallbackFull);
                         };
@@ -1777,7 +1961,12 @@ impl Context {
                             current = frame.parent;
                         }
                         self.txn.lctx = outer;
-                        return Ok(NodeFirstExpr::Matched(evidence, target.clone(), false));
+                        return Ok(NodeFirstExpr::Matched(
+                            evidence,
+                            target.clone(),
+                            false,
+                            rule_idx,
+                        ));
                     }
                     NodeFirstExpr::NoClosedMatch => {
                         self.restore_simp_trial(before);
@@ -1802,7 +1991,12 @@ impl Context {
                                     current = frame.parent;
                                 }
                                 self.txn.lctx = outer;
-                                return Ok(NodeFirstExpr::Matched(evidence, target.clone(), false));
+                                return Ok(NodeFirstExpr::Matched(
+                                    evidence,
+                                    target.clone(),
+                                    false,
+                                    None,
+                                ));
                             }
                             self.restore_simp_trial(retry);
                         }
@@ -1846,14 +2040,14 @@ impl Context {
                             post_index,
                             permute,
                         )? {
-                            NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                            NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
                                 let lifted_dom = match self.simp_occurrence_equality(
                                     binder_type,
                                     &occurrence,
                                     evidence,
                                     reverse,
                                 ) {
-                                    Ok(pair) => Some(pair),
+                                    Ok(pair) => Some((pair, rule_idx)),
                                     Err(e) if is_simp_template_nonmatch(&e) => {
                                         self.restore_simp_trial(before);
                                         self.txn.lctx = frames[domain_index].outer.clone();
@@ -1862,10 +2056,11 @@ impl Context {
                                             rules,
                                             Some(post_index),
                                         )?
+                                        .map(|pair| (pair, None))
                                     }
                                     Err(e) => return Err(e),
                                 };
-                                let Some((mut next, mut evidence)) = lifted_dom else {
+                                let Some(((mut next, mut evidence), rule_idx)) = lifted_dom else {
                                     self.txn.lctx = outer;
                                     return Ok(NodeFirstExpr::FallbackFull);
                                 };
@@ -1884,7 +2079,12 @@ impl Context {
                                     current = frame.parent;
                                 }
                                 self.txn.lctx = outer;
-                                return Ok(NodeFirstExpr::Matched(evidence, target.clone(), false));
+                                return Ok(NodeFirstExpr::Matched(
+                                    evidence,
+                                    target.clone(),
+                                    false,
+                                    rule_idx,
+                                ));
                             }
                             NodeFirstExpr::NoClosedMatch => {
                                 self.restore_simp_trial(before);
@@ -1936,7 +2136,7 @@ impl Context {
                         post_index,
                         permute,
                     )? {
-                        NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                        NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
                             let (mut next, mut evidence) = self.simp_occurrence_equality(
                                 &exists_domain,
                                 &occurrence,
@@ -1958,7 +2158,12 @@ impl Context {
                                 current = frame.parent;
                             }
                             self.txn.lctx = outer;
-                            return Ok(NodeFirstExpr::Matched(evidence, target.clone(), false));
+                            return Ok(NodeFirstExpr::Matched(
+                                evidence,
+                                target.clone(),
+                                false,
+                                rule_idx,
+                            ));
                         }
                         NodeFirstExpr::NoClosedMatch => {
                             self.restore_simp_trial(before);

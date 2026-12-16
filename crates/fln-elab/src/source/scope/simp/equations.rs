@@ -892,9 +892,25 @@ fn checked_patterns(
         let Declaration::Thm(theorem) = candidate else {
             return Err(failure_set(SimpSetError::Malformed));
         };
-        let existing = match env.find(&theorem.base.name) {
-            None => false,
-            Some(ConstantInfo::Thm(actual)) if actual.base == theorem.base => true,
+        let (theorem, existing) = match env.find(&theorem.base.name) {
+            None => (theorem, false),
+            Some(ConstantInfo::Thm(actual))
+                if actual.base.name == theorem.base.name
+                    && actual.base.level_params == theorem.base.level_params
+                    && (actual.base.type_ == theorem.base.type_
+                        || matches!(
+                            fln_kernel::check_def_eq(
+                                env,
+                                &actual.base.level_params,
+                                &actual.base.type_,
+                                &theorem.base.type_,
+                                kernel,
+                            ),
+                            Outcome::Complete(Verdict::Accepted { .. })
+                        )) =>
+            {
+                (actual.clone(), true)
+            }
             Some(_) => {
                 return Err(failure_set(SimpSetError::UnsupportedDeclaration(
                     theorem.base.name.clone(),

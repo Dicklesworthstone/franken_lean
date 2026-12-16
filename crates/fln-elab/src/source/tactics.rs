@@ -1309,7 +1309,15 @@ impl Context {
         let (left, right) = stripped
             .as_ref()
             .map_or((left, right), |(left, right)| (left, right));
-        match self.txn.unify(left, right, budget) {
+        // A `simpa using!` comparison may fix the inputs of a deferred
+        // `by` proof before that tactic can run. Preserve its owner here
+        // just as for source equations. The tactic still has to finish.
+        let result = if self.postponed_tactics.is_empty() {
+            self.txn.unify(left, right, budget)
+        } else {
+            self.unify_pending(&[(left.clone(), right.clone())], budget)?
+        };
+        match result {
             Ok(report) => {
                 assert!(report.awakened.is_empty(), "private source queue");
                 Ok(true)
@@ -1367,21 +1375,60 @@ impl Context {
         hidden: &std::collections::HashSet<FVarId>,
         flush_first: bool,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if flush_first {
+            self.flush(false)?;
+        }
+        let target = self.instantiate(&goal.target)?;
+        let target_ground = !target.has_expr_mvar() && !target.has_level_mvar();
+        let target_is_prop = target_ground
+            && self.known_type(&target)?.is_some_and(
+                |sort| matches!(sort.node(), ExprNode::Sort { level } if level.is_always_zero()),
+            );
+        let mut budget = UnificationBudget::new(self.kernel);
+        budget.transparency = UnificationTransparency::Default;
+        let budget = self.tactic_comparison_budget(budget);
         for local in goal.lctx.decls().iter().rev() {
             self.tick()?;
             if self.is_matrix_hypothesis(local) || hidden.contains(&local.id) {
                 continue;
             }
+            if target_is_prop {
+                let mut head = &local.type_;
+                while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                    head = f;
+                }
+                let definitely_non_prop = match head.node() {
+                    ExprNode::Sort { .. } => true,
+                    ExprNode::Const { name, .. } => {
+                        if let Some(fln_env::constants::ConstantInfo::Induct(ind)) =
+                            self.txn.env.find(name)
+                        {
+                            let mut cursor = &ind.base.type_;
+                            while let ExprNode::ForallE { body, .. } = cursor.node() {
+                                cursor = body;
+                            }
+                            matches!(cursor.node(), ExprNode::Sort { level } if !level.is_always_zero())
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if definitely_non_prop {
+                    continue;
+                }
+            }
+            if target_ground
+                && !local.type_.has_expr_mvar()
+                && !local.type_.has_level_mvar()
+                && self.rewrite_same(&local.type_, &target)?
+            {
+                return Ok(Some(Expr::fvar(local.id.clone())));
+            }
             // `findLocalDeclWithType?` uses ordinary `isDefEq`, not reducible
             // conversion (Lean/Meta/Tactic/Assumption.lean:16-20). The latest
             // semireducibly matching proof must win for get_elem_tactic too.
-            let mut budget = UnificationBudget::new(self.kernel);
-            budget.transparency = UnificationTransparency::Default;
-            if flush_first {
-                self.flush(false)?;
-            }
-            let budget = self.tactic_comparison_budget(budget);
-            if self.unify_proof_types(&local.type_, &goal.target, budget)? {
+            if self.unify_proof_types(&local.type_, &target, budget)? {
                 return Ok(Some(Expr::fvar(local.id.clone())));
             }
         }
@@ -2317,6 +2364,25 @@ impl Context {
             let instance_start = self.instance_goals.len();
             let term = self.constant(&Name::from_components(["False", "elim"]))?;
             self.apply_proof_term(proof, goal, term, instance_start)?;
+        } else if kind == &parser_kind(&["Tactic", "tacticNofun"]) {
+            let [keyword] = args.as_slice() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            expect_atom(keyword, "nofun", "empty function tactic")?;
+            self.require_declared_tactic(&["Lean", "Parser", "Tactic", "tacticNofun"])?;
+            // Mirror `macro "nofun" : tactic => `(tactic| exact nofun)` (`Init/Tactics.lean:1347`).
+            static NOFUN_TERM: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
+            let syntax = NOFUN_TERM.get_or_init(|| {
+                Syntax::node(
+                    parser_kind(&["Term", "nofun"]),
+                    vec![Syntax::atom(fln_syntax::source::SourceInfo::None, "nofun")],
+                )
+            });
+            return Ok(Some(ProofAction::Term {
+                syntax,
+                goal,
+                apply: false,
+            }));
         } else if kind == &parser_kind(&["Tactic", "tacticInfer_instance"]) {
             let [keyword] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));
@@ -2752,6 +2818,8 @@ impl Context {
         {
             let at = kind == &parser_kind(&["Tactic", "rwaAt"]);
             self.rewrite_and_close(proof, goal, args, at)?;
+        } else if kind == &parser_kind(&["Tactic", "tacticRw_mod_cast___"]) {
+            self.rw_mod_cast_proof_goal(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "rwSeq"])
             || kind == &parser_kind(&["Tactic", "rewriteSeq"])
         {

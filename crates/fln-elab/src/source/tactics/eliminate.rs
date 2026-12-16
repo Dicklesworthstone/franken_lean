@@ -28,7 +28,9 @@ struct Alternative<'a> {
     whole: Option<Name>,
     nat_offset: bool,
     nat_lit_zero: bool,
+    int_lit_zero: bool,
     int_nat_cast: bool,
+    int_neg_nat_cast: bool,
 }
 #[derive(Clone, Copy)]
 pub(super) enum PreTacticBody<'a> {
@@ -483,6 +485,72 @@ impl Context {
         )
     }
 
+    /// Build `@HAdd.hAdd.{0,0,0} Nat Nat Nat (@instHAdd.{0} Nat instAddNat) lhs (@OfNat.ofNat.{0} Nat k (instOfNatNat k))`.
+    pub(in crate::source) fn nat_add_lit_expr(&self, lhs: &Expr, k: u64) -> Option<Expr> {
+        let nat_name = Name::from_components(["Nat"]);
+        let hadd_name = Name::from_components(["HAdd", "hAdd"]);
+        let inst_hadd_name = Name::from_components(["instHAdd"]);
+        let inst_add_nat_name = Name::from_components(["instAddNat"]);
+        let of_nat_name = Name::from_components(["OfNat", "ofNat"]);
+        let inst_of_nat_nat_name = Name::from_components(["instOfNatNat"]);
+        if !matches!(self.txn.env.find(&nat_name), Some(ConstantInfo::Induct(_)))
+            || self
+                .txn
+                .env
+                .find(&hadd_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 3)
+            || self
+                .txn
+                .env
+                .find(&inst_hadd_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 1)
+            || self
+                .txn
+                .env
+                .find(&inst_add_nat_name)
+                .is_none_or(|c| !c.constant_val().level_params.is_empty())
+            || self
+                .txn
+                .env
+                .find(&of_nat_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 1)
+            || self
+                .txn
+                .env
+                .find(&inst_of_nat_nat_name)
+                .is_none_or(|c| !c.constant_val().level_params.is_empty())
+        {
+            return None;
+        }
+        let nat = Expr::const_(nat_name, Vec::new());
+        let k_lit = Expr::lit(Literal::Nat(NatLit::from_u64(k)));
+        let k_of_nat = [
+            nat.clone(),
+            k_lit.clone(),
+            Expr::app(Expr::const_(inst_of_nat_nat_name, Vec::new()), k_lit),
+        ]
+        .into_iter()
+        .fold(Expr::const_(of_nat_name, vec![Level::zero()]), Expr::app);
+        let hadd_inst = [nat.clone(), Expr::const_(inst_add_nat_name, Vec::new())]
+            .into_iter()
+            .fold(Expr::const_(inst_hadd_name, vec![Level::zero()]), Expr::app);
+        Some(
+            [
+                nat.clone(),
+                nat.clone(),
+                nat,
+                hadd_inst,
+                lhs.clone(),
+                k_of_nat,
+            ]
+            .into_iter()
+            .fold(
+                Expr::const_(hadd_name, vec![Level::zero(), Level::zero(), Level::zero()]),
+                Expr::app,
+            ),
+        )
+    }
+
     /// Build `0` (`@OfNat.ofNat.{0} Nat 0 (instOfNatNat 0)`) for a `Nat.zero`
     /// constructor value when tactic elimination (`cases`/`induction`/`rcases`)
     /// normalizes `Nat` constructors to arithmetic form, matching Lean 4.
@@ -553,6 +621,83 @@ impl Context {
             [int, inst, field.clone()]
                 .into_iter()
                 .fold(Expr::const_(nat_cast_name, vec![Level::zero()]), Expr::app),
+        )
+    }
+
+    /// Build `@Neg.neg.{0} Int Int.instNegInt (@Nat.cast.{0} Int instNatCastInt (x + 1))`
+    /// for an `Int.negSucc x` constructor value when the written match pattern was
+    /// `-(x + 1 : Nat)`.
+    pub(in crate::source) fn int_neg_nat_cast_expr(&self, ctor: &Expr) -> Option<Expr> {
+        let ExprNode::App { f, a: field } = ctor.node() else {
+            return None;
+        };
+        if !matches!(
+            f.node(),
+            ExprNode::Const { name, levels }
+                if *name == Name::from_components(["Int", "negSucc"]) && levels.is_empty()
+        ) {
+            return None;
+        }
+        let succ_expr = Expr::app(
+            Expr::const_(Name::from_components(["Nat", "succ"]), Vec::new()),
+            field.clone(),
+        );
+        let add_one = self.nat_add_one_expr(&succ_expr)?;
+        let of_nat = Expr::app(
+            Expr::const_(Name::from_components(["Int", "ofNat"]), Vec::new()),
+            add_one,
+        );
+        let cast_expr = self.int_nat_cast_expr(&of_nat)?;
+        let int_name = Name::from_components(["Int"]);
+        let neg_name = Name::from_components(["Neg", "neg"]);
+        let inst_neg_int_name = Name::from_components(["Int", "instNegInt"]);
+        if self
+            .txn
+            .env
+            .find(&neg_name)
+            .is_none_or(|c| c.constant_val().level_params.len() != 1)
+            || self
+                .txn
+                .env
+                .find(&inst_neg_int_name)
+                .is_none_or(|c| !c.constant_val().level_params.is_empty())
+        {
+            return None;
+        }
+        let int = Expr::const_(int_name, Vec::new());
+        let inst = Expr::const_(inst_neg_int_name, Vec::new());
+        Some(
+            [int, inst, cast_expr]
+                .into_iter()
+                .fold(Expr::const_(neg_name, vec![Level::zero()]), Expr::app),
+        )
+    }
+
+    pub(in crate::source) fn int_zero_expr(&self) -> Option<Expr> {
+        let int_name = Name::from_components(["Int"]);
+        let of_nat_name = Name::from_components(["OfNat", "ofNat"]);
+        let inst_name = Name::from_components(["instOfNat"]);
+        if !matches!(self.txn.env.find(&int_name), Some(ConstantInfo::Induct(_)))
+            || self
+                .txn
+                .env
+                .find(&of_nat_name)
+                .is_none_or(|c| c.constant_val().level_params.len() != 1)
+            || self
+                .txn
+                .env
+                .find(&inst_name)
+                .is_none_or(|c| !c.constant_val().level_params.is_empty())
+        {
+            return None;
+        }
+        let int = Expr::const_(int_name, Vec::new());
+        let zero = Expr::lit(Literal::Nat(NatLit::from_limbs_le(Vec::new())));
+        let inst = Expr::app(Expr::const_(inst_name, Vec::new()), zero.clone());
+        Some(
+            [int, zero, inst]
+                .into_iter()
+                .fold(Expr::const_(of_nat_name, vec![Level::zero()]), Expr::app),
         )
     }
 
@@ -682,9 +827,56 @@ impl Context {
         {
             self.int_nat_cast_expr(&ctor)
                 .unwrap_or_else(|| ctor.clone())
+        } else if alternative.is_some_and(|alt| alt.int_neg_nat_cast)
+            && constructor.base.name == Name::from_components(["Int", "negSucc"])
+        {
+            self.int_neg_nat_cast_expr(&ctor)
+                .unwrap_or_else(|| ctor.clone())
         } else {
             ctor.clone()
         };
+        let mut int_of_nat_zero_pairs = Vec::new();
+        if alternative.is_some_and(|alt| alt.int_lit_zero)
+            && constructor.base.name == Name::from_components(["Nat", "zero"])
+            && let Some(int_zero) = self.int_zero_expr()
+        {
+            let int_of_nat_major = Expr::app(
+                Expr::const_(Name::from_components(["Int", "ofNat"]), Vec::new()),
+                Expr::fvar(major.id.clone()),
+            );
+            if let Some(nat_cast_major) = self.int_nat_cast_expr(&int_of_nat_major) {
+                int_of_nat_zero_pairs.push((nat_cast_major, int_zero.clone()));
+            }
+            int_of_nat_zero_pairs.push((int_of_nat_major, int_zero));
+        }
+        let synthetic_major = major.user_name.parent().is_anonymous()
+            && matches!(major.user_name.leaf_view(), LeafView::Num(_))
+            && !self.is_matrix_input_column(&major.user_name);
+        let fold_nat_offset_succ = synthetic_major
+            && alternative.is_some_and(|alt| alt.nat_offset)
+            && constructor.base.name == Name::from_components(["Nat", "succ"]);
+        let fold_nat_offset_zero = synthetic_major
+            && alternative.is_some_and(|alt| alt.nat_lit_zero)
+            && constructor.base.name == Name::from_components(["Nat", "zero"]);
+        let nat_offset_pred = if fold_nat_offset_succ {
+            match ctor.node() {
+                ExprNode::App { f, a: pred }
+                    if matches!(
+                        f.node(),
+                        ExprNode::Const { name, levels }
+                            if *name == Name::from_components(["Nat", "succ"])
+                                && levels.is_empty()
+                    ) =>
+                {
+                    Some(pred.clone())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let fold_nat_offset = fold_nat_offset_succ || fold_nat_offset_zero;
+        let major_fvar = Expr::fvar(major.id.clone());
         let mut replacements: Vec<_> = indices
             .iter()
             .zip(result_indices)
@@ -696,11 +888,32 @@ impl Context {
         let mut trace_reintroduced = Vec::new();
         for old in reverted {
             self.tick()?;
-            let type_ = self.specialize_locals(&old.type_, &replacements)?;
+            let mut old_type = old.type_.clone();
+            if fold_nat_offset {
+                old_type =
+                    self.fold_nat_offset_expr(&old_type, &major_fvar, nat_offset_pred.as_ref())?;
+            }
+            for (from, to) in &int_of_nat_zero_pairs {
+                old_type = self.replace_exact_expr(&old_type, from, to)?;
+            }
+            let type_ = self.specialize_locals(&old_type, &replacements)?;
             let value = old
                 .value
                 .as_ref()
-                .map(|value| self.specialize_locals(value, &replacements))
+                .map(|value| {
+                    let mut replaced = value.clone();
+                    if fold_nat_offset {
+                        replaced = self.fold_nat_offset_expr(
+                            &replaced,
+                            &major_fvar,
+                            nat_offset_pred.as_ref(),
+                        )?;
+                    }
+                    for (from, to) in &int_of_nat_zero_pairs {
+                        replaced = self.replace_exact_expr(&replaced, from, to)?;
+                    }
+                    self.specialize_locals(&replaced, &replacements)
+                })
                 .transpose()?;
             let id = FVarId(self.fresh_name()?);
             if trace_pattern.is_some_and(|(_, inputs)| inputs.contains(&old.id)) {
@@ -765,7 +978,18 @@ impl Context {
             branch.introduced.push(local);
             replacements.push((old.id.clone(), Expr::fvar(id)));
         }
-        branch.target = self.specialize_locals(original_target, &replacements)?;
+        let mut specialized_target = original_target.clone();
+        if fold_nat_offset {
+            specialized_target = self.fold_nat_offset_expr(
+                &specialized_target,
+                &major_fvar,
+                nat_offset_pred.as_ref(),
+            )?;
+        }
+        for (from, to) in &int_of_nat_zero_pairs {
+            specialized_target = self.replace_exact_expr(&specialized_target, from, to)?;
+        }
+        branch.target = self.specialize_locals(&specialized_target, &replacements)?;
         // A source expression can refer to its original discriminant in every
         // branch, unlike a tactic which deliberately removes the selected local.
         // Reintroduce that name as the actual constructor, never the outer input.
@@ -1496,6 +1720,27 @@ impl Context {
             }
             _ => None,
         };
+        let evidence_matrix_owner = match input {
+            EliminationSyntax::Match(parts, _) if parts.generated => {
+                if let Syntax::Ident { val, .. } = parts.discriminant
+                    && let Some(owner) = self.matrix_column_owner_of(val)
+                {
+                    Some(owner)
+                } else {
+                    matrix_owner
+                }
+            }
+            EliminationSyntax::RecursiveMatch(parts) => {
+                if let Syntax::Ident { val, .. } = parts.discriminant
+                    && let Some(owner) = self.matrix_column_owner_of(val)
+                {
+                    Some(owner)
+                } else {
+                    self.matrix_column_owner_of(&major.user_name)
+                }
+            }
+            _ => None,
+        };
         let is_matrix_input_let = match input {
             EliminationSyntax::Match(parts, _) if parts.generated => {
                 equations.is_none()
@@ -1895,9 +2140,13 @@ impl Context {
         let mut scripts = HashMap::new();
         let mut fallback = None;
         let mut match_positions: Option<(HashMap<Name, usize>, usize)> = None;
+        let mut match_split_info: Option<KVMap> = None;
         if let EliminationSyntax::Match(parts, _) | EliminationSyntax::RecursiveMatch(parts) = input
         {
             let patterns = self.match_patterns(*parts, name, &family.ctors, &family_type)?;
+            match_split_info = patterns
+                .split_info
+                .filter(|_| !recursive_source && rec.num_motives == 1);
             let fallback_position = patterns.order.len();
             let positions = patterns
                 .order
@@ -1909,10 +2158,13 @@ impl Context {
             let nat_succ_name = Name::from_components(["Nat", "succ"]);
             let nat_zero_name = Name::from_components(["Nat", "zero"]);
             let int_of_nat_name = Name::from_components(["Int", "ofNat"]);
+            let int_neg_succ_name = Name::from_components(["Int", "negSucc"]);
             for (ctor, (fields, body)) in patterns.constructors {
                 let nat_offset = patterns.nat_offset_succ && ctor == nat_succ_name;
                 let nat_lit_zero = patterns.nat_lit_zero && ctor == nat_zero_name;
+                let int_lit_zero = patterns.int_lit_zero && ctor == nat_zero_name;
                 let int_nat_cast = patterns.int_nat_cast && ctor == int_of_nat_name;
+                let int_neg_nat_cast = patterns.int_neg_nat_cast && ctor == int_neg_succ_name;
                 scripts.insert(
                     ctor,
                     Alternative {
@@ -1937,7 +2189,9 @@ impl Context {
                         whole: None,
                         nat_offset,
                         nat_lit_zero,
+                        int_lit_zero,
                         int_nat_cast,
+                        int_neg_nat_cast,
                     },
                 );
             }
@@ -1949,7 +2203,9 @@ impl Context {
                 whole,
                 nat_offset: false,
                 nat_lit_zero: false,
+                int_lit_zero: false,
                 int_nat_cast: false,
+                int_neg_nat_cast: false,
             });
         }
         for row in rows {
@@ -2025,7 +2281,9 @@ impl Context {
                         whole: None,
                         nat_offset: false,
                         nat_lit_zero: false,
+                        int_lit_zero: false,
                         int_nat_cast: false,
+                        int_neg_nat_cast: false,
                     });
                     continue;
                 }
@@ -2080,7 +2338,9 @@ impl Context {
                             whole: None,
                             nat_offset: false,
                             nat_lit_zero: false,
+                            int_lit_zero: false,
                             int_nat_cast: false,
+                            int_neg_nat_cast: false,
                         },
                     )
                     .is_some()
@@ -2267,6 +2527,12 @@ impl Context {
                         {
                             induction_hypotheses.insert(id.clone());
                         }
+                        if let Some(owner) = evidence_matrix_owner
+                            && self.is_matrix_specialized_evidence(owner, old)
+                            && let ExprNode::FVar { id } = new.node()
+                        {
+                            self.record_matrix_specialized_evidence(owner, id.clone());
+                        }
                     }
                 }
                 if let Some(mut tracked) = tracked.take() {
@@ -2293,38 +2559,58 @@ impl Context {
                         )?;
                     }
                 }
+                let excluded_names: HashSet<Name> = hypotheses
+                    .iter()
+                    .flat_map(|(internal, public)| [internal.clone(), public.clone()])
+                    .collect();
+                if let Some(owner) = evidence_matrix_owner {
+                    // Carry hypotheses introduced or specialized by this split
+                    // into deeper splits of the same compiled pattern matrix,
+                    // matching Lean 4's single-context `Match.processLeaf`
+                    // without leaking ambient hypotheses across separate matches.
+                    for local in branch.lctx.decls() {
+                        if local.value.is_none()
+                            && !self.is_matrix_hypothesis(local)
+                            && !induction_hypotheses.contains(&local.id)
+                            && (local.user_name.is_anonymous()
+                                || !excluded_names.contains(&local.user_name))
+                            && retained
+                                .find(&local.id)
+                                .is_none_or(|outer| outer.type_ != local.type_)
+                        {
+                            self.record_matrix_specialized_evidence(owner, local.id.clone());
+                        }
+                    }
+                }
                 if scoped && pre_tactic.is_none() && alternative.is_none() {
-                    if is_source_match {
-                        let excluded_names: HashSet<Name> = hypotheses
-                            .iter()
-                            .flat_map(|(internal, public)| [internal.clone(), public.clone()])
-                            .collect();
-                        if self.try_close_impossible_match_branch(
+                    if is_source_match
+                        && self.try_close_impossible_match_branch(
                             branch,
                             &retained,
                             &induction_hypotheses,
                             &excluded_names,
-                        )? {
-                            let position = match_positions
-                                .as_ref()
-                                .map(|(positions, fallback_position)| {
-                                    positions
-                                        .get(&rule.ctor)
-                                        .copied()
-                                        .unwrap_or(*fallback_position)
-                                })
-                                .unwrap_or(branches.len());
-                            branches.push((position, proof.work.split_off(work_start)));
-                            self.txn.lctx = retained.clone();
-                            recursor = self.match_apply(
-                                recursor,
-                                Typed {
-                                    value: hole,
-                                    type_: minor.clone(),
-                                },
-                            )?;
-                            continue;
-                        }
+                            evidence_matrix_owner,
+                        )?
+                    {
+                        let position = match_positions
+                            .as_ref()
+                            .map(|(positions, fallback_position)| {
+                                positions
+                                    .get(&rule.ctor)
+                                    .copied()
+                                    .unwrap_or(*fallback_position)
+                            })
+                            .unwrap_or(branches.len());
+                        branches.push((position, proof.work.split_off(work_start)));
+                        self.txn.lctx = retained.clone();
+                        recursor = self.match_apply(
+                            recursor,
+                            Typed {
+                                value: hole,
+                                type_: minor.clone(),
+                            },
+                        )?;
+                        continue;
                     }
                     return Err(error(TacticError::EliminationCoverage));
                 }
@@ -2447,6 +2733,18 @@ impl Context {
                         type_,
                     },
                 )?;
+            }
+        }
+        if is_source_match {
+            if let Some(info) = match_split_info {
+                recursor.value = Expr::mdata(info, recursor.value);
+            } else {
+                let mut data = KVMap::new();
+                data.insert(
+                    matching::split_info::compiled_match_key(),
+                    fln_core::options::DataValue::OfBool(true),
+                );
+                recursor.value = Expr::mdata(data, recursor.value);
             }
         }
         proof.work.push(Work::Close(goal, recursor.value));

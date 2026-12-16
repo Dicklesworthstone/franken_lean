@@ -512,12 +512,16 @@ impl Context {
             if pat.kind() == Some(&Name::from_components(["num"]))
                 || pat.kind() == Some(&Name::from_components(["term_+_"]))
                 || pat.kind() == Some(&parser_kind(&["Term", "flnOffsetSucc"]))
+                || pat.kind() == Some(&parser_kind(&["Term", "flnLitZero"]))
+                || pat.kind() == Some(&parser_kind(&["Term", "flnIntLitZero"]))
             {
                 self.constrain_type(discriminant_type, &nat_type())?;
                 self.flush(false)?;
                 return Ok(());
             }
-            if pat.kind() == Some(&parser_kind(&["Term", "flnIntNatCast"])) {
+            if pat.kind() == Some(&parser_kind(&["Term", "flnIntNatCast"]))
+                || pat.kind() == Some(&parser_kind(&["Term", "flnIntNegNatCast"]))
+            {
                 let int_name = Name::from_components(["Int"]);
                 if let Some(ConstantInfo::Induct(_)) = self.txn.env.find(&int_name) {
                     self.constrain_type(discriminant_type, &Expr::const_(int_name, Vec::new()))?;

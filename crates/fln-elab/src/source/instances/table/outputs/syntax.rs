@@ -50,6 +50,33 @@ impl Templates {
         frame: &Frame,
     ) -> Result<bool, NatDefinitionElabError> {
         self.saved_assignments = true;
+        if !frame.expected.has_expr_mvar() {
+            return Ok(true);
+        }
+        let mut expected = &frame.expected;
+        let mut key = &frame.key;
+        let mut candidates = Vec::new();
+        while let (ExprNode::App { f: ef, a: ea }, ExprNode::App { f: kf, a: ka }) =
+            (expected.node(), key.node())
+        {
+            context.tick()?;
+            if matches!(ka.node(), ExprNode::BVar { idx: 0 })
+                && let ExprNode::MVar { id } = ea.node()
+                && frame
+                    .base
+                    .txn
+                    .mvars
+                    .get_decl(id)
+                    .is_some_and(|decl| decl.kind == MetavarKind::SyntheticOpaque)
+            {
+                candidates.push(id);
+            }
+            expected = ef;
+            key = kf;
+        }
+        if candidates.is_empty() {
+            return Ok(true);
+        }
         if frame.base.instance_goals.len() > MAX_KEY_UNITS {
             return Ok(false);
         }
@@ -58,23 +85,13 @@ impl Templates {
             context.tick()?;
             pending.insert(id);
         }
-        let mut expected = &frame.expected;
-        let mut key = &frame.key;
-        while let (ExprNode::App { f: ef, a: ea }, ExprNode::App { f: kf, a: ka }) =
-            (expected.node(), key.node())
-        {
-            context.tick()?;
-            if matches!(ka.node(), ExprNode::BVar { idx: 0 })
-                && let ExprNode::MVar { id } = ea.node()
-                && pending.contains(id)
-            {
+        for id in candidates {
+            if pending.contains(id) {
                 if self.opaque_outputs.len() >= MAX_KEY_UNITS {
                     return Ok(false);
                 }
                 self.opaque_outputs.insert(id.clone());
             }
-            expected = ef;
-            key = kf;
         }
         Ok(true)
     }

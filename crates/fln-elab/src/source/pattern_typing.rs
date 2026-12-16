@@ -1686,6 +1686,24 @@ impl Model<'_> {
             }
             return Ok(Err(Stop::Unknown));
         }
+        if syntax.kind() == Some(&Name::from_components(["term-_"]))
+            && let Some(expected) = self.inst(expected, 0)?
+        {
+            let expected = self.reduce_head(&expected)?;
+            let (head, _) = spine(&expected);
+            if let Some(target_family) = const_name(head)
+                && self.inductive(target_family).is_some()
+            {
+                let tags = crate::match_pattern::read(&self.cx.txn.env)
+                    .map_err(scope::executable::match_pattern_error)?;
+                if let Some(coerced) =
+                    self.cx
+                        .expand_neg_coercion_pattern(syntax, &expected, target_family, &tags)?
+                {
+                    return self.pattern(&coerced, &expected, ensure, variables, depth + 1);
+                }
+            }
+        }
         let hole = parser_kind(&["Term", "hole"]);
         let synthetic = parser_kind(&["Term", "syntheticHole"]);
         if matches!(syntax.kind(), Some(kind) if kind == &hole || kind == &synthetic) {
@@ -1798,6 +1816,20 @@ impl Model<'_> {
             return Ok(Ok((Expr::lit(Literal::Nat(value)), expected)));
         }
         if let Syntax::Node { kind, args, .. } = syntax
+            && (kind == &parser_kind(&["Term", "flnLitZero"])
+                || kind == &parser_kind(&["Term", "flnIntLitZero"]))
+            && args.is_empty()
+        {
+            return self.application(
+                (&Name::from_components(["Nat", "zero"]), false),
+                &[],
+                expected,
+                ensure,
+                variables,
+                depth,
+            );
+        }
+        if let Syntax::Node { kind, args, .. } = syntax
             && kind == &parser_kind(&["Term", "flnOffsetSucc"])
             && let [inner] = args.as_slice()
         {
@@ -1816,6 +1848,19 @@ impl Model<'_> {
         {
             return self.application(
                 (&Name::from_components(["Int", "ofNat"]), false),
+                &[inner],
+                expected,
+                ensure,
+                variables,
+                depth,
+            );
+        }
+        if let Syntax::Node { kind, args, .. } = syntax
+            && kind == &parser_kind(&["Term", "flnIntNegNatCast"])
+            && let [inner] = args.as_slice()
+        {
+            return self.application(
+                (&Name::from_components(["Int", "negSucc"]), false),
                 &[inner],
                 expected,
                 ensure,

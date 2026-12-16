@@ -27,12 +27,9 @@ enum IntPatternValue {
     NegSucc(NatLit),
 }
 
-fn is_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+fn is_neg_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
     while let Some(inner) = parenthesized_inner(syntax)? {
         syntax = inner;
-    }
-    if syntax.kind() == Some(&Name::from_components(["num"])) {
-        return Ok(true);
     }
     if syntax.kind() == Some(&Name::from_components(["term-_"]))
         && let Syntax::Node { args, .. } = syntax
@@ -46,6 +43,16 @@ fn is_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDefinitionElab
         return Ok(operand.kind() == Some(&Name::from_components(["num"])));
     }
     Ok(false)
+}
+
+fn is_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+    while let Some(inner) = parenthesized_inner(syntax)? {
+        syntax = inner;
+    }
+    if syntax.kind() == Some(&Name::from_components(["num"])) {
+        return Ok(true);
+    }
+    is_neg_int_literal_pattern(syntax)
 }
 
 fn literal_kind(kind: &Name) -> bool {
@@ -613,6 +620,7 @@ impl Context {
         &mut self,
         discriminants: &[&Syntax],
         patterns: &[Cow<'_, Syntax>],
+        allow_speculative: bool,
     ) -> Result<Vec<Option<LiteralColumnType>>, NatDefinitionElabError> {
         // Most matrices contain no numeral columns. In particular, do not
         // normalize their local types or trigger unrelated source constraints.
@@ -664,6 +672,13 @@ impl Context {
                     .lctx
                     .find_by_user_name(val)
                     .map(|local| local.type_.clone())
+            } else if allow_speculative {
+                self.pattern_column_trial(|trial| {
+                    let typed = trial.term(&parts[1], None)?;
+                    trial.resolve_instances(false)?;
+                    trial.flush(false)?;
+                    trial.instantiate(&typed.type_)
+                })?
             } else {
                 None
             };
@@ -698,6 +713,93 @@ impl Context {
             self.check_int_pattern_constructors()?;
         }
         Ok(columns)
+    }
+
+    /// Returns `true` when `syntax` is a `Term.match` with a numeric literal
+    /// (`num` or `-num`) pattern in a column whose discriminant is not a plain
+    /// identifier already bound in `self.txn.lctx`, while `Int` or `Fin` exists
+    /// in the environment so literal canonicalization depends on inferring the
+    /// discriminant's type once enclosing binders are in scope.
+    pub(in crate::source) fn has_unresolved_literal_pattern(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if syntax.kind() != Some(&parser_kind(&["Term", "match"])) {
+            return Ok(false);
+        }
+        if !self.txn.env.contains(&Name::from_components(["Int"]))
+            && !self.txn.env.contains(&Name::from_components(["Fin"]))
+        {
+            return Ok(false);
+        }
+        let parts = expect_node(
+            syntax,
+            &parser_kind(&["Term", "match"]),
+            6,
+            "literal pattern match",
+        )?;
+        let discriminants = sequence(&parts[3])?;
+        // Track per-column discriminant status:
+        // - `Some(true)`: compound non-ident expression (needs speculative typing for any numeric literal)
+        // - `Some(false)`: plain ident not yet in `lctx` (only needs deferral for negative `-num` literals,
+        //   preserving eager matrix compilation of `Nat` matches like `| 0 => ... | n + 1 => ...`)
+        // - `None`: plain ident already in `lctx` (resolved directly by `finite_pattern_columns`)
+        let mut unresolved = Vec::with_capacity(discriminants.len());
+        let mut any_unresolved = false;
+        for discriminant in discriminants {
+            self.tick()?;
+            let dparts = expect_node(
+                discriminant,
+                &parser_kind(&["Term", "matchDiscr"]),
+                2,
+                "discriminant",
+            )?;
+            let mut inner = &dparts[1];
+            while let Some(unwrapped) = parenthesized_inner(inner)? {
+                inner = unwrapped;
+            }
+            let status = match inner {
+                Syntax::Ident {
+                    val, preresolved, ..
+                } if preresolved.is_empty() => {
+                    if self.txn.lctx.find_by_user_name(val).is_some() {
+                        None
+                    } else {
+                        Some(false)
+                    }
+                }
+                _ => Some(true),
+            };
+            any_unresolved |= status.is_some();
+            unresolved.push(status);
+        }
+        if !any_unresolved {
+            return Ok(false);
+        }
+        let alts = expect_node(
+            &parts[5],
+            &parser_kind(&["Term", "matchAlts"]),
+            1,
+            "literal pattern alternatives",
+        )?;
+        let alts = expect_null_args(&alts[0], "literal pattern alternatives")?;
+        for alt in alts {
+            self.tick()?;
+            let alt = expect_node(alt, &parser_kind(&["Term", "matchAlt"]), 4, "alternative")?;
+            let [row] = expect_null_args(&alt[1], "pattern row")? else {
+                continue;
+            };
+            let columns = sequence(row)?;
+            for (col_idx, pattern) in columns.iter().enumerate() {
+                self.tick()?;
+                match unresolved.get(col_idx).copied().flatten() {
+                    Some(true) if is_int_literal_pattern(pattern)? => return Ok(true),
+                    Some(false) if is_neg_int_literal_pattern(pattern)? => return Ok(true),
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The pin's `expandFinValuePattern` expands the canonical value returned
@@ -753,11 +855,17 @@ impl Context {
                 }
                 Some(LiteralColumnType::Int(type_)) if is_int_literal_pattern(syntax)? => {
                     let value = self.int_literal_value(syntax, type_)?;
+                    let int_zero =
+                        matches!(&value, IntPatternValue::OfNat(n) if n.limbs_le().is_empty());
                     let (ctor, nat) = match value {
                         IntPatternValue::OfNat(n) => (["_root_", "Int", "ofNat"], n),
                         IntPatternValue::NegSucc(n) => (["_root_", "Int", "negSucc"], n),
                     };
-                    let nat_syntax = self.finite_literal_syntax(&nat)?;
+                    let nat_syntax = if int_zero {
+                        Syntax::node(parser_kind(&["Term", "flnIntLitZero"]), Vec::new())
+                    } else {
+                        self.finite_literal_syntax(&nat)?
+                    };
                     expanded.push(Syntax::node(
                         parser_kind(&["Term", "app"]),
                         vec![
@@ -1044,6 +1152,14 @@ impl Context {
             if !matches!(value, Value::Nat(_)) {
                 return Err(invalid());
             }
+            let has_offset_succ = matrix.rows.iter().any(|row| {
+                matches!(
+                    &arena[row.patterns[0]],
+                    Pattern::Constructor(ctor)
+                        if ctor.form == PatternForm::NatOffset
+                            && ctor.head.name == Name::from_components(["Nat", "succ"])
+                )
+            });
             let mut expanded = HashMap::new();
             for row in &mut matrix.rows {
                 self.tick()?;
@@ -1080,7 +1196,7 @@ impl Context {
                     fields,
                     ellipsis: false,
                     record: false,
-                    form: if zero {
+                    form: if zero || has_offset_succ {
                         PatternForm::NatOffset
                     } else {
                         PatternForm::Plain

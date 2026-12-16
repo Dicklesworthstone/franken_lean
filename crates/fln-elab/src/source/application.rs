@@ -542,6 +542,14 @@ impl Context {
         }
         let reduced =
             self.whnf_with_transparency(&type_, UnificationTransparency::Abbreviations, true)?;
+        if matches(&reduced) {
+            return Ok(true);
+        }
+        // Mirror `typeMatchesBaseName` (`Lean/Elab/App.lean:1712-1725`), which
+        // runs under `withReducibleAndInstances` so class-projected receiver
+        // parameter types such as `LE.le Nat instLENat n m` unfold to `Nat.le`.
+        let reduced =
+            self.whnf_with_transparency(&reduced, UnificationTransparency::Instances, true)?;
         Ok(matches(&reduced))
     }
 

@@ -249,6 +249,33 @@ impl ActiveScopes {
 }
 
 impl InstanceRegistry {
+    /// Whether any active namespace, local instance, or erasure in `scopes`
+    /// could add, override, or erase an instance for any of `classes` (ignoring
+    /// `Classical.propDecidable`, which has lower priority than ordinary
+    /// constructive `Decidable` instances).
+    pub fn has_scoped_override_for_classes(&self, scopes: &ActiveScopes, classes: &[Name]) -> bool {
+        if scopes.activations.is_empty() {
+            return false;
+        }
+        let classical = Name::from_components(["Classical"]);
+        let prop_decidable = Name::from_components(["Classical", "propDecidable"]);
+        scopes.activations.iter().any(|entry| match &entry.kind {
+            ActivationKind::Erase(_) => true,
+            ActivationKind::Local { class, .. } => classes.contains(class),
+            ActivationKind::Namespace(namespace) => self.scoped.get(namespace).is_some_and(|map| {
+                classes.iter().any(|class| {
+                    map.get(class).is_some_and(|rows| {
+                        if *namespace == classical {
+                            rows.iter().any(|row| row.declaration != prop_decidable)
+                        } else {
+                            !rows.is_empty()
+                        }
+                    })
+                })
+            }),
+        })
+    }
+
     /// Read one source scope's candidate view. Ordinary `read` remains the
     /// dormant import view; this function never publishes a global registration.
     pub fn read_with_scopes(

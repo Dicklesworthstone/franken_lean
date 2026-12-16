@@ -251,13 +251,17 @@ pub(super) struct MatchPatterns<'a> {
     pub(super) fallback: Option<(Option<Name>, &'a Syntax)>,
     pub(super) order: Vec<Name>,
     /// Written constructor order and field names, which recursor argument order loses.
-    split_info: Option<KVMap>,
+    pub(super) split_info: Option<KVMap>,
     /// Whether the `Nat.succ` alternative came from a written offset pattern `p + k`.
     pub(super) nat_offset_succ: bool,
     /// Whether the `Nat.zero` alternative came from a written literal `0` pattern.
     pub(super) nat_lit_zero: bool,
+    /// Whether the `Nat.zero` alternative came from an `Int` literal `0` pattern.
+    pub(super) int_lit_zero: bool,
     /// Whether the `Int.ofNat` alternative came from `(p : Nat)` or `Nat.cast p`.
     pub(super) int_nat_cast: bool,
+    /// Whether the `Int.negSucc` alternative came from `-(p + 1 : Nat)`.
+    pub(super) int_neg_nat_cast: bool,
 }
 pub(super) enum MatchStart<'a> {
     Conditional(Box<ConditionalBuild<'a>>),
@@ -273,7 +277,9 @@ struct Branch<'a> {
     minor_type: Expr,
     nat_offset: bool,
     nat_lit_zero: bool,
+    int_lit_zero: bool,
     int_nat_cast: bool,
+    int_neg_nat_cast: bool,
 }
 struct DirectMatch<'a> {
     body: Option<BranchBody<'a>>,
@@ -296,7 +302,7 @@ pub(super) struct MatchBuild<'a> {
     recursor: Typed,
     branches: std::collections::VecDeque<Branch<'a>>,
     completed_minors: Vec<Option<Typed>>,
-    split_info: Option<KVMap>,
+    pub(super) split_info: Option<KVMap>,
 }
 pub(super) struct BranchBinders {
     // Old indices whose direct field patterns lack an index-equation witness.
@@ -1458,7 +1464,9 @@ impl Context {
             split_info,
             nat_offset_succ,
             nat_lit_zero,
+            int_lit_zero,
             int_nat_cast: int_nat_cast_of_nat,
+            int_neg_nat_cast: int_neg_nat_cast_succ,
         } = self.match_patterns(parts, name, &family.ctors, &family_type)?;
         let split_info = split_info.filter(|_| !recursive && rec.num_motives == 1);
         let fallback_position = order.len();
@@ -1512,8 +1520,11 @@ impl Context {
                 .unwrap_or(fallback_position);
             let nat_offset = nat_offset_succ && rule.ctor == Name::from_components(["Nat", "succ"]);
             let nat_lit_zero = nat_lit_zero && rule.ctor == Name::from_components(["Nat", "zero"]);
+            let int_lit_zero = int_lit_zero && rule.ctor == Name::from_components(["Nat", "zero"]);
             let int_nat_cast =
                 int_nat_cast_of_nat && rule.ctor == Name::from_components(["Int", "ofNat"]);
+            let int_neg_nat_cast =
+                int_neg_nat_cast_succ && rule.ctor == Name::from_components(["Int", "negSucc"]);
             branches.push((
                 position,
                 Branch {
@@ -1525,7 +1536,9 @@ impl Context {
                     minor_type: minor.type_,
                     nat_offset,
                     nat_lit_zero,
+                    int_lit_zero,
                     int_nat_cast,
+                    int_neg_nat_cast,
                 },
             ));
         }
@@ -1756,7 +1769,9 @@ impl Context {
                 split_info: None,
                 nat_offset_succ: false,
                 nat_lit_zero: false,
+                int_lit_zero: false,
                 int_nat_cast: false,
+                int_neg_nat_cast: false,
             });
         }
         if let Some(nested) = parts.nested_anonymous {
@@ -1796,19 +1811,25 @@ impl Context {
                 split_info: None,
                 nat_offset_succ: false,
                 nat_lit_zero: false,
+                int_lit_zero: false,
                 int_nat_cast: false,
+                int_neg_nat_cast: false,
             });
         }
         let mut fallback = None;
         let mut order = Vec::new();
         let mut nat_offset_succ = false;
         let mut nat_lit_zero = false;
+        let mut int_lit_zero = false;
         let mut int_nat_cast = false;
+        let mut int_neg_nat_cast = false;
         let offset_succ_head =
             patterns::identifier(Name::from_components(["_root_", "Nat", "succ"]));
         let lit_zero_head = patterns::identifier(Name::from_components(["_root_", "Nat", "zero"]));
         let int_of_nat_head =
             patterns::identifier(Name::from_components(["_root_", "Int", "ofNat"]));
+        let int_neg_succ_head =
+            patterns::identifier(Name::from_components(["_root_", "Int", "negSucc"]));
         for (index, syntax) in parts.alternatives.iter().enumerate() {
             self.tick()?;
             let alt = expect_node(
@@ -1840,11 +1861,23 @@ impl Context {
                 nat_lit_zero = true;
                 (&lit_zero_head, &[][..], None)
             } else if let Syntax::Node { kind, args, .. } = pattern
+                && kind == &parser_kind(&["Term", "flnIntLitZero"])
+                && args.is_empty()
+            {
+                int_lit_zero = true;
+                (&lit_zero_head, &[][..], None)
+            } else if let Syntax::Node { kind, args, .. } = pattern
                 && kind == &parser_kind(&["Term", "flnIntNatCast"])
                 && args.len() == 1
             {
                 int_nat_cast = true;
                 (&int_of_nat_head, &args[..1], None)
+            } else if let Syntax::Node { kind, args, .. } = pattern
+                && kind == &parser_kind(&["Term", "flnIntNegNatCast"])
+                && args.len() == 1
+            {
+                int_neg_nat_cast = true;
+                (&int_neg_succ_head, &args[..1], None)
             } else if let Syntax::Node { kind, args, .. } = pattern
                 && kind == &parser_kind(&["Term", "matrixCtorPattern"])
             {
@@ -2140,7 +2173,9 @@ impl Context {
             split_info,
             nat_offset_succ,
             nat_lit_zero,
+            int_lit_zero,
             int_nat_cast,
+            int_neg_nat_cast,
         })
     }
 
@@ -2519,15 +2554,57 @@ impl Context {
         } else {
             Vec::new()
         };
+        let nat_offset_pred = if branch.nat_offset {
+            match constructor.node() {
+                ExprNode::App { f, a: pred }
+                    if matches!(
+                        f.node(),
+                        ExprNode::Const { name, levels }
+                            if *name == Name::from_components(["Nat", "succ"])
+                                && levels.is_empty()
+                    ) =>
+                {
+                    Some(pred.clone())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let synthetic_major = matches!(
+            state.major.value.node(),
+            ExprNode::FVar { id }
+                if state.saved.find(id).is_some_and(|local| {
+                    local.user_name.parent().is_anonymous()
+                        && matches!(local.user_name.leaf_view(), LeafView::Num(_))
+                        && !self.is_matrix_input_column(&local.user_name)
+                })
+        );
+        let fold_nat_offset = synthetic_major && (branch.nat_offset || branch.nat_lit_zero);
         let offset_ctor = if branch.nat_offset {
             self.nat_add_one_expr(&constructor)
         } else if branch.nat_lit_zero {
             self.nat_zero_expr()
         } else if branch.int_nat_cast {
             self.int_nat_cast_expr(&constructor)
+        } else if branch.int_neg_nat_cast {
+            self.int_neg_nat_cast_expr(&constructor)
         } else {
             None
         };
+        let mut int_lit_zero_pairs = Vec::new();
+        if branch.int_lit_zero
+            && let Some(int_zero) = self.int_zero_expr()
+        {
+            let int_of_nat = Expr::app(
+                Expr::const_(Name::from_components(["Int", "ofNat"]), Vec::new()),
+                constructor.clone(),
+            );
+            if let Some(nat_cast) = self.int_nat_cast_expr(&int_of_nat) {
+                int_lit_zero_pairs.push((nat_cast, int_zero.clone()));
+            }
+            int_lit_zero_pairs.push((int_of_nat, int_zero));
+        }
         if let Some(whole) = branch.whole {
             let id = FVarId(self.fresh_name()?);
             let type_ = self
@@ -2559,11 +2636,17 @@ impl Context {
             else {
                 return Err(error(MatchError::UnsupportedFamily));
             };
-            let binder_type = if let Some(ref offset_ctor) = offset_ctor {
-                self.replace_exact_expr(binder_type, &constructor, offset_ctor)?
+            let mut binder_type = if fold_nat_offset {
+                self.fold_nat_offset_expr(binder_type, &constructor, nat_offset_pred.as_ref())?
             } else {
                 binder_type.clone()
             };
+            if let Some(ref offset_ctor) = offset_ctor {
+                binder_type = self.replace_exact_expr(&binder_type, &constructor, offset_ctor)?;
+            }
+            for (from, to) in &int_lit_zero_pairs {
+                binder_type = self.replace_exact_expr(&binder_type, from, to)?;
+            }
             let name = if locals
                 .iter()
                 .any(|binder| binder.user_name == local.user_name)
@@ -2588,14 +2671,21 @@ impl Context {
         if state.recursive {
             target = self.recursive_parameters(&mut locals, &mut specializations, target)?;
         }
-        // Expose the instantiated motive, but preserve the branch's named
-        // result type. Eagerly unfolding State/Reader here loses the monad
-        // before nested do notation can select its dictionary. Ordinary source
-        // conversion still unfolds safe definitions when checking the branch.
+        // Expose the instantiated motive (beta/zeta/proj/iota), but do not
+        // delta-unfold reducible heads (e.g. `@[reducible] def Coprime` or
+        // monad aliases) before checking the branch. Ordinary source conversion
+        // still unfolds reducible and safe definitions when needed.
         let mut expected =
-            self.whnf_with_transparency(&target, UnificationTransparency::Abbreviations, true)?;
+            self.reduce_source_core(&target, UnificationTransparency::Abbreviations, true)?;
+        if fold_nat_offset {
+            expected =
+                self.fold_nat_offset_expr(&expected, &constructor, nat_offset_pred.as_ref())?;
+        }
         if let Some(ref offset_ctor) = offset_ctor {
             expected = self.replace_exact_expr(&expected, &constructor, offset_ctor)?;
+        }
+        for (from, to) in &int_lit_zero_pairs {
+            expected = self.replace_exact_expr(&expected, from, to)?;
         }
         // Fresh generalized parameters shadow their old source names. Clear
         // the old locals only when no retained type or let value needs them;
@@ -2752,7 +2842,167 @@ impl Context {
         Ok(())
     }
 
-    fn replace_exact_expr(
+    /// Fold canonical `@HAdd.hAdd Nat Nat Nat (@instHAdd Nat instAddNat) <lhs> k`
+    /// where `<lhs> == target_lhs`:
+    /// - When `pred = Some(p)` (`Nat.succ p` offset branch): `(Nat.succ p) + k` → `p + (k + 1)`
+    ///   (so multi-step offset patterns `b + 2`, `b + 3` match Lean 4's `b + 2` instead of `(b + 1) + 1`).
+    /// - When `pred = None` (`Nat.zero` literal branch): `Nat.zero + k` → `k`
+    ///   (so `| .ofNat 1` gets `1` instead of `0 + 1`).
+    ///
+    /// Both transformations are kernel-definitional in Lean 4 since `Nat.add` recurses on its
+    /// second argument.
+    pub(in crate::source) fn fold_nat_offset_expr(
+        &mut self,
+        root: &Expr,
+        target_lhs: &Expr,
+        pred: Option<&Expr>,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut done: HashMap<usize, Expr> = HashMap::new();
+        let mut retained = Vec::new();
+        let mut work = vec![(root.clone(), false)];
+        while let Some((term, exit)) = work.pop() {
+            self.tick()?;
+            let key = term.allocation_identity();
+            if done.contains_key(&key) {
+                continue;
+            }
+            if !exit {
+                if let Some((rhs_expr, k)) = match_canonical_nat_add_lit(&term, target_lhs) {
+                    let replacement = match pred {
+                        Some(p) => k
+                            .checked_add(1)
+                            .and_then(|next_k| self.nat_add_lit_expr(p, next_k)),
+                        None => Some(rhs_expr),
+                    };
+                    if let Some(rebuilt) = replacement {
+                        done.insert(key, rebuilt);
+                        retained.push(term);
+                        continue;
+                    }
+                }
+                work.push((term.clone(), true));
+                match term.node() {
+                    ExprNode::App { f, a } => {
+                        work.push((a.clone(), false));
+                        work.push((f.clone(), false));
+                    }
+                    ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        work.push((body.clone(), false));
+                        work.push((binder_type.clone(), false));
+                    }
+                    ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        work.push((body.clone(), false));
+                        work.push((value.clone(), false));
+                        work.push((type_.clone(), false));
+                    }
+                    ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => {
+                        work.push((expr.clone(), false));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let rebuilt = match term.node() {
+                ExprNode::App { f, a } => {
+                    let nf = done[&f.allocation_identity()].clone();
+                    let na = done[&a.allocation_identity()].clone();
+                    if nf.allocation_identity() == f.allocation_identity()
+                        && na.allocation_identity() == a.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::app(nf, na)
+                    }
+                }
+                ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => {
+                    let nt = done[&binder_type.allocation_identity()].clone();
+                    let nb = done[&body.allocation_identity()].clone();
+                    if nt.allocation_identity() == binder_type.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::lam(binder_name.clone(), nt, nb, *binder_info)
+                    }
+                }
+                ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => {
+                    let nt = done[&binder_type.allocation_identity()].clone();
+                    let nb = done[&body.allocation_identity()].clone();
+                    if nt.allocation_identity() == binder_type.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::forall_e(binder_name.clone(), nt, nb, *binder_info)
+                    }
+                }
+                ExprNode::LetE {
+                    decl_name,
+                    type_,
+                    value,
+                    body,
+                    non_dep,
+                } => {
+                    let nt = done[&type_.allocation_identity()].clone();
+                    let nv = done[&value.allocation_identity()].clone();
+                    let nb = done[&body.allocation_identity()].clone();
+                    if nt.allocation_identity() == type_.allocation_identity()
+                        && nv.allocation_identity() == value.allocation_identity()
+                        && nb.allocation_identity() == body.allocation_identity()
+                    {
+                        term.clone()
+                    } else {
+                        Expr::let_e(decl_name.clone(), nt, nv, nb, *non_dep)
+                    }
+                }
+                ExprNode::Proj {
+                    struct_name,
+                    idx,
+                    expr,
+                } => {
+                    let ne = done[&expr.allocation_identity()].clone();
+                    if ne.allocation_identity() == expr.allocation_identity() {
+                        term.clone()
+                    } else {
+                        Expr::proj(struct_name.clone(), *idx, ne)
+                    }
+                }
+                ExprNode::MData { data, expr } => {
+                    let ne = done[&expr.allocation_identity()].clone();
+                    if ne.allocation_identity() == expr.allocation_identity() {
+                        term.clone()
+                    } else {
+                        Expr::mdata(data.clone(), ne)
+                    }
+                }
+                _ => term.clone(),
+            };
+            done.insert(key, rebuilt);
+            retained.push(term);
+        }
+        Ok(done
+            .remove(&root.allocation_identity())
+            .expect("folded root"))
+    }
+
+    pub(in crate::source) fn replace_exact_expr(
         &mut self,
         root: &Expr,
         from: &Expr,
@@ -2922,4 +3172,77 @@ pub(super) fn single_explicit_field_head(
         type_ = body;
     }
     None
+}
+
+/// Recognize exact canonical `@HAdd.hAdd.{0,0,0} Nat Nat Nat (@instHAdd.{0} Nat instAddNat) lhs (@OfNat.ofNat.{0} Nat k (instOfNatNat k))`
+/// where `lhs == target_lhs`, returning `(rhs_expr, k)`.
+fn match_canonical_nat_add_lit(expr: &Expr, target_lhs: &Expr) -> Option<(Expr, u64)> {
+    let (head, args) = operators::spine(expr);
+    let ExprNode::Const { name, levels } = head.node() else {
+        return None;
+    };
+    if *name != Name::from_components(["HAdd", "hAdd"])
+        || levels.len() != 3
+        || !levels.iter().all(Level::is_zero)
+        || args.len() != 6
+    {
+        return None;
+    }
+    let is_nat = |e: &Expr| {
+        matches!(
+            e.node(),
+            ExprNode::Const { name, levels }
+                if *name == Name::from_components(["Nat"]) && levels.is_empty()
+        )
+    };
+    if !is_nat(&args[0]) || !is_nat(&args[1]) || !is_nat(&args[2]) || args[4] != *target_lhs {
+        return None;
+    }
+    let (inst_head, inst_args) = operators::spine(&args[3]);
+    if !matches!(
+        inst_head.node(),
+        ExprNode::Const { name, levels }
+            if *name == Name::from_components(["instHAdd"])
+                && levels.len() == 1
+                && levels[0].is_zero()
+    ) || inst_args.len() != 2
+        || !is_nat(&inst_args[0])
+        || !matches!(
+            inst_args[1].node(),
+            ExprNode::Const { name, levels }
+                if *name == Name::from_components(["instAddNat"]) && levels.is_empty()
+        )
+    {
+        return None;
+    }
+    let (rhs_head, rhs_args) = operators::spine(&args[5]);
+    if !matches!(
+        rhs_head.node(),
+        ExprNode::Const { name, levels }
+            if *name == Name::from_components(["OfNat", "ofNat"])
+                && levels.len() == 1
+                && levels[0].is_zero()
+    ) || rhs_args.len() != 3
+        || !is_nat(&rhs_args[0])
+    {
+        return None;
+    }
+    let ExprNode::Lit {
+        literal: fln_core::expr::Literal::Nat(lit),
+    } = rhs_args[1].node()
+    else {
+        return None;
+    };
+    let k = lit.to_u64()?;
+    let (of_nat_inst_head, of_nat_inst_args) = operators::spine(&rhs_args[2]);
+    if !matches!(
+        of_nat_inst_head.node(),
+        ExprNode::Const { name, levels }
+            if *name == Name::from_components(["instOfNatNat"]) && levels.is_empty()
+    ) || of_nat_inst_args.len() != 1
+        || of_nat_inst_args[0] != rhs_args[1]
+    {
+        return None;
+    }
+    Some((args[5].clone(), k))
 }

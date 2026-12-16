@@ -257,13 +257,31 @@ impl Engine<'_> {
     /// Begin an operand/major demand after its semantic continuation is pushed.
     /// Only these nested demands use eager delta; putting a Remember frame at
     /// the root would incorrectly enable delta in lazy outer comparisons.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn demand(
         &mut self,
         subject: Expr,
+        locals: &LocalContext,
+        transparency: UnificationTransparency,
+        lazy_outer_delta: bool,
+        lazy_projection_delta: bool,
         memo: &mut DemandMemo,
         continuations: &mut Vec<Continuation>,
     ) -> Result<(Expr, Vec<Expr>, bool), UnificationError> {
         if let Some((head, args)) = memo.find(&subject, &mut self.meter)? {
+            return Ok((head, args, true));
+        }
+        if let Some((head, args)) = self.lookup_ground_whnf_demand(
+            &subject,
+            locals,
+            transparency,
+            lazy_outer_delta,
+            lazy_projection_delta,
+        )? {
+            self.meter.tick()?;
+            for _ in 0..args.len() {
+                self.meter.node()?;
+            }
             return Ok((head, args, true));
         }
         continuations.push(Continuation::Remember {

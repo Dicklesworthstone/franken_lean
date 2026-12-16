@@ -114,12 +114,13 @@ impl Context {
         current: &Expr,
         rules: &[SimpRule<'_>],
         post_index: Option<&PostRuleIndex>,
+        no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
         if !self.has_any_congr_theorems() || current.has_expr_mvar() || current.has_level_mvar() {
             return Ok(None);
         }
         let strategy = CongrArgStrategy::Simp { rules, post_index };
-        let found = match self.simp_congr_theorem_expr(current, &strategy)? {
+        let found = match self.simp_congr_theorem_expr(current, &strategy, no_match)? {
             Some(found) => Some(found),
             None => self
                 .simp_congr_theorem_binder(current, &strategy)?
@@ -148,8 +149,13 @@ impl Context {
         goal: &ProofGoal,
         rules: &[SimpRule<'_>],
         post_index: Option<&PostRuleIndex>,
+        no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<Option<(ProofGoal, Expr)>, NatDefinitionElabError> {
-        self.simp_congr_theorem_goal_with(goal, &CongrArgStrategy::Simp { rules, post_index })
+        self.simp_congr_theorem_goal_with(
+            goal,
+            &CongrArgStrategy::Simp { rules, post_index },
+            no_match,
+        )
     }
 
     /// Try one rewrite step on `goal.target` using any registered `@[congr]`
@@ -167,6 +173,7 @@ impl Context {
                 occurrence,
                 eq_rule,
             },
+            None,
         )
     }
 
@@ -174,6 +181,7 @@ impl Context {
         &mut self,
         goal: &ProofGoal,
         strategy: &CongrArgStrategy<'_, '_>,
+        no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<Option<(ProofGoal, Expr)>, NatDefinitionElabError> {
         if !self.has_any_congr_theorems() {
             return Ok(None);
@@ -183,7 +191,7 @@ impl Context {
         if target.has_expr_mvar() || target.has_level_mvar() {
             return Ok(None);
         }
-        let found = match self.simp_congr_theorem_expr(&target, strategy)? {
+        let found = match self.simp_congr_theorem_expr(&target, strategy, no_match)? {
             Some(found) => Some(found),
             None => self
                 .simp_congr_theorem_binder(&target, strategy)?
@@ -261,13 +269,14 @@ impl Context {
         if !self.has_any_congr_theorems() || target.has_expr_mvar() || target.has_level_mvar() {
             return Ok(None);
         }
-        self.simp_congr_theorem_expr(target, &CongrArgStrategy::Simp { rules, post_index })
+        self.simp_congr_theorem_expr(target, &CongrArgStrategy::Simp { rules, post_index }, None)
     }
 
     pub(super) fn simp_congr_theorem_expr(
         &mut self,
         target: &Expr,
         strategy: &CongrArgStrategy<'_, '_>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<Option<(Typed, Expr)>, NatDefinitionElabError> {
         let entries = self.active_congr_theorems()?;
         let decidable_decide = Name::from_components(["Decidable", "decide"]);
@@ -298,9 +307,12 @@ impl Context {
                             b.priority.cmp(&a.priority).then_with(|| i_b.cmp(i_a))
                         });
                         for (_, entry) in matching {
-                            if let Some(evidence) =
-                                self.try_congr_theorem_at_node(entry, sub, strategy)?
-                            {
+                            if let Some(evidence) = self.try_congr_theorem_at_node(
+                                entry,
+                                sub,
+                                strategy,
+                                no_match.as_deref_mut(),
+                            )? {
                                 return Ok(Some((evidence, sub.clone())));
                             }
                         }
@@ -309,8 +321,14 @@ impl Context {
                         || (has_plain_decide && *name == plain_decide);
                     if is_decide
                         && args.len() == 2
-                        && let Some(evidence) =
-                            self.try_decide_congr_at_node(name, sub, args[0], args[1], strategy)?
+                        && let Some(evidence) = self.try_decide_congr_at_node(
+                            name,
+                            sub,
+                            args[0],
+                            args[1],
+                            strategy,
+                            no_match.as_deref_mut(),
+                        )?
                     {
                         return Ok(Some((evidence, sub.clone())));
                     }
@@ -335,6 +353,7 @@ impl Context {
         prop_arg: &Expr,
         inst_arg: &Expr,
         strategy: &CongrArgStrategy<'_, '_>,
+        no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         if prop_arg.has_expr_mvar()
             || prop_arg.has_level_mvar()
@@ -382,7 +401,7 @@ impl Context {
         let attempt = (|| -> Result<Option<Typed>, NatDefinitionElabError> {
             let rewritten = match strategy {
                 CongrArgStrategy::Simp { rules, post_index } => {
-                    trial.simp_congr_arg_step(prop_arg, rules, *post_index)?
+                    trial.simp_congr_arg_step(prop_arg, rules, *post_index, no_match)?
                 }
                 CongrArgStrategy::Direct {
                     occurrence,
@@ -401,31 +420,40 @@ impl Context {
             {
                 return Ok(None);
             }
-            let dec_next = Expr::app(
-                Expr::const_(decidable_name.clone(), Vec::new()),
-                prop_next.clone(),
-            );
-            let inst_next_hole = trial.instance_hole(dec_next)?;
-            for step in [trial.resolve_instances(false), trial.flush(false)] {
-                if let Err(err) = step {
-                    if Self::rewrite_nonmatch(&err)
-                        || matches!(
-                            err,
-                            NatDefinitionElabError::Inference(
-                                SourceInferenceError::InstanceSynthesisRequired(_)
-                                    | SourceInferenceError::TypeMismatch { .. }
+            let inst_next = if let Some(inst) = trial.try_canonical_decidable(&prop_next)? {
+                inst
+            } else {
+                let dec_next = Expr::app(
+                    Expr::const_(decidable_name.clone(), Vec::new()),
+                    prop_next.clone(),
+                );
+                let inst_start = trial.instance_goals.len();
+                let inst_next_hole = trial.instance_hole(dec_next)?;
+                for step in [
+                    trial.resolve_instances_from(inst_start, true, false),
+                    trial.flush(false),
+                ] {
+                    if let Err(err) = step {
+                        if Self::rewrite_nonmatch(&err)
+                            || matches!(
+                                err,
+                                NatDefinitionElabError::Inference(
+                                    SourceInferenceError::InstanceSynthesisRequired(_)
+                                        | SourceInferenceError::TypeMismatch { .. }
+                                )
                             )
-                        )
-                    {
-                        return Ok(None);
+                        {
+                            return Ok(None);
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
-            }
-            let inst_next = trial.instantiate(&inst_next_hole)?;
-            if inst_next.has_expr_mvar() || inst_next.has_level_mvar() {
-                return Ok(None);
-            }
+                let inst_next = trial.instantiate(&inst_next_hole)?;
+                if inst_next.has_expr_mvar() || inst_next.has_level_mvar() {
+                    return Ok(None);
+                }
+                inst_next
+            };
             let new_sub = app(
                 Expr::const_(decide_name.clone(), Vec::new()),
                 [prop_next.clone(), inst_next.clone()],
@@ -721,9 +749,269 @@ impl Context {
         self.charge_rewrite_trial(&trial);
         match attempt? {
             Some(evidence) => {
-                let spent = self.txn.budget.heartbeats_consumed;
-                *self = trial;
-                self.txn.budget.heartbeats_consumed = spent;
+                self.adopt_congr_trial(trial);
+                Ok(Some(evidence))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn adopt_congr_trial(&mut self, trial: Self) {
+        if let Some(uses) = trial.deprecated_uses.get(self.deprecated_uses.len()..) {
+            self.deprecated_uses.extend_from_slice(uses);
+        }
+        self.simp_arg_lints = trial.simp_arg_lints;
+        self.synth_instance_cache = trial.synth_instance_cache;
+        self.next = self.next.max(trial.next);
+    }
+
+    fn ite_congr_has_standard_signature(&self) -> bool {
+        let ite_congr_name = Name::from_components(["ite_congr"]);
+        let Some(info) = self.txn.env.find(&ite_congr_name) else {
+            return false;
+        };
+        let base = info.constant_val();
+        if base.level_params.len() != 1 {
+            return false;
+        }
+        let u = Level::param(base.level_params[0].clone());
+        let mut cursor = &base.type_;
+        for idx in 0..12 {
+            let ExprNode::ForallE {
+                body, binder_info, ..
+            } = cursor.node()
+            else {
+                return false;
+            };
+            if idx == 8 && *binder_info != BinderInfo::InstImplicit {
+                return false;
+            }
+            cursor = body;
+        }
+        let (head, args) = simp_key_spine(cursor);
+        let ExprNode::Const { name, levels } = head.node() else {
+            return false;
+        };
+        if *name != Name::from_components(["Eq"]) || *levels != [u.clone()] || args.len() != 3 {
+            return false;
+        }
+        let is_bvar =
+            |e: &Expr, idx: u32| matches!(e.node(), ExprNode::BVar { idx: k } if *k == idx);
+        if !is_bvar(args[0], 11) {
+            return false;
+        }
+        let ite_name = Name::from_components(["ite"]);
+        let check_ite = |expr: &Expr, cond_idx: u32, dec_idx: u32, t_idx: u32, e_idx: u32| {
+            let (h, a) = simp_key_spine(expr);
+            matches!(
+                h.node(),
+                ExprNode::Const { name, levels } if *name == ite_name && *levels == [u.clone()]
+            ) && a.len() == 5
+                && is_bvar(a[0], 11)
+                && is_bvar(a[1], cond_idx)
+                && is_bvar(a[2], dec_idx)
+                && is_bvar(a[3], t_idx)
+                && is_bvar(a[4], e_idx)
+        };
+        check_ite(args[1], 10, 4, 8, 7) && check_ite(args[2], 9, 3, 6, 5)
+    }
+
+    /// Fast path for `ite_congr`: simplifies the condition (and branches) to a
+    /// fixed point without speculative `unify_many_with` K1 checks when nothing
+    /// changes, reuses the existing `Decidable` instance when the condition is
+    /// unchanged, and synthesizes the new `Decidable` instance once via a
+    /// scoped instance-goal slice when the condition changes.
+    fn try_ite_congr_fast(
+        &mut self,
+        sub: &Expr,
+        strategy: &CongrArgStrategy<'_, '_>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let (head, args) = simp_key_spine(sub);
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
+        let ite_name = Name::from_components(["ite"]);
+        if *name != ite_name || levels.len() != 1 || args.len() != 5 {
+            return Ok(None);
+        }
+        let u = levels[0].clone();
+        let [alpha, b, s, x, y] = [args[0], args[1], args[2], args[3], args[4]];
+        for arg in [alpha, b, s, x, y] {
+            if arg.has_loose_bvars() || arg.has_expr_mvar() || arg.has_level_mvar() {
+                return Ok(None);
+            }
+        }
+        let eq_name = Name::from_components(["Eq"]);
+        let eq_refl_name = Name::from_components(["Eq", "refl"]);
+        let not_name = Name::from_components(["Not"]);
+        let decidable_name = Name::from_components(["Decidable"]);
+        let ite_congr_name = Name::from_components(["ite_congr"]);
+        for req in [
+            &eq_name,
+            &eq_refl_name,
+            &not_name,
+            &decidable_name,
+            &ite_congr_name,
+        ] {
+            if !self.txn.env.contains(req) {
+                return Ok(None);
+            }
+        }
+        let mut trial = self.rewrite_trial();
+        let attempt = (|| -> Result<Option<Typed>, NatDefinitionElabError> {
+            let prop_sort = Expr::sort(Level::zero());
+            let b_res = trial.simp_congr_arg_fixed_point(
+                b,
+                &Level::one(),
+                &prop_sort,
+                strategy,
+                no_match.as_deref_mut(),
+            )?;
+            let b_changed = b_res.is_some();
+            let (b_next, b_proof) = match b_res {
+                Some((next, proof)) => (next, Some(proof)),
+                None => (b.clone(), None),
+            };
+            let b_decided_const = matches!(strategy, CongrArgStrategy::Simp { .. })
+                && b_changed
+                && matches!(
+                    b_next.node(),
+                    ExprNode::Const { name, .. }
+                        if *name == Name::from_components(["True"])
+                            || *name == Name::from_components(["False"])
+                );
+            let x_res = if b_decided_const {
+                None
+            } else {
+                trial.simp_congr_arg_fixed_point(x, &u, alpha, strategy, no_match.as_deref_mut())?
+            };
+            let y_res = if b_decided_const {
+                None
+            } else {
+                trial.simp_congr_arg_fixed_point(y, &u, alpha, strategy, no_match)?
+            };
+            if !b_changed && x_res.is_none() && y_res.is_none() {
+                return Ok(None);
+            }
+            let (x_next, x_proof) = match x_res {
+                Some((next, proof)) => (next, Some(proof)),
+                None => (x.clone(), None),
+            };
+            let (y_next, y_proof) = match y_res {
+                Some((next, proof)) => (next, Some(proof)),
+                None => (y.clone(), None),
+            };
+            let s_next = if b_changed {
+                if let Some(inst_next) = trial.try_canonical_decidable(&b_next)? {
+                    inst_next
+                } else {
+                    let dec_next = Expr::app(
+                        Expr::const_(decidable_name.clone(), Vec::new()),
+                        b_next.clone(),
+                    );
+                    let inst_start = trial.instance_goals.len();
+                    let inst_hole = trial.instance_hole(dec_next)?;
+                    if let Err(err) = trial.resolve_instances_from(inst_start, true, false) {
+                        if Self::rewrite_nonmatch(&err)
+                            || matches!(
+                                err,
+                                NatDefinitionElabError::Inference(
+                                    SourceInferenceError::InstanceSynthesisRequired(_)
+                                        | SourceInferenceError::TypeMismatch { .. }
+                                )
+                            )
+                        {
+                            return Ok(None);
+                        }
+                        return Err(err);
+                    }
+                    let inst_next = trial.instantiate(&inst_hole)?;
+                    if inst_next.has_expr_mvar()
+                        || inst_next.has_level_mvar()
+                        || inst_next.has_loose_bvars()
+                    {
+                        return Ok(None);
+                    }
+                    inst_next
+                }
+            } else {
+                s.clone()
+            };
+            let new_sub = app(
+                Expr::const_(ite_name.clone(), vec![u.clone()]),
+                [
+                    alpha.clone(),
+                    b_next.clone(),
+                    s_next.clone(),
+                    x_next.clone(),
+                    y_next.clone(),
+                ],
+            );
+            if trial.rewrite_same(sub, &new_sub)? {
+                return Ok(None);
+            }
+            let h1 = b_proof.unwrap_or_else(|| {
+                app(
+                    Expr::const_(eq_refl_name.clone(), vec![Level::one()]),
+                    [prop_sort, b.clone()],
+                )
+            });
+            let eq_x = x_proof.unwrap_or_else(|| {
+                app(
+                    Expr::const_(eq_refl_name.clone(), vec![u.clone()]),
+                    [alpha.clone(), x.clone()],
+                )
+            });
+            let eq_y = y_proof.unwrap_or_else(|| {
+                app(
+                    Expr::const_(eq_refl_name.clone(), vec![u.clone()]),
+                    [alpha.clone(), y.clone()],
+                )
+            });
+            if h1.has_loose_bvars() || eq_x.has_loose_bvars() || eq_y.has_loose_bvars() {
+                return Ok(None);
+            }
+            let h2 = Expr::lam(Name::anonymous(), b_next.clone(), eq_x, BinderInfo::Default);
+            let not_b_next = Expr::app(Expr::const_(not_name, Vec::new()), b_next.clone());
+            let h3 = Expr::lam(Name::anonymous(), not_b_next, eq_y, BinderInfo::Default);
+            let proof = app(
+                Expr::const_(ite_congr_name, vec![u.clone()]),
+                [
+                    alpha.clone(),
+                    b.clone(),
+                    b_next,
+                    x.clone(),
+                    y.clone(),
+                    x_next,
+                    y_next,
+                    s.clone(),
+                    s_next,
+                    h1,
+                    h2,
+                    h3,
+                ],
+            );
+            let ty = app(
+                Expr::const_(eq_name, vec![u]),
+                [alpha.clone(), sub.clone(), new_sub],
+            );
+            if proof.has_expr_mvar()
+                || proof.has_level_mvar()
+                || ty.has_expr_mvar()
+                || ty.has_level_mvar()
+            {
+                return Ok(None);
+            }
+            Ok(Some(Typed {
+                value: proof,
+                type_: ty,
+            }))
+        })();
+        self.charge_rewrite_trial(&trial);
+        match attempt? {
+            Some(evidence) => {
+                self.adopt_congr_trial(trial);
                 Ok(Some(evidence))
             }
             None => Ok(None),
@@ -735,12 +1023,19 @@ impl Context {
         entry: &scope::congr::CongrEntry,
         sub: &Expr,
         strategy: &CongrArgStrategy<'_, '_>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         if !self.txn.env.contains(&entry.theorem) {
             return Ok(None);
         }
+        if entry.theorem == Name::from_components(["ite_congr"])
+            && self.ite_congr_has_standard_signature()
+        {
+            return self.try_ite_congr_fast(sub, strategy, no_match);
+        }
         let mut trial = self.rewrite_trial();
         let attempt = (|| -> Result<Option<Typed>, NatDefinitionElabError> {
+            let inst_start = trial.instance_goals.len();
             let mut thm = trial.constant(&entry.theorem)?;
             let mut params: Vec<(MVarId, BinderInfo, Expr)> = Vec::new();
             loop {
@@ -854,14 +1149,38 @@ impl Context {
                         return Ok(None);
                     }
                     let rewritten = if !x_lhs.has_expr_mvar() && !x_lhs.has_level_mvar() {
-                        match strategy {
-                            CongrArgStrategy::Simp { rules, post_index } => {
-                                trial.simp_congr_arg_step(&x_lhs, rules, *post_index)?
+                        if hyp_is_iff {
+                            trial.simp_congr_arg_fixed_point(
+                                &x_lhs,
+                                &Level::one(),
+                                &Expr::sort(Level::zero()),
+                                strategy,
+                                no_match.as_deref_mut(),
+                            )?
+                        } else if let Some((ref level, ref alpha, _, _)) = eq_parts {
+                            trial.simp_congr_arg_fixed_point(
+                                &x_lhs,
+                                level,
+                                alpha,
+                                strategy,
+                                no_match.as_deref_mut(),
+                            )?
+                        } else {
+                            match strategy {
+                                CongrArgStrategy::Simp { rules, post_index } => trial
+                                    .simp_congr_arg_step(
+                                        &x_lhs,
+                                        rules,
+                                        *post_index,
+                                        no_match.as_deref_mut(),
+                                    )?,
+                                CongrArgStrategy::Direct {
+                                    occurrence,
+                                    eq_rule,
+                                } => {
+                                    trial.simp_congr_direct_arg_step(&x_lhs, occurrence, eq_rule)?
+                                }
                             }
-                            CongrArgStrategy::Direct {
-                                occurrence,
-                                eq_rule,
-                            } => trial.simp_congr_direct_arg_step(&x_lhs, occurrence, eq_rule)?,
                         }
                     } else {
                         None
@@ -921,15 +1240,36 @@ impl Context {
                         // abstracts over `y_locals`.
                         trial.txn.lctx = saved_lctx;
                         let rewritten = if !x_lhs.has_expr_mvar() && !x_lhs.has_level_mvar() {
-                            match strategy {
-                                CongrArgStrategy::Simp { rules, post_index } => {
-                                    trial.simp_congr_arg_step(&x_lhs, rules, *post_index)?
-                                }
-                                CongrArgStrategy::Direct {
-                                    occurrence,
-                                    eq_rule,
-                                } => {
-                                    trial.simp_congr_direct_arg_step(&x_lhs, occurrence, eq_rule)?
+                            if hyp_is_iff {
+                                trial.simp_congr_arg_fixed_point(
+                                    &x_lhs,
+                                    &Level::one(),
+                                    &Expr::sort(Level::zero()),
+                                    strategy,
+                                    no_match.as_deref_mut(),
+                                )?
+                            } else if let Some((ref level, ref alpha, _, _)) = eq_parts {
+                                trial.simp_congr_arg_fixed_point(
+                                    &x_lhs,
+                                    level,
+                                    alpha,
+                                    strategy,
+                                    no_match.as_deref_mut(),
+                                )?
+                            } else {
+                                match strategy {
+                                    CongrArgStrategy::Simp { rules, post_index } => trial
+                                        .simp_congr_arg_step(
+                                            &x_lhs,
+                                            rules,
+                                            *post_index,
+                                            no_match.as_deref_mut(),
+                                        )?,
+                                    CongrArgStrategy::Direct {
+                                        occurrence,
+                                        eq_rule,
+                                    } => trial
+                                        .simp_congr_direct_arg_step(&x_lhs, occurrence, eq_rule)?,
                                 }
                             }
                         } else {
@@ -1058,7 +1398,7 @@ impl Context {
             if !any_changed {
                 return Ok(None);
             }
-            if let Err(err) = trial.resolve_instances(false) {
+            if let Err(err) = trial.resolve_instances_from(inst_start, true, false) {
                 if Self::rewrite_nonmatch(&err)
                     || matches!(
                         err,
@@ -1110,13 +1450,72 @@ impl Context {
         self.charge_rewrite_trial(&trial);
         match attempt? {
             Some(evidence) => {
-                let spent = self.txn.budget.heartbeats_consumed;
-                *self = trial;
-                self.txn.budget.heartbeats_consumed = spent;
+                self.adopt_congr_trial(trial);
                 Ok(Some(evidence))
             }
             None => Ok(None),
         }
+    }
+
+    fn simp_congr_arg_fixed_point(
+        &mut self,
+        arg: &Expr,
+        eq_level: &Level,
+        eq_type: &Expr,
+        strategy: &CongrArgStrategy<'_, '_>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+        let (rules, post_index) = match strategy {
+            CongrArgStrategy::Direct {
+                occurrence,
+                eq_rule,
+            } => return self.simp_congr_direct_arg_step(arg, occurrence, eq_rule),
+            CongrArgStrategy::Simp { rules, post_index } => (*rules, *post_index),
+        };
+        let Some((mut current, mut proof)) =
+            self.simp_congr_arg_step(arg, rules, post_index, no_match.as_deref_mut())?
+        else {
+            return Ok(None);
+        };
+        let eq_trans_name = Name::from_components(["Eq", "trans"]);
+        if !self.txn.env.contains(&eq_trans_name) {
+            return Ok(Some((current, proof)));
+        }
+        const MAX_CONGR_ARG_STEPS: usize = 64;
+        let mut seen = vec![arg.clone(), current.clone()];
+        for _ in 1..MAX_CONGR_ARG_STEPS {
+            self.tick()?;
+            let Some((next, step_proof)) =
+                self.simp_congr_arg_step(&current, rules, post_index, no_match.as_deref_mut())?
+            else {
+                break;
+            };
+            let mut repeated = false;
+            for prev in &seen {
+                self.tick()?;
+                if self.rewrite_same(prev, &next)? {
+                    repeated = true;
+                    break;
+                }
+            }
+            if repeated {
+                break;
+            }
+            proof = app(
+                Expr::const_(eq_trans_name.clone(), vec![eq_level.clone()]),
+                [
+                    eq_type.clone(),
+                    arg.clone(),
+                    current,
+                    next.clone(),
+                    proof,
+                    step_proof,
+                ],
+            );
+            seen.push(next.clone());
+            current = next;
+        }
+        Ok(Some((current, proof)))
     }
 
     fn simp_congr_direct_arg_step(
@@ -1144,6 +1543,7 @@ impl Context {
         arg: &Expr,
         rules: &[SimpRule<'_>],
         post_index: Option<&PostRuleIndex>,
+        no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
         // 0. Try conditional reductions (`if_pos`/`if_neg`/`dif_pos`/`dif_neg`) and pre-theorems.
         let run_pre = match post_index {
@@ -1208,8 +1608,18 @@ impl Context {
         let mut run_fallback = post_index.is_none();
         if let Some(index) = post_index {
             let before = self.rewrite_trial();
-            match self.simp_post_node_first_expr(arg, rules, rules, index, true)? {
-                NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+            match self.simp_post_node_first_expr_cached(
+                arg,
+                rules,
+                rules,
+                index,
+                index.permute,
+                no_match,
+                0,
+                None,
+                false,
+            )? {
+                NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
                     let evidence = self.equivalence_rewrite_rule(evidence)?;
                     match self.simp_occurrence_equality(arg, &occurrence, evidence, reverse) {
                         Ok((next, eq)) if !self.rewrite_same(arg, &next)? => {

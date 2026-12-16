@@ -680,10 +680,15 @@ fn several_elimination_targets_are_refused_not_misread() {
                    (succ : ∀ m n, motive (m + 1) n) : ∀ m n, motive m n\n  \
                    | 0, n => zero n\n  | m + 1, n => succ m n\n";
     check(two_rec);
+    // Multi-target `induction ... using` now elaborates cleanly; an invalid proof body
+    // and multi-target `cases` remain refused.
+    check(&format!(
+        "{two_rec}theorem mtc (a b : Nat) : a + 0 = a := by\n  induction a, b using two_rec <;> rfl\n"
+    ));
     let (engine, limits) = engine();
     for source in [
         format!(
-            "{two_rec}theorem mtc (a b : Nat) : a + 0 = a := by\n  induction a, b using two_rec <;> rfl\n"
+            "{two_rec}theorem mtc_bad (a b : Nat) : a + 1 = a := by\n  induction a, b using two_rec <;> rfl\n"
         ),
         "theorem mtc (a b : Bool) : a = a := by\n  cases a, b <;> rfl\n".to_owned(),
     ] {
@@ -791,11 +796,12 @@ fn subst_eqs_follows_dependent_hypotheses_and_preserves_siblings() {
 #[test]
 fn tactics_the_checker_does_not_run_are_refused_not_misread() {
     check("theorem wo4 (n : Nat) : n = n := by\n  cases n with rfl\n");
+    check("theorem l10 (a b : Nat) (h : a = b) : b = a := by\n  rw_mod_cast [h]\n");
     let (engine, limits) = engine();
     for source in [
         "theorem l1 (n : Nat) : n = n := by\n  show n = n\n  rfl\n",
         "theorem l2 (a b : Nat) (h : a = b) : b = a := by\n  erw [h]\n",
-        "theorem l10 (a b : Nat) (h : a = b) : b = a := by\n  rw_mod_cast [h]\n",
+        "theorem l10_bad (a b : Nat) (h : a = b) : b = a + 1 := by\n  rw_mod_cast [h]\n",
         "theorem ro3 (n : Nat) : n + 0 = n := by\n  simp (config := { decide := true })\n",
         "theorem ro4 (n : Nat) : n + 0 = n := by\n  simp +arith (maxSteps := 10)\n",
     ] {
@@ -1310,16 +1316,24 @@ fn constructor_docs_lead_their_constructors() {
 }
 
 /// A structure's or class's modifiers (`private`, `@[ext]`, `public`) build the pin's
-/// `declModifiers`. The checker models neither private names nor the attribute, so it refuses
-/// those two files, which the pin accepts. `public` it reads as the module system's visibility
-/// (1877539f), and admits the class with its constructor and field, as the pin does.
+/// `declModifiers`. `private` names remain refused without a module scope; `@[ext]` generates
+/// the checked extensionality theorem (`SM2.ext`); `public` reads as the module system's
+/// visibility (1877539f) and admits the class with its constructor and field, as the pin does.
 #[test]
 fn structure_modifiers_are_refused_not_dropped() {
-    for source in [
-        "private structure SM1 where\n  x : Nat\n",
-        "@[ext] structure SM2 where\n  x : Nat\n",
-    ] {
-        assert!(refused(source), "{source}");
+    assert!(
+        refused("private structure SM1 where\n  x : Nat\n"),
+        "private structure SM1"
+    );
+    let ext_checked = checked_environment("@[ext] structure SM2 where\n  x : Nat\n");
+    for name in ["SM2", "SM2.mk", "SM2.x", "SM2.ext"] {
+        assert!(
+            ext_checked
+                .engine
+                .environment()
+                .contains(&Name::from_components(name.split('.'))),
+            "{name}"
+        );
     }
     let checked = checked_environment("public class SM5 (α : Type) where\n  op : α → α\n");
     for name in ["SM5", "SM5.mk", "SM5.op"] {

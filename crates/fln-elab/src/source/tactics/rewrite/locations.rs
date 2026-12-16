@@ -491,6 +491,41 @@ impl Context {
         Ok(true)
     }
 
+    pub(super) fn rewrite_single_rule_at_location<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        rule: RewriteRule<'a>,
+        location: &Syntax,
+    ) -> Result<ProofGoal, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
+        let locations = self
+            .rewrite_locations(location)?
+            .unwrap_or(RewriteLocations {
+                hypotheses: Vec::new(),
+                target: true,
+                all: false,
+            });
+        let equations = self.rewrite_rule_equations(rule.syntax)?;
+        let terms = self.rule_terms(rule.syntax, &equations);
+        if locations.all {
+            let start = goal.clone();
+            return self.first_rule_term(proof, &terms, &equations, |cx, proof, term| {
+                cx.rewrite_rule_everywhere(
+                    proof,
+                    start.clone(),
+                    term,
+                    rule.reverse,
+                    &rule.occs,
+                    &locations.hypotheses,
+                )
+            });
+        }
+        let mut single = VecDeque::with_capacity(1);
+        single.push_back(rule);
+        self.rewrite_explicit_locations(proof, goal, single, &locations)
+    }
+
     fn rewrite_explicit_locations(
         &mut self,
         proof: &mut ProofState<'_>,

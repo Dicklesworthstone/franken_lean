@@ -49,6 +49,27 @@ fn invalid() -> NatDefinitionElabError {
         expected: "a binary relation with two endpoints in a calculation",
     }
 }
+
+/// Mirror `annotateFirstHoleWithType` (`Lean/Elab/Calc.lean:63-74`): return the
+/// syntax node address of a leading `_` (`Term.hole`) before any atom or
+/// identifier token so `calc` continuation steps annotate its expected type
+/// with the previous RHS's type (allowing coercions like `m - 1 : Int`).
+pub(super) fn leading_hole_addr(syntax: &Syntax) -> Option<usize> {
+    let hole_kind = parser_kind(&["Term", "hole"]);
+    let mut stack = vec![syntax];
+    while let Some(node) = stack.pop() {
+        match node {
+            Syntax::Node { kind, .. } if *kind == hole_kind => {
+                return Some(std::ptr::from_ref(node).addr());
+            }
+            Syntax::Node { args, .. } => {
+                stack.extend(args.iter().rev());
+            }
+            _ => return None,
+        }
+    }
+    None
+}
 fn equation(level: Level, alpha: Expr, left: Expr, right: Expr) -> Expr {
     [alpha, left, right].into_iter().fold(
         Expr::const_(Name::from_components(["Eq"]), vec![level]),
@@ -242,6 +263,19 @@ impl Context {
         let expression = self.whnf(&expression)?;
         let relation = Relation::view(&expression).ok_or_else(invalid)?;
         Ok((expression, relation))
+    }
+
+    pub(super) fn calculation_previous_rhs_type(
+        &mut self,
+        build: &Build<'_>,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let Some(chain) = &build.chain else {
+            return Ok(None);
+        };
+        let (_, previous) = self.calculation_relation(&chain.type_)?;
+        self.known_type(&previous.right)?
+            .map(|type_| self.instantiate(&type_))
+            .transpose()
     }
 
     pub(super) fn prepare_calculation_step(

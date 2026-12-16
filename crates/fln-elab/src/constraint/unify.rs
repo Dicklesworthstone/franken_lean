@@ -614,9 +614,16 @@ fn same_terms_with<'a>(
     normalize_levels: bool,
     meter: &mut Meter<'_>,
 ) -> Result<bool, UnificationError> {
+    if std::ptr::eq(left.node(), right.node()) {
+        meter.tick()?;
+        return Ok(true);
+    }
     let mut pending = vec![(left, right)];
     let mut seen = HashSet::new();
     while let Some((left, right)) = pending.pop() {
+        if std::ptr::eq(left.node(), right.node()) {
+            continue;
+        }
         if !seen.insert((
             std::ptr::from_ref(left.node()),
             std::ptr::from_ref(right.node()),
@@ -624,9 +631,6 @@ fn same_terms_with<'a>(
             continue;
         }
         meter.node()?;
-        if std::ptr::eq(left.node(), right.node()) {
-            continue;
-        }
         let value = |term: &Expr| match term.node() {
             ExprNode::MVar { id } => assigned.and_then(|stores| stores.mvars.get_assigned_expr(id)),
             _ => None,
@@ -795,6 +799,50 @@ struct EtaTypePolicy {
     proj: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GroundDefEqPolicy {
+    transparency: UnificationTransparency,
+    beta: bool,
+    iota: bool,
+    zeta: bool,
+    zeta_have: bool,
+    zeta_unused: bool,
+    proj: bool,
+    zeta_delta: bool,
+    proof_irrelevance: bool,
+    offset_constraints: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GroundDefEqKey {
+    left: Expr,
+    right: Expr,
+    policy: GroundDefEqPolicy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GroundWhnfPolicy {
+    transparency: UnificationTransparency,
+    beta: bool,
+    iota: bool,
+    zeta: bool,
+    zeta_have: bool,
+    zeta_unused: bool,
+    proj: bool,
+    zeta_delta: bool,
+    lazy_outer_delta: bool,
+    lazy_projection_delta: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct GroundWhnfKey {
+    expr: Expr,
+    policy: GroundWhnfPolicy,
+}
+
+const MAX_GROUND_REFUSED_CACHE: usize = 4096;
+const MAX_GROUND_WHNF_CACHE: usize = 4096;
+
 use crate::LocalDecl;
 type EtaTypeCacheBucket = Vec<(Expr, Vec<LocalDecl>, Option<Expr>)>;
 
@@ -826,6 +874,15 @@ struct Engine<'a> {
     // and application peeling. Cleared on generation/policy change or rollback.
     eta_type_cache_policy: Option<EtaTypePolicy>,
     eta_type_cache: HashMap<usize, EtaTypeCacheBucket>,
+    // Bounded per-batch semantic refusal memo for ground (mvar-free, base-lctx)
+    // equations, mirroring Lean 4's `defEqPerm` cache (`Lean/Meta/ExprDefEq.lean:2440-2480`)
+    // so unfolding multi-layer definitions (e.g. `Int.lt` -> `Int.le` -> `Int.sub` -> `Int.neg`)
+    // does not re-solve the same refuted ground sub-equations exponentially many times.
+    // Never stores resource/cancellation/depth-capped stops.
+    ground_refused: HashSet<GroundDefEqKey>,
+    ground_whnf_top: HashMap<GroundWhnfKey, Expr>,
+    ground_whnf_demand: HashMap<GroundWhnfKey, (Expr, Vec<Expr>)>,
+    hit_congruence_depth_limit: bool,
     nat_literals_valid: Option<bool>,
     nat_sub_model_valid: Option<bool>,
     projection_registry: crate::instances::RegistryCache,
@@ -858,6 +915,7 @@ struct Engine<'a> {
     /// argument groups roll back without paying wasted K1 validation work.
     defer_congruence_checks: bool,
     k_proof_irrelevance_depth: u8,
+    matcher_guard_depth: u8,
 }
 
 pub(super) struct PatternCandidate {
@@ -929,6 +987,247 @@ impl Engine<'_> {
     fn invalidate_eta_type_cache(&mut self) {
         self.eta_type_cache_policy = None;
         self.eta_type_cache.clear();
+    }
+
+    pub(super) fn ground_defeq_policy(&self) -> GroundDefEqPolicy {
+        GroundDefEqPolicy {
+            transparency: self.budget.transparency,
+            beta: self.budget.beta,
+            iota: self.budget.iota,
+            zeta: self.budget.zeta,
+            zeta_have: self.budget.zeta_have,
+            zeta_unused: self.budget.zeta_unused,
+            proj: self.budget.proj,
+            zeta_delta: self.budget.zeta_delta,
+            proof_irrelevance: self.budget.proof_irrelevance,
+            offset_constraints: self.budget.offset_constraints,
+        }
+    }
+
+    fn locals_matches_work_lctx(&self, locals: &LocalContext) -> bool {
+        if locals == &self.work.lctx {
+            return true;
+        }
+        let base = self.work.lctx.decls();
+        let decls = locals.decls();
+        decls.len() >= base.len()
+            && base.iter().zip(decls.iter()).all(|(b, d)| {
+                b.id == d.id
+                    && b.type_.allocation_identity() == d.type_.allocation_identity()
+                    && b.value.as_ref().map(Expr::allocation_identity)
+                        == d.value.as_ref().map(Expr::allocation_identity)
+            })
+    }
+
+    fn ground_defeq_key(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+        policy: GroundDefEqPolicy,
+    ) -> Result<Option<GroundDefEqKey>, UnificationError> {
+        if left.has_expr_mvar()
+            || right.has_expr_mvar()
+            || left.has_level_mvar()
+            || right.has_level_mvar()
+            || left.has_loose_bvars()
+            || right.has_loose_bvars()
+        {
+            return Ok(None);
+        }
+        if left.has_fvar() || right.has_fvar() {
+            if !self.locals_matches_work_lctx(locals) {
+                return Ok(None);
+            }
+            // When `locals` has extra binder parameters beyond `self.work.lctx`,
+            // only cache if every FVar referenced by `left`/`right` belongs to
+            // the immutable base context `self.work.lctx` (never rolled-back fresh locals).
+            if locals != &self.work.lctx {
+                if left.has_fvar()
+                    && !self
+                        .scan(left)?
+                        .fvars
+                        .iter()
+                        .all(|id| self.work.lctx.contains(id))
+                {
+                    return Ok(None);
+                }
+                if right.has_fvar()
+                    && !self
+                        .scan(right)?
+                        .fvars
+                        .iter()
+                        .all(|id| self.work.lctx.contains(id))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(GroundDefEqKey {
+            left: left.clone(),
+            right: right.clone(),
+            policy,
+        }))
+    }
+
+    pub(super) fn is_ground_refused(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        if self.ground_refused.is_empty() {
+            return Ok(false);
+        }
+        let policy = self.ground_defeq_policy();
+        let Some(key) = self.ground_defeq_key(left, right, locals, policy)? else {
+            return Ok(false);
+        };
+        if self.ground_refused.contains(&key) {
+            return Ok(true);
+        }
+        let swapped = GroundDefEqKey {
+            left: key.right,
+            right: key.left,
+            policy: key.policy,
+        };
+        Ok(self.ground_refused.contains(&swapped))
+    }
+
+    pub(super) fn remember_ground_refused(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+        policy: GroundDefEqPolicy,
+    ) -> Result<(), UnificationError> {
+        if self.ground_refused.len() >= MAX_GROUND_REFUSED_CACHE {
+            return Ok(());
+        }
+        if let Some(key) = self.ground_defeq_key(left, right, locals, policy)? {
+            self.ground_refused.insert(key);
+        }
+        Ok(())
+    }
+
+    pub(super) fn ground_whnf_key(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+        transparency: UnificationTransparency,
+        lazy_outer_delta: bool,
+        lazy_projection_delta: bool,
+    ) -> Result<Option<GroundWhnfKey>, UnificationError> {
+        if expr.has_expr_mvar() || expr.has_level_mvar() || expr.has_loose_bvars() {
+            return Ok(None);
+        }
+        if expr.has_fvar() {
+            if !self.locals_matches_work_lctx(locals) {
+                return Ok(None);
+            }
+            if locals != &self.work.lctx
+                && !self
+                    .scan(expr)?
+                    .fvars
+                    .iter()
+                    .all(|id| self.work.lctx.contains(id))
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(GroundWhnfKey {
+            expr: expr.clone(),
+            policy: GroundWhnfPolicy {
+                transparency,
+                beta: self.budget.beta,
+                iota: self.budget.iota,
+                zeta: self.budget.zeta,
+                zeta_have: self.budget.zeta_have,
+                zeta_unused: self.budget.zeta_unused,
+                proj: self.budget.proj,
+                zeta_delta: self.budget.zeta_delta,
+                lazy_outer_delta,
+                lazy_projection_delta,
+            },
+        }))
+    }
+
+    pub(super) fn lookup_ground_whnf_top(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+        transparency: UnificationTransparency,
+        lazy_outer_delta: bool,
+        lazy_projection_delta: bool,
+    ) -> Result<Option<Expr>, UnificationError> {
+        if self.ground_whnf_top.is_empty() {
+            return Ok(None);
+        }
+        let Some(key) = self.ground_whnf_key(
+            expr,
+            locals,
+            transparency,
+            lazy_outer_delta,
+            lazy_projection_delta,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(self.ground_whnf_top.get(&key).cloned())
+    }
+
+    pub(super) fn remember_ground_whnf_top(&mut self, key: GroundWhnfKey, result: Expr) {
+        if self.ground_whnf_top.len() < MAX_GROUND_WHNF_CACHE {
+            self.ground_whnf_top.insert(key, result);
+        }
+    }
+
+    pub(super) fn lookup_ground_whnf_demand(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+        transparency: UnificationTransparency,
+        lazy_outer_delta: bool,
+        lazy_projection_delta: bool,
+    ) -> Result<Option<(Expr, Vec<Expr>)>, UnificationError> {
+        if self.ground_whnf_demand.is_empty() {
+            return Ok(None);
+        }
+        let Some(key) = self.ground_whnf_key(
+            expr,
+            locals,
+            transparency,
+            lazy_outer_delta,
+            lazy_projection_delta,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(self.ground_whnf_demand.get(&key).cloned())
+    }
+
+    pub(super) fn remember_ground_whnf_demand(
+        &mut self,
+        key: GroundWhnfKey,
+        head: &Expr,
+        args: &[Expr],
+    ) {
+        if self.ground_whnf_demand.len() < MAX_GROUND_WHNF_CACHE {
+            self.ground_whnf_demand
+                .insert(key, (head.clone(), args.to_vec()));
+        }
+    }
+
+    fn is_ground_unblockable(&self, (left, right, locals): &Equation) -> bool {
+        !left.has_expr_mvar()
+            && !right.has_expr_mvar()
+            && !left.has_level_mvar()
+            && !right.has_level_mvar()
+            && locals.decls().iter().all(|d| {
+                d.value
+                    .as_ref()
+                    .is_none_or(|v| !v.has_expr_mvar() && !v.has_level_mvar())
+            })
     }
 
     fn instantiate(&mut self, expr: &Expr) -> Result<Expr, UnificationError> {
@@ -1651,33 +1950,49 @@ impl Engine<'_> {
     /// Two applications headed by distinct such constants can never become equal
     /// via argument decomposition (`isDefEqApp`), while deferring preserves them
     /// intact if a later assignment enables reduction (iota or a class projection).
-    fn rigid_app_head(&mut self, expr: &Expr) -> Result<Option<Name>, UnificationError> {
+    /// Constant or non-let local head of an application that cannot unfold any
+    /// further at line 2917 (strictly after `whnf_for_comparison` and
+    /// `lazy_delta` have already declined to unfold either side — covering
+    /// inductives, constructors, recursors, axioms, opaques, quotients,
+    /// theorems, transparency-blocked definitions, and definitions held folded
+    /// by `smartUnfolding` / stuck-matcher / pending-mvar guards).
+    /// Two applications headed by distinct such heads can never become equal
+    /// via argument decomposition (`isDefEqApp`), while deferring preserves
+    /// them intact if a later assignment enables reduction (iota, matcher, or
+    /// class projection).
+    fn rigid_app_head(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<Result<Name, FVarId>>, UnificationError> {
         let mut head = expr;
         while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
             self.meter.tick()?;
             head = f;
         }
-        let ExprNode::Const { name, .. } = head.node() else {
-            return Ok(None);
-        };
-        let rigid = match self.work.env.find(name) {
-            Some(
-                ConstantInfo::Induct(_)
-                | ConstantInfo::Ctor(_)
-                | ConstantInfo::Rec(_)
-                | ConstantInfo::Axiom(_)
-                | ConstantInfo::Opaque(_)
-                | ConstantInfo::Quot(_)
-                | ConstantInfo::Thm(_),
-            ) => true,
-            Some(ConstantInfo::Defn(definition)) => !self
-                .budget
-                .transparency
-                .can_unfold(&self.work.env, name, definition.hints)
-                .map_err(UnificationError::Reducibility)?,
-            None => false,
-        };
-        Ok(rigid.then(|| name.clone()))
+        match head.node() {
+            ExprNode::Const { name, .. } => {
+                let rigid = matches!(
+                    self.work.env.find(name),
+                    Some(
+                        ConstantInfo::Induct(_)
+                            | ConstantInfo::Ctor(_)
+                            | ConstantInfo::Rec(_)
+                            | ConstantInfo::Axiom(_)
+                            | ConstantInfo::Opaque(_)
+                            | ConstantInfo::Quot(_)
+                            | ConstantInfo::Thm(_)
+                            | ConstantInfo::Defn(_),
+                    )
+                );
+                Ok(rigid.then(|| Ok(name.clone())))
+            }
+            ExprNode::FVar { id } => {
+                let rigid = locals.find(id).is_none_or(|local| local.value.is_none());
+                Ok(rigid.then(|| Err(id.clone())))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Whether `level` contains an unassigned, assignable universe metavariable
@@ -2154,6 +2469,11 @@ impl Engine<'_> {
         if self.same_up_to_assignment(left, right)? {
             return Ok(());
         }
+        if self.is_ground_refused(left, right, locals)? {
+            return Err(UnificationError::Deferred(
+                UnificationDeferred::UnsupportedEquation,
+            ));
+        }
         let instantiated_left = self.follow_assigned_head(left)?;
         let instantiated_right = self.follow_assigned_head(right)?;
         let left = instantiated_left.as_ref().unwrap_or(left);
@@ -2398,6 +2718,13 @@ impl Engine<'_> {
         {
             return Ok(());
         }
+        if (post_left_id != orig_left_id || post_right_id != orig_right_id)
+            && self.is_ground_refused(&left, &right, locals)?
+        {
+            return Err(UnificationError::Deferred(
+                UnificationDeferred::UnsupportedEquation,
+            ));
+        }
         if self.budget.offset_constraints
             && (post_left_id != orig_left_id
                 || post_right_id != orig_right_id
@@ -2606,9 +2933,10 @@ impl Engine<'_> {
                 // unfolded) is refused here. Decomposed, its argument equations went on to
                 // unfold `x + 1` against `⟨?a, ?c⟩`: some 28,000 steps for each failed
                 // `apply PSigma.Lex.right` of the default `decreasing_by`.
-                if let (Some(a), Some(b)) =
-                    (self.rigid_app_head(&left)?, self.rigid_app_head(&right)?)
-                    && a != b
+                if let (Some(a), Some(b)) = (
+                    self.rigid_app_head(&left, locals)?,
+                    self.rigid_app_head(&right, locals)?,
+                ) && a != b
                 {
                     return Err(UnificationError::Deferred(reason));
                 }
@@ -2839,11 +3167,49 @@ impl Engine<'_> {
         if !heads_compatible {
             return Ok(false);
         }
+        // For a ground recursor application (`Int.rec`, `Nat.rec`, `List.rec`, ...),
+        // compare the major premise before the motive and lambda minors so mismatched
+        // discriminants fail immediately without opening and unfolding minor bodies.
+        let ground_major_rev_idx = if !left.has_expr_mvar()
+            && !right.has_expr_mvar()
+            && let ExprNode::Const { name, .. } = left_head.node()
+            && let Some(ConstantInfo::Rec(recursor)) = self.work.env.find(name)
+            && let Ok((_, major_idx)) = reduce::recursor_positions(recursor)
+            && major_idx < left_args.len()
+        {
+            Some(left_args.len() - 1 - major_idx)
+        } else {
+            None
+        };
+        // When the ground recursor's major premise already differs, check
+        // `ground_refused` immediately and defer deep `same_up_to_assignment`
+        // walks on huge lambda minors until the major premise succeeds.
+        if let Some(major_rev_idx) = ground_major_rev_idx {
+            let major_lhs = left_args[major_rev_idx];
+            let major_rhs = right_args[major_rev_idx];
+            if !self.same_up_to_assignment(major_lhs, major_rhs)? {
+                if self.is_ground_refused(major_lhs, major_rhs, locals)? {
+                    return Err(UnificationError::Deferred(
+                        UnificationDeferred::UnsupportedEquation,
+                    ));
+                }
+                for (rev_idx, (lhs, rhs)) in left_args.into_iter().zip(right_args).enumerate() {
+                    if rev_idx != major_rev_idx && !std::ptr::eq(lhs.node(), rhs.node()) {
+                        pending.push_front((lhs.clone(), rhs.clone(), locals.clone()));
+                    }
+                }
+                if !self.same_up_to_assignment(left_head, right_head)? {
+                    pending.push_front((left_head.clone(), right_head.clone(), locals.clone()));
+                }
+                pending.push_front((major_lhs.clone(), major_rhs.clone(), locals.clone()));
+                return Ok(true);
+            }
+        }
         // `left_args` and `right_args` are in reverse (outermost-first) order,
         // so pushing them in order leaves the leftmost argument at the front
         // of `pending` — identical to peeling one `App` per `compare` call.
-        for (lhs, rhs) in left_args.into_iter().zip(right_args) {
-            if !self.same_up_to_assignment(lhs, rhs)? {
+        for (rev_idx, (lhs, rhs)) in left_args.into_iter().zip(right_args).enumerate() {
+            if ground_major_rev_idx != Some(rev_idx) && !self.same_up_to_assignment(lhs, rhs)? {
                 pending.push_front((lhs.clone(), rhs.clone(), locals.clone()));
             }
         }
@@ -2996,7 +3362,9 @@ impl Engine<'_> {
                 let eq_generation = self.generation();
                 match self.compare(&equation, &mut pending) {
                     Ok(()) => {}
-                    Err(UnificationError::Deferred(reason)) if self.fail_fast => {
+                    Err(UnificationError::Deferred(reason))
+                        if self.fail_fast || self.is_ground_unblockable(&equation) =>
+                    {
                         return Err(UnificationError::Deferred(reason));
                     }
                     Err(UnificationError::Deferred(reason)) => {
@@ -3489,6 +3857,10 @@ impl ElabTxn {
             local_facts: self.local_facts_cache.clone(),
             eta_type_cache_policy: None,
             eta_type_cache: HashMap::new(),
+            ground_refused: HashSet::new(),
+            ground_whnf_top: HashMap::new(),
+            ground_whnf_demand: HashMap::new(),
+            hit_congruence_depth_limit: false,
             nat_literals_valid: None,
             nat_sub_model_valid: None,
             projection_registry: self.registry_cache.clone(),
@@ -3503,6 +3875,7 @@ impl ElabTxn {
             postponed_levels: None,
             defer_congruence_checks: false,
             k_proof_irrelevance_depth: 0,
+            matcher_guard_depth: 0,
         }
     }
 

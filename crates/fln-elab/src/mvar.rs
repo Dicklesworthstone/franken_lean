@@ -114,6 +114,9 @@ impl std::error::Error for MetavarError {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetavarStore {
     decls: HashMap<MVarId, MetavarDecl>,
+    /// Operational index of declarations whose `kind == MetavarKind::SyntheticOpaque`,
+    /// kept in exact sync with `decls` on declaration, kind changes, and trial rollback.
+    synthetic_opaque: HashSet<MVarId>,
     assignments: HashMap<MVarId, MetavarAssignment>,
     /// In a temporary metavariable scope, only declarations created inside it
     /// are assignable. Checkpoints carry this permission set with their store.
@@ -320,6 +323,20 @@ impl MetavarStore {
         &self.decls
     }
 
+    pub(crate) fn synthetic_opaque_ids(&self) -> impl Iterator<Item = &MVarId> {
+        self.synthetic_opaque.iter()
+    }
+
+    /// Whether `id` is declared, appears in any declaration's type or local
+    /// context (`declaration_readers`), or appears in any assignment value
+    /// (`readers`). Checked in O(1) via the maintained reverse-dependency maps,
+    /// avoiding O(|decls| × |lctx|) walks when reserving fresh unifier IDs.
+    pub(crate) fn mentions_id(&self, id: &MVarId) -> bool {
+        self.decls.contains_key(id)
+            || self.declaration_readers.contains_key(id)
+            || self.readers.contains_key(id)
+    }
+
     pub fn assignments(&self) -> &HashMap<MVarId, MetavarAssignment> {
         &self.assignments
     }
@@ -376,9 +393,15 @@ impl MetavarStore {
                 } => {
                     match prev_decl {
                         Some(decl) => {
+                            if decl.kind == MetavarKind::SyntheticOpaque {
+                                self.synthetic_opaque.insert(id.clone());
+                            } else {
+                                self.synthetic_opaque.remove(&id);
+                            }
                             self.decls.insert(id.clone(), decl);
                         }
                         None => {
+                            self.synthetic_opaque.remove(&id);
                             self.decls.remove(&id);
                         }
                     }
@@ -478,6 +501,11 @@ impl MetavarStore {
             .get_mut(id)
             .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
             .kind = kind;
+        if kind == MetavarKind::SyntheticOpaque {
+            self.synthetic_opaque.insert(id.clone());
+        } else {
+            self.synthetic_opaque.remove(id);
+        }
         Ok(())
     }
 
@@ -590,6 +618,11 @@ impl MetavarStore {
                 scope_args,
             },
         );
+        if kind == MetavarKind::SyntheticOpaque {
+            self.synthetic_opaque.insert(id.clone());
+        } else {
+            self.synthetic_opaque.remove(&id);
+        }
         if self.undo.active > 0 {
             self.undo.entries.push(MVarUndo::Declared {
                 id: id.clone(),
@@ -1654,5 +1687,99 @@ mod tests {
         store.commit_trial(mark);
         assert_eq!(store, direct);
         assert_eq!(store.targeted_wake_up(&b), HashSet::from([a]));
+    }
+
+    #[test]
+    fn synthetic_opaque_index_and_mentions_id_track_kind_assignments_and_rollback() {
+        let mut store = MetavarStore::new();
+        let nat = Expr::const_(Name::from_components(["Nat"]), vec![]);
+        let dangling = MVarId(Name::from_components(["dangling_hole"]));
+        let a = MVarId(Name::from_components(["a"]));
+        let b = MVarId(Name::from_components(["b"]));
+        let c = MVarId(Name::from_components(["c"]));
+
+        store.declare(
+            a.clone(),
+            Name::from_components(["a"]),
+            Expr::mvar(dangling.clone()),
+            LocalContext::new(),
+            MetavarKind::SyntheticOpaque,
+            0,
+            None,
+        );
+        assert!(store.mentions_id(&a));
+        assert!(store.mentions_id(&dangling));
+        assert!(!store.mentions_id(&b));
+        assert_eq!(
+            store
+                .synthetic_opaque_ids()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([a.clone()])
+        );
+
+        // `set_kind` updates the `synthetic_opaque` operational index in both directions.
+        store.set_kind(&a, MetavarKind::Synthetic).unwrap();
+        assert!(store.synthetic_opaque_ids().next().is_none());
+        store.set_kind(&a, MetavarKind::SyntheticOpaque).unwrap();
+        assert_eq!(
+            store
+                .synthetic_opaque_ids()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([a.clone()])
+        );
+
+        // Trial declaration + assignment mentioning an undeclared ID, then rollback.
+        let dangling_val = MVarId(Name::from_components(["dangling_val"]));
+        let mark = store.begin_trial();
+        store.declare(
+            b.clone(),
+            Name::from_components(["b"]),
+            nat.clone(),
+            LocalContext::new(),
+            MetavarKind::SyntheticOpaque,
+            0,
+            None,
+        );
+        store.declare(
+            c.clone(),
+            Name::from_components(["c"]),
+            nat,
+            LocalContext::new(),
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        store
+            .assign(
+                c.clone(),
+                Expr::mvar(dangling_val.clone()),
+                AssignmentJustification::DirectDefEq,
+            )
+            .unwrap();
+        assert!(store.mentions_id(&b));
+        assert!(store.mentions_id(&dangling_val));
+        assert_eq!(
+            store
+                .synthetic_opaque_ids()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([a.clone(), b.clone()])
+        );
+
+        store.rollback_trial(mark);
+        assert!(!store.mentions_id(&b));
+        assert!(!store.mentions_id(&c));
+        assert!(!store.mentions_id(&dangling_val));
+        assert!(store.mentions_id(&a));
+        assert!(store.mentions_id(&dangling));
+        assert_eq!(
+            store
+                .synthetic_opaque_ids()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([a])
+        );
     }
 }

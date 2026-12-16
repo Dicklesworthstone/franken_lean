@@ -478,6 +478,7 @@ impl Context {
         retained: &LocalContext,
         excluded_ids: &HashSet<FVarId>,
         excluded_names: &HashSet<Name>,
+        matrix_owner: Option<u64>,
     ) -> Result<bool, NatDefinitionElabError> {
         let evidence: Vec<Typed> = goal
             .lctx
@@ -489,9 +490,12 @@ impl Context {
                     && !excluded_ids.contains(&local.id)
                     && (local.user_name.is_anonymous()
                         || !excluded_names.contains(&local.user_name))
-                    && retained
+                    && (retained
                         .find(&local.id)
                         .is_none_or(|outer| outer.type_ != local.type_)
+                        || matrix_owner.is_some_and(|owner| {
+                            self.is_matrix_specialized_evidence(owner, &local.id)
+                        }))
             })
             .map(|local| Typed {
                 value: Expr::fvar(local.id.clone()),

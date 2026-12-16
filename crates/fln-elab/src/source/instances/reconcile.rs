@@ -13,10 +13,8 @@ impl Context {
         frame: &Frame,
         expected: &Expr,
     ) -> Result<Vec<MVarId>, NatDefinitionElabError> {
-        let mut pending = HashSet::new();
-        for index in 0..self.instance_goals.len() {
-            self.tick()?;
-            pending.insert(self.instance_goals[index].clone());
+        if !expected.has_expr_mvar() {
+            return Ok(Vec::new());
         }
         let mut key = &frame.key;
         let mut target = expected;
@@ -27,22 +25,25 @@ impl Context {
             (key.node(), target.node())
         {
             self.tick()?;
-            if matches!(ka.node(), ExprNode::BVar { idx: 0 }) {
+            if matches!(ka.node(), ExprNode::BVar { idx: 0 }) && ta.has_expr_mvar() {
                 roots.push(ta.clone());
             }
             key = kf;
             target = tf;
         }
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut seen = HashSet::new();
         let mut identified = HashSet::new();
-        let mut holes = Vec::new();
+        let mut candidates = Vec::new();
         while let Some(expr) = roots.pop() {
             self.tick()?;
             if !expr.has_expr_mvar() || !seen.insert(expr.allocation_identity()) {
                 continue;
             }
             match expr.node() {
-                ExprNode::MVar { id } if pending.contains(id) => {
+                ExprNode::MVar { id } => {
                     let decl = self
                         .txn
                         .mvars
@@ -52,7 +53,7 @@ impl Context {
                         && !self.txn.mvars.is_assigned(id)
                         && identified.insert(id.clone())
                     {
-                        holes.push(id.clone());
+                        candidates.push(id.clone());
                     }
                 }
                 ExprNode::App { f, a } => {
@@ -81,7 +82,16 @@ impl Context {
                 _ => {}
             }
         }
-        Ok(holes)
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pending = HashSet::new();
+        for index in 0..self.instance_goals.len() {
+            self.tick()?;
+            pending.insert(self.instance_goals[index].clone());
+        }
+        candidates.retain(|id| pending.contains(id));
+        Ok(candidates)
     }
 
     pub(super) fn reconcile_instance_outputs(

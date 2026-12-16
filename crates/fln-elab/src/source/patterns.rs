@@ -30,6 +30,10 @@ enum PatternForm {
     NatOffset,
     /// Expanded from `(p : Nat)` coercion or `Nat.cast p` on `Int`.
     IntNatCast,
+    /// Expanded from `-(p + 1 : Nat)` negated coercion on `Int`.
+    IntNegNatCast,
+    /// Inner `Nat.zero` lowered from an `Int` literal `0` pattern.
+    IntLitZero,
 }
 struct Constructor<'a> {
     head: Head,
@@ -1083,6 +1087,28 @@ impl Context {
                         continue;
                     }
                     if let Syntax::Node { kind, args, .. } = syntax
+                        && kind == &parser_kind(&["Term", "flnIntLitZero"])
+                        && args.is_empty()
+                    {
+                        let zero_name = Name::from_components(["Nat", "zero"]);
+                        values.push(arena.len());
+                        arena.push(Pattern::Constructor(Constructor {
+                            head: Head {
+                                relative: false,
+                                name: zero_name,
+                            },
+                            syntax: Cow::Owned(identifier(Name::from_components([
+                                "_root_", "Nat", "zero",
+                            ]))),
+                            labels: Vec::new(),
+                            fields: Vec::new(),
+                            ellipsis: false,
+                            record: false,
+                            form: PatternForm::IntLitZero,
+                        }));
+                        continue;
+                    }
+                    if let Syntax::Node { kind, args, .. } = syntax
                         && kind == &parser_kind(&["Term", "flnOffsetSucc"])
                         && let [inner] = args.as_slice()
                     {
@@ -1122,6 +1148,28 @@ impl Context {
                             false,
                             false,
                             PatternForm::IntNatCast,
+                        ));
+                        pending.push(Task::Visit(inner));
+                        continue;
+                    }
+                    if let Syntax::Node { kind, args, .. } = syntax
+                        && kind == &parser_kind(&["Term", "flnIntNegNatCast"])
+                        && let [inner] = args.as_slice()
+                    {
+                        let neg_succ_name = Name::from_components(["Int", "negSucc"]);
+                        pending.push(Task::Constructor(
+                            Head {
+                                relative: false,
+                                name: neg_succ_name,
+                            },
+                            Cow::Owned(identifier(Name::from_components([
+                                "_root_", "Int", "negSucc",
+                            ]))),
+                            values.len(),
+                            vec![None],
+                            false,
+                            false,
+                            PatternForm::IntNegNatCast,
                         ));
                         pending.push(Task::Visit(inner));
                         continue;
@@ -1336,7 +1384,8 @@ impl Context {
         }
         let mut arena = vec![Pattern::Bind(None)];
         let mut rows = Vec::new();
-        let finite_types = self.finite_pattern_columns(&discriminants, &expanded_patterns)?;
+        let finite_types =
+            self.finite_pattern_columns(&discriminants, &expanded_patterns, allow_speculative)?;
         let mut finite_patterns = false;
         // Keep normalized patterns alive alongside their original typing
         // witnesses. Normalization never replaces the source-side obligation.
@@ -1965,10 +2014,10 @@ impl Context {
                                 }
                                 _ => true,
                             });
-                        let all_int_nat_cast = !named
-                            && exact == Some(1)
-                            && fields.len() == 1
-                            && resolved.name == Name::from_components(["Int", "ofNat"])
+                        let all_int_lit_zero = !named
+                            && exact == Some(0)
+                            && fields.is_empty()
+                            && resolved.name == Name::from_components(["Nat", "zero"])
                             && matrix.rows.iter().any(|row| {
                                 matches!(&arena[row.patterns[0]], Pattern::Constructor(other)
                                     if canonical[&other.head] == canonical[&constructor.head])
@@ -1977,7 +2026,47 @@ impl Context {
                                 Pattern::Constructor(other)
                                     if canonical[&other.head] == canonical[&constructor.head] =>
                                 {
+                                    other.form == PatternForm::IntLitZero
+                                }
+                                _ => true,
+                            });
+                        let is_int_lit_zero_ctor = |other: &Constructor<'_>| {
+                            matches!(
+                                other.fields.as_slice(),
+                                &[field] if matches!(
+                                    &arena[field],
+                                    Pattern::Constructor(inner)
+                                        if inner.form == PatternForm::IntLitZero
+                                )
+                            )
+                        };
+                        let all_int_nat_cast = !named
+                            && exact == Some(1)
+                            && fields.len() == 1
+                            && resolved.name == Name::from_components(["Int", "ofNat"])
+                            && matrix.rows.iter().any(|row| {
+                                matches!(&arena[row.patterns[0]], Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head]
+                                        && other.form == PatternForm::IntNatCast)
+                            })
+                            && matrix.rows.iter().all(|row| match &arena[row.patterns[0]] {
+                                Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head] =>
+                                {
                                     other.form == PatternForm::IntNatCast
+                                        || is_int_lit_zero_ctor(other)
+                                }
+                                _ => true,
+                            });
+                        let all_int_neg_nat_cast = !named
+                            && exact == Some(1)
+                            && fields.len() == 1
+                            && resolved.name == Name::from_components(["Int", "negSucc"])
+                            && matrix.rows.iter().all(|row| match &arena[row.patterns[0]] {
+                                Pattern::Constructor(other)
+                                    if canonical[&other.head] == canonical[&constructor.head] =>
+                                {
+                                    other.form == PatternForm::IntNegNatCast
                                 }
                                 _ => true,
                             });
@@ -1988,9 +2077,16 @@ impl Context {
                             )
                         } else if all_offset_zero {
                             Syntax::node(parser_kind(&["Term", "flnLitZero"]), Vec::new())
+                        } else if all_int_lit_zero {
+                            Syntax::node(parser_kind(&["Term", "flnIntLitZero"]), Vec::new())
                         } else if all_int_nat_cast {
                             Syntax::node(
                                 parser_kind(&["Term", "flnIntNatCast"]),
+                                vec![identifier(fields[0].clone())],
+                            )
+                        } else if all_int_neg_nat_cast {
+                            Syntax::node(
+                                parser_kind(&["Term", "flnIntNegNatCast"]),
                                 vec![identifier(fields[0].clone())],
                             )
                         } else if named {
@@ -2431,6 +2527,7 @@ impl Context {
                         && self.complex_pattern_match(&node)?
                         && !self.has_unresolved_dot_definition_pattern(&node)?
                         && !self.has_unresolved_coercion_pattern(&node)?
+                        && !self.has_unresolved_literal_pattern(&node)?
                     {
                         // Keep all bodies inside this owned syntax tree. The
                         // term driver can borrow and retry them on its heap
@@ -2444,7 +2541,8 @@ impl Context {
                         && !self.should_defer_for_inline_matcher(&node, original)
                         && (std::ptr::eq(original, root)
                             || (!self.has_unresolved_dot_definition_pattern(&node)?
-                                && !self.has_unresolved_coercion_pattern(&node)?))
+                                && !self.has_unresolved_coercion_pattern(&node)?
+                                && !self.has_unresolved_literal_pattern(&node)?))
                     {
                         let column = if std::ptr::eq(original, root) {
                             self.recursion.as_mut().filter(|r| r.pending).map(|r| {
@@ -2454,11 +2552,12 @@ impl Context {
                         } else {
                             None
                         };
-                        self.compile_pattern_matrix_recording(
+                        self.compile_pattern_matrix_inner(
                             &node,
                             &mut required,
                             column,
                             Some(original),
+                            std::ptr::eq(original, root),
                         )?
                     } else {
                         node

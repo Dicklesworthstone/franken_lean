@@ -13,6 +13,19 @@ use super::*;
 use fln_bignum::nat::{BigNat, BigNatView};
 use fln_core::expr::NatLit;
 
+/// Outcome of [`Engine::nat_smart_step`] for `Nat.add` / `Nat.sub`.
+pub(super) enum NatSmartStep {
+    /// Not a smart-unfolded `Nat.add`/`Nat.sub` application (fall through to ordinary delta).
+    Plain,
+    /// Reduced one smart-unfolding step (`_sunfold`).
+    Reduced(Expr),
+    /// `smartUnfolding` is enabled, `<op>._sunfold` exists in the environment, and
+    /// the structural recursion argument reduced to a ground non-constructor: keep
+    /// the application folded rather than expanding `Nat.brecOn`/`Nat.below`/`PProd`
+    /// (`Lean/Meta/WHNF.lean:854-906`).
+    Folded,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum NatOperation {
     Succ,
@@ -725,64 +738,88 @@ impl Engine<'_> {
     }
 
     /// The pin's smart unfolding of `Nat.add` and `Nat.sub`, which recurse on their second
-    /// argument (`_sunfold`): with a literal second argument `k`, `n + 0` and `n - 0` are
-    /// `n`, `n + (k + 1)` is `(n + k).succ` and `n - (k + 1)` is `(n - k).pred`, the
-    /// recursive call left folded. Called only where delta is about to unfold the
-    /// operation, at whatever transparency permits that (both are `implicit_reducible` at
-    /// the pin). Delta reached the compiled recursor body instead, leaving `Nat.succ` over
-    /// recursor residue where the offset rules no longer see `n`: refuting
-    /// `acc + 1 =?= acc` in a simp match cost thousands of steps. `None` unless `head` is
-    /// `Nat.add` or `Nat.sub` applied to exactly two arguments (`arguments` is the reversed
-    /// spine, so the second is `arguments[0]`) whose second reduces to a literal.
-    pub(super) fn nat_literal_step(
+    /// argument (`_sunfold`): with a literal or `Nat.succ` second argument, `n + 0` and
+    /// `n - 0` reduce to `n`, `n + (k + 1)` reduces to `(n + k).succ`, and `n - (k + 1)`
+    /// reduces to `(n - k).pred`, leaving the recursive call folded. When `smartUnfolding`
+    /// is enabled, `<op>._sunfold` is in the environment, and the second argument reduces
+    /// to a ground non-constructor (e.g. a free variable `b`), returns [`NatSmartStep::Folded`]
+    /// so `whnf` and `lazy_delta` keep the application folded rather than unfolding into
+    /// `Nat.brecOn` (`Lean/Meta/WHNF.lean:854-906`).
+    pub(super) fn nat_smart_step(
         &mut self,
         head: &Expr,
         arguments: &[Expr],
         locals: &LocalContext,
-    ) -> Result<Option<Expr>, UnificationError> {
+    ) -> Result<NatSmartStep, UnificationError> {
         // This shortcut includes the matcher's beta and iota steps. Closed
         // arithmetic uses the independent native evaluator, but a symbolic
         // branch must not bypass the caller's reduction configuration.
         if !self.budget.beta || !self.budget.iota {
-            return Ok(None);
+            return Ok(NatSmartStep::Plain);
         }
         let [second, first] = arguments else {
-            return Ok(None);
+            return Ok(NatSmartStep::Plain);
         };
-        let wrapper = match self.nat_operation_signature(head, 2)? {
-            Some(NatOperation::Add) => Name::from_components(["Nat", "succ"]),
+        let (wrapper, op_name) = match self.nat_operation_signature(head, 2)? {
+            Some(NatOperation::Add) => (
+                Name::from_components(["Nat", "succ"]),
+                Name::from_components(["Nat", "add"]),
+            ),
             Some(NatOperation::Sub) => {
                 if !self.has_nat_sub_smart_model()? {
-                    return Ok(None);
+                    return Ok(NatSmartStep::Plain);
                 }
                 let pred = Name::from_components(["Nat", "pred"]);
                 if !matches!(self.work.env.find(&pred), Some(ConstantInfo::Defn(info))
                     if info.safety == DefinitionSafety::Safe && info.base.level_params.is_empty())
                 {
-                    return Ok(None);
+                    return Ok(NatSmartStep::Plain);
                 }
-                pred
+                (pred, Name::from_components(["Nat", "sub"]))
             }
-            _ => return Ok(None),
+            _ => return Ok(NatSmartStep::Plain),
         };
         let second = self.whnf(second, locals)?;
-        let Some(value) = self.nat_operand(&second)? else {
-            return Ok(None);
-        };
-        if BigNatView::from_limbs_le(value.limbs_le()).is_zero() {
-            return Ok(Some(first.clone()));
+        if let Some(value) = self.nat_operand(&second)? {
+            if BigNatView::from_limbs_le(value.limbs_le()).is_zero() {
+                return Ok(NatSmartStep::Reduced(first.clone()));
+            }
+            let previous = self.combine_nat_offsets(&value, &NatLit::from_u64(1), true)?;
+            for _ in 0..4 {
+                self.meter.node()?;
+            }
+            return Ok(NatSmartStep::Reduced(Expr::app(
+                Expr::const_(wrapper, Vec::new()),
+                Expr::app(
+                    Expr::app(head.clone(), first.clone()),
+                    Expr::lit(Literal::Nat(previous)),
+                ),
+            )));
         }
-        let previous = self.combine_nat_offsets(&value, &NatLit::from_u64(1), true)?;
-        for _ in 0..4 {
-            self.meter.node()?;
+        if let ExprNode::App { f, a: prev } = second.node()
+            && matches!(
+                f.node(),
+                ExprNode::Const { name, levels }
+                    if name == &Name::from_components(["Nat", "succ"]) && levels.is_empty()
+            )
+        {
+            for _ in 0..4 {
+                self.meter.node()?;
+            }
+            return Ok(NatSmartStep::Reduced(Expr::app(
+                Expr::const_(wrapper, Vec::new()),
+                Expr::app(Expr::app(head.clone(), first.clone()), prev.clone()),
+            )));
         }
-        Ok(Some(Expr::app(
-            Expr::const_(wrapper, Vec::new()),
-            Expr::app(
-                Expr::app(head.clone(), first.clone()),
-                Expr::lit(Literal::Nat(previous)),
-            ),
-        )))
+        if self
+            .work
+            .options
+            .get_bool(&Name::from_components(["smartUnfolding"]), true)
+            && self.work.env.contains(&Name::str(op_name, "_sunfold"))
+        {
+            return Ok(NatSmartStep::Folded);
+        }
+        Ok(NatSmartStep::Plain)
     }
 
     pub(super) fn nat_operand(&mut self, expr: &Expr) -> Result<Option<NatLit>, UnificationError> {

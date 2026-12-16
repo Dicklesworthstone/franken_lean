@@ -395,14 +395,25 @@ impl Context {
         };
         if !registry::supported_head(name) {
             // Mirror Lean 4's `NormalizePattern.goArg`
-            // (`Lean/Meta/Tactic/Grind/EMatchTheorem.lean:604,703-707`):
-            // below the root, an interpreted/forbidden sub-pattern (e.g.
-            // `no_index (n + m)` in `grind_pattern val_castAdd`) normalizes
+            // (`Lean/Meta/Tactic/Grind/EMatchTheorem.lean:457-466,604,703-707`):
+            // below the root, forbidden/gadget sub-patterns (e.g.
+            // `no_index (n + m)` in `grind_pattern val_castAdd`) normalize
             // to `[grind_dontcare]`. For constrained `where` commands that
             // stay out of the unconstrained native journal, arithmetic heads
-            // (e.g. `c * b` in `Init.Data.Nat.Dvd`) remain valid roots for
-            // coverage extraction.
-            if depth > 0 {
+            // (e.g. `c * b` in `Init.Data.Nat.Dvd` or `m + n` inside
+            // `i >>> (m + n)` in `Init.Data.Int.Bitwise.Lemmas`) remain valid
+            // at any depth for coverage extraction.
+            let constrained_arith_subpattern = allow_interpreted_roots
+                && matches!(
+                    (name.parent().leaf_view(), name.leaf_view()),
+                    (LeafView::Str("HAdd"), LeafView::Str("hAdd"))
+                        | (LeafView::Str("HSub"), LeafView::Str("hSub"))
+                        | (LeafView::Str("HMul"), LeafView::Str("hMul"))
+                        | (LeafView::Str("HDiv"), LeafView::Str("hDiv"))
+                        | (LeafView::Str("HMod"), LeafView::Str("hMod"))
+                )
+                && name.parent().parent().is_anonymous();
+            if depth > 0 && !constrained_arith_subpattern {
                 return Ok(registry::wildcard());
             }
             if !allow_interpreted_roots {

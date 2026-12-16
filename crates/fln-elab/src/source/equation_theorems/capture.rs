@@ -1192,6 +1192,17 @@ impl Context {
             }
             return Ok(Some(value));
         }
+        if let Some([]) = node_args(syntax, &parser_kind(&["Term", "flnLitZero"]))
+            .or_else(|| node_args(syntax, &parser_kind(&["Term", "flnIntLitZero"])))
+        {
+            if !self.is_nat(expected)? {
+                return Ok(None);
+            }
+            return Ok(Some(Expr::const_(
+                Name::from_components(["Nat", "zero"]),
+                Vec::new(),
+            )));
+        }
         if let Some([inner]) = node_args(syntax, &parser_kind(&["Term", "flnOffsetSucc"])) {
             if !self.is_nat(expected)? {
                 return Ok(None);
@@ -1219,6 +1230,24 @@ impl Context {
             };
             return Ok(Some(Expr::app(
                 Expr::const_(Name::from_components(["Int", "ofNat"]), Vec::new()),
+                value,
+            )));
+        }
+        if let Some([inner]) = node_args(syntax, &parser_kind(&["Term", "flnIntNegNatCast"])) {
+            let expected = self.whnf(expected)?;
+            if !matches!(
+                expected.node(),
+                ExprNode::Const { name, levels }
+                    if *name == Name::from_components(["Int"]) && levels.is_empty()
+            ) {
+                return Ok(None);
+            }
+            let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+            let Some(value) = self.pattern(builder, inner, &nat, name)? else {
+                return Ok(None);
+            };
+            return Ok(Some(Expr::app(
+                Expr::const_(Name::from_components(["Int", "negSucc"]), Vec::new()),
                 value,
             )));
         }
@@ -2403,6 +2432,10 @@ impl Context {
                     && body.has_loose_bvars()
                 {
                     for_domain = self.int_nat_cast_expr(&field);
+                } else if is_kind(argument, &parser_kind(&["Term", "flnIntNegNatCast"]))
+                    && body.has_loose_bvars()
+                {
+                    for_domain = self.int_neg_nat_cast_expr(&field);
                 }
                 field
             } else {

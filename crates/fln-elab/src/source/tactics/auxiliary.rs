@@ -558,6 +558,22 @@ impl Context {
                 &mut self.source_scope.instance_scopes,
                 priv_scope.instance_scopes,
             ),
+            saved_symm_scopes: std::mem::replace(
+                &mut self.source_scope.symm_scopes,
+                priv_scope.symm_scopes,
+            ),
+            saved_ext_scopes: std::mem::replace(
+                &mut self.source_scope.ext_scopes,
+                priv_scope.ext_scopes,
+            ),
+            saved_custom_eliminator_scopes: std::mem::replace(
+                &mut self.source_scope.custom_eliminator_scopes,
+                priv_scope.custom_eliminator_scopes,
+            ),
+            saved_named_simp: std::mem::replace(
+                &mut self.source_scope.named_simp,
+                priv_scope.named_simp,
+            ),
             saved_local_reducibility: std::mem::replace(
                 &mut self.source_scope.local_reducibility,
                 priv_scope.local_reducibility,
@@ -580,6 +596,10 @@ impl Context {
     pub(in crate::source) fn abort_private_decl(&mut self, state: PrivateDeclState) {
         self.txn.env = state.saved_env;
         self.source_scope.instance_scopes = state.saved_instance_scopes;
+        self.source_scope.symm_scopes = state.saved_symm_scopes;
+        self.source_scope.ext_scopes = state.saved_ext_scopes;
+        self.source_scope.custom_eliminator_scopes = state.saved_custom_eliminator_scopes;
+        self.source_scope.named_simp = state.saved_named_simp;
         self.source_scope.local_reducibility = state.saved_local_reducibility;
         self.source_scope.computability = state.saved_computability;
         self.native = state.saved_native;
@@ -650,6 +670,10 @@ impl Context {
             // public local hypothesis needs no auxiliary bridge theorem.
             self.txn.env = state.saved_env;
             self.source_scope.instance_scopes = state.saved_instance_scopes;
+            self.source_scope.symm_scopes = state.saved_symm_scopes;
+            self.source_scope.ext_scopes = state.saved_ext_scopes;
+            self.source_scope.custom_eliminator_scopes = state.saved_custom_eliminator_scopes;
+            self.source_scope.named_simp = state.saved_named_simp;
             self.source_scope.local_reducibility = state.saved_local_reducibility;
             self.source_scope.computability = state.saved_computability;
             self.native = state.saved_native;
@@ -958,6 +982,10 @@ impl Context {
         // (mechanically rejecting any private constant leaking into the type).
         self.txn.env = state.saved_env;
         self.source_scope.instance_scopes = state.saved_instance_scopes;
+        self.source_scope.symm_scopes = state.saved_symm_scopes;
+        self.source_scope.ext_scopes = state.saved_ext_scopes;
+        self.source_scope.custom_eliminator_scopes = state.saved_custom_eliminator_scopes;
+        self.source_scope.named_simp = state.saved_named_simp;
         self.source_scope.local_reducibility = state.saved_local_reducibility;
         self.source_scope.computability = state.saved_computability;
         self.native = state.saved_native;
@@ -1051,6 +1079,10 @@ impl Context {
         };
         self.txn.env = state.saved_env;
         self.source_scope.instance_scopes = state.saved_instance_scopes;
+        self.source_scope.symm_scopes = state.saved_symm_scopes;
+        self.source_scope.ext_scopes = state.saved_ext_scopes;
+        self.source_scope.custom_eliminator_scopes = state.saved_custom_eliminator_scopes;
+        self.source_scope.named_simp = state.saved_named_simp;
         self.source_scope.local_reducibility = state.saved_local_reducibility;
         self.source_scope.computability = state.saved_computability;
         self.native = state.saved_native;
@@ -2547,6 +2579,10 @@ pub(in crate::source) struct PrivateDeclState {
     aux_start: usize,
     saved_env: Environment,
     saved_instance_scopes: crate::instances::scoped::ActiveScopes,
+    saved_symm_scopes: crate::symm::ActiveScopes,
+    saved_ext_scopes: crate::ext::ActiveScopes,
+    saved_custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes,
+    saved_named_simp: scope::simp::named::ActiveScopes,
     saved_local_reducibility: crate::reducibility::LocalReducibility,
     saved_computability: Option<scope::computability::ComputabilityProvider>,
     saved_native: Option<crate::native::NativeProvider>,

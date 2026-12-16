@@ -228,7 +228,9 @@ impl Engine<'_> {
                 ordinal = ordinal
                     .checked_add(1)
                     .ok_or(UnificationError::ExpressionScope)?;
-                if reserved.insert(candidate_id.clone()) {
+                if !self.work.mvars.mentions_id(&candidate_id)
+                    && reserved.insert(candidate_id.clone())
+                {
                     break candidate_id;
                 }
             };

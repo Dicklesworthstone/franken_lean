@@ -463,7 +463,7 @@ impl Context {
                             &post_index,
                             permute,
                         )? {
-                            NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                            NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
                                 match self.rewrite_hypothesis_value(
                                     &local,
                                     evidence,
@@ -498,7 +498,12 @@ impl Context {
                                         &post_index,
                                         permute,
                                     )? {
-                                        NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                                        NodeFirstExpr::Matched(
+                                            evidence,
+                                            occurrence,
+                                            reverse,
+                                            _,
+                                        ) => {
                                             match self.rewrite_hypothesis_value(
                                                 &local,
                                                 evidence,
@@ -829,47 +834,102 @@ impl Context {
         if let Some(term) = using {
             return self.simpa_candidate(proof, goal, rules, term, use_reducible, tactic_start);
         }
-        // The pin's bare `simpa` simplifies the GOAL and then closes with a
-        // plain `assumption` against the UNSIMPLIFIED hypotheses — measured at
-        // v4.32.0, where its failure is "Tactic `assumption` failed". Evidence
-        // types are never simplified here; that is the `using` form's job, and
-        // trying each hypothesis as implicit `using` evidence accepted goals
-        // the pin rejects (reference_differential.tsv, native_simpa Reference
-        // 16). A goal simp closes outright still succeeds.
+        // Mirror `Lean/Elab/Tactic/Simpa.lean:139-149`: bare `simpa` without
+        // `using` simplifies the goal, then — ONLY when the local context has a
+        // hypothesis named `this` — simplifies `this` (never arbitrary other
+        // hypotheses like `h`, keeping `reference_differential.tsv` Reference 16
+        // refused), and finally closes the remaining goal with `assumption`.
+        // A goal closed outright by simplifying the goal or `this` succeeds.
         let start = proof.work.len();
         match self.simplify_goal_with_rules(proof, goal.clone(), rules, 0, None) {
             Ok(()) => {}
             Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
                 TacticError::SimplificationNoProgress,
             ))) => {
-                // The pin's bare `simpa` still closes by assumption when simp
-                // makes no progress — measured at v4.32.0: `simpa only []`
-                // with `h : P` proves `P`. The no-progress path commits
-                // nothing, so the original goal is intact for assumption.
-                let value = self
-                    .matching_assumption(&goal)?
-                    .ok_or_else(|| error(TacticError::NoMatchingAssumption))?;
-                return self.close_proof_goal(goal, value);
+                // Bare `simpa` still simplifies `this` (if present) and closes
+                // by assumption when goal simp makes no progress.
+                return self.simpa_close_bare_goal(proof, goal, rules);
             }
             Err(other) => return Err(other),
         }
+        let mut open_goals = Vec::new();
         let mut index = start;
         while index < proof.work.len() {
             self.tick()?;
-            if let Work::Goal(child) = &proof.work[index] {
-                let child = child.clone();
-                if self.txn.mvars.is_assigned(&child.id) {
-                    index += 1;
-                    continue;
-                }
-                let value = self
-                    .matching_assumption(&child)?
-                    .ok_or_else(|| error(TacticError::NoMatchingAssumption))?;
-                self.close_proof_goal(child, value)?;
+            if matches!(&proof.work[index], Work::Goal(child) if !self.txn.mvars.is_assigned(&child.id))
+            {
+                let Work::Goal(child) = proof.work.remove(index) else {
+                    unreachable!();
+                };
+                open_goals.push(child);
+                continue;
             }
             index += 1;
         }
+        for child in open_goals {
+            self.tick()?;
+            if self.txn.mvars.is_assigned(&child.id) {
+                continue;
+            }
+            self.simpa_close_bare_goal(proof, child, rules)?;
+        }
         Ok(())
+    }
+
+    fn simpa_close_bare_goal(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        rules: &[SimpRule<'_>],
+    ) -> Result<(), NatDefinitionElabError> {
+        let this_name = Name::from_components(["this"]);
+        let goal = if let Some(ldecl) = goal.lctx.find_by_user_name(&this_name).cloned() {
+            let sub_start = proof.work.len();
+            let loc = super::super::locations::RewriteLocations {
+                hypotheses: vec![this_name],
+                target: false,
+                all: false,
+            };
+            match self.simplify_location_rules(
+                proof,
+                &goal,
+                loc,
+                Some(vec![ldecl.id]),
+                rules.to_vec(),
+                false,
+            ) {
+                Ok(()) => {
+                    let mut next_goal = None;
+                    let mut idx = sub_start;
+                    while idx < proof.work.len() {
+                        self.tick()?;
+                        if matches!(&proof.work[idx], Work::Goal(child) if !self.txn.mvars.is_assigned(&child.id))
+                        {
+                            let Work::Goal(child) = proof.work.remove(idx) else {
+                                unreachable!();
+                            };
+                            next_goal = Some(child);
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    match next_goal {
+                        Some(next) => next,
+                        None => return Ok(()),
+                    }
+                }
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                    TacticError::SimplificationNoProgress,
+                ))) => goal,
+                Err(other) => return Err(other),
+            }
+        } else {
+            goal
+        };
+        let value = self
+            .matching_assumption(&goal)?
+            .ok_or_else(|| error(TacticError::NoMatchingAssumption))?;
+        self.close_proof_goal(goal, value)
     }
 
     /// Validate an unreduced term before choosing a successful alternative.
@@ -1034,7 +1094,7 @@ impl Context {
             if !fallback_full {
                 let original = self.rewrite_trial();
                 match self.simp_post_node_first_expr(&target, rules, rules, &post_index, permute)? {
-                    NodeFirstExpr::Matched(evidence, occurrence, reverse) => {
+                    NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
                         match self.rewrite_hypothesis_value(
                             &local,
                             evidence,
@@ -1074,37 +1134,40 @@ impl Context {
                                 &post_index,
                                 permute,
                             )? {
-                                NodeFirstExpr::Matched(evidence, occurrence, reverse) => match self
-                                    .rewrite_hypothesis_value(
+                                NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
+                                    match self.rewrite_hypothesis_value(
                                         &local,
                                         evidence,
                                         &occurrence,
                                         reverse,
                                         false,
                                     ) {
-                                    Ok(replacement) => {
-                                        if steps >= MAX_SIMPLIFICATION_STEPS {
-                                            return Err(failure(
-                                                SourceInferenceError::ResourceLimit,
-                                            ));
+                                        Ok(replacement) => {
+                                            if steps >= MAX_SIMPLIFICATION_STEPS {
+                                                return Err(failure(
+                                                    SourceInferenceError::ResourceLimit,
+                                                ));
+                                            }
+                                            let (next, parent, value) = self
+                                                .replace_rewritten_hypothesis(
+                                                    goal,
+                                                    &local,
+                                                    replacement,
+                                                    false,
+                                                )?;
+                                            proof.work.push(Work::Close(parent, value));
+                                            goal = next;
+                                            steps += 1;
+                                            changed = true;
                                         }
-                                        let (next, parent, value) = self
-                                            .replace_rewritten_hypothesis(
-                                                goal,
-                                                &local,
-                                                replacement,
-                                                false,
-                                            )?;
-                                        proof.work.push(Work::Close(parent, value));
-                                        goal = next;
-                                        steps += 1;
-                                        changed = true;
+                                        Err(NatDefinitionElabError::Inference(
+                                            SourceInferenceError::Tactic(
+                                                TacticError::RewriteNoMatch,
+                                            ),
+                                        )) => self.restore_simp_trial(before_binder),
+                                        Err(error) => return Err(error),
                                     }
-                                    Err(NatDefinitionElabError::Inference(
-                                        SourceInferenceError::Tactic(TacticError::RewriteNoMatch),
-                                    )) => self.restore_simp_trial(before_binder),
-                                    Err(error) => return Err(error),
-                                },
+                                }
                                 NodeFirstExpr::NoClosedMatch => {
                                     self.restore_simp_trial(before_binder);
                                 }

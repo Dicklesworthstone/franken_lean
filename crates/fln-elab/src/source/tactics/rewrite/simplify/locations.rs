@@ -2,6 +2,14 @@
 //! Whole-context saturation shares its productive budget with goal simplification.
 use super::*;
 
+type SimpHypStep = (usize, (Typed, bool));
+
+enum NodeFirstHypStep {
+    Matched(Option<usize>, (Typed, bool)),
+    NoTheoremMatch,
+    FallbackFull,
+}
+
 impl Context {
     /// One rewriting step on a located hypothesis, and whether it unfolded a definition,
     /// which needs no proof.
@@ -11,7 +19,23 @@ impl Context {
         rule: &SimpRule<'_>,
         rules: &[SimpRule<'_>],
     ) -> Result<SimpRewrite<(Typed, bool)>, NatDefinitionElabError> {
+        self.simp_hypothesis_step_indexed(local, rule, rules, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simp_hypothesis_step_indexed(
+        &mut self,
+        local: &LocalDecl,
+        rule: &SimpRule<'_>,
+        rules: &[SimpRule<'_>],
+        target_index: Option<&SimpTargetIndex>,
+        post_index: Option<&PostRuleIndex>,
+        no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<SimpRewrite<(Typed, bool)>, NatDefinitionElabError> {
         let target = self.instantiate(&local.type_)?;
+        if !self.simp_rule_may_rewrite(rule, &target)? {
+            return Ok(None);
+        }
         match self.unfold_simp_rule(rule, &target)? {
             UnfoldResult::Unchanged => Ok(None),
             UnfoldResult::Changed(type_) => Ok(Some((
@@ -25,8 +49,15 @@ impl Context {
                 SimpPlace::of(SimpReach::Unfold),
             ))),
             UnfoldResult::NotDefinition => {
-                let Some((term, occurrence, reverse, place)) =
-                    self.simp_rule_evidence(&target, rule, rules, None, false)?
+                let Some((term, occurrence, reverse, place)) = self.simp_rule_evidence_indexed(
+                    &target,
+                    rule,
+                    rules,
+                    target_index,
+                    false,
+                    post_index,
+                    no_match,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -38,6 +69,227 @@ impl Context {
                     Err(error) => Err(error),
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simp_pre_hypothesis_step(
+        &mut self,
+        local: &LocalDecl,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+        pre_index: Option<&SimpTargetIndex>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<Option<SimpHypStep>, NatDefinitionElabError> {
+        let pre_kind = match post_index {
+            Some(pi) => self.simp_pre_may_apply_kind(target, rules, pi, pre_index)?,
+            None => PreMayApply::Full,
+        };
+        match pre_kind {
+            PreMayApply::None => Ok(None),
+            PreMayApply::ConditionalOnly => {
+                let pi = post_index.expect("ConditionalOnly requires post_index");
+                for &idx in &pi.conditional_rules {
+                    let rule = &rules[idx];
+                    self.tick()?;
+                    let mut trial = Box::new(self.rewrite_trial());
+                    let hit = trial.simp_hypothesis_step_indexed(
+                        local,
+                        rule,
+                        rules,
+                        None,
+                        post_index,
+                        no_match.as_deref_mut(),
+                    );
+                    self.charge_rewrite_trial(&trial);
+                    if let Some((step, _)) = hit? {
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        *self = *trial;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        return Ok(Some((idx, step)));
+                    }
+                }
+                Ok(None)
+            }
+            PreMayApply::Full => self.simp_pre_rewrite(rules, target, |this, rule| {
+                this.simp_hypothesis_step_indexed(local, rule, rules, None, post_index, None)
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simp_post_node_first_hypothesis_step(
+        &mut self,
+        local: &LocalDecl,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: &PostRuleIndex,
+        target_index: Option<&SimpTargetIndex>,
+        permute: bool,
+        no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<NodeFirstHypStep, NatDefinitionElabError> {
+        if post_index.has_auto_unfold || target.has_expr_mvar() || target.has_level_mvar() {
+            return Ok(NodeFirstHypStep::FallbackFull);
+        }
+        if post_index.has_decide
+            && let Some((evidence, occurrence)) = self.simp_decide_evidence(target)?
+        {
+            match self.rewrite_hypothesis_value(local, evidence, &occurrence, false, false) {
+                Ok(replacement) => {
+                    let decide_idx = rules.iter().position(|r| matches!(r, SimpRule::Decide));
+                    return Ok(NodeFirstHypStep::Matched(decide_idx, (replacement, false)));
+                }
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                    TacticError::RewriteNoMatch,
+                ))) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for &idx in &post_index.unfold_rules {
+            let rule = &rules[idx];
+            if self.simp_definition_absent(rule, target_index) {
+                continue;
+            }
+            if let Some(entry) = simp_rule_entry(rule)
+                && let Some(theorems) = post_index.by_head.get(&entry.declaration)
+            {
+                let mut earlier: Vec<(usize, &SimpKey)> = theorems
+                    .iter()
+                    .filter(|(i, _)| *i < idx)
+                    .map(|(i, key)| (*i, key))
+                    .collect();
+                if !earlier.is_empty() {
+                    if earlier.len() > 1 {
+                        let priority_of = |i: usize| match &rules[i] {
+                            SimpRule::Global(entry) => entry.priority,
+                            _ => 1000,
+                        };
+                        earlier.sort_unstable_by(|&(a_idx, a_key), &(b_idx, b_key)| {
+                            post_index.groups[a_idx]
+                                .cmp(&post_index.groups[b_idx])
+                                .then_with(|| priority_of(b_idx).cmp(&priority_of(a_idx)))
+                                .then_with(|| a_key.discr_cmp(b_key))
+                                .then_with(|| a_idx.cmp(&b_idx))
+                        });
+                        earlier.dedup_by_key(|(i, _)| *i);
+                    }
+                    for (rule_idx, _) in earlier {
+                        let earlier_rule = &rules[rule_idx];
+                        if !self.simp_rule_admitted(
+                            earlier_rule,
+                            target_index,
+                            SimpKeySide::Rewrite,
+                        ) || self.simp_definition_absent(earlier_rule, target_index)
+                        {
+                            continue;
+                        }
+                        self.tick()?;
+                        let mut trial = Box::new(self.rewrite_trial());
+                        let hit = trial.simp_hypothesis_step_indexed(
+                            local,
+                            earlier_rule,
+                            rules,
+                            target_index,
+                            Some(post_index),
+                            None,
+                        );
+                        self.charge_rewrite_trial(&trial);
+                        if let Some((found, _)) = hit? {
+                            let spent = self.txn.budget.heartbeats_consumed;
+                            *self = *trial;
+                            self.txn.budget.heartbeats_consumed = spent;
+                            return Ok(NodeFirstHypStep::Matched(Some(rule_idx), found));
+                        }
+                    }
+                }
+            }
+            if !self.simp_rule_may_rewrite(rule, target)? {
+                continue;
+            }
+            match self.unfold_simp_rule(rule, target)? {
+                UnfoldResult::Changed(type_) => {
+                    return Ok(NodeFirstHypStep::Matched(
+                        Some(idx),
+                        (
+                            Typed {
+                                value: Expr::fvar(local.id.clone()),
+                                type_,
+                            },
+                            true,
+                        ),
+                    ));
+                }
+                UnfoldResult::Unchanged | UnfoldResult::NotDefinition => {}
+            }
+        }
+        let mut trial = Box::new(self.rewrite_trial());
+        let hit = trial.simp_post_node_first_expr_cached(
+            target, rules, rules, post_index, permute, no_match, 0, None, true,
+        );
+        self.charge_rewrite_trial(&trial);
+        match hit? {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
+                match trial.rewrite_hypothesis_value(local, evidence, &occurrence, reverse, false) {
+                    Ok(replacement) => {
+                        self.charge_rewrite_trial(&trial);
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        *self = *trial;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        return Ok(NodeFirstHypStep::Matched(rule_idx, (replacement, false)));
+                    }
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch,
+                    ))) => {
+                        self.charge_rewrite_trial(&trial);
+                        return Ok(NodeFirstHypStep::FallbackFull);
+                    }
+                    Err(error) => {
+                        self.charge_rewrite_trial(&trial);
+                        return Err(error);
+                    }
+                }
+            }
+            NodeFirstExpr::FallbackFull => return Ok(NodeFirstHypStep::FallbackFull),
+            NodeFirstExpr::NoClosedMatch => {}
+        }
+        if target_index.is_some_and(|idx| !idx.has_binder) {
+            return Ok(NodeFirstHypStep::NoTheoremMatch);
+        }
+        let mut binder_trial = Box::new(self.rewrite_trial());
+        let binder_hit =
+            binder_trial.simp_post_node_first_binder(target, rules, rules, post_index, permute);
+        self.charge_rewrite_trial(&binder_trial);
+        match binder_hit? {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
+                match binder_trial.rewrite_hypothesis_value(
+                    local,
+                    evidence,
+                    &occurrence,
+                    reverse,
+                    false,
+                ) {
+                    Ok(replacement) => {
+                        self.charge_rewrite_trial(&binder_trial);
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        *self = *binder_trial;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        Ok(NodeFirstHypStep::Matched(rule_idx, (replacement, false)))
+                    }
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch,
+                    ))) => {
+                        self.charge_rewrite_trial(&binder_trial);
+                        Ok(NodeFirstHypStep::FallbackFull)
+                    }
+                    Err(error) => {
+                        self.charge_rewrite_trial(&binder_trial);
+                        Err(error)
+                    }
+                }
+            }
+            NodeFirstExpr::NoClosedMatch => Ok(NodeFirstHypStep::NoTheoremMatch),
+            NodeFirstExpr::FallbackFull => Ok(NodeFirstHypStep::FallbackFull),
         }
     }
 
@@ -115,7 +367,7 @@ impl Context {
         let selection = [
             Syntax::Atom {
                 info: keyword.info(),
-                val: if bang { "simp!" } else { "simp" }.to_string(),
+                val: if bang { "simp_all!" } else { "simp_all" }.to_string(),
             },
             config.clone(),
             discharger.clone(),
@@ -227,7 +479,7 @@ impl Context {
         Ok(true)
     }
 
-    fn simplify_location_rules(
+    pub(super) fn simplify_location_rules(
         &mut self,
         proof: &mut ProofState<'_>,
         initial: &ProofGoal,
@@ -279,183 +531,365 @@ impl Context {
                 .ok_or_else(|| error(TacticError::RewriteLocation))?;
             histories.push(vec![self.instantiate(&local.type_)?]);
         }
-        let mut goal = initial.clone();
         let mut steps = 0;
         let mut tagged = None;
-        let permute = self.simp_rules_permute(&rules)?;
         let mut rules = rules;
+        // Track only the indices of `SimpRule::Local` entries (~handful) so
+        // exclusion checks and hypothesis remaps stay O(|locals|) instead of
+        // scanning all ~1,800 global `@[simp]` rules on every rewrite step.
+        let local_rule_indices: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, rule)| matches!(rule, SimpRule::Local(_)).then_some(idx))
+            .collect();
         // `simp_all` hypotheses it reduced to `True` and cleared, never asserted again.
         let mut cleared = HashSet::new();
-        loop {
-            let previous_steps = steps;
-            for (hyp_slot, (hyp_id, history)) in hyp_ids.iter_mut().zip(&mut histories).enumerate()
-            {
-                if cleared.contains(&hyp_slot) {
-                    continue;
-                }
-                self.txn.lctx = goal.lctx.clone();
-                let local = goal
-                    .lctx
-                    .find(hyp_id)
-                    .cloned()
-                    .ok_or_else(|| error(TacticError::RewriteLocation))?;
-                if protected.contains(&local.id) {
-                    continue;
-                }
-                loop {
-                    self.tick()?;
+        let mut post_index: Option<PostRuleIndex> = None;
+        let mut no_match: Option<SimpNoMatchCache> = None;
+        let mut no_match_ready = false;
+        let mut cached_excluded: Option<FVarId> = None;
+        let saved_excluded = self.simp_excluded_local.take();
+        let loop_result: Result<Option<ProofGoal>, NatDefinitionElabError> = (|| {
+            let mut goal = initial.clone();
+            loop {
+                let previous_steps = steps;
+                for (hyp_slot, (hyp_id, history)) in
+                    hyp_ids.iter_mut().zip(&mut histories).enumerate()
+                {
+                    if cleared.contains(&hyp_slot) {
+                        continue;
+                    }
                     self.txn.lctx = goal.lctx.clone();
                     let local = goal
                         .lctx
                         .find(hyp_id)
                         .cloned()
                         .ok_or_else(|| error(TacticError::RewriteLocation))?;
-                    let mut advanced = false;
-                    // Self evidence is also unavailable for premise discharge.
-                    let active: Vec<_> = rules
-                        .iter()
-                        .filter(|rule| !matches!(rule, SimpRule::Local(id) if id == &local.id))
-                        .cloned()
-                        .collect();
-                    let target = self.instantiate(&local.type_)?;
-                    let pre = self.simp_pre_rewrite(&active, &target, |this, rule| {
-                        this.simp_hypothesis_step(&local, rule, &active)
-                    })?;
-                    let transition: Option<(Option<usize>, (Typed, bool))> =
-                        if let Some((chosen, found)) = pre {
-                            Some((Some(chosen), found))
-                        } else if let Some(normalized) = self.simp_normalize(&target)? {
-                            Some((
-                                None,
-                                (
-                                    Typed {
-                                        value: Expr::fvar(local.id.clone()),
-                                        type_: normalized,
-                                    },
-                                    true,
-                                ),
-                            ))
-                        } else {
-                            let index = self.simp_visited_target_index(&target)?;
-                            self.simp_first_rewrite(
-                                &active,
-                                permute,
-                                Some(&target),
-                                |this, rule| {
-                                    Ok(rule.post()
-                                        && this.simp_rule_admitted(
-                                            rule,
-                                            index.as_ref(),
-                                            SimpKeySide::Rewrite,
-                                        )
-                                        && !this.simp_definition_absent(rule, index.as_ref()))
-                                },
-                                |this, rule| this.simp_hypothesis_step(&local, rule, &active),
-                            )?
-                            .map(|(chosen, found)| (Some(chosen), found))
-                        };
-                    if let Some((chosen, (replacement, unfolded))) = transition {
-                        let rule = chosen.map(|index| &active[index]);
-                        if steps >= MAX_SIMPLIFICATION_STEPS {
-                            return Err(failure(SourceInferenceError::ResourceLimit));
-                        }
-                        let target = self.instantiate(&replacement.type_)?;
-                        for previous in history.iter() {
-                            self.tick()?;
-                            if self.rewrite_same(previous, &target)? {
-                                return Err(error(TacticError::SimplificationCycle));
+                    if protected.contains(&local.id) {
+                        continue;
+                    }
+                    let mut hyp_modified = false;
+                    let rules_allow_inner_no_match = !rules.iter().any(|r| {
+                        matches!(r, SimpRule::LocalAssumption)
+                            || matches!(r, SimpRule::Explicit(e) if e.global.is_none())
+                    });
+                    loop {
+                        self.tick()?;
+                        self.txn.lctx = goal.lctx.clone();
+                        let local = goal
+                            .lctx
+                            .find(hyp_id)
+                            .cloned()
+                            .ok_or_else(|| error(TacticError::RewriteLocation))?;
+                        let mut advanced = false;
+                        // Self evidence is also unavailable for premise discharge.
+                        let excluded = local_rule_indices
+                            .iter()
+                            .any(|&idx| {
+                                matches!(&rules[idx], SimpRule::Local(id) if id == &local.id)
+                            })
+                            .then(|| local.id.clone());
+                        if excluded != cached_excluded {
+                            if let Some(cache) = no_match.as_mut() {
+                                cache.clear();
                             }
+                            cached_excluded = excluded.clone();
                         }
-                        history.push(target);
-                        // A hypothesis simplified to `False` closes the goal (`applySimpResult`,
-                        // `Simp/Main.lean:808`): `False.elim` of the rewritten evidence.
-                        if is_false(&self.instantiate(&replacement.type_)?) {
-                            let target = self.instantiate(&goal.target)?;
-                            let sort = self
-                                .known_type(&target)?
-                                .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
-                            let level = self.sort_level(&Typed {
-                                value: target.clone(),
-                                type_: sort,
-                            })?;
-                            self.constant(&Name::from_components(["False", "elim"]))?;
-                            let value = app(
-                                Expr::const_(Name::from_components(["False", "elim"]), vec![level]),
-                                [target, replacement.value],
-                            );
-                            return self.close_proof_goal(goal, value);
+                        self.simp_excluded_local = excluded;
+                        if post_index.is_none() && !self.simp_single_pass {
+                            post_index = Some(self.build_post_rule_index(&rules)?);
                         }
-                        // `SimpAll.main` asserts no hypothesis that became `True`: it leaves
-                        // the goal, and its rewriting proof never enters the term.
-                        let removed = HashSet::from([local.id.clone()]);
-                        if saturate
-                            && is_true(&self.instantiate(&replacement.type_)?)
-                            && self.clear_blocker(&goal, &removed)?.is_none()
-                        {
-                            rules.retain(
-                                |rule| !matches!(rule, SimpRule::Local(id) if id == &local.id),
-                            );
-                            goal = self.cleared_proof_goal(proof, goal, &removed)?;
-                            cleared.insert(hyp_slot);
-                            steps += 1;
-                            break;
+                        if !no_match_ready {
+                            no_match = self
+                                .simp_can_cache_no_match(&goal.lctx, &rules)?
+                                .then(SimpNoMatchCache::default);
+                            no_match_ready = true;
                         }
-                        // `simpGoal` asserts a hypothesis whose simplification needs a proof
-                        // after every local, in located order, and changes one simplified only
-                        // definitionally in place (`replaceLocalDeclDefEq`). Measured at
-                        // v4.32.0: `h : 1 = 1` becomes the last local, `h : a + 0 = 1` stays.
-                        // `simp_all` re-asserts by its own rule.
-                        let at_end = !saturate
-                            && !unfolded
-                            && match rule {
-                                Some(rule) => !self.simp_rule_reflexive(rule, &mut tagged)?,
-                                None => false,
+                        let permute = match post_index.as_ref() {
+                            Some(pi) => pi.permute,
+                            None => self.simp_rules_permute(&rules)?,
+                        };
+                        let target = self.instantiate(&local.type_)?;
+                        let pre_index = if post_index.is_some() {
+                            self.simp_visited_target_index(&target)?
+                        } else {
+                            None
+                        };
+                        let pre = self.simp_pre_hypothesis_step(
+                            &local,
+                            &target,
+                            &rules,
+                            post_index.as_ref(),
+                            pre_index.as_ref(),
+                            no_match.as_mut(),
+                        )?;
+                        let transition: Option<(Option<usize>, (Typed, bool))> =
+                            if let Some((chosen, found)) = pre {
+                                Some((Some(chosen), found))
+                            } else if let Some(normalized) = self.simp_normalize(&target)? {
+                                Some((
+                                    None,
+                                    (
+                                        Typed {
+                                            value: Expr::fvar(local.id.clone()),
+                                            type_: normalized,
+                                        },
+                                        true,
+                                    ),
+                                ))
+                            } else {
+                                let index = match pre_index {
+                                    Some(idx) => Some(idx),
+                                    None => self.simp_visited_target_index(&target)?,
+                                };
+                                let (node_hit, procedures_only) =
+                                    if let Some(pi) = post_index.as_ref() {
+                                        match self.simp_post_node_first_hypothesis_step(
+                                            &local,
+                                            &target,
+                                            &rules,
+                                            pi,
+                                            index.as_ref(),
+                                            permute,
+                                            no_match.as_mut(),
+                                        )? {
+                                            NodeFirstHypStep::Matched(chosen, found) => {
+                                                (Some((chosen, found)), false)
+                                            }
+                                            NodeFirstHypStep::NoTheoremMatch => (None, true),
+                                            NodeFirstHypStep::FallbackFull => (None, false),
+                                        }
+                                    } else {
+                                        (None, false)
+                                    };
+                                match node_hit {
+                                    Some(hit) => Some(hit),
+                                    None if procedures_only => {
+                                        let pi = post_index
+                                            .as_ref()
+                                            .expect("procedures_only requires post_index");
+                                        if pi.procedure_rules.is_empty() {
+                                            None
+                                        } else {
+                                            let proc_rules: Vec<SimpRule<'_>> = pi
+                                                .procedure_rules
+                                                .iter()
+                                                .map(|&i| rules[i].clone())
+                                                .collect();
+                                            self.simp_first_rewrite(
+                                                &proc_rules,
+                                                permute,
+                                                Some(&target),
+                                                |_, _| Ok(true),
+                                                |this, rule| {
+                                                    this.simp_hypothesis_step_indexed(
+                                                        &local,
+                                                        rule,
+                                                        &rules,
+                                                        index.as_ref(),
+                                                        Some(pi),
+                                                        None,
+                                                    )
+                                                },
+                                            )?
+                                            .map(
+                                                |(proc_slot, found)| {
+                                                    (Some(pi.procedure_rules[proc_slot]), found)
+                                                },
+                                            )
+                                        }
+                                    }
+                                    None => self
+                                        .simp_first_rewrite(
+                                            &rules,
+                                            permute,
+                                            Some(&target),
+                                            |this, rule| {
+                                                Ok(rule.post()
+                                                    && this.simp_rule_admitted(
+                                                        rule,
+                                                        index.as_ref(),
+                                                        SimpKeySide::Rewrite,
+                                                    )
+                                                    && !this.simp_definition_absent(
+                                                        rule,
+                                                        index.as_ref(),
+                                                    ))
+                                            },
+                                            |this, rule| {
+                                                this.simp_hypothesis_step_indexed(
+                                                    &local,
+                                                    rule,
+                                                    &rules,
+                                                    index.as_ref(),
+                                                    post_index.as_ref(),
+                                                    None,
+                                                )
+                                            },
+                                        )?
+                                        .map(|(chosen, found)| (Some(chosen), found)),
+                                }
                             };
-                        let (next, parent, value) =
-                            self.replace_rewritten_hypothesis(goal, &local, replacement, at_end)?;
-                        let replacement_id = parent
-                            .introduced
-                            .last()
-                            .ok_or_else(|| failure(SourceInferenceError::Scope))?
-                            .id
-                            .clone();
-                        *hyp_id = replacement_id.clone();
-                        if saturate {
-                            for rule in &mut rules {
+                        if let Some((chosen, (replacement, unfolded))) = transition {
+                            let rule = chosen.map(|index| &rules[index]);
+                            if steps >= MAX_SIMPLIFICATION_STEPS {
+                                return Err(failure(SourceInferenceError::ResourceLimit));
+                            }
+                            let target = self.instantiate(&replacement.type_)?;
+                            for previous in history.iter() {
                                 self.tick()?;
-                                if let SimpRule::Local(id) = rule
-                                    && id == &local.id
-                                {
-                                    *id = replacement_id.clone();
+                                if self.rewrite_same(previous, &target)? {
+                                    return Err(error(TacticError::SimplificationCycle));
                                 }
                             }
-                        } else {
-                            // The pin builds its simp set once, so a located
-                            // hypothesis that was actually rewritten keeps no
-                            // rule for the rest of the tactic — measured at
-                            // v4.32.0: neither its old form nor its rewritten
-                            // form fires afterwards, while an unrewritten
-                            // located hypothesis's rule stays live. Only
-                            // `simp_all`'s saturating revisits remap.
-                            let _ = &replacement_id;
-                            rules.retain(
-                                |rule| !matches!(rule, SimpRule::Local(id) if id == &local.id),
-                            );
+                            history.push(target);
+                            // A hypothesis simplified to `False` closes the goal (`applySimpResult`,
+                            // `Simp/Main.lean:808`): `False.elim` of the rewritten evidence.
+                            if is_false(&self.instantiate(&replacement.type_)?) {
+                                let target = self.instantiate(&goal.target)?;
+                                let sort = self
+                                    .known_type(&target)?
+                                    .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+                                let level = self.sort_level(&Typed {
+                                    value: target.clone(),
+                                    type_: sort,
+                                })?;
+                                self.constant(&Name::from_components(["False", "elim"]))?;
+                                let value = app(
+                                    Expr::const_(
+                                        Name::from_components(["False", "elim"]),
+                                        vec![level],
+                                    ),
+                                    [target, replacement.value],
+                                );
+                                self.close_proof_goal(goal, value)?;
+                                return Ok(None);
+                            }
+                            // `SimpAll.main` asserts no hypothesis that became `True`: it leaves
+                            // the goal, and its rewriting proof never enters the term.
+                            let removed = HashSet::from([local.id.clone()]);
+                            if saturate
+                                && is_true(&self.instantiate(&replacement.type_)?)
+                                && self.clear_blocker(&goal, &removed)?.is_none()
+                            {
+                                for &idx in &local_rule_indices {
+                                    if matches!(&rules[idx], SimpRule::Local(id) if id == &local.id)
+                                    {
+                                        rules[idx] = SimpRule::Local(FVarId(Name::anonymous()));
+                                        if let Some(pi) = post_index.as_mut() {
+                                            self.post_index_remove_local(pi, idx);
+                                        }
+                                    }
+                                }
+                                no_match_ready = false;
+                                no_match = None;
+                                goal = self.cleared_proof_goal(proof, goal, &removed)?;
+                                cleared.insert(hyp_slot);
+                                steps += 1;
+                                break;
+                            }
+                            // `simpGoal` asserts a hypothesis whose simplification needs a proof
+                            // after every local, in located order, and changes one simplified only
+                            // definitionally in place (`replaceLocalDeclDefEq`). Measured at
+                            // v4.32.0: `h : 1 = 1` becomes the last local, `h : a + 0 = 1` stays.
+                            // `simp_all` re-asserts by its own rule.
+                            let at_end = !saturate
+                                && !unfolded
+                                && match rule {
+                                    Some(rule) => !self.simp_rule_reflexive(rule, &mut tagged)?,
+                                    None => true,
+                                };
+                            let replacement_mvar_free = !replacement.type_.has_expr_mvar()
+                                && !replacement.type_.has_level_mvar();
+                            let (next, parent, value) = self.replace_rewritten_hypothesis(
+                                goal,
+                                &local,
+                                replacement,
+                                at_end,
+                            )?;
+                            let was_excluded = self.simp_excluded_local.as_ref() == Some(&local.id);
+                            let preserve_inner_no_match = rules_allow_inner_no_match
+                                && !local.is_let()
+                                && parent.introduced.len() == 1
+                                && replacement_mvar_free;
+                            let replacement_id = parent
+                                .introduced
+                                .last()
+                                .ok_or_else(|| failure(SourceInferenceError::Scope))?
+                                .id
+                                .clone();
+                            *hyp_id = replacement_id.clone();
+                            self.txn.lctx = next.lctx.clone();
+                            if saturate {
+                                for &idx in &local_rule_indices {
+                                    self.tick()?;
+                                    if let SimpRule::Local(id) = &mut rules[idx]
+                                        && id == &local.id
+                                    {
+                                        *id = replacement_id.clone();
+                                        if let Some(pi) = post_index.as_mut() {
+                                            self.post_index_update_local(pi, idx, &rules[idx])?;
+                                        }
+                                    }
+                                }
+                            } else {
+                                // The pin builds its simp set once, so a located
+                                // hypothesis that was actually rewritten keeps no
+                                // rule for the rest of the tactic — measured at
+                                // v4.32.0: neither its old form nor its rewritten
+                                // form fires afterwards, while an unrewritten
+                                // located hypothesis's rule stays live. Only
+                                // `simp_all`'s saturating revisits remap.
+                                let _ = &replacement_id;
+                                for &idx in &local_rule_indices {
+                                    if matches!(&rules[idx], SimpRule::Local(id) if id == &local.id)
+                                    {
+                                        rules[idx] = SimpRule::Local(FVarId(Name::anonymous()));
+                                        if let Some(pi) = post_index.as_mut() {
+                                            self.post_index_remove_local(pi, idx);
+                                        }
+                                    }
+                                }
+                            }
+                            // Rewriting the currently excluded hypothesis does not change
+                            // the active rule set `rules \ {excluded}` for subsequent steps
+                            // of the same hypothesis; keep `no_match` alive within this
+                            // inner loop and invalidate it once this hypothesis finishes.
+                            if preserve_inner_no_match {
+                                cached_excluded = if saturate && was_excluded {
+                                    Some(replacement_id.clone())
+                                } else {
+                                    None
+                                };
+                            } else {
+                                no_match_ready = false;
+                                no_match = None;
+                            }
+                            proof.work.push(Work::Close(parent, value));
+                            goal = next;
+                            steps += 1;
+                            advanced = true;
+                            hyp_modified = true;
                         }
-                        proof.work.push(Work::Close(parent, value));
-                        goal = next;
-                        steps += 1;
-                        advanced = true;
+                        if !advanced {
+                            break;
+                        }
                     }
-                    if !advanced {
-                        break;
+                    if hyp_modified {
+                        no_match_ready = false;
+                        no_match = None;
                     }
                 }
+                if !saturate || steps == previous_steps {
+                    break;
+                }
             }
-            if !saturate || steps == previous_steps {
-                break;
-            }
-        }
+            Ok(Some(goal))
+        })();
+        self.simp_excluded_local = saved_excluded;
+        let Some(mut goal) = loop_result? else {
+            return Ok(());
+        };
         if saturate {
             // `simp_all` keeps no hypothesis left as `True` (`SimpAll.main`'s `tryClearMany`),
             // one it was given as `True` included, while `simp at h` does.
@@ -486,9 +920,15 @@ impl Context {
                     .iter()
                     .map(|local| local.id.clone())
                     .collect();
-                rules.retain(|rule| {
-                    !matches!(rule, SimpRule::Local(id) if before.contains(id) && !after.contains(id))
-                });
+                for &idx in &local_rule_indices {
+                    if matches!(&rules[idx], SimpRule::Local(id) if before.contains(id) && !after.contains(id))
+                    {
+                        rules[idx] = SimpRule::Local(FVarId(Name::anonymous()));
+                        if let Some(pi) = post_index.as_mut() {
+                            self.post_index_remove_local(pi, idx);
+                        }
+                    }
+                }
             }
             // `SimpAll.main` re-asserts the first hypothesis whose type changed and every
             // hypothesis after it, at the end of the context in their order, and clears the
@@ -530,9 +970,9 @@ impl Context {
                     .id
                     .clone();
                 *hyp_id = moved_id.clone();
-                for rule in &mut rules {
+                for &idx in &local_rule_indices {
                     self.tick()?;
-                    if let SimpRule::Local(id) = rule
+                    if let SimpRule::Local(id) = &mut rules[idx]
                         && id == &local.id
                     {
                         *id = moved_id.clone();
@@ -543,7 +983,8 @@ impl Context {
             }
         }
         if locations.target {
-            return self.simplify_goal_with_rules(proof, goal, &rules, steps, None);
+            return self
+                .simplify_goal_with_rules_indexed(proof, goal, &rules, steps, None, post_index);
         }
         if steps == 0 {
             return Err(error(TacticError::SimplificationNoProgress));

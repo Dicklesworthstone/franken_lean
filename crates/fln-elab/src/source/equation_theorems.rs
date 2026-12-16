@@ -2317,7 +2317,11 @@ pub fn realize(
     // the recorded `match`, while `eq_def`, `eq_unfold`, and non-parameter matches (e.g.
     // `Int.subNatNat`) state the unsplit value, matcher and all, as the pin's `mkEqns` does.
     if suffix == Suffix::Equation && applies_splittable_matcher(env, &definition.value) {
-        return match journal::find(env, &declaration)? {
+        let record = match journal::find(env, &declaration)? {
+            Some(record) => Some(record),
+            None => context.reconstruct_imported_matcher_record(&definition)?,
+        };
+        return match record {
             Some(record) => context.matched_equations(&definition, &record),
             None => Err(failure(SourceInferenceError::EquationTheorem(Box::new(
                 NotGenerated {
@@ -2369,14 +2373,303 @@ pub fn pattern_equation_candidates(
     {
         return Ok(None);
     }
-    let Some(record) = journal::find(env, declaration)? else {
-        return Ok(None);
-    };
     let mut context = Context::new(env, kernel);
     if context.proposition_typed(definition)? {
         return Ok(None);
     }
+    let record = match journal::find(env, declaration)? {
+        Some(record) => Some(record),
+        None if applies_splittable_matcher(env, &definition.value) => {
+            context.reconstruct_imported_matcher_record(definition)?
+        }
+        None => None,
+    };
+    let Some(record) = record else {
+        return Ok(None);
+    };
     context.matched_equations(definition, &record).map(Some)
+}
+
+impl Context {
+    /// Reconstruct a [`journal::Record`] for an imported `.olean` definition
+    /// whose body applies an imported matcher recorded in `matcher::journal`
+    /// (e.g. `Int.emod` applying `Int.emod.match_1`), reading the exact branch
+    /// patterns directly from the matcher's checked type signature.
+    fn reconstruct_imported_matcher_record(
+        &mut self,
+        definition: &DefinitionVal,
+    ) -> Result<Option<journal::Record>, NatDefinitionElabError> {
+        let saved_lctx = self.txn.lctx.clone();
+        let built = self.reconstruct_imported_matcher_record_inner(definition);
+        self.txn.lctx = saved_lctx;
+        built
+    }
+
+    fn reconstruct_imported_matcher_record_inner(
+        &mut self,
+        definition: &DefinitionVal,
+    ) -> Result<Option<journal::Record>, NatDefinitionElabError> {
+        let mut param_decls: Vec<(FVarId, Name, Expr, BinderInfo)> = Vec::new();
+        let mut body = definition.value.clone();
+        loop {
+            self.tick()?;
+            match body.node() {
+                ExprNode::MData { expr, .. } => body = expr.clone(),
+                ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body: inner,
+                    binder_info,
+                } => {
+                    let id = FVarId(self.fresh_name()?);
+                    let ty = cleanup_annotations(binder_type.clone());
+                    let binfo = *binder_info;
+                    let bname = binder_name.clone();
+                    self.txn
+                        .lctx
+                        .add_param(id.clone(), bname.clone(), ty.clone(), binfo);
+                    body = self.substitute(inner, &Expr::fvar(id.clone()))?;
+                    param_decls.push((id, bname, ty, binfo));
+                }
+                _ => break,
+            }
+        }
+        let mut head = &body;
+        let mut args = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            self.tick()?;
+            args.push(a.clone());
+            head = f;
+        }
+        args.reverse();
+        while let ExprNode::MData { expr, .. } = head.node() {
+            head = expr;
+        }
+        let ExprNode::Const {
+            name: matcher_name,
+            levels: matcher_levels,
+        } = head.node()
+        else {
+            return Ok(None);
+        };
+        if !is_matcher_name(matcher_name) {
+            return Ok(None);
+        }
+        let Some(row) = super::matcher::journal::find(&self.txn.env, matcher_name)? else {
+            return Ok(None);
+        };
+        if row.key != super::matcher::journal::imported_key() {
+            return Ok(None);
+        }
+        if args.len() != row.arity() || row.num_discrs == 0 || row.alt_fields.is_empty() {
+            return Ok(None);
+        }
+        let Some(matcher_info) = self.txn.env.find(matcher_name).cloned() else {
+            return Ok(None);
+        };
+        let matcher_val = matcher_info.constant_val();
+        if matcher_val.level_params.len() != matcher_levels.len() {
+            return Ok(None);
+        }
+        let mut discriminants = Vec::with_capacity(row.num_discrs);
+        let mut seen_discrs = std::collections::HashSet::new();
+        for discr in &args[row.num_params + 1..row.prefix()] {
+            let mut d = discr;
+            while let ExprNode::MData { expr, .. } = d.node() {
+                d = expr;
+            }
+            let ExprNode::FVar { id } = d.node() else {
+                return Ok(None);
+            };
+            let Some(pos) = param_decls.iter().position(|(pid, _, _, _)| pid == id) else {
+                return Ok(None);
+            };
+            if !seen_discrs.insert(pos) {
+                return Ok(None);
+            }
+            discriminants.push(pos);
+        }
+        let mut motive_names = Vec::with_capacity(row.num_discrs);
+        let mut motive_cursor = &args[row.num_params];
+        for _ in 0..row.num_discrs {
+            while let ExprNode::MData { expr, .. } = motive_cursor.node() {
+                motive_cursor = expr;
+            }
+            if let ExprNode::Lam {
+                binder_name, body, ..
+            } = motive_cursor.node()
+            {
+                motive_names.push(binder_name.clone());
+                motive_cursor = body;
+            } else {
+                motive_names.push(Name::from_components(["x"]));
+            }
+        }
+        let mut m_ty = self.instantiate_params(
+            &matcher_val.type_,
+            &matcher_val.level_params,
+            matcher_levels,
+        )?;
+        for param_arg in &args[..row.num_params] {
+            self.tick()?;
+            let ExprNode::ForallE { body: inner, .. } = m_ty.node() else {
+                return Ok(None);
+            };
+            m_ty = self.substitute(inner, param_arg)?;
+        }
+        let ExprNode::ForallE {
+            binder_type: motive_ty,
+            body: after_motive,
+            ..
+        } = m_ty.node()
+        else {
+            return Ok(None);
+        };
+        let motive_id = FVarId(self.fresh_name()?);
+        self.txn.lctx.add_param(
+            motive_id.clone(),
+            Name::from_components(["_fln_motive"]),
+            motive_ty.clone(),
+            BinderInfo::Default,
+        );
+        m_ty = self.substitute(after_motive, &Expr::fvar(motive_id.clone()))?;
+        for discr_arg in &args[row.num_params + 1..row.prefix()] {
+            self.tick()?;
+            let ExprNode::ForallE { body: inner, .. } = m_ty.node() else {
+                return Ok(None);
+            };
+            m_ty = self.substitute(inner, discr_arg)?;
+        }
+        let alt_args = &args[row.prefix()..];
+        let mut alternatives = Vec::with_capacity(row.alt_fields.len());
+        let unit_name = Name::from_components(["Unit"]);
+        let punit_name = Name::from_components(["PUnit"]);
+        for (alt_expr, &num_fields) in alt_args.iter().zip(&row.alt_fields) {
+            self.tick()?;
+            let ExprNode::ForallE {
+                binder_type: alt_ty,
+                body: next_m_ty,
+                ..
+            } = m_ty.node()
+            else {
+                return Ok(None);
+            };
+            let mut h_ty = alt_ty.clone();
+            m_ty = self.substitute(next_m_ty, alt_expr)?;
+            let alt_saved = self.txn.lctx.clone();
+            let mut field_decls: Vec<(FVarId, Name, Expr, BinderInfo)> = Vec::new();
+            let mut rhs = alt_expr.clone();
+            if num_fields == 0 {
+                let mut peeled = &h_ty;
+                while let ExprNode::MData { expr, .. } = peeled.node() {
+                    peeled = expr;
+                }
+                if let ExprNode::ForallE {
+                    binder_type, body, ..
+                } = peeled.node()
+                {
+                    let domain = self.whnf(binder_type)?;
+                    let unit_val = match domain.node() {
+                        ExprNode::Const { name, levels }
+                            if *name == unit_name && levels.is_empty() =>
+                        {
+                            Some(Expr::const_(
+                                Name::from_components(["Unit", "unit"]),
+                                Vec::new(),
+                            ))
+                        }
+                        ExprNode::Const { name, levels } if *name == punit_name => Some(
+                            Expr::const_(Name::from_components(["PUnit", "unit"]), levels.clone()),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(unit_val) = unit_val {
+                        h_ty = self.substitute(body, &unit_val)?;
+                        rhs = match rhs.node() {
+                            ExprNode::Lam { body: rhs_body, .. } => {
+                                self.substitute(rhs_body, &unit_val)?
+                            }
+                            _ => Expr::app(rhs, unit_val),
+                        };
+                    }
+                }
+            } else {
+                for _ in 0..num_fields {
+                    self.tick()?;
+                    while let ExprNode::MData { expr, .. } = h_ty.node() {
+                        h_ty = expr.clone();
+                    }
+                    let ExprNode::ForallE {
+                        binder_name,
+                        binder_type,
+                        body: inner,
+                        binder_info,
+                    } = h_ty.node()
+                    else {
+                        self.txn.lctx = alt_saved;
+                        return Ok(None);
+                    };
+                    let fid = FVarId(self.fresh_name()?);
+                    let fname = binder_name.clone();
+                    let fty = cleanup_annotations(binder_type.clone());
+                    let fbinfo = *binder_info;
+                    self.txn
+                        .lctx
+                        .add_param(fid.clone(), fname.clone(), fty.clone(), fbinfo);
+                    let fexpr = Expr::fvar(fid.clone());
+                    h_ty = self.substitute(inner, &fexpr)?;
+                    rhs = match rhs.node() {
+                        ExprNode::Lam { body: rhs_body, .. } => {
+                            self.substitute(rhs_body, &fexpr)?
+                        }
+                        _ => Expr::app(rhs, fexpr),
+                    };
+                    field_decls.push((fid, fname, fty, fbinfo));
+                }
+            }
+            self.txn.lctx = alt_saved;
+            let (h_head, pats) = spine_args(&h_ty);
+            let mut h_head = h_head;
+            while let ExprNode::MData { expr, .. } = h_head.node() {
+                h_head = expr;
+            }
+            if !matches!(h_head.node(), ExprNode::FVar { id } if *id == motive_id)
+                || pats.len() != row.num_discrs
+            {
+                return Ok(None);
+            }
+            let mut packed = journal::pack(pats.into_iter().chain(std::iter::once(rhs)));
+            for (fid, fname, fty, fbinfo) in field_decls.into_iter().rev() {
+                packed = Expr::lam(
+                    fname,
+                    fty,
+                    packed
+                        .abstract_fvar(&fid, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    fbinfo,
+                );
+            }
+            for (pid, pname, pty, pbinfo) in param_decls.iter().rev() {
+                packed = Expr::lam(
+                    pname.clone(),
+                    pty.clone(),
+                    packed
+                        .abstract_fvar(pid, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                    *pbinfo,
+                );
+            }
+            alternatives.push(packed);
+        }
+        Ok(Some(journal::Record {
+            declaration: definition.base.name.clone(),
+            arity: param_decls.len(),
+            discriminants,
+            motive_names,
+            key: Expr::const_(Name::anonymous(), Vec::new()),
+            alternatives,
+        }))
+    }
 }
 
 /// The shared simple-equation producer, without the already-generated-name

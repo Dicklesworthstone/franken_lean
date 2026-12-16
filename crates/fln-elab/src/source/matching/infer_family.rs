@@ -95,8 +95,10 @@ impl Context {
                 pattern = inner;
             }
             if let Syntax::Node { kind, args, .. } = pattern
-                && kind == &parser_kind(&["Term", "flnOffsetSucc"])
-                && args.len() == 1
+                && ((kind == &parser_kind(&["Term", "flnOffsetSucc"]) && args.len() == 1)
+                    || ((kind == &parser_kind(&["Term", "flnLitZero"])
+                        || kind == &parser_kind(&["Term", "flnIntLitZero"]))
+                        && args.is_empty()))
             {
                 let nat_name = Name::from_components(["Nat"]);
                 if let Some(ConstantInfo::Induct(_)) = self.txn.env.find(&nat_name) {
@@ -106,7 +108,8 @@ impl Context {
                 }
             }
             if let Syntax::Node { kind, args, .. } = pattern
-                && kind == &parser_kind(&["Term", "flnIntNatCast"])
+                && (kind == &parser_kind(&["Term", "flnIntNatCast"])
+                    || kind == &parser_kind(&["Term", "flnIntNegNatCast"]))
                 && args.len() == 1
             {
                 let int_name = Name::from_components(["Int"]);
