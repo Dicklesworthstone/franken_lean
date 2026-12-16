@@ -62,17 +62,19 @@ fn a_real_prelude_import_is_council_admitted_and_journaled() {
         "{stdout}"
     );
     assert!(stdout.contains("\"theorems\":2"), "{stdout}");
-    // Keep the exact prior declaration-only council root independently of
-    // the source base root, which now also includes native metadata replay.
+    // The v4.36.0 private inventory is recorded in council-v4.36.0.tsv.
+    // The declaration-only root is the release-policy check-olean result
+    // for that module, before native metadata replay changes the base root.
+    assert_eq!(fln::OLEAN_PIN_TAG, "v4.36.0");
     assert!(
         stdout.contains(
-            "\"declarationLogicalRoot\":\"ce452c45bc263fe4d5abad6ead8952db93611e364e5930f884860c9f96ced44b\""
+            "\"declarationLogicalRoot\":\"70d08966568e2c8c6315b179d0207d6bac8213b707331daaf71facb3c899ece8\""
         ),
         "{stdout}"
     );
     assert!(
         stdout.contains(
-            "\"oleanImports\":{\"trust\":\"recheck\",\"admission\":\"council\",\"reusedModules\":0,\"councilModules\":1,\"modules\":1,\"declarations\":2314}"
+            "\"oleanImports\":{\"trust\":\"recheck\",\"admission\":\"council\",\"reusedModules\":0,\"councilModules\":1,\"modules\":1,\"declarations\":2352}"
         ),
         "{stdout}"
     );

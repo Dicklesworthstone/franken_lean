@@ -126,18 +126,23 @@ impl Run {
     }
 }
 
-fn check_source(binary: &Path, entry: &Path, store: &Path, extra: &[&str]) -> Run {
-    check_source_with(binary, entry, store, extra, None)
+fn check_source(entry: &Path, store: &Path, extra: &[&str]) -> Run {
+    check_source_with(
+        Command::new(env!("CARGO_BIN_EXE_fln")),
+        entry,
+        store,
+        extra,
+        None,
+    )
 }
 
 fn check_source_with(
-    binary: &Path,
+    mut command: Command,
     entry: &Path,
     store: &Path,
     extra: &[&str],
     lean_path: Option<&Path>,
 ) -> Run {
-    let mut command = Command::new(binary);
     command
         .args(["check-source", "--json"])
         .args(extra)
@@ -170,9 +175,7 @@ fn check_source_reuses_its_recorded_prelude_closure_and_says_so() {
     let scratch = Scratch::new("check-source");
     let entry = scratch.write("src/Main.lean", PRELUDE_SOURCE);
     let store = scratch.0.join("records");
-    let fln = Path::new(env!("CARGO_BIN_EXE_fln"));
-
-    let first = check_source(fln, &entry, &store, &[]);
+    let first = check_source(&entry, &store, &[]);
     let first_out = first.stdout();
     assert!(
         first_out.contains(
@@ -189,11 +192,18 @@ fn check_source_reuses_its_recorded_prelude_closure_and_says_so() {
     let key = member(&first_out, "closureKey").unwrap().to_owned();
     let records = prelude_records(&scratch, &key);
 
-    let second = check_source(fln, &entry, &store, &[]);
+    // Full private inventory in council-v4.36.0.tsv. Pin the fresh admission
+    // as well as the reuse so dropping a declaration in both cannot pass.
+    assert_eq!(fln::OLEAN_PIN_TAG, "v4.36.0");
+    assert!(
+        first_out.contains("\"modules\":1,\"declarations\":2352}"),
+        "{first_out}"
+    );
+    let second = check_source(&entry, &store, &[]);
     let second_out = second.stdout();
     assert!(
         second_out.contains(&format!(
-            "\"oleanImports\":{{\"trust\":\"reuse-verified\",\"admission\":\"reused\",\"reusedModules\":1,\"councilModules\":0,\"closureKey\":\"{key}\",\"record\":\"hit\",\"modules\":1,\"declarations\":2314}}"
+            "\"oleanImports\":{{\"trust\":\"reuse-verified\",\"admission\":\"reused\",\"reusedModules\":1,\"councilModules\":0,\"closureKey\":\"{key}\",\"record\":\"hit\",\"modules\":1,\"declarations\":2352}}"
         )),
         "{second_out}"
     );
@@ -207,11 +217,11 @@ fn check_source_reuses_its_recorded_prelude_closure_and_says_so() {
 
     // `--import-posture recheck` admits again, names no key or record, and never
     // writes the store.
-    let recheck = check_source(fln, &entry, &store, &["--import-posture", "recheck"]);
+    let recheck = check_source(&entry, &store, &["--import-posture", "recheck"]);
     let recheck_out = recheck.stdout();
     assert!(
         recheck_out.contains(
-            "\"oleanImports\":{\"trust\":\"recheck\",\"admission\":\"council\",\"reusedModules\":0,\"councilModules\":1,\"modules\":1,"
+            "\"oleanImports\":{\"trust\":\"recheck\",\"admission\":\"council\",\"reusedModules\":0,\"councilModules\":1,\"modules\":1,\"declarations\":2352}"
         ),
         "{recheck_out}"
     );
@@ -249,14 +259,14 @@ fn a_changed_olean_byte_or_another_checker_forces_readmission() {
         }
     };
     install(&original);
-    let fln = PathBuf::from(env!("CARGO_BIN_EXE_fln"));
-    let run = |binary: &Path| check_source_with(binary, &entry, &store, &[], Some(&search));
+    let run = |command| check_source_with(command, &entry, &store, &[], Some(&search));
+    let original_run = || run(Command::new(env!("CARGO_BIN_EXE_fln"))).stdout();
 
-    let first = run(&fln).stdout();
+    let first = original_run();
     assert_eq!(member(&first, "admission"), Some("council"), "{first}");
     assert_eq!(member(&first, "recordWrite"), Some("stored"), "{first}");
     let key = member(&first, "closureKey").unwrap().to_owned();
-    assert_eq!(member(&run(&fln).stdout(), "record"), Some("hit"));
+    assert_eq!(member(&original_run(), "record"), Some("hit"));
 
     // One byte of the server part's `id` docstring.
     let mut changed = original.clone();
@@ -269,7 +279,7 @@ fn a_changed_olean_byte_or_another_checker_forces_readmission() {
         - 1;
     changed[1][at] = b'X';
     install(&changed);
-    let flipped = run(&fln).stdout();
+    let flipped = original_run();
     assert_eq!(member(&flipped, "admission"), Some("council"), "{flipped}");
     assert_eq!(member(&flipped, "record"), Some("absent"), "{flipped}");
     assert_ne!(
@@ -284,8 +294,9 @@ fn a_changed_olean_byte_or_another_checker_forces_readmission() {
 
     // Another executable with the same admission authority answers from the first
     // binary's record, under the same key.
-    let other = appended_copy(&scratch, &fln, "bin/fln");
-    let elsewhere = run(&other).stdout();
+    let other = appended_copy(&scratch, Path::new(env!("CARGO_BIN_EXE_fln")), "bin/fln");
+    let copy_run = || run(Command::new(&other)).stdout();
+    let elsewhere = copy_run();
     assert_eq!(member(&elsewhere, "record"), Some("hit"), "{elsewhere}");
     assert_eq!(
         member(&elsewhere, "admission"),
@@ -306,7 +317,7 @@ fn a_changed_olean_byte_or_another_checker_forces_readmission() {
         ImportReuseRecord::parse(&std::fs::read(&path).unwrap()).expect("the stored record");
     foreign.checker = CheckerIdentity::of_authority("another admission authority").digest();
     std::fs::write(&path, foreign.to_bytes()).unwrap();
-    let planted = run(&fln).stdout();
+    let planted = original_run();
     assert_eq!(
         member(&planted, "record"),
         Some("refused:checker-identity"),
@@ -322,7 +333,7 @@ fn a_changed_olean_byte_or_another_checker_forces_readmission() {
     );
     assert_eq!(member(&planted, "recordWrite"), Some("stored"), "{planted}");
     assert_eq!(without_imports(&first), without_imports(&planted));
-    assert_eq!(member(&run(&other).stdout(), "record"), Some("hit"));
+    assert_eq!(member(&copy_run(), "record"), Some("hit"));
 }
 
 /// `lake build` takes the same posture for the external closure it imports, and its
@@ -575,7 +586,6 @@ fn nested_nat_comparisons_under_import_init_fit_the_default_budget() {
     };
     let scratch = Scratch::new("instance-index-budget");
     let store = scratch.0.join("records");
-    let fln = Path::new(env!("CARGO_BIN_EXE_fln"));
     let nested = scratch.write(
         "nested/Main.lean",
         "import Init\ndef f2 (a b : Nat) : Nat := if a < b then (if b < 10 then 1 else 2) else 3\n",
@@ -585,7 +595,7 @@ fn nested_nat_comparisons_under_import_init_fit_the_default_budget() {
         "import Init\ndef f (n : Nat) : Nat := if n < 5 then n else 5\n",
     );
     let outcome = |entry: &Path| {
-        let run = check_source(fln, entry, &store, &["--jobs", "16"]);
+        let run = check_source(entry, &store, &["--jobs", "16"]);
         let report = format!(
             "{}{}",
             String::from_utf8_lossy(&run.output.stdout),

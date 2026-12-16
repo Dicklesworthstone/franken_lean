@@ -70,16 +70,33 @@ fn a_failing_module_blocks_only_its_dependents() {
             let limits =
                 OleanCheckLimits::new(256 * 1024 * 1024, Budget::for_stack_bytes(STACK));
 
-            // Control: the untouched Init.Coe decodes, so the failure below is the
-            // planted corruption and nothing else.
+            // The old midpoint mutation is a negative control at v4.36.0.
+            // It leaves every declaration intact. Keep it separate from the
+            // format error that must block Init.Notation.
+            assert_eq!(fln::OLEAN_PIN_TAG, "v4.36.0");
             let [exported, server, private] = &parts[1];
-            assert!(
-                fln::decode_olean_module_artifacts(exported, server, private, limits.decode)
-                    .is_ok()
-            );
-            let middle = parts[1][0].len() / 2;
-            parts[1][0][middle] ^= 0xFF;
-            parts[1][0][middle + 1] ^= 0xFF;
+            let decode = |bytes: &[u8]| {
+                fln::decode_olean_module_artifacts(bytes, server, private, limits.decode)
+                    .expect("decode Init.Coe")
+                    .constants
+            };
+            let mut changed = exported.clone();
+            let middle = changed.len() / 2;
+            changed[middle] ^= 0xFF;
+            changed[middle + 1] ^= 0xFF;
+            assert_eq!(decode(exported), decode(&changed));
+
+            // Leave the public import graph readable for planning. The
+            // private part must be decoded before admitting this module.
+            parts[1][2][0] ^= 0xFF;
+            let [exported, server, private] = &parts[1];
+            assert!(matches!(
+                fln::decode_olean_module_artifacts(exported, server, private, limits.decode),
+                Err(fln::OleanDecodeError::CompanionRegion {
+                    part: fln::OleanCompanionPart::Private,
+                    error: fln::OleanRegionError::BadMagic,
+                })
+            ));
 
             let inputs: Vec<OleanModuleInput<'_>> = names
                 .iter()
@@ -167,7 +184,13 @@ fn a_failing_module_blocks_only_its_dependents() {
             };
             assert!(matches!(
                 verdict("Init.Coe"),
-                OleanModuleVerdict::Failed(OleanCheckError::ModuleDecode { .. })
+                OleanModuleVerdict::Failed(OleanCheckError::ModuleDecode {
+                    error: fln::OleanDecodeError::CompanionRegion {
+                        part: fln::OleanCompanionPart::Private,
+                        error: fln::OleanRegionError::BadMagic,
+                    },
+                    ..
+                })
             ));
             assert!(
                 matches!(verdict("Init.Notation"), OleanModuleVerdict::Blocked { by } if *by == name("Init.Coe")),
@@ -175,10 +198,10 @@ fn a_failing_module_blocks_only_its_dependents() {
             );
             assert!(matches!(
                 verdict("Init.Prelude"),
-                OleanModuleVerdict::Accepted { declarations: 2314 }
+                OleanModuleVerdict::Accepted { declarations: 2352 }
             ));
             assert!(
-                matches!(verdict("Init.MethodSpecsSimp"), OleanModuleVerdict::Accepted { declarations } if *declarations > 0),
+                matches!(verdict("Init.MethodSpecsSimp"), OleanModuleVerdict::Accepted { declarations: 16 }),
                 "an independent sibling of the failed module is still checked"
             );
             let engine = frontier.engine.as_ref().expect("the accepted modules merge");
