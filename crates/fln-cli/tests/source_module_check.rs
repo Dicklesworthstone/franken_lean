@@ -74,8 +74,10 @@ fn checked_libraries_load_nested_imports_records_and_automation_once() {
     p.write("Right.lean", "import Lib.Common\ndef right := 2");
     p.write("Main.lean", main);
     let result = p.complete();
-    assert!(result.contains("\"files\":4"), "{result}");
-    assert!(result.contains("\"theorems\":2"), "{result}");
+    assert!(result.contains("\"files\":4,"), "{result}");
+    // The receipt counts every admitted theorem. In addition to unwrap
+    // and use, simp [record] realizes record.eq_1 exactly once.
+    assert!(result.contains("\"theorems\":3,"), "{result}");
     assert_eq!(
         std::fs::read(p.0.join("Main.lean")).unwrap(),
         main.as_bytes()
@@ -86,6 +88,20 @@ fn checked_libraries_load_nested_imports_records_and_automation_once() {
     );
     assert_eq!(std::fs::read_dir(&p.0).unwrap().count(), 4);
     assert_eq!(std::fs::read_dir(p.0.join("Lib")).unwrap().count(), 1);
+
+    // Naming the same equation again adds just the new proof.
+    p.write(
+        "Main.lean",
+        &format!("{main}\r\ntheorem generated : record = Box.mk 9 := record.eq_1"),
+    );
+    let result = p.complete();
+    assert!(result.contains("\"theorems\":4,"), "{result}");
+
+    // Without the request for equations only the two source proofs remain.
+    let direct = main.strip_suffix("simp [record]").unwrap();
+    p.write("Main.lean", &format!("{direct}rfl"));
+    let result = p.complete();
+    assert!(result.contains("\"theorems\":2,"), "{result}");
 }
 
 #[test]
@@ -134,6 +150,51 @@ fn quoted_structural_names_are_not_split_on_literal_dots() {
         "import «A.B»\nimport A.B\ntheorem a : literal = 7 := by rfl\ntheorem b : nested = 9 := by rfl",
     );
     assert!(p.complete().contains("\"files\":3"));
+}
+
+#[test]
+fn byte_limits_report_the_configured_budget_and_all_bytes_read() {
+    let p = Project::new();
+    let main = "import A\ndef result := value\n";
+    let a = "def value := 7\n";
+    let b = "def other := value\n";
+    p.write("Main.lean", main);
+    p.write("A.lean", a);
+    p.write("B.lean", b);
+    for (files, total, subject) in [
+        (
+            &["Main.lean"][..],
+            main.len() + a.len(),
+            "imported Lean source",
+        ),
+        (&["A.lean", "B.lean"][..], a.len() + b.len(), "Lean source"),
+    ] {
+        let run = |limit: usize| {
+            let option = format!("--max-bytes={limit}");
+            let mut args = vec![option.as_str()];
+            args.extend_from_slice(files);
+            p.run(&args)
+        };
+        let limit = total - 1;
+        let output = run(limit);
+        assert_eq!(output.status.code(), Some(3));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("\"outcome\":\"resource\""), "{stderr}");
+        assert!(stderr.contains("\"authority\":false"), "{stderr}");
+        let detail =
+            format!("{subject} exceeded the {limit}-byte input limit after reading {total} bytes");
+        assert!(stderr.contains(&detail), "{stderr}");
+
+        let output = run(total);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        let receipt = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            receipt.contains(&format!("\"sourceBytes\":{total},")),
+            "{receipt}"
+        );
+    }
 }
 
 #[test]

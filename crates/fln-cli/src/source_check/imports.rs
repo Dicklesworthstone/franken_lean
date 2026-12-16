@@ -520,6 +520,22 @@ fn required_lean_entry_module_name(
     Ok(Name::from_components(components.iter().map(String::as_str)))
 }
 
+/// The budget includes the entry file and every previously loaded module.
+/// Keep the configured limit and observed count in the same units on failure.
+pub(super) fn read_source_import(
+    path: &Path,
+    total: &mut usize,
+    limit: usize,
+) -> Result<Vec<u8>, Failure> {
+    if *total > limit {
+        return Err(Failure::resource(
+            "source import closure exceeds its byte limit",
+        ));
+    }
+    read_bounded_cumulative(path, total, limit, "imported Lean source")
+        .map_err(|error| Failure::new(error.class(), &error.to_string(), false, error.exit_code()))
+}
+
 fn load_with_implicit_init(
     paths: &[PathBuf],
     mut sources: Vec<Vec<u8>>,
@@ -636,17 +652,7 @@ fn load_with_implicit_init(
                     name.to_display_string(),
                 )));
             }
-            let remaining = max_bytes
-                .checked_sub(total_bytes)
-                .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
-            let bytes =
-                read_bounded(&path, remaining, "imported Lean source").map_err(|error| {
-                    Failure::new(error.class(), &error.to_string(), false, error.exit_code())
-                })?;
-            total_bytes = total_bytes
-                .checked_add(bytes.len())
-                .filter(|n| *n <= max_bytes)
-                .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
+            let bytes = read_source_import(&path, &mut total_bytes, max_bytes)?;
             by_name.insert(name.clone(), sources.len());
             by_path.insert(canonical, name.clone());
             names.push(name);
@@ -921,13 +927,10 @@ fn load_olean_closure(roots: &[Name], source_root: &Path) -> Result<Vec<OleanImp
             if !path.is_file() && path != base {
                 continue;
             }
-            let remaining = MAX_OLEAN_BYTES
-                .checked_sub(total)
-                .ok_or_else(|| Failure::resource(".olean import closure exceeds 1 GiB"))?;
-            *slot = read_bounded(&path, remaining, ".olean import").map_err(|error| {
-                Failure::new(error.class(), &error.to_string(), false, error.exit_code())
-            })?;
-            total += slot.len();
+            *slot = read_bounded_cumulative(&path, &mut total, MAX_OLEAN_BYTES, ".olean import")
+                .map_err(|error| {
+                    Failure::new(error.class(), &error.to_string(), false, error.exit_code())
+                })?;
         }
         let imports = fln::olean_module_imports(&parts[0], decode).map_err(|error| {
             let reason = match &error {
@@ -1326,6 +1329,22 @@ mod tests {
             std::fs::create_dir(&path)?;
             Ok(Self(path))
         }
+
+        fn fresh() -> std::io::Result<Self> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "fln-main-import-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match Self::create(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    result => return result,
+                }
+            }
+        }
     }
 
     impl Drop for Directory {
@@ -1336,15 +1355,7 @@ mod tests {
 
     #[test]
     fn failed_fixture_creation_preserves_an_existing_directory() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = Directory::create(std::env::temp_dir().join(format!(
-            "fln-main-import-owner-{}-{stamp}",
-            std::process::id()
-        )))
-        .unwrap();
+        let directory = Directory::fresh().unwrap();
         let marker = directory.0.join("retained");
         std::fs::write(&marker, b"original owner").unwrap();
         let error = Directory::create(directory.0.clone())
@@ -1358,13 +1369,7 @@ mod tests {
     fn main_loader_keeps_original_sources_and_implicit_init_edges_per_module() {
         // This checks filesystem discovery only. The empty local Init module
         // supplies no declarations and is never used as a native IO fixture.
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory =
-            Directory::create(std::env::temp_dir().join(format!("fln-main-import-{nonce}")))
-                .unwrap();
+        let directory = Directory::fresh().unwrap();
         let path = directory.0.join("Main.lean");
         let init = b"prelude\n".to_vec();
         let local = b"-- ordinary dependency\n".to_vec();

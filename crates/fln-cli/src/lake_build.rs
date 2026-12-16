@@ -615,8 +615,8 @@ fn load_sources_with(
                 path.display()
             )));
         }
-        let source = read_bounded(&path, max_bytes - source_bytes, "Lake module source")?;
-        source_bytes += source.len();
+        let source =
+            read_bounded_cumulative(&path, &mut source_bytes, max_bytes, "Lake module source")?;
         let header = parse_source_header(&source)
             .map_err(|error| Failure::parse(format!("{}: {error}", path.display()), &error))?;
         fln::source_check::modules::validate_source_header(&module, &header).map_err(|error| {

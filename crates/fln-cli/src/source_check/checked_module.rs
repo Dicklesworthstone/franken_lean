@@ -518,17 +518,7 @@ fn load_file_closure(
                     name.to_display_string(),
                 )));
             }
-            let remaining = max_bytes
-                .checked_sub(total_bytes)
-                .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
-            let bytes =
-                read_bounded(&path, remaining, "imported Lean source").map_err(|error| {
-                    Failure::new(error.class(), &error.to_string(), false, error.exit_code())
-                })?;
-            total_bytes = total_bytes
-                .checked_add(bytes.len())
-                .filter(|n| *n <= max_bytes)
-                .ok_or_else(|| Failure::resource("source import closure exceeds its byte limit"))?;
+            let bytes = imports::read_source_import(&path, &mut total_bytes, max_bytes)?;
             by_name.insert(name.clone(), sources.len());
             by_path.insert(canonical, name.clone());
             names.push(name);

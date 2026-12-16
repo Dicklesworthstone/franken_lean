@@ -274,6 +274,7 @@ pub(in crate::source_check) fn load(
                             "editor import closure exceeds its byte limit",
                         ));
                     }
+                    total_bytes += source.len();
                     (source.as_bytes().to_vec(), (*source_uri).to_owned())
                 }
                 Some((source_uri, None)) => {
@@ -287,23 +288,18 @@ pub(in crate::source_check) fn load(
                     ));
                 }
                 None => {
-                    let bytes = read_bounded(&path, remaining, "imported editor source").map_err(
-                        |error| {
-                            Failure::new(
-                                error.class(),
-                                &error.to_string(),
-                                false,
-                                error.exit_code(),
-                            )
-                        },
-                    )?;
+                    let bytes = read_bounded_cumulative(
+                        &path,
+                        &mut total_bytes,
+                        max_bytes,
+                        "imported editor source",
+                    )
+                    .map_err(|error| {
+                        Failure::new(error.class(), &error.to_string(), false, error.exit_code())
+                    })?;
                     (bytes, file_uri(&path)?)
                 }
             };
-            total_bytes = total_bytes
-                .checked_add(bytes.len())
-                .filter(|n| *n <= max_bytes)
-                .ok_or_else(|| Failure::resource("editor import closure exceeds its byte limit"))?;
             by_name.insert(name.clone(), result.sources.len());
             by_path.insert(path, name.clone());
             result.names.push(name);

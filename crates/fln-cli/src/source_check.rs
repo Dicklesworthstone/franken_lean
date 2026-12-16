@@ -593,7 +593,7 @@ pub(super) fn run(
     let mut sources = Vec::new();
     let mut total = 0;
     for path in &paths {
-        let bytes = match read_bounded(path, max_bytes - total, "Lean source") {
+        let bytes = match read_bounded_cumulative(path, &mut total, max_bytes, "Lean source") {
             Ok(bytes) => bytes,
             Err(error) => {
                 return failed(
@@ -605,7 +605,6 @@ pub(super) fn run(
                 );
             }
         };
-        total += bytes.len();
         sources.push(bytes);
     }
     // Header parsing, elaboration and both checkers use the calibrated worker.
