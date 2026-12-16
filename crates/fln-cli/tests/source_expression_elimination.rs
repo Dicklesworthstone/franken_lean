@@ -28,8 +28,14 @@ fn installed_expression_elimination_checks_the_real_example_and_fails_atomically
         );
         if success {
             let json = String::from_utf8(output.stdout).unwrap();
+            // The three source theorems and both checked equations produced
+            // by `simp only [copyComputed, ih]` (copyComputed.eq_1 and eq_2).
             for field in [
-                "\"theorems\":3",
+                "\"commands\":7,",
+                "\"theorems\":5,",
+                "\"axioms\":0,",
+                "\"sorryDeclarations\":0,",
+                "\"authority\":true,",
                 "\"executed\":false",
                 "\"outcome\":\"complete\"",
             ] {

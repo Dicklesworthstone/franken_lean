@@ -16,6 +16,52 @@ const HEADER: &str = "prelude\nimport Init.Data.Repr\nimport Init.Data.List.Basi
 /// Programs the pin accepts, and its stdout.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        "discriminant_and_pattern_shadowing",
+        "set_option linter.unusedVariables false
+def shadowBranch (x x : Nat) :=
+  match x with
+  | 0 => x + 1
+  | Nat.succ _ => x + 2
+#print shadowBranch
+set_option pp.safeShadowing false in
+#print shadowBranch
+def copyBranch (n : Nat) :=
+  match n with
+  | 0 => n
+  | Nat.succ k => k + n
+#print copyBranch
+def patternBranch (n : Nat) :=
+  match n with
+  | 0 => 0
+  | Nat.succ n => n
+#print patternBranch
+theorem shadowZero (n : Nat) : shadowBranch n 0 = 1 := rfl
+theorem copyOne : copyBranch 1 = 1 := rfl
+theorem patternOne : patternBranch 1 = 0 := rfl
+",
+        "def shadowBranch : Nat → Nat → Nat :=
+fun x x_1 =>
+  match x_1 with
+  | 0 => x_1 + 1
+  | n.succ => x_1 + 2
+def shadowBranch : Nat → Nat → Nat :=
+fun x x_1 =>
+  match x_1 with
+  | 0 => x_1 + 1
+  | n.succ => x_1 + 2
+def copyBranch : Nat → Nat :=
+fun n =>
+  match n with
+  | 0 => n
+  | k.succ => k + n
+def patternBranch : Nat → Nat :=
+fun n =>
+  match n with
+  | 0 => 0
+  | n.succ => n
+",
+    ),
+    (
         "structural_recursion",
         "def len : List Nat → Nat\n  | [] => 0\n  | _ :: t => len t + 1\n#print len\n",
         "def len : List Nat → Nat :=\nfun x => List.brecOn x len._f\n",
@@ -70,6 +116,54 @@ def skip : List Nat → Nat → Nat :=
 fun xs base => List.brecOn xs (skip._f base)
 def addN : Nat → Nat → Nat :=
 fun n => Nat.brecOn (motive := fun n => Nat → Nat) n addN._f
+",
+    ),
+    (
+        "varying_accumulator",
+        "def acc : List Nat → Nat → Nat
+  | [], n => n
+  | x :: xs, n => acc xs (x + n)
+#print acc
+def jump (acc n : Nat) : Nat := match n with
+  | 0 => acc
+  | 1 => acc
+  | k+2 => jump (acc+2) k
+termination_by structural n
+#print jump
+def both (base a n b : Nat) : Nat := match n with
+  | 0 => base + a + b
+  | k+1 => both base (a+1) k (b+2)
+termination_by structural n
+#print both
+def spread : Nat → Nat → Nat → Nat
+  | 0, a, b => a + b
+  | k+1, a, b => spread k (a+1) (b+2)
+#print spread
+",
+        "def acc : List Nat → Nat → Nat :=
+fun x x_1 => List.brecOn (motive := fun x => Nat → Nat) x acc._f x_1
+def jump : Nat → Nat → Nat :=
+fun acc n => Nat.brecOn (motive := fun n => Nat → Nat) n jump._f acc
+def both : Nat → Nat → Nat → Nat → Nat :=
+fun base a n b => Nat.brecOn (motive := fun n => Nat → Nat → Nat) n (both._f base) a b
+def spread : Nat → Nat → Nat → Nat :=
+fun x x_1 x_2 => Nat.brecOn (motive := fun x => Nat → Nat → Nat) x spread._f x_1 x_2
+",
+    ),
+    (
+        "indexed_recursion",
+        "inductive CourseVec (A : Type u) : Nat → Type u where
+  | nil : CourseVec A 0
+  | cons (n : Nat) : A → CourseVec A n → CourseVec A (Nat.succ n)
+def countVec {A : Type u} (n : Nat) (xs : CourseVec A n) : Nat := match xs with
+  | .nil => 0
+  | .cons _ _ .nil => 1
+  | .cons _ _ (.cons k _ tail) => countVec k tail + 2
+termination_by structural xs
+#print countVec
+",
+        "def countVec.{u} : {A : Type u} → (n : Nat) → CourseVec A n → Nat :=
+fun {A} n xs => CourseVec.brecOn xs countVec._f
 ",
     ),
     (
@@ -584,11 +678,20 @@ const CONFLICTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// A varying accumulator reapplies the result of `brecOn` to other equation
-/// columns. Keep the refusal until those binders can be recovered faithfully.
+/// The secondary motives and functionals of nested recursion need their
+/// own display rules. Never leak the private typing obligation.
 const COMPILED: &[(&str, &str, &str)] = &[(
-    "varying_accumulator",
-    "def acc : List Nat → Nat → Nat\n  | [], n => n\n  | x :: xs, n => acc xs (x + n)\n#print acc\n",
+    "nested_recursion",
+    "inductive Nested where
+  | leaf : Nat → Nested
+  | children : List Nested → Nested
+def Nested.walk (tree : Nested) : Nat := match tree with
+  | .leaf n => n
+  | .children .nil => 0
+  | .children (.cons t _) => Nested.walk t
+termination_by structural tree
+#print Nested.walk
+",
     "#print cannot print a compiled `match` or recursion the way the pin does",
 )];
 

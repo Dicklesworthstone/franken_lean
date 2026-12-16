@@ -747,7 +747,9 @@ impl Context {
             let value_expr = self.instantiate(&value.value)?;
             let value_type = self.instantiate(&value.type_)?;
             let body = self.kabstract(&generalized, &value_expr)?;
-            let name = self.fresh_name()?;
+            // Both revertArgs and mkMotive use the pin's mkFreshBinderName,
+            // a hygienic `x` that can appear in a printed motive.
+            let name = self.fresh_inaccessible(&Name::from_components(["x"]))?;
             generalized = Expr::forall_e(name, value_type, body, BinderInfo::Default);
         }
         // The target type must be the motive applied to the discriminants.
@@ -773,7 +775,7 @@ impl Context {
                 .known_type(&discr)?
                 .ok_or_else(|| eliminator("motive is not type correct"))?;
             let discr_type = self.instantiate(&discr_type)?;
-            let name = self.fresh_name()?;
+            let name = self.fresh_inaccessible(&Name::from_components(["x"]))?;
             motive_value = Expr::lam(name, discr_type, body, BinderInfo::Default);
         }
         // Motive solving may stop for fuel, cancellation or an internal

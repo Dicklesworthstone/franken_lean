@@ -758,8 +758,12 @@ fn module_private_export_and_persisted_consumer_reimport() {
         }
     }
 
+    // This session starts empty. The polymorphic eliminators require the
+    // compiler markers normally provided by Init.Prelude.
     let provider = r#"module
 prelude
+public unsafe axiom lcAny : Type
+public unsafe axiom lcErased : Type
 public inductive Eq.{u} {α : Sort u} : α → α → Prop where
   | refl (a : α) : Eq a a
 

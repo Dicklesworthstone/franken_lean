@@ -294,43 +294,34 @@ fn a_section_capture_never_resolves_to_an_unrelated_global() {
     let cases = [
         (
             "prelude\nimport Init.Core\ndef x : Nat := 1\nsection\nvariable (x : Nat)\nnotation \"capturedValue!\" => x\nend\n#check capturedValue!\n",
-            1,
-            "Unknown constant",
-            "Unknown constant",
+            Some("8:7: error(lean.unknownIdentifier): Unknown constant `x✝`"),
         ),
         (
             "prelude\nimport Init.Core\nstructure Box where\n  val : Nat\nnamespace box\ndef val : Nat := 1\nend box\nsection\nvariable (box : Box)\nnotation \"capturedBox!\" => box.val\nend\n#check capturedBox!\n",
-            1,
-            "Unknown constant",
-            "Unknown constant",
+            Some("12:7: error(lean.unknownIdentifier): Unknown constant `box✝`"),
         ),
         (
             "prelude\nimport Init.Core\nstructure Box where\n  val : Nat\nnamespace box\ndef val : Nat := 1\nend box\nnotation \"fieldFn!\" => fun box : Box => box.val\ntheorem escaped : fieldFn! ({ val := 2 } : Box) = 1 := rfl\n",
-            1,
-            "not definitionally equal",
-            "Not a definitional equality",
+            None,
         ),
     ];
-    for (source, native_code, feature, pin_message) in cases {
+    for (source, escaped_capture) in cases {
         let (code, stdout, stderr) = ours(&lib, &root, source);
-        assert_eq!(
-            code,
-            Some(native_code),
-            "stdout: {stdout}\nstderr: {stderr}"
-        );
-        assert!(
-            stdout.contains(": error: ") && stdout.contains(feature),
-            "{stdout}"
-        );
+        assert_eq!(code, Some(1), "stdout: {stdout}\nstderr: {stderr}");
         assert!(stderr.is_empty(), "{stderr}");
-        let (code, output) = pinned(&lib, &root.join("Notations.lean"))
+        let entry = root.join("Notations.lean");
+        let (code, output) = pinned(&lib, &entry)
             .expect("the pinned Reference binary is required for the capture comparison");
         assert_eq!(code, 1, "{output}");
-        assert!(output.contains(pin_message), "{output}");
-        assert_eq!(
-            std::fs::read_to_string(root.join("Notations.lean")).unwrap(),
-            source
-        );
+        if let Some(diagnostic) = escaped_capture {
+            assert_eq!(output, format!("{}:{diagnostic}\n", entry.display()));
+            assert_eq!(stdout, output);
+        } else {
+            assert!(stdout.contains(":9:0: error: "), "{stdout}");
+            assert!(stdout.contains("not definitionally equal"), "{stdout}");
+            assert!(output.contains("Not a definitional equality"), "{output}");
+        }
+        assert_eq!(std::fs::read_to_string(entry).unwrap(), source);
     }
     // The bound dotted use selects the argument's field, including when the
     // namespace contains a different same-spelled value.

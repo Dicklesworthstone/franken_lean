@@ -264,28 +264,30 @@ fn strip_mdata(mut e: &Expr) -> &Expr {
     e
 }
 
+/// One `betaRev` step. Consume as many lambdas as there are arguments and
+/// reapply any remaining arguments without reducing inside the result.
+fn beta_head(head: &Expr, args: &[Expr]) -> Result<Expr, Unsupported> {
+    let mut body = strip_mdata(head);
+    let mut taken = 0;
+    while taken < args.len()
+        && let ExprNode::Lam { body: inner, .. } = strip_mdata(body).node()
+    {
+        body = inner;
+        taken += 1;
+    }
+    let reduced = body
+        .subst_loose(0, &args[..taken])
+        .map_err(|_| Unsupported("a term with too many bound variables to reduce"))?;
+    Ok(args[taken..].iter().cloned().fold(reduced, Expr::app))
+}
+
 /// `Core.betaReduce` (vendored `Lean/Meta/Transform.lean:75-76`): every subterm that is a
 /// `fun` applied to arguments (`isHeadBetaTarget`, looking through annotations on the
 /// function) is replaced by its `headBeta`, and the result visited again.
 fn beta_reduce(e: &Expr) -> Result<Expr, Unsupported> {
-    let too_many = |_| Unsupported("a term with too many bound variables to reduce");
     let (head, args) = spine(e);
     if !args.is_empty() && matches!(strip_mdata(&head).node(), ExprNode::Lam { .. }) {
-        // `betaRev`: consume as many `fun`s as there are arguments, then apply the rest.
-        let mut body = strip_mdata(&head).clone();
-        let mut taken = 0;
-        while taken < args.len()
-            && let ExprNode::Lam { body: inner, .. } = strip_mdata(&body).node()
-        {
-            body = inner.clone();
-            taken += 1;
-        }
-        let substs: Vec<Expr> = args[..taken].to_vec();
-        let mut reduced = body.subst_loose(0, &substs).map_err(too_many)?;
-        for arg in &args[taken..] {
-            reduced = Expr::app(reduced, arg.clone());
-        }
-        return beta_reduce(&reduced);
+        return beta_reduce(&beta_head(&head, &args)?);
     }
     Ok(match e.node() {
         ExprNode::App { f, a } => Expr::app(beta_reduce(f)?, beta_reduce(a)?),
@@ -677,6 +679,9 @@ pub struct Printer<'a> {
     env: &'a Environment,
     scope: Option<&'a fln_elab::source::scope::SourceScope>,
     names: Vec<String>,
+    /// Section names reserved while rendering `#check`, including unused
+    /// variables that have no de Bruijn slot in the checked candidate.
+    query_names: std::collections::BTreeSet<String>,
     /// Each binder's type, relative to the binders outside it.
     types: Vec<Expr>,
     /// Inside a call to [`Printer::expr`]: the root call decides `proofs`.
@@ -791,13 +796,24 @@ enum Shown {
     Optional,
 }
 
-/// The default `pp.motives.pi` rule (`TopDownAnalyze.returnsPi`): inspect
-/// the body under the lambdas, without unfolding the result type.
-fn returns_pi(mut expr: &Expr) -> bool {
+/// `Builtins.shouldShowMotive` inspects the body without unfolding it.
+/// The pin opens enclosing binders as free variables. Here they still
+/// have indices, so only the motive's own lambdas count for `nonConst`.
+fn should_show_motive(pp: PpOptions, mut expr: &Expr) -> bool {
+    if pp.motives_all {
+        return true;
+    }
+    let mut arity = 0u32;
     while let ExprNode::Lam { body, .. } = expr.node() {
+        arity = arity.saturating_add(1);
         expr = body;
     }
-    matches!(expr.node(), ExprNode::ForallE { .. })
+    if pp.motives_pi && matches!(expr.node(), ExprNode::ForallE { .. }) {
+        return true;
+    }
+    pp.motives_non_const
+        && expr.has_loose_bvars()
+        && (expr.loose_bvar_range() <= arity || (0..arity).any(|i| expr.has_loose_bvar(i)))
 }
 
 /// The imported `export` aliases, each declaration's aliases, and the `protected` names: what
@@ -951,6 +967,7 @@ impl<'a> Printer<'a> {
             env,
             scope: None,
             names: Vec::new(),
+            query_names: std::collections::BTreeSet::new(),
             types: Vec::new(),
             nested: false,
             proofs: false,
@@ -1379,12 +1396,84 @@ impl<'a> Printer<'a> {
             .map(|doc| Format::Line.then(doc).nest(2).pretty(WIDTH))
     }
 
+    /// `#check` asks `inferAppType` for the result of an application. Its
+    /// `instantiateBetaRevRange` contracts an applied parameter replaced by
+    /// a lambda, even with `pp.beta` off. A lambda already written in the
+    /// declaration's result must stay intact. Inspect the original signature
+    /// to distinguish the two, including under the query's leading lambdas.
+    fn query_result_type(&mut self, mut term: &Expr, ty: &Expr) -> Result<Expr, Unsupported> {
+        let mut result = ty;
+        let mut binders = Vec::new();
+        while let (
+            ExprNode::Lam { body: inner, .. },
+            ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            },
+        ) = (strip_mdata(term).node(), result.node())
+        {
+            self.tick()?;
+            binders.push((binder_name, binder_type, binder_info));
+            term = inner;
+            result = body;
+        }
+        let (head, args) = spine(result);
+        if args.is_empty() || !matches!(strip_mdata(&head).node(), ExprNode::Lam { .. }) {
+            return Ok(ty.clone());
+        }
+        let (function, actuals) = spine(strip_mdata(term));
+        let ExprNode::Const { name, .. } = function.node() else {
+            return Ok(ty.clone());
+        };
+        let Some(info) = self.env.find(name) else {
+            return Ok(ty.clone());
+        };
+        let mut declared = &info.constant_val().type_;
+        for _ in &actuals {
+            let ExprNode::ForallE { body, .. } = declared.node() else {
+                return Ok(ty.clone());
+            };
+            declared = body;
+        }
+        let (parameter, inputs) = spine(declared);
+        let ExprNode::BVar { idx } = parameter.node() else {
+            return Ok(ty.clone());
+        };
+        if inputs.len() != args.len() || actuals.iter().rev().nth(*idx as usize) != Some(&head) {
+            return Ok(ty.clone());
+        }
+        let mut reduced = beta_head(&head, &args)?;
+        for (name, domain, info) in binders.into_iter().rev() {
+            reduced = Expr::forall_e(name.clone(), domain.clone(), reduced, *info);
+        }
+        Ok(reduced)
+    }
+
     /// `#check e`'s line for a term that is not a constant: `e : type` (`m!"{e} : {type}"`,
     /// vendored `Elab/BuiltinCommand.lean`), broken at the pin's width.
     pub fn typed(&mut self, value: &Expr, type_: &Expr) -> Printed {
-        let value = self.doc(value, 0)?;
-        let type_ = self.doc(type_, 0)?;
-        Ok(value.then(Format::text(" : ")).then(type_).pretty(WIDTH))
+        let type_ = self.query_result_type(value, type_)?;
+        // The pin elaborates the query in the whole section. Keep the extra
+        // names separate from the binders actually abstracted over the term.
+        if let Some(scope) = self.scope {
+            self.query_names.extend(
+                scope
+                    .variables
+                    .declared()
+                    .iter()
+                    .map(|local| &local.user_name)
+                    .filter(|name| accessible(name))
+                    .map(escaped_name),
+            );
+        }
+        let line = self.doc(value, 0).and_then(|value| {
+            let ty = self.doc(&type_, 0)?;
+            Ok(value.then(Format::text(" : ")).then(ty).pretty(WIDTH))
+        });
+        self.query_names.clear();
+        line
     }
 
     /// The same with the term as written in the source.
@@ -1579,14 +1668,14 @@ impl<'a> Printer<'a> {
                             }
                         };
                         let slot = self.names.len();
-                        let shown = self.bound_name(name, inner);
+                        let shown = self.bound_name_avoiding(name, inner, depth);
                         self.bind(shown.clone(), binder_type);
                         instances.push((pieces.len(), shown, slot, type_, inner.has_loose_bvar(0)));
                         pieces.push(Format::Nil);
                         body = inner;
                         continue;
                     }
-                    let shown = self.bound_name(name, inner);
+                    let shown = self.bound_name_avoiding(name, inner, depth);
                     self.bind(shown.clone(), binder_type);
                     body = inner;
                     if *binder_info == BinderInfo::Default {
@@ -1665,7 +1754,7 @@ impl<'a> Printer<'a> {
                 let non_dep = &self.nondependent(body, *non_dep)?;
                 let declared = self.let_type(type_)?;
                 let value = self.doc(value, 0)?;
-                let shown = binder_name(name);
+                let shown = self.bound_name(name, body);
                 let depth = self.names.len();
                 self.bind(shown.clone(), type_);
                 // The body continues the chain at the top.
@@ -1673,12 +1762,19 @@ impl<'a> Printer<'a> {
                 let printed = self.doc(body, 0);
                 self.top_names = top;
                 self.unbind_to(depth);
+                let printed = printed?;
+                // A lambda after the hard line starts its own formatting group.
+                let printed = if matches!(strip_mdata(body).node(), ExprNode::Lam { .. }) {
+                    node(printed)
+                } else {
+                    printed
+                };
                 Ok(Format::text(format!("{} {shown}", let_keyword(*non_dep)))
                     .then(declared)
                     .then(Format::text(" := "))
                     .then(value)
                     .then(Format::text(";\n"))
-                    .then(printed?))
+                    .then(printed))
             }
             // Nested, a `let` (`have` when nondependent) is `let x := v;`, the hard line of
             // `optSemicolon`'s `ppLine`, and its body, under `ppDedent`: in parentheses below
@@ -1697,7 +1793,7 @@ impl<'a> Printer<'a> {
                 let non_dep = &self.nondependent(body, *non_dep)?;
                 let declared = self.let_type(type_)?;
                 let value = self.doc(value, 0)?;
-                let shown = binder_name(name);
+                let shown = self.bound_name(name, body);
                 let depth = self.names.len();
                 self.bind(shown.clone(), type_);
                 let printed = self.doc(body, 0);
@@ -2607,7 +2703,7 @@ impl<'a> Printer<'a> {
                         || kind.info == BinderInfo::Default
                     {
                         Shown::Regular
-                    } else if kind.is_motive && returns_pi(arg) {
+                    } else if kind.is_motive && should_show_motive(self.pp, arg) {
                         Shown::NamedMotive
                     } else {
                         Shown::Skip
@@ -3145,6 +3241,12 @@ impl<'a> Printer<'a> {
     /// first free `_i` suffix (`LocalContext.getUnusedName`). This engine's generated
     /// `_fln…` names record no base name, so they keep printing as `x✝`.
     fn bound_name(&self, name: &Name, body: &Expr) -> String {
+        self.bound_name_avoiding(name, body, self.names.len())
+    }
+
+    /// `delabLamAux` keeps every name in a single `fun` distinct, including
+    /// across binder groups. Only earlier scopes may be shadowed.
+    fn bound_name_avoiding(&self, name: &Name, body: &Expr, group_start: usize) -> String {
         let base = if name.is_anonymous() {
             "a".to_owned()
         } else if name.has_macro_scopes() {
@@ -3155,16 +3257,20 @@ impl<'a> Printer<'a> {
             return binder_name(name);
         };
         let depth = self.names.len();
-        let shadows_a_used_binder = self.names.iter().enumerate().any(|(position, shown)| {
+        let conflicts = self.names.iter().enumerate().any(|(position, shown)| {
             *shown == base
-                && body.has_loose_bvar(u32::try_from(depth - position).unwrap_or(u32::MAX))
+                && (!self.pp.safe_shadowing
+                    || position >= group_start
+                    || body.has_loose_bvar(u32::try_from(depth - position).unwrap_or(u32::MAX)))
         });
-        if !shadows_a_used_binder {
+        if !conflicts && (self.pp.safe_shadowing || !self.query_names.contains(&base)) {
             return base;
         }
         (1u64..)
             .map(|i| format!("{base}_{i}"))
-            .find(|candidate| !self.names.contains(candidate))
+            .find(|candidate| {
+                !self.names.contains(candidate) && !self.query_names.contains(candidate)
+            })
             .unwrap_or(base)
     }
 
@@ -3396,7 +3502,7 @@ impl<'a> Printer<'a> {
                 }
             };
             let first = self.names.len();
-            let shown = self.bound_name(name, inner);
+            let shown = self.bound_name_avoiding(name, inner, depth);
             self.bind(shown.clone(), binder_type);
             let mut names = vec![shown];
             let mut dependent = inner.has_loose_bvar(0);
@@ -3418,7 +3524,7 @@ impl<'a> Printer<'a> {
                     self.unbind_to(depth);
                     return Err(INTERNAL_BINDER);
                 }
-                let shown = self.bound_name(other, other_body);
+                let shown = self.bound_name_avoiding(other, other_body, depth);
                 self.bind(shown.clone(), other_type);
                 names.push(shown);
                 dependent |= other_body.has_loose_bvar(0);
@@ -3884,8 +3990,8 @@ mod tests {
     /// Bound binder names as the pin's `getUnusedName` gives them. The pin prints
     /// `@G.rec : {a : Nat} → {motive : (a_1 : Nat) → G a a_1 → Sort u_1} → …` for
     /// `inductive G : Nat → Nat → Type | mk (n : Nat) : G n 0`, whose binders are both the
-    /// arrow's `a._@._internal._hyg.0`; `fun (x : Nat) (x : Nat) => …` keeps both names
-    /// unless the body uses the outer one.
+    /// arrow's `a._@._internal._hyg.0`. The pin's `safeShadowing.lean` also
+    /// requires distinct names within a single `fun`, whichever binder is used.
     #[test]
     fn bound_names_lose_their_scopes_and_avoid_shadowing_a_used_binder() {
         let env = Environment::new();
@@ -3923,7 +4029,10 @@ mod tests {
                 BinderInfo::Default,
             )
         };
-        assert_eq!(printer.expr(&shadowing(var(0)), 0).unwrap(), "fun x x => x");
+        assert_eq!(
+            printer.expr(&shadowing(var(0)), 0).unwrap(),
+            "fun x x_1 => x_1"
+        );
         assert_eq!(
             printer.expr(&shadowing(var(1)), 0).unwrap(),
             "fun x x_1 => x"

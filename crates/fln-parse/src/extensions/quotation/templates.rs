@@ -229,6 +229,20 @@ pub(in crate::extensions) fn instantiate_rhs(
     context: &Name,
     scope: u64,
 ) -> Result<Syntax, &'static str> {
+    // A pre-resolved name in a notation belongs to the definition's scope,
+    // but a diagnostic on its expansion belongs to the invocation. Keep
+    // antiquotations and raw identifiers at their own source positions.
+    let reference = if rule.prechecked {
+        args.first().and_then(|first| {
+            Some(SourceInfo::Synthetic {
+                pos: first.info().pos(false)?,
+                end_pos: args.last()?.info().end_pos(false)?,
+                canonical: false,
+            })
+        })
+    } else {
+        None
+    };
     let mut visited = 0;
     let bound: BTreeMap<&Name, Cow<'_, Syntax>> = rule
         .variables
@@ -374,7 +388,11 @@ pub(in crate::extensions) fn instantiate_rhs(
             }) => {
                 charge(&mut visited)?;
                 built.push(Syntax::Ident {
-                    info: *info,
+                    info: if preresolved.is_empty() {
+                        *info
+                    } else {
+                        reference.unwrap_or(*info)
+                    },
                     raw_val: raw_val.clone(),
                     val: fln_syntax::hygiene::add_macro_scope(context, val, scope)
                         .map_err(|_| "a template name that cannot take a macro scope")?,

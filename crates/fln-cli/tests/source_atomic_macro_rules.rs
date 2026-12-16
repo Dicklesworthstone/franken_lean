@@ -93,12 +93,16 @@ macro_rules
 #check custom! 0
 #check custom! 1
 "#;
-    for (file, source, warning_count) in [
-        ("Upstream414.lean", source.as_str(), 3),
-        ("WarningOptions.lean", options, 1),
-        ("IdentifierQueries.lean", identifiers, 0),
-        ("ThrowUnsupported.lean", throw_unsupported, 1),
-        ("CustomThrowUnsupported.lean", custom_throw_unsupported, 0),
+    for (file, source, warning_sites) in [
+        (
+            "Upstream414.lean",
+            source.as_str(),
+            &["4:6", "9:7", "14:4"][..],
+        ),
+        ("WarningOptions.lean", options, &["7:28"]),
+        ("IdentifierQueries.lean", identifiers, &[]),
+        ("ThrowUnsupported.lean", throw_unsupported, &["4:7"]),
+        ("CustomThrowUnsupported.lean", custom_throw_unsupported, &[]),
     ] {
         std::fs::write(root.join(file), source).unwrap();
         let oracle = Command::new(&reference)
@@ -110,7 +114,17 @@ macro_rules
         assert!(oracle.status.success(), "{oracle:?}");
         assert!(oracle.stderr.is_empty(), "{oracle:?}");
         let oracle_stdout = String::from_utf8(oracle.stdout).unwrap();
-        assert_eq!(oracle_stdout.matches("warning:").count(), warning_count);
+        // Each unused-variable hint also ends in "silence this warning:".
+        // Check every diagnostic header and its exact source position.
+        let sites: Vec<_> = oracle_stdout
+            .lines()
+            .filter_map(|line| line.split_once(": warning: ").map(|(site, _)| site))
+            .collect();
+        let expected: Vec<_> = warning_sites
+            .iter()
+            .map(|site| format!("{file}:{site}"))
+            .collect();
+        assert_eq!(sites, expected, "{oracle_stdout}");
         let native = Command::new(env!("CARGO_BIN_EXE_lean"))
             .arg(file)
             .current_dir(&root)

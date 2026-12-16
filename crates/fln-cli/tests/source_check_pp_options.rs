@@ -441,6 +441,218 @@ fn explicit_universes_notation_coercions_and_literals_print_as_the_pin() {
 }
 
 #[test]
+fn motive_options_distinguish_local_dependencies_and_restore_defaults() {
+    prints_as_the_pin(
+        "Motives",
+        "prelude
+import Init.Data.Repr
+import Init.Data.List.Basic
+set_option linter.unusedVariables false
+def choose (b : Bool) : Nat := match b with
+  | true => 0
+  | false => 1
+set_option pp.motives.all true in
+#print choose
+#print choose
+axiom useM {motive : Nat → Type} (n : Nat) : motive n
+#check useM (motive := fun i => Fin (i + 1)) 0
+set_option pp.motives.nonConst true in
+#check useM (motive := fun i => Fin (i + 1)) 0
+set_option pp.motives.nonConst true in
+#check fun k : Nat => useM (motive := fun _ => Fin (k + 1)) 0
+set_option pp.motives.nonConst true in
+#check fun k : Nat => useM (motive := fun i => Fin (i + k)) 0
+axiom fixed {motive : Nat → Type} (n : Nat) : (fun i => Fin (i + 1)) n
+#check fixed (motive := fun i => Fin (i + 1)) 0
+def acc : List Nat → Nat → Nat
+  | [], n => n
+  | x :: xs, n => acc xs (x + n)
+set_option pp.motives.pi false in
+#print acc
+#print acc
+noncomputable def fact (n : Nat) : Nat :=
+  Nat.recOn n 1 (fun n acc => (n+1)*acc)
+set_option pp.motives.all false
+#print fact
+set_option pp.motives.all true
+#print fact
+",
+        "def choose : Bool → Nat :=
+fun b =>
+  match (motive := Bool → Nat) b with
+  | true => 0
+  | false => 1
+def choose : Bool → Nat :=
+fun b =>
+  match b with
+  | true => 0
+  | false => 1
+useM 0 : Fin (0 + 1)
+useM (motive := fun i => Fin (i + 1)) 0 : Fin (0 + 1)
+fun k => useM 0 : (k : Nat) → Fin (k + 1)
+fun k => useM (motive := fun i => Fin (i + k)) 0 : (k : Nat) → Fin (0 + k)
+fixed 0 : (fun i => Fin (i + 1)) 0
+def acc : List Nat → Nat → Nat :=
+fun x x_1 => List.brecOn x acc._f x_1
+def acc : List Nat → Nat → Nat :=
+fun x x_1 => List.brecOn (motive := fun x => Nat → Nat) x acc._f x_1
+def fact : Nat → Nat :=
+fun n => Nat.recOn n 1 fun n acc => (n + 1) * acc
+def fact : Nat → Nat :=
+fun n => Nat.recOn (motive := fun x => Nat) n 1 fun n acc => (n + 1) * acc
+",
+    );
+}
+
+#[test]
+fn match_motives_use_pi_binders_and_combine_the_three_switches() {
+    prints_as_the_pin(
+        "MatchMotives",
+        "prelude
+import Init.Data.Repr
+import Init.Data.List.Basic
+axiom R : Bool → Type
+axiom t : R true
+axiom f : R false
+noncomputable def pick (b : Bool) : R b := match b with
+  | true => t
+  | false => f
+set_option pp.motives.nonConst true in
+#print pick
+#print pick
+def mk (b : Bool) : Nat → Nat := match b with
+  | true => fun n => n
+  | false => fun m => m+1
+#print mk
+set_option pp.motives.pi false in
+#print mk
+set_option pp.motives.pi false in
+set_option pp.motives.all true in
+#print mk
+",
+        "def pick : (b : Bool) → R b :=
+fun b =>
+  match (motive := (b : Bool) → R b) b with
+  | true => t
+  | false => f
+def pick : (b : Bool) → R b :=
+fun b =>
+  match b with
+  | true => t
+  | false => f
+def mk : Bool → Nat → Nat :=
+fun b =>
+  match (motive := Bool → Nat → Nat) b with
+  | true => fun n => n
+  | false => fun m => m + 1
+def mk : Bool → Nat → Nat :=
+fun b =>
+  match b with
+  | true => fun n => n
+  | false => fun m => m + 1
+def mk : Bool → Nat → Nat :=
+fun b =>
+  match (motive := Bool → Nat → Nat) b with
+  | true => fun n => n
+  | false => fun m => m + 1
+",
+    );
+}
+
+#[test]
+fn shadowing_distinguishes_a_single_fun_from_nested_functions() {
+    prints_as_the_pin(
+        "Shadowing",
+        "prelude
+import Init.Data.Repr
+import Init.Data.List.Basic
+set_option linter.unusedVariables false
+#check fun (x x : Nat) => x
+#check fun (x : Nat) => id fun (x : Nat) => x
+#check fun (x x_1 x : Nat) => x
+set_option pp.funBinderTypes true in
+#check fun (x x : Nat) => x
+set_option pp.safeShadowing false in
+#check fun (x : Nat) => id fun (x : Nat) => x
+#check fun (x : Nat) => id fun (x : Nat) => x
+set_option pp.safeShadowing false
+#check fun (x : Nat) => id fun (x : Nat) => x
+#check fun (x x : Nat) => x
+set_option pp.safeShadowing true in
+#check fun (x : Nat) => id fun (x : Nat) => x
+",
+        "fun x x_1 => x_1 : Nat → Nat → Nat
+fun x => id fun x => x : Nat → Nat → Nat
+fun x x_1 x_2 => x_2 : Nat → Nat → Nat → Nat
+fun (x x_1 : Nat) => x_1 : Nat → Nat → Nat
+fun x => id fun x_1 => x_1 : Nat → Nat → Nat
+fun x => id fun x => x : Nat → Nat → Nat
+fun x => id fun x_1 => x_1 : Nat → Nat → Nat
+fun x x_1 => x_1 : Nat → Nat → Nat
+fun x => id fun x => x : Nat → Nat → Nat
+",
+    );
+}
+
+#[test]
+fn upstream_safe_shadowing_guards_check_queries_and_match_bodies() {
+    // Keep the upstream #guard_msgs assertions intact. Import only the
+    // pieces used by this file for the per-change CLI comparison.
+    prints_as_the_pin(
+        "SafeShadowing",
+        concat!(
+            "prelude\nimport Init.Data.Repr\nimport Init.Data.List.Basic\n",
+            include_str!("../../../vendor/lean4-src/tests/elab/safeShadowing.lean"),
+        ),
+        "",
+    );
+}
+
+#[test]
+fn query_names_include_unused_section_variables_without_shifting_references() {
+    prints_as_the_pin(
+        "SectionNames",
+        "prelude
+import Init.Data.Repr
+import Init.Data.List.Basic
+set_option linter.unusedVariables false
+#check fun {x : Nat} (x : Nat) => x
+#check let x := 1; fun (x x : Nat) => x
+set_option pp.safeShadowing false in
+#check let x := 1; fun (x x : Nat) => x
+variable {α : Type}
+#check fun {α} (a : α) => a
+set_option pp.safeShadowing false
+#check fun {α} (a : α) => a
+variable (x x_1 : Nat)
+#check fun (x : Nat) => x
+#check fun (x : Nat) => x + x_1
+#check let a := x; let a := a; a + 2
+def myId (x : Nat) := x
+#print myId
+set_option pp.safeShadowing true in
+#check fun (x : Nat) => x
+",
+        "fun {x} x_1 => x_1 : {x : Nat} → Nat → Nat
+let x := 1;
+fun x x_1 => x_1 : Nat → Nat → Nat
+let x := 1;
+fun x_1 x_2 => x_2 : Nat → Nat → Nat
+fun {α} a => a : {α : Sort u_1} → α → α
+fun {α_1} a => a : {α_1 : Sort u_1} → α_1 → α_1
+fun x_2 => x_2 : Nat → Nat
+fun x_2 => x_2 + x_1 : Nat → Nat
+let a := x;
+let a_1 := a;
+a_1 + 2 : Nat
+def myId : Nat → Nat :=
+fun x => x
+fun x => x : Nat → Nat
+",
+    );
+}
+
+#[test]
 fn pp_all_its_implied_options_and_print_commands_print_as_the_pin() {
     prints_as_the_pin("All", ALL, ALL_EXPECTED);
 }

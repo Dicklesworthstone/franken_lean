@@ -977,9 +977,14 @@ impl Context {
         // different use-site variable or fall back to that global.
         for (target, _) in &declarations {
             if variables::SectionVariables::is_capture_identity(target) {
-                return Err(failure(SourceInferenceError::UnknownMemberConstant(
-                    (*target).clone(),
-                )));
+                // Lookup has already failed on the exact identity. Report the
+                // inaccessible source spelling at the use of the notation.
+                let shown = format!("{}✝", target.erase_macro_scopes().to_display_string());
+                let name = Name::from_components([shown.as_str()]);
+                return Err(self.with_syntax_offset(
+                    failure(SourceInferenceError::UnknownMemberConstant(name)),
+                    syntax,
+                ));
             }
         }
         // Validate the complete captured set before trying any interpretation.

@@ -226,8 +226,8 @@ pub(super) fn is_declared_auxiliary(env: &Environment, name: &Name) -> bool {
 
 impl super::SourceScope {
     /// The checked `brecOn` value for display, without the private typing
-    /// obligation. Only the standalone lowering with a final `owner._f`
-    /// argument has this form. Other lowerings need their own delaboration.
+    /// obligation. In the standalone lowering the functional `owner._f`
+    /// follows the major premise and precedes any changing arguments.
     pub fn structural_recursor_value(env: &Environment, owner: &Name) -> Option<Expr> {
         let Some(ConstantInfo::Defn(definition)) = env.find(owner) else {
             return None;
@@ -260,22 +260,27 @@ impl super::SourceScope {
         if header > binders.len() || body.has_loose_bvar(0) {
             return None;
         }
-        let ExprNode::App { f, a: worker } = body.node() else {
+        let mut head = body;
+        let mut args = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            args.push(a);
+            head = f;
+        }
+        args.reverse();
+        let ExprNode::Const { name: recursor, .. } = head.node() else {
             return None;
         };
-        let ExprNode::App { f, a: major } = f.node() else {
-            return None;
-        };
-        let ExprNode::App { f, a: motive } = f.node() else {
-            return None;
-        };
-        let recursor = app_head_const(f)?;
         let Some(ConstantInfo::Induct(family)) = env.find(&recursor.parent()) else {
             return None;
         };
+        let (parameters, rest) = args.split_at_checked(family.num_params as usize)?;
+        let (motive, applied) = rest.split_first()?;
+        let mut motive = *motive;
+        let (inputs, rest) =
+            applied.split_at_checked((family.num_indices as usize).checked_add(1)?)?;
+        let (&worker, varying) = rest.split_first()?;
         let functional = Name::str(owner.clone(), "_f");
         if recursor.leaf_view() != LeafView::Str("brecOn")
-            || family.num_indices != 0
             || family.num_nested != 0
             || family.all.len() != 1
             || !safe_definition(env, recursor)
@@ -284,39 +289,63 @@ impl super::SourceScope {
         {
             return None;
         }
-        // Equation columns have a fresh numeric name in both the outer
-        // telescope and the motive. Give just this pair the pin's base name.
-        // The major is one binder deeper here because of the obligation.
-        let ExprNode::BVar { idx } = major.node() else {
-            return None;
-        };
-        let position = binders.len().checked_sub(usize::try_from(*idx).ok()?)?;
-        let (name, ..) = binders.get_mut(position)?;
-        let mut display = body.clone();
-        if name.parent().is_anonymous() && matches!(name.leaf_view(), LeafView::Num(_)) {
-            let ExprNode::Lam {
-                binder_name,
-                binder_type,
-                body,
-                binder_info,
-            } = motive.node()
-            else {
+        // course.rs abstracts indices and the major as lambdas, then varying
+        // parameters as Pis. Pair each with its actual argument, since their
+        // order can differ from the source header on either side of the major.
+        let mut telescope = Vec::new();
+        let mut seen = vec![false; header];
+        for (i, arg) in inputs.iter().chain(varying).enumerate() {
+            let ExprNode::BVar { idx } = arg.node() else {
                 return None;
             };
-            if binder_name != name {
+            // The private let occupies index zero.
+            let offset = usize::try_from(*idx).ok()?;
+            if std::mem::replace(seen.get_mut(offset.checked_sub(1)?)?, true) {
                 return None;
             }
-            *name = Name::from_components(["x"]);
-            let motive = Expr::lam(
-                name.clone(),
-                binder_type.clone(),
-                body.clone(),
-                *binder_info,
-            );
-            display = Expr::app(
-                Expr::app(Expr::app(f.clone(), motive), major.clone()),
-                worker.clone(),
-            );
+            let position = binders.len().checked_sub(offset)?;
+            let (outer, ..) = binders.get_mut(position)?;
+            let lambda = i < inputs.len();
+            let (name, domain, body, info) = match motive.node() {
+                ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } if lambda => (binder_name, binder_type, body, binder_info),
+                ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } if !lambda => (binder_name, binder_type, body, binder_info),
+                _ => return None,
+            };
+            if outer != name {
+                return None;
+            }
+            if outer.parent().is_anonymous() && matches!(outer.leaf_view(), LeafView::Num(_)) {
+                *outer = Name::from_components(["x"]);
+            }
+            telescope.push((lambda, outer.clone(), domain, info));
+            motive = body;
+        }
+        let mut rebuilt = motive.clone();
+        for (lambda, name, domain, info) in telescope.into_iter().rev() {
+            rebuilt = if lambda {
+                Expr::lam(name, domain.clone(), rebuilt, *info)
+            } else {
+                Expr::forall_e(name, domain.clone(), rebuilt, *info)
+            };
+        }
+        let mut display = head.clone();
+        for arg in parameters
+            .iter()
+            .copied()
+            .chain([&rebuilt])
+            .chain(applied.iter().copied())
+        {
+            display = Expr::app(display, arg.clone());
         }
         // Removing the unused binder still shifts every reference to an
         // enclosing parameter by one, including references in the motive.

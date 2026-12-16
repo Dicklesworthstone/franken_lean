@@ -129,6 +129,29 @@ fn displaying_the_checked_recursor_preserves_fixed_parameters() {
 }
 
 #[test]
+fn displaying_the_checked_recursor_preserves_argument_order_across_the_major() {
+    let checked = check(
+        "def both (base a n b : Nat) : Nat := match n with
+  | 0 => base + a + b
+  | k+1 => both base (a+1) k (b+2)
+termination_by structural n
+theorem both_step (base a k b : Nat) :
+    both base a (k+1) b = both base (a+1) k (b+2) := rfl
+example : both 10 3 4 5 = 30 := rfl
+",
+    );
+    let env = checked.engine.environment();
+    let printed =
+        fln::pretty::Printer::new(env).print_constant(&Name::from_components(["both"]), false);
+    assert_eq!(
+        printed.as_deref(),
+        Ok(
+            "def both : Nat → Nat → Nat → Nat → Nat :=\nfun base a n b => Nat.brecOn (motive := fun n => Nat → Nat → Nat) n (both._f base) a b"
+        )
+    );
+}
+
+#[test]
 fn structural_functionals_follow_value_binders_and_keep_the_declared_interface() {
     use fln_core::expr::{BinderInfo, Expr, ExprNode};
     use fln_env::constants::ConstantInfo;

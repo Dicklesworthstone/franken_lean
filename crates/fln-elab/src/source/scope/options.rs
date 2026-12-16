@@ -557,6 +557,24 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "pp.motives.pi",
+        Bool(true),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:207",
+        Honored,
+    ),
+    row(
+        "pp.motives.nonConst",
+        Bool(false),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:211",
+        Honored,
+    ),
+    row(
+        "pp.motives.all",
+        Bool(false),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:215",
+        Honored,
+    ),
+    row(
         "pp.coercions",
         Bool(true),
         "Lean/PrettyPrinter/Delaborator/Options.lean:48",
@@ -650,6 +668,12 @@ pub const ROWS: &[Row] = &[
         "pp.structureInstanceTypes",
         Bool(false),
         "Lean/PrettyPrinter/Delaborator/Options.lean:167",
+        Honored,
+    ),
+    row(
+        "pp.safeShadowing",
+        Bool(true),
+        "Lean/PrettyPrinter/Delaborator/Options.lean:171",
         Honored,
     ),
     row(
@@ -1114,13 +1138,20 @@ mod tests {
                 );
                 continue;
             }
+            // The pinned declaration at Options.lean:171 has two spaces
+            // before its colon. Keep checking the exact source spelling.
+            let gap = if row.name == "pp.safeShadowing" {
+                "  "
+            } else {
+                " "
+            };
             assert_eq!(
                 declaration
                     .first()
                     .map(|first| first.trim_end().trim_start_matches("public ")),
                 Some(
                     format!(
-                        "register_builtin_option {} : {expected_type} := {{",
+                        "register_builtin_option {}{gap}: {expected_type} := {{",
                         row.name
                     )
                     .as_str()
@@ -1203,7 +1234,9 @@ mod tests {
         // `pp.structureInstances` and `pp.structureInstanceTypes` in
         // `Printer::structure_instance`; `pp.fieldNotation`, `pp.instances` and
         // `pp.instanceTypes` in `Printer::explicit_application`; `pp.match` in
-        // `Printer::builtin_unreproduced`. `fln-cli`'s `source_check_pp_options` tests these
+        // `Printer::builtin_unreproduced`. Applications and matches share `should_show_motive`
+        // for `pp.motives.*`. `bound_name_avoiding` reads `pp.safeShadowing`.
+        // `fln-cli`'s `source_check_pp_options` tests these
         // settings against the pin, and `pretty::options`' unit test reads `pp.all`'s defaults.
         // `source_tactic_match_letrec` checks `pp.mvars false` on a captured goal.
         assert_eq!(
@@ -1250,6 +1283,9 @@ mod tests {
                 "pp.all",
                 "pp.notation",
                 "pp.match",
+                "pp.motives.pi",
+                "pp.motives.nonConst",
+                "pp.motives.all",
                 "pp.coercions",
                 "pp.coercions.types",
                 "pp.universes",
@@ -1266,6 +1302,7 @@ mod tests {
                 "pp.structureInstances",
                 "pp.fieldNotation",
                 "pp.structureInstanceTypes",
+                "pp.safeShadowing",
                 "pp.tagAppFns",
                 "pp.instances",
                 "pp.instanceTypes",

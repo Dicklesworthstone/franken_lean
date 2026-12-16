@@ -61,6 +61,14 @@ pub struct PpOptions {
     pub beta: bool,
     /// `getPPMatch`.
     pub match_: bool,
+    /// `getPPMotivesPi`: show motives returning a function type.
+    pub motives_pi: bool,
+    /// `getPPMotivesNonConst`: show motives that use a bound parameter.
+    pub motives_non_const: bool,
+    /// `getPPMotivesAll`: show every motive.
+    pub motives_all: bool,
+    /// `getPPSafeShadowing`: permit reuse of an unused outer name.
+    pub safe_shadowing: bool,
     /// `getPPTagAppFns`: it tags heads for the InfoView, and turns off field notation in
     /// explicit mode (`delabAppCore`).
     pub tag_app_fns: bool,
@@ -106,6 +114,10 @@ impl PpOptions {
             instance_types: get("pp.instanceTypes", false),
             beta: get("pp.beta", false),
             match_: get("pp.match", !all),
+            motives_pi: get("pp.motives.pi", true),
+            motives_non_const: get("pp.motives.nonConst", false),
+            motives_all: get("pp.motives.all", false),
+            safe_shadowing: get("pp.safeShadowing", true),
             tag_app_fns: get("pp.tagAppFns", all),
         }
     }
@@ -139,6 +151,10 @@ mod tests {
         assert!(all.fun_binder_types && all.pi_binder_names && all.let_var_types);
         assert!(!all.coercions && !all.notation && !all.field_notation);
         assert!(!all.structure_instances && all.structure_instance_types && !all.match_);
+        for pp in [default, all] {
+            assert!(pp.motives_pi && !pp.motives_non_const && !pp.motives_all);
+            assert!(pp.safe_shadowing);
+        }
         assert!(
             !all.nat_lit,
             "`pp.natLit` defaults to `numericTypes && !all`"

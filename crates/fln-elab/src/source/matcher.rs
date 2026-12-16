@@ -50,7 +50,8 @@ pub(in crate::source) struct Discriminant {
     pub value: Expr,
     pub type_: Expr,
     /// When the discriminant is directly `parameters[pos]` (distinct from earlier
-    /// discriminants), its parameter position so alternatives and the motive substitute it.
+    /// discriminants), its parameter position for abstracting the motive and
+    /// specializing dependent alternative types.
     pub parameter: Option<usize>,
     /// Binder info used in the matcher's motive and discriminant telescope (`Default` for
     /// explicit discriminants; preserved for generalized dependent parameters).
@@ -1200,17 +1201,11 @@ impl Context {
             application = Expr::app(application, discr.value.clone());
         }
         for arm in arms {
-            // In an alternative a local parameter discriminant is its pattern, as the pin's
-            // `match` generalizes a discriminant that is a local; computed discriminants stay
-            // untouched in branch bodies (`tests/elab/splitIssue.lean`).
-            let mut rhs = self.instantiate(&arm.rhs)?;
-            for (discr, pattern) in discriminants.iter().zip(&arm.patterns) {
-                if discr.h_name.is_none()
-                    && let Some(position) = discr.parameter
-                {
-                    rhs = replace(&rhs, &parameters[position], pattern)?;
-                }
-            }
+            // The pattern specializes the expected type, not occurrences of
+            // the original local in the elaborated term. Pattern variables
+            // already have distinct identities, even when they shadow it
+            // (Lean.Elab.Term.elabMatchAltView).
+            let rhs = self.instantiate(&arm.rhs)?;
             let alternative = if arm.fields.is_empty() {
                 Expr::lam(
                     Name::anonymous(),

@@ -52,6 +52,14 @@ impl Printer<'_> {
                 .subst_loose(0, std::slice::from_ref(arg))
                 .map_err(|_| SHAPE)?;
         }
+        let mut head = Format::text("match ");
+        let motive = &match_args[row.num_params];
+        if should_show_motive(self.pp, motive) {
+            head = head
+                .then(Format::text("(motive := "))
+                .then(self.match_motive(motive)?)
+                .then(Format::text(") "));
+        }
         let mut discriminants = Format::Nil;
         for (index, discriminant) in match_args[row.num_params + 1..prefix].iter().enumerate() {
             if index > 0 {
@@ -84,7 +92,7 @@ impl Printer<'_> {
             alternatives = alternatives.then(Format::text("\n")).then(printed?);
         }
         // Its alternatives always break, and so does what encloses it.
-        let doc = Format::text("match ")
+        let doc = head
             .then(discriminants)
             .then(Format::text(" with"))
             .then(alternatives)
@@ -103,6 +111,28 @@ impl Printer<'_> {
         } else {
             doc
         })
+    }
+
+    /// Match notation takes a type. Changing each lambda to a Pi binder
+    /// keeps the same de Bruijn indices in both domains and result.
+    fn match_motive(&mut self, mut motive: &Expr) -> Doc {
+        let mut binders = Vec::new();
+        while let ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } = motive.node()
+        {
+            self.tick()?;
+            binders.push((binder_name, binder_type, binder_info));
+            motive = body;
+        }
+        let mut ty = motive.clone();
+        for (name, domain, info) in binders.into_iter().rev() {
+            ty = Expr::forall_e(name.clone(), domain.clone(), ty, *info);
+        }
+        self.with_trailing(false, |printer| printer.doc(&ty, 0))
     }
 
     /// One alternative, `| pats => rhs`, with its fields bound; the caller unbinds them.
