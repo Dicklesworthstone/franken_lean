@@ -786,7 +786,7 @@ impl ImportContexts {
     /// artifact receipt. A public header is never synthesized from a body.
     pub(super) fn retain_public(
         &mut self,
-        mut exported: BTreeMap<Name, &[u8]>,
+        mut exported: BTreeMap<Name, imported::ExportedPart>,
         public: Option<(Self, BTreeSet<Name>)>,
         checked: &CheckedOleanSet,
         limits: OleanCheckLimits,
@@ -804,18 +804,14 @@ impl ImportContexts {
             .map(|module| (&module.name, &module.decoded))
             .collect();
         for (name, module) in &mut self.modules {
-            let artifact =
-                exported
-                    .remove(name)
-                    .ok_or(imported::SourceOleanImportError::Internal(
-                        "missing exported artifact",
-                    ))?;
-            let decoded = decode_olean_artifact(artifact, limits.decode).map_err(|error| {
-                imported::SourceOleanImportError::Check(Box::new(OleanCheckError::ModuleDecode {
-                    module: name.clone(),
-                    error,
-                }))
-            })?;
+            let imported::ExportedPart {
+                decoded,
+                artifact_len: public_artifact_len,
+            } = exported
+                .remove(name)
+                .ok_or(imported::SourceOleanImportError::Internal(
+                    "missing exported artifact",
+                ))?;
             let journals =
                 public
                     .modules
@@ -847,7 +843,6 @@ impl ImportContexts {
                 .map(|constant| (constant.name(), constant))
                 .collect();
             let public_base_addr = decoded.header.base_addr;
-            let public_artifact_len = u64::try_from(artifact.len()).unwrap_or(u64::MAX);
             for constant in &decoded.constants {
                 let private = implementations.get(constant.name());
                 if !private.is_some_and(|private| {
@@ -866,7 +861,7 @@ impl ImportContexts {
                 }
             }
             module.public = Some(PublicModule {
-                decoded: Arc::new(decoded),
+                decoded,
                 before: journals.before,
                 after: journals.after,
                 same_syntax: same_syntax.contains(name),

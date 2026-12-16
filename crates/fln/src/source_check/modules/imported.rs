@@ -108,8 +108,8 @@ pub struct SourceOleanImportLimits {
     /// wall time depends on it.
     pub jobs: OleanFrontierJobs,
     /// How many threads run the import's work that is not a council: decoding
-    /// the closure and measuring its declarations when a `reuse-verified` record
-    /// is re-proved, and capturing each module's extension payloads. Each piece
+    /// the primary parts, decoding and measuring the closure when a `reuse-verified`
+    /// record is re-proved, and capturing each module's extension payloads. Each piece
     /// reads only bytes the caller supplied, and the import is the same at every
     /// count, so a caller may allow more here than council workers.
     pub read_jobs: OleanFrontierJobs,
@@ -934,13 +934,13 @@ impl AdmittedImport for SourceOleanImport {
 /// that runs strictly after the council, under the caller's full source-import limits.
 /// A checked set comes back as this engine's successor, its other fields copied from
 /// `engine` exactly as the council's own successors carry them.
-pub(super) struct SourceImportHost<'engine, 'artifact> {
+pub(super) struct SourceImportHost<'engine> {
     engine: &'engine Engine,
     limits: SourceOleanImportLimits,
-    prepared: RefCell<Option<PreparedMetadata<'artifact>>>,
+    prepared: RefCell<Option<PreparedMetadata>>,
 }
 
-impl<'engine, 'artifact> SourceImportHost<'engine, 'artifact> {
+impl<'engine> SourceImportHost<'engine> {
     #[cfg(test)]
     pub(super) fn new(engine: &'engine Engine, limits: SourceOleanImportLimits) -> Self {
         Self {
@@ -954,7 +954,7 @@ impl<'engine, 'artifact> SourceImportHost<'engine, 'artifact> {
     /// rebuilding a reused closure. Activation still needs the checked set.
     pub(super) fn prepare(
         engine: &'engine Engine,
-        modules: &[OleanModuleInput<'artifact>],
+        modules: &[OleanModuleInput<'_>],
         roots: &[Name],
         limits: SourceOleanImportLimits,
         cancellation: Option<&dyn CancellationProbe>,
@@ -975,7 +975,7 @@ impl<'engine, 'artifact> SourceImportHost<'engine, 'artifact> {
     }
 }
 
-impl ImportHost for SourceImportHost<'_, '_> {
+impl ImportHost for SourceImportHost<'_> {
     type Import = SourceOleanImport;
     type Error = SourceOleanImportError;
     fn activate(
@@ -1117,13 +1117,20 @@ impl Engine {
     }
 }
 
-struct PreparedMetadata<'artifact> {
+/// The independent primary-part reading and the extent used when comparing
+/// rebased handles with the private chain. Never derive either from that chain.
+pub(super) struct ExportedPart {
+    pub(super) decoded: std::sync::Arc<DecodedOlean>,
+    pub(super) artifact_len: u64,
+}
+
+struct PreparedMetadata {
     reports: Vec<SourceMetadataReport>,
     decoded: metadata::SourceExtensions,
     macro_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
     parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
-    public: Option<Box<PreparedMetadata<'artifact>>>,
-    exported: BTreeMap<Name, &'artifact [u8]>,
+    public: Option<Box<PreparedMetadata>>,
+    exported: BTreeMap<Name, ExportedPart>,
 }
 
 struct MetadataBudget {
@@ -1142,12 +1149,12 @@ struct MetadataModule {
     imports: Vec<fln_olean::region::ModuleImport>,
 }
 
-fn prepare_source_metadata<'artifact>(
-    modules: &[OleanModuleInput<'artifact>],
+fn prepare_source_metadata(
+    modules: &[OleanModuleInput<'_>],
     roots: &[Name],
     limits: SourceOleanImportLimits,
     cancellation: Option<&dyn CancellationProbe>,
-) -> Result<Outcome<PreparedMetadata<'artifact>>> {
+) -> Result<Outcome<PreparedMetadata>> {
     let mut budget = MetadataBudget {
         capture_left: limits.max_capture_bytes,
         entries_left: limits.metadata.max_entries,
@@ -1170,47 +1177,32 @@ fn prepare_source_metadata<'artifact>(
     if modules.iter().all(|input| input.server_artifact.is_none()) {
         return Ok(Outcome::Complete(private));
     }
-    // Validate each exported part before the council. Carry the immutable bytes
-    // across the private check and build the public snapshots during activation,
-    // so the council does not keep a second decoded declaration closure live.
+    // Retain exactly the primary reading that passed the aggregate budget.
+    // Full rechecks release the entire preparation before entering the council.
+    // Activation still compares every public header with its checked body.
     let inputs: BTreeMap<_, _> = modules.iter().map(|input| (input.name, input)).collect();
-    let mut declarations_left = limits.check.max_declarations;
-    let mut has_module = false;
-    for report in &private.reports {
-        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                "source-olean/exported-declarations",
-            )));
-        }
-        let input = inputs
-            .get(&report.module)
-            .ok_or(SourceOleanImportError::Internal(
-                "a replayed module lost its exported artifact",
-            ))?;
-        let decoded =
-            decode_olean_artifact(input.artifact, limits.check.decode).map_err(|error| {
-                SourceOleanImportError::Check(Box::new(OleanCheckError::ModuleDecode {
-                    module: report.module.clone(),
-                    error,
-                }))
-            })?;
-        declarations_left = declarations_left
-            .checked_sub(decoded.constants.len())
-            .ok_or_else(|| {
-                // Keep the council's structured budget outcome when this
-                // exported-view preflight reaches the same allowance first.
-                SourceOleanImportError::Check(Box::new(OleanCheckError::DeclarationLimit {
-                    observed: (limits.check.max_declarations - declarations_left)
-                        .saturating_add(decoded.constants.len()),
-                    limit: limits.check.max_declarations,
-                }))
-            })?;
-        has_module |= decoded.module.is_module;
-        private
-            .exported
-            .insert(report.module.clone(), input.artifact);
-    }
-    if has_module {
+    let parts = private
+        .reports
+        .iter()
+        .map(|report| {
+            inputs
+                .get(&report.module)
+                .map(|input| (&report.module, input.artifact))
+                .ok_or(SourceOleanImportError::Internal(
+                    "a replayed module lost its exported artifact",
+                ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    private.exported = match decode_exported_parts(&parts, limits, cancellation)? {
+        Outcome::Complete(exported) => exported,
+        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+    };
+    if private
+        .exported
+        .values()
+        .any(|part| part.decoded.module.is_module)
+    {
         private.public = Some(Box::new(
             match prepare_source_metadata_view(
                 modules,
@@ -1229,14 +1221,76 @@ fn prepare_source_metadata<'artifact>(
     Ok(Outcome::Complete(private))
 }
 
-fn prepare_source_metadata_view<'artifact>(
-    modules: &[OleanModuleInput<'artifact>],
+/// Read independent primary parts concurrently. A stopped consumer can have
+/// at most one wave of reads in flight. Only the coordinator observes errors,
+/// checks cancellation and charges declarations, always in replay order.
+fn decode_exported_parts(
+    parts: &[(&Name, &[u8])],
+    limits: SourceOleanImportLimits,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> Result<Outcome<BTreeMap<Name, ExportedPart>>> {
+    let cancelled = || cancellation.is_some_and(CancellationProbe::is_cancelled);
+    let stop = || {
+        Outcome::Inconclusive(Inconclusive::cancelled(
+            "source-olean/exported-declarations",
+        ))
+    };
+    let check_error = |error| SourceOleanImportError::Check(Box::new(error));
+    let mut exported = BTreeMap::new();
+    let mut declarations_left = limits.check.max_declarations;
+    for wave in parts.chunks(limits.read_jobs.threads.get()) {
+        if cancelled() {
+            return Ok(stop());
+        }
+        let decoded = fln_admission::decode_olean_module_inputs_using(
+            wave.len(),
+            limits.read_jobs,
+            &|index| {
+                let (module, artifact) = wave[index];
+                decode_olean_artifact(artifact, limits.check.decode).map_err(|error| {
+                    OleanCheckError::ModuleDecode {
+                        module: module.clone(),
+                        error,
+                    }
+                })
+            },
+        )
+        .map_err(check_error)?;
+        for (index, result) in decoded.into_iter().enumerate() {
+            if index != 0 && cancelled() {
+                return Ok(stop());
+            }
+            let (module, artifact) = wave[index];
+            let decoded = result.result.map_err(check_error)?;
+            declarations_left = declarations_left
+                .checked_sub(decoded.constants.len())
+                .ok_or_else(|| {
+                    check_error(OleanCheckError::DeclarationLimit {
+                        observed: (limits.check.max_declarations - declarations_left)
+                            .saturating_add(decoded.constants.len()),
+                        limit: limits.check.max_declarations,
+                    })
+                })?;
+            exported.insert(
+                module.clone(),
+                ExportedPart {
+                    decoded: std::sync::Arc::new(decoded),
+                    artifact_len: u64::try_from(artifact.len()).unwrap_or(u64::MAX),
+                },
+            );
+        }
+    }
+    Ok(Outcome::Complete(exported))
+}
+
+fn prepare_source_metadata_view(
+    modules: &[OleanModuleInput<'_>],
     roots: &[Name],
     limits: SourceOleanImportLimits,
     cancellation: Option<&dyn CancellationProbe>,
     public: bool,
     budget: &mut MetadataBudget,
-) -> Result<Outcome<PreparedMetadata<'artifact>>> {
+) -> Result<Outcome<PreparedMetadata>> {
     macro_rules! cancelled {
         ($at:literal) => {
             if cancellation.is_some_and(CancellationProbe::is_cancelled) {
@@ -1630,7 +1684,7 @@ impl Engine {
         options: &KVMap,
         limits: SourceOleanImportLimits,
         cancellation: Option<&dyn CancellationProbe>,
-        prepared: PreparedMetadata<'_>,
+        prepared: PreparedMetadata,
     ) -> Result<Outcome<SourceOleanImport>> {
         macro_rules! cancelled {
             ($at:literal) => {
@@ -5209,6 +5263,106 @@ pub(super) mod tests {
             ),
             "cancellation must stop before decoding even malformed metadata"
         );
+    }
+
+    #[test]
+    fn exported_reads_preserve_error_order_budget_and_cancellation_across_waves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CancelSecond(AtomicUsize);
+        impl CancellationProbe for CancelSecond {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) == 1
+            }
+        }
+
+        let first = n("Z");
+        let second = n("A");
+        let third = n("B");
+        let bytes = namespace_fixture(&[], &[], true);
+        let parts = [
+            (&first, bytes.as_slice()),
+            (&second, b"bad"),
+            (&third, b"bad"),
+        ];
+        for jobs in [1, 2, 8, 32] {
+            let mut bounds = limits(jobs);
+            assert!(matches!(
+                decode_exported_parts(&parts, bounds, None),
+                Err(SourceOleanImportError::Check(error))
+                    if matches!(&*error, OleanCheckError::ModuleDecode { module, .. } if module == &second)
+            ));
+            let cancel = CancelSecond(AtomicUsize::new(0));
+            assert!(matches!(
+                decode_exported_parts(&parts, bounds, Some(&cancel)),
+                Ok(Outcome::Inconclusive(_))
+            ));
+            assert_eq!(cancel.0.load(Ordering::Relaxed), 2);
+            bounds.check.max_declarations = 0;
+            assert!(matches!(
+                decode_exported_parts(&parts, bounds, None),
+                Err(SourceOleanImportError::Check(error))
+                    if matches!(*error, OleanCheckError::DeclarationLimit { observed: 1, limit: 0 })
+            ));
+        }
+    }
+
+    #[test]
+    fn activation_retains_the_preflight_reading_only_after_matching_the_private_chain() {
+        let Some(lib) = pinned_lib() else {
+            eprintln!("SKIP: pinned Reference lib/lean absent");
+            return;
+        };
+        on_import_stack(|| {
+            let closure = closure(&lib, &["Init.Prelude"]);
+            let inputs = inputs(&closure);
+            let roots = [n("Init.Prelude")];
+            let limits = limits(1);
+            let engine = Engine::from_environment(Environment::new());
+            let options = KVMap::new();
+            let checked = || {
+                engine
+                    .check_olean_modules(&inputs, &options, limits.check)
+                    .unwrap()
+                    .into_complete()
+                    .unwrap()
+            };
+            let prepare = || {
+                prepare_source_metadata(&inputs, &roots, limits, None)
+                    .unwrap()
+                    .into_complete()
+                    .unwrap()
+            };
+            let activate = |checked, prepared| {
+                engine.activate_prepared_source_metadata_with::<instances::imported::ImportActivation>(
+                    checked, &roots, &options, limits, None, prepared,
+                )
+            };
+            let mut wrong = prepare();
+            let part = wrong.exported.get_mut(&roots[0]).unwrap();
+            let decoded = std::sync::Arc::get_mut(&mut part.decoded).unwrap();
+            decoded.module.is_module = !decoded.module.is_module;
+            assert!(matches!(
+                activate(checked(), wrong),
+                Err(SourceOleanImportError::Internal(
+                    "exported and private module headers disagree"
+                ))
+            ));
+            let prepared = prepare();
+            let reading = std::sync::Arc::downgrade(&prepared.exported[&roots[0]].decoded);
+            let receipt = activate(checked(), prepared)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert!(
+                reading.upgrade().is_some(),
+                "activation decoded the primary part again"
+            );
+            drop(receipt);
+            assert!(
+                reading.upgrade().is_none(),
+                "the reading escaped its receipt"
+            );
+        });
     }
 
     /// The receipt the parallel council produces is the serial one: the same
