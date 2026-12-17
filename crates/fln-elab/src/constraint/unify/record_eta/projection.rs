@@ -86,13 +86,34 @@ impl Engine<'_> {
             }
         }
 
-        // Initial comparison intentionally leaves ordinary receiver definitions
-        // folded. Like isExprDefEqExpensive's second whnfCore pass, resume
-        // unrestricted projection reduction without unfolding outer definitions.
-        // This also reaches projected functions and eliminator majors, whose
-        // head is not itself an Expr::Proj.
-        let reduced_left = self.whnf_with_lazy_outer_delta(left, locals, true)?;
-        let reduced_right = self.whnf_with_lazy_outer_delta(right, locals, true)?;
+        // Initial comparison intentionally leaves ordinary outer receiver
+        // definitions folded at `Instances` transparency. Since
+        // `lazy_projection_delta` only throttles outer `Expr::Proj` heads,
+        // resume unrestricted projection reduction only on `Proj`-headed sides.
+        fn is_proj_headed(mut expr: &Expr) -> bool {
+            loop {
+                match expr.node() {
+                    ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } => expr = f,
+                    ExprNode::Proj { .. } => return true,
+                    _ => return false,
+                }
+            }
+        }
+        let left_proj = is_proj_headed(left);
+        let right_proj = is_proj_headed(right);
+        if !left_proj && !right_proj {
+            return Ok(false);
+        }
+        let reduced_left = if left_proj {
+            self.whnf_with_lazy_outer_delta(left, locals, true)?
+        } else {
+            left.clone()
+        };
+        let reduced_right = if right_proj {
+            self.whnf_with_lazy_outer_delta(right, locals, true)?
+        } else {
+            right.clone()
+        };
         if !same_terms(left, &reduced_left, &mut self.meter)?
             || !same_terms(right, &reduced_right, &mut self.meter)?
         {

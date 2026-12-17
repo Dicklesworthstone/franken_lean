@@ -30,9 +30,30 @@ impl Context {
         if elim_info.num_complex_motive_args != 0 {
             return Err(error(TacticError::UnsupportedEliminator));
         }
-
         self.txn.lctx = goal.lctx.clone();
         let elim_const = self.constant(elim_name)?;
+        self.eliminate_with_eliminator_expr(
+            proof, goal, elim_const, &elim_info, majors, false, explicit, scoped, pre_tactic, rows,
+            induction,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eliminate_with_eliminator_expr<'a>(
+        &mut self,
+        proof: &mut ProofState<'a>,
+        goal: ProofGoal,
+        elim_const: Typed,
+        elim_info: &crate::custom_eliminators::ElimInfo,
+        majors: &[LocalDecl],
+        all_targets: bool,
+        explicit: &'a [Syntax],
+        scoped: bool,
+        pre_tactic: Option<&'a Syntax>,
+        rows: &'a [Syntax],
+        induction: bool,
+    ) -> Result<CaseBranches, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
         let alt_positions: HashSet<usize> = elim_info
             .alts_info
             .iter()
@@ -40,12 +61,12 @@ impl Context {
             .collect();
         let target_positions: HashSet<usize> = elim_info.targets_pos.iter().copied().collect();
 
-        // Walk the eliminator telescope, supplying `major` at its unique explicit target
-        // binder and creating fresh holes for parameters, implicit targets, motive and alts.
+        // Walk the eliminator telescope, supplying `majors` at target binders and creating
+        // fresh holes for parameters, implicit targets, motive and alts.
         let mut cursor = elim_const.type_;
         let mut slot_types = Vec::with_capacity(elim_info.num_binders);
         let mut slot_exprs = Vec::with_capacity(elim_info.num_binders);
-        let mut explicit_targets_seen = 0usize;
+        let mut supplied_targets = 0usize;
         for pos in 0..elim_info.num_binders {
             self.tick()?;
             let step = if matches!(cursor.node(), ExprNode::ForallE { .. }) {
@@ -63,11 +84,13 @@ impl Context {
                 return Err(error(TacticError::UnsupportedEliminator));
             };
             slot_types.push(binder_type.clone());
-            let arg = if target_positions.contains(&pos) && *binder_info == BinderInfo::Default {
-                let Some(major) = majors.get(explicit_targets_seen) else {
+            let arg = if target_positions.contains(&pos)
+                && (all_targets || *binder_info == BinderInfo::Default)
+            {
+                let Some(major) = majors.get(supplied_targets) else {
                     return Err(error(TacticError::UnsupportedEliminator));
                 };
-                explicit_targets_seen += 1;
+                supplied_targets += 1;
                 let major_type = self.instantiate(&major.type_)?;
                 if !self.proof_types_match(binder_type, &major_type)? {
                     return Err(error(TacticError::UnsupportedEliminator));
@@ -86,12 +109,29 @@ impl Context {
             slot_exprs.push(arg.clone());
             cursor = self.substitute(body, &arg)?;
         }
-        if explicit_targets_seen != majors.len() {
+        if supplied_targets != majors.len() {
             return Err(error(TacticError::UnsupportedEliminator));
         }
 
         self.resolve_instances(false)?;
         self.flush(false)?;
+
+        let mut complex_args = Vec::new();
+        if elim_info.num_complex_motive_args > 0 {
+            let conclusion = self.instantiate(&cursor)?;
+            let mut concl_args = Vec::new();
+            let mut head = &conclusion;
+            while let ExprNode::App { f, a } = head.node() {
+                concl_args.push(a.clone());
+                head = f;
+            }
+            concl_args.reverse();
+            if concl_args.len() < elim_info.num_complex_motive_args {
+                return Err(error(TacticError::UnsupportedEliminator));
+            }
+            let start = concl_args.len() - elim_info.num_complex_motive_args;
+            complex_args = concl_args.split_off(start);
+        }
 
         // Resolve all target positions (implicit index targets + explicit major) in motive order.
         let mut target_locals = Vec::with_capacity(elim_info.targets_pos.len());
@@ -194,7 +234,9 @@ impl Context {
             }
         }
 
-        // Build `generalized := ∀ reverted..., goal.target` and abstract all targets into `motive`.
+        // Build `generalized := ∀ reverted..., goal.target`, abstract any complex
+        // motive arguments (e.g. unfolding `f args`, matching `ElimApp.setMotiveArg`),
+        // then abstract all targets into `motive`.
         let mut generalized = self.instantiate(&goal.target)?;
         for local in reverted.iter().rev() {
             self.tick()?;
@@ -220,6 +262,62 @@ impl Context {
             };
         }
         let mut motive = generalized;
+        if !complex_args.is_empty() {
+            self.txn.lctx = goal.lctx.clone();
+            let mut mt_cursor = self.instantiate(&slot_types[elim_info.motive_pos])?;
+            for local in &target_locals {
+                let step = if matches!(mt_cursor.node(), ExprNode::ForallE { .. }) {
+                    mt_cursor
+                } else {
+                    self.whnf(&mt_cursor)?
+                };
+                let ExprNode::ForallE { body, .. } = step.node() else {
+                    return Err(error(TacticError::InductionMotiveMismatch));
+                };
+                mt_cursor = self.substitute(body, &Expr::fvar(local.id.clone()))?;
+            }
+            let mut complex_binders = Vec::with_capacity(complex_args.len());
+            for arg in &complex_args {
+                let step = if matches!(mt_cursor.node(), ExprNode::ForallE { .. }) {
+                    mt_cursor
+                } else {
+                    self.whnf(&mt_cursor)?
+                };
+                let ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } = step.node()
+                else {
+                    return Err(error(TacticError::InductionMotiveMismatch));
+                };
+                complex_binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
+                mt_cursor = self.substitute(body, arg)?;
+            }
+            for (complex_arg, (b_name, b_ty, b_info)) in
+                complex_args.iter().zip(complex_binders.iter()).rev()
+            {
+                self.tick()?;
+                let pattern = self.instantiate(complex_arg)?;
+                let body = self.kabstract_defeq(&motive, &pattern)?;
+                let domain = self.instantiate(b_ty)?;
+                motive = Expr::lam(b_name.clone(), domain, body, *b_info);
+            }
+            self.resolve_instances(false)?;
+            self.flush(false)?;
+            motive = self.instantiate(&motive)?;
+            // Re-verify pre-applied eliminator params do not mention removed locals
+            // after `kabstract_defeq` solved any `_` parameter holes.
+            let instantiated_elim = self.instantiate(&elim_const.value)?;
+            if self
+                .elimination_reads(&instantiated_elim)?
+                .iter()
+                .any(|id| removed.contains(id))
+            {
+                return Err(error(TacticError::InvalidGeneralization));
+            }
+        }
         for local in target_locals.iter().rev() {
             self.tick()?;
             let body = motive
@@ -568,7 +666,7 @@ impl Context {
 
         // Apply the custom eliminator to every slot and all non-let reverted locals.
         self.txn.lctx = goal.lctx.clone();
-        let mut term = elim_const.value;
+        let mut term = self.instantiate(&elim_const.value)?;
         for expr in &slot_exprs {
             self.tick()?;
             let arg = self.instantiate(expr)?;

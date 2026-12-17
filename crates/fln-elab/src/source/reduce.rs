@@ -792,10 +792,20 @@ impl Context {
             }
             SmartUnfolding::Folded => return Ok(term.clone()),
             SmartUnfolding::Plain => {
+                // Mirror Lean's lifted `where`/`let rec` body shape: replace any leading
+                // inline local-helper redex with its admitted, K1-defeq `owner.helper`
+                // constant before unfolding so `unfold f` exposes `f.aux` instead of
+                // substituting the raw compiled recursor body.
+                let def_value = match mode {
+                    SelectedUnfolding::Explicit | SelectedUnfolding::Simp { .. } => self
+                        .replace_lifted_local_functions(definition)?
+                        .unwrap_or_else(|| definition.value.clone()),
+                    SelectedUnfolding::Coercion => definition.value.clone(),
+                };
                 // Simp.unfold? counts head lambdas of the value (not arrows of its type).
                 // Stop at the first missing argument, including when the constant is bare.
                 if let SelectedUnfolding::Simp { unfold_partial } = mode {
-                    let mut body = &definition.value;
+                    let mut body = &def_value;
                     let mut supplied = arguments.iter();
                     while let ExprNode::Lam { body: inner, .. } = body.node() {
                         self.tick()?;
@@ -820,7 +830,7 @@ impl Context {
                         body = inner;
                     }
                 }
-                self.instantiate_params(&definition.value, &definition.base.level_params, levels)?
+                self.instantiate_params(&def_value, &definition.base.level_params, levels)?
             }
             SmartUnfolding::Alternative { value, consumed } => {
                 arguments.truncate(arguments.len() - consumed);

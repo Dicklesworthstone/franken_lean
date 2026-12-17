@@ -258,6 +258,17 @@ impl Normalization {
         Ok(index)
     }
 
+    fn defeq_canonical(&self, mut index: usize) -> Expr {
+        while let Recipe::Rewrite {
+            child,
+            evidence: None,
+        } = &self.nodes[index].recipe
+        {
+            index = *child;
+        }
+        self.nodes[index].expression.clone()
+    }
+
     fn atom(
         &mut self,
         context: &mut Context,
@@ -462,6 +473,38 @@ impl Normalization {
                             work.push(Work::Visit(next));
                             continue;
                         }
+                        // Mirror Lean's `Frontend.lean:289`: rewrite `↑(a.toNat)` directly
+                        // to `max a 0` via `Int.toNat_eq_max`, avoiding a duplicate `↑a.toNat`
+                        // atom and redundant equality constraints.
+                        if let Some(a) = super::unary(&argument, "Int.toNat")
+                            && context
+                                .txn
+                                .env
+                                .contains(&Name::from_components(["Int", "toNat_eq_max"]))
+                            && context
+                                .txn
+                                .env
+                                .contains(&Name::from_components(["Int", "instMax"]))
+                        {
+                            let max_a_0 = apply(
+                                Expr::const_(
+                                    Name::from_components(["Max", "max"]),
+                                    vec![Level::zero()],
+                                ),
+                                [
+                                    constant("Int"),
+                                    constant("Int.instMax"),
+                                    a.clone(),
+                                    integer(&BigInt::zero()),
+                                ],
+                            );
+                            work.push(Work::Rewrite(
+                                expression,
+                                Some(apply(constant("Int.toNat_eq_max"), [a])),
+                            ));
+                            work.push(Work::Visit(max_a_0));
+                            continue;
+                        }
                         if let Some((operation, left, right)) = binary_expression(&argument, "Nat")
                         {
                             let (primitive, lemma) = match operation {
@@ -642,7 +685,33 @@ impl Normalization {
                         && !constant_left
                         && !self.nodes[right].affine.is_constant()
                     {
-                        values.push(self.atom(context, expression)?);
+                        // Canonicalize definitional multiplication wrappers (`HMul.hMul`
+                        // and `Nat.cast` operands) to `Int.mul` over defeq-canonical
+                        // operands so `↑(s * t)` (rewritten via `Int.natCast_mul` to
+                        // `Int.mul (Int.ofNat s) (Int.ofNat t)`) shares the same atom as
+                        // `(s : Int) * (t : Int)` (`HMul.hMul ... (Nat.cast s) (Nat.cast t)`).
+                        let canonical = apply(
+                            constant("Int.mul"),
+                            [self.defeq_canonical(left), self.defeq_canonical(right)],
+                        );
+                        let atom = match self.node_index.get(&canonical).copied() {
+                            Some(existing) => existing,
+                            None => self.atom(context, canonical.clone())?,
+                        };
+                        if expression != canonical {
+                            let affine = self.nodes[atom].affine.clone();
+                            values.push(self.node(
+                                context,
+                                expression,
+                                affine,
+                                Recipe::Rewrite {
+                                    child: atom,
+                                    evidence: None,
+                                },
+                            )?);
+                        } else {
+                            values.push(atom);
+                        }
                         continue;
                     }
                     let affine = self.nodes[left].affine.binary(

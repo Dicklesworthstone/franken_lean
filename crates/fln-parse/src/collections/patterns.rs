@@ -74,7 +74,7 @@ pub(crate) fn pattern(
     enum Task {
         Parse(Range<usize>),
         Group(usize, usize),
-        Named(usize, usize),
+        Named(usize, usize, Option<(usize, usize)>),
         /// `(p, q, …)` (`Term.tuple`) and `⟨p, …⟩` (`Term.anonymousCtor`): the brackets, the
         /// commas, and the number of elements.
         Tuple(usize, usize, Vec<usize>, usize),
@@ -137,16 +137,17 @@ pub(crate) fn pattern(
     let mut values = Vec::new();
     while let Some(task) = tasks.pop() {
         match task {
-            Task::Named(name, at) => {
+            Task::Named(name, at, eq_name) => {
                 let pattern = values.pop().expect("planned named collection pattern");
+                let assumption = match eq_name {
+                    Some((eq_ident, colon)) => {
+                        null_node(vec![leaves.leaf(eq_ident)?, leaves.leaf(colon)?])
+                    }
+                    None => null_node(Vec::new()),
+                };
                 values.push(Syntax::node(
                     parser_kind(&["Term", "namedPattern"]),
-                    vec![
-                        leaves.leaf(name)?,
-                        leaves.leaf(at)?,
-                        null_node(Vec::new()),
-                        pattern,
-                    ],
+                    vec![leaves.leaf(name)?, leaves.leaf(at)?, assumption, pattern],
                 ));
             }
             Task::Tuple(open, close, commas, count) => {
@@ -222,15 +223,25 @@ pub(crate) fn pattern(
                     && matches!(tokens[range.start].kind, TokenKind::Ident(_))
                     && symbol(tokens, range.start + 1, "@")
                     && touches(range.start, range.start + 1)
-                    && (range.len() == 3
-                        || pairs.get(&(range.start + 2)) == Some(&(range.end - 1))
-                        || (range.len() == 4
-                            && symbol(tokens, range.start + 2, ".")
-                            && touches(range.start + 2, range.start + 3)))
                 {
-                    tasks.push(Task::Named(range.start, range.start + 1));
-                    tasks.push(Task::Parse(range.start + 2..range.end));
-                    continue;
+                    let (eq_name, payload) = if range.start + 4 < range.end
+                        && matches!(tokens[range.start + 2].kind, TokenKind::Ident(_))
+                        && symbol(tokens, range.start + 3, ":")
+                    {
+                        (Some((range.start + 2, range.start + 3)), range.start + 4)
+                    } else {
+                        (None, range.start + 2)
+                    };
+                    if payload + 1 == range.end
+                        || pairs.get(&payload) == Some(&(range.end - 1))
+                        || (payload + 2 == range.end
+                            && symbol(tokens, payload, ".")
+                            && touches(payload, payload + 1))
+                    {
+                        tasks.push(Task::Named(range.start, range.start + 1, eq_name));
+                        tasks.push(Task::Parse(payload..range.end));
+                        continue;
+                    }
                 }
                 // An entire delimited atom is handled before the infix scan,
                 // so nested singleton lists/groups do not rescan their interiors.

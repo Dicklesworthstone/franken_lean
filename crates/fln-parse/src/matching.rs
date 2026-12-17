@@ -1071,8 +1071,8 @@ fn pattern(
         Anonymous(usize, usize, Vec<usize>, usize),
         /// `(p, q, …)` (`Term.tuple`, `[p "," [q "," …]]`): as [`Task::Anonymous`].
         Tuple(usize, usize, Vec<usize>, usize),
-        /// `x@p` (`Term.namedPattern`): the name and the `@`.
-        Named(usize, usize),
+        /// `x@p` or `x@h:p` (`Term.namedPattern`): the name, `@`, and optional `(h, :)`.
+        Named(usize, usize, Option<(usize, usize)>),
         /// `(field := p)` (`Term.namedArgument`): retain the label and parse its value
         /// as a pattern, including nested constructors and aliases.
         Argument(usize, usize),
@@ -1220,16 +1220,17 @@ fn pattern(
                     ],
                 ));
             }
-            Task::Named(name, at) => {
+            Task::Named(name, at, eq_name) => {
                 let pattern = values.pop().expect("planned named pattern");
+                let assumption = match eq_name {
+                    Some((eq_ident, colon)) => {
+                        null_node(vec![leaves.leaf(eq_ident)?, leaves.leaf(colon)?])
+                    }
+                    None => null_node(Vec::new()),
+                };
                 values.push(Syntax::node(
                     parser_kind(&["Term", "namedPattern"]),
-                    vec![
-                        leaves.leaf(name)?,
-                        leaves.leaf(at)?,
-                        null_node(Vec::new()),
-                        pattern,
-                    ],
+                    vec![leaves.leaf(name)?, leaves.leaf(at)?, assumption, pattern],
                 ));
             }
             Task::Offset(plus, literal) => {
@@ -1316,7 +1317,8 @@ fn pattern(
                     values.push(collections::pattern(leaves, view, tokens, range)?);
                     continue;
                 }
-                // The name touches `@`; the pin permits trivia AFTER it.
+                // The name touches `@`; the pin permits trivia AFTER it, plus optional
+                // `atomic (ident >> ":")` for `x@h:p` (`Lean/Parser/Term.lean:1084`).
                 // The payload is one maximal-precedence pattern ending this range.
                 let touching = |left: usize, right: usize| {
                     tokens[left].extent.end() == tokens[right].extent.start()
@@ -1325,15 +1327,25 @@ fn pattern(
                     && matches!(tokens[range.start].kind, TokenKind::Ident(_))
                     && is_symbol(tokens, range.start + 1, "@")
                     && touching(range.start, range.start + 1)
-                    && (range.len() == 3
-                        || pairs.get(&(range.start + 2)) == Some(&(range.end - 1))
-                        || (range.len() == 4
-                            && is_symbol(tokens, range.start + 2, ".")
-                            && touching(range.start + 2, range.start + 3)))
                 {
-                    tasks.push(Task::Named(range.start, range.start + 1));
-                    tasks.push(Task::Parse(range.start + 2..range.end));
-                    continue;
+                    let (eq_name, payload) = if range.start + 4 < range.end
+                        && matches!(tokens[range.start + 2].kind, TokenKind::Ident(_))
+                        && is_symbol(tokens, range.start + 3, ":")
+                    {
+                        (Some((range.start + 2, range.start + 3)), range.start + 4)
+                    } else {
+                        (None, range.start + 2)
+                    };
+                    if payload + 1 == range.end
+                        || pairs.get(&payload) == Some(&(range.end - 1))
+                        || (payload + 2 == range.end
+                            && is_symbol(tokens, payload, ".")
+                            && touching(payload, payload + 1))
+                    {
+                        tasks.push(Task::Named(range.start, range.start + 1, eq_name));
+                        tasks.push(Task::Parse(payload..range.end));
+                        continue;
+                    }
                 }
                 // `+` binds looser than application, so a trailing `+ k` outside every
                 // parenthesis splits the pattern: `n + 2`, `(succ n) + 1`.
@@ -1484,13 +1496,22 @@ fn pattern(
                         continue;
                     }
                     // `(p : T)`: a colon outside the inner brackets ascribes the pattern.
+                    // Skip a `:` belonging to `x@h:p` (`ident@ident:`).
                     let mut depth = 0usize;
                     let colon = inner.clone().find(|&at| {
                         if let TokenKind::Symbol(s) = &tokens[at].kind {
                             match crate::canonical_bracket(s.as_str()) {
                                 "(" | "[" | "{" | ".{" | "⦃" | "⟨" => depth += 1,
                                 ")" | "]" | "}" | "⦄" | "⟩" => depth = depth.saturating_sub(1),
-                                ":" if depth == 0 => return true,
+                                ":" if depth == 0 => {
+                                    let is_named_eq_colon = at >= inner.start + 3
+                                        && matches!(tokens[at - 1].kind, TokenKind::Ident(_))
+                                        && is_symbol(tokens, at - 2, "@")
+                                        && matches!(tokens[at - 3].kind, TokenKind::Ident(_))
+                                        && tokens[at - 3].extent.end()
+                                            == tokens[at - 2].extent.start();
+                                    return !is_named_eq_colon;
+                                }
                                 _ => {}
                             }
                         }
@@ -1575,7 +1596,14 @@ fn pattern(
                         && is_symbol(tokens, cursor + 1, "@")
                         && touches(cursor, cursor + 1)
                     {
-                        cursor += 2;
+                        if cursor + 4 < range.end
+                            && matches!(tokens[cursor + 2].kind, TokenKind::Ident(_))
+                            && is_symbol(tokens, cursor + 3, ":")
+                        {
+                            cursor += 4;
+                        } else {
+                            cursor += 2;
+                        }
                     }
                     if ["(", "⟨", "{", "["]
                         .iter()

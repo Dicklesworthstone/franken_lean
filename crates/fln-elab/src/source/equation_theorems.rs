@@ -341,7 +341,7 @@ fn structural_matcher(
     let Some(row) = super::matcher::journal::find(env, name)? else {
         return Ok(None);
     };
-    Ok((args.len() == row.arity()).then(|| companion.value.clone()))
+    Ok((args.len() >= row.arity()).then(|| companion.value.clone()))
 }
 
 /// Companion `<f>._sunfold` for a structurally recursive definition without a
@@ -1113,11 +1113,37 @@ impl Context {
     /// to the inline binding under K1. Matches the pin's body shape so equation
     /// theorems (`eq_1`, `eq_def`, `eq_unfold`) name the lifted helper instead of
     /// refusing on the inline recursor/matcher.
-    fn replace_lifted_local_functions(
+    pub(in crate::source) fn replace_lifted_local_functions(
         &mut self,
         definition: &DefinitionVal,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        let saved = self.txn.lctx.clone();
+        // Fast zero-allocation pre-check: 99.9% of definitions do not begin with a
+        // named local helper binding whose lifted `owner.helper` exists in `env`.
+        let mut probe = &definition.value;
+        while let ExprNode::Lam { body, .. } = probe.node() {
+            probe = body;
+        }
+        let candidate_name = match probe.node() {
+            ExprNode::App { f, .. } => match f.node() {
+                ExprNode::Lam { binder_name, .. } => Some(binder_name),
+                _ => None,
+            },
+            ExprNode::LetE { decl_name, .. } => Some(decl_name),
+            _ => None,
+        };
+        let Some(binder_name) = candidate_name.filter(|name| !name.is_anonymous()) else {
+            return Ok(None);
+        };
+        let public_probe = definition.base.name.append_core(binder_name);
+        if safe_definition(&self.txn.env, &public_probe).is_none() {
+            let private_probe = self.source_scope.private_name(&public_probe);
+            if private_probe == public_probe
+                || safe_definition(&self.txn.env, &private_probe).is_none()
+            {
+                return Ok(None);
+            }
+        }
+        let saved = std::mem::take(&mut self.txn.lctx);
         let result = (|| {
             let mut value = definition.value.clone();
             let mut locals = Vec::new();
@@ -1175,9 +1201,21 @@ impl Context {
                 if binder_name.is_anonymous() {
                     break;
                 }
-                let helper_name = definition.base.name.append_core(&binder_name);
-                let Some(helper_def) = safe_definition(&self.txn.env, &helper_name).cloned() else {
-                    break;
+                let public_helper_name = definition.base.name.append_core(&binder_name);
+                let (helper_name, helper_def) = if let Some(def) =
+                    safe_definition(&self.txn.env, &public_helper_name).cloned()
+                {
+                    (public_helper_name, def)
+                } else {
+                    let private_helper_name = self.source_scope.private_name(&public_helper_name);
+                    if private_helper_name != public_helper_name
+                        && let Some(def) =
+                            safe_definition(&self.txn.env, &private_helper_name).cloned()
+                    {
+                        (private_helper_name, def)
+                    } else {
+                        break;
+                    }
                 };
                 if !helper_def
                     .base

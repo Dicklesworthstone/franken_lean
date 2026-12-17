@@ -1315,6 +1315,7 @@ impl Context {
                 key.args.clear();
             }
             Ok(Some(Arc::new(PreelaboratedSimpRule {
+                level_params: Vec::new(),
                 term,
                 keys,
                 fvars: Vec::new(),

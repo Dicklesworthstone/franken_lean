@@ -54,7 +54,7 @@ pub enum RecursionError {
     /// identifies its owner across nested local-function/proof checkpoints.
     GeneralizeParameter {
         owner: FVarId,
-        position: usize,
+        positions: Vec<usize>,
     },
     ChangedIndex,
     PartialApplication,
@@ -796,7 +796,7 @@ pub(super) fn structural_smart_unfolding_from_matcher(
     else {
         return None;
     };
-    if *head_name != row.matcher || args.len() != row.arity() {
+    if *head_name != row.matcher || args.len() < row.arity() {
         return None;
     }
     let targets = std::slice::from_ref(&definition.base.name);
@@ -869,9 +869,19 @@ pub(in crate::source) fn mutual_smart_unfolding(
     original_body: &DefinitionVal,
     component_names: &[Name],
     target_height: u32,
+    computed_field: bool,
 ) -> Option<DefinitionVal> {
-    let mut budget = MAX_SUNFOLD_WORK;
-    let value = annotate_sunfold_expr(env, &original_body.value, component_names, &mut budget)?;
+    // Computed getters elaborate before the cached representation exists.
+    // Their branches use ordinary recursors and have no registered matcher.
+    // Lean.Meta.smartUnfoldingReduce? requires a matcher for every sunfoldMatch
+    // annotation. Marking the recursor makes even closed constructor calls
+    // stick. Keep the original, separately checked body for beta/iota reduction.
+    let value = if computed_field {
+        original_body.value.clone()
+    } else {
+        let mut budget = MAX_SUNFOLD_WORK;
+        annotate_sunfold_expr(env, &original_body.value, component_names, &mut budget)?
+    };
     if value.has_loose_bvars() || value.has_fvar() {
         return None;
     }
@@ -2046,15 +2056,23 @@ impl Context {
                         Err(NatDefinitionElabError::Inference(
                             SourceInferenceError::Recursion(RecursionError::GeneralizeParameter {
                                 owner,
-                                position,
+                                positions,
                             }),
                         )) if owner == parameters[decreasing].id
-                            && (if course {
-                                position != decreasing && position < parameters.len()
-                            } else {
-                                position < decreasing
+                            && !positions.is_empty()
+                            && positions.iter().all(|&position| {
+                                if course {
+                                    position != decreasing && position < parameters.len()
+                                } else {
+                                    position < decreasing
+                                }
                             })
-                            && generalized.insert(position) => {}
+                            && positions
+                                .iter()
+                                .any(|position| !generalized.contains(position)) =>
+                        {
+                            generalized.extend(positions);
+                        }
                         Err(
                             problem @ NatDefinitionElabError::Inference(
                                 SourceInferenceError::Recursion(
@@ -2143,12 +2161,19 @@ impl Context {
                         Err(NatDefinitionElabError::Inference(
                             SourceInferenceError::Recursion(RecursionError::GeneralizeParameter {
                                 owner,
-                                position,
+                                positions,
                             }),
                         )) if owner == parameters[decreasing].id
-                            && position != decreasing
-                            && position < parameters.len()
-                            && generalized.insert(position) => {}
+                            && !positions.is_empty()
+                            && positions.iter().all(|&position| {
+                                position != decreasing && position < parameters.len()
+                            })
+                            && positions
+                                .iter()
+                                .any(|position| !generalized.contains(position)) =>
+                        {
+                            generalized.extend(positions);
+                        }
                         Err(
                             problem @ NatDefinitionElabError::Inference(
                                 SourceInferenceError::Recursion(
@@ -2878,6 +2903,7 @@ impl Context {
                         if arguments.len() <= recursion.decreasing {
                             return Err(error(RecursionError::PartialApplication));
                         }
+                        let mut generalize = Vec::new();
                         for (position, (argument, parameter)) in arguments
                             .iter()
                             .zip(&recursion.parameters)
@@ -2888,11 +2914,14 @@ impl Context {
                                 && !recursion.varying.contains(&position)
                                 && !self.fixed_recursive_argument(argument, parameter)?
                             {
-                                return Err(error(RecursionError::GeneralizeParameter {
-                                    owner: recursion.parameters[recursion.decreasing].id.clone(),
-                                    position,
-                                }));
+                                generalize.push(position);
                             }
+                        }
+                        if !generalize.is_empty() {
+                            return Err(error(RecursionError::GeneralizeParameter {
+                                owner: recursion.parameters[recursion.decreasing].id.clone(),
+                                positions: generalize,
+                            }));
                         }
                         let mut selected = None;
                         for (field, ih) in hypotheses {

@@ -183,6 +183,7 @@ impl Context {
     ) -> Result<Typed, NatDefinitionElabError> {
         let expected = expected.ok_or_else(|| error(RecursionError::ResultTypeRequired))?;
         if let Some(obligation) = precomputed_obligation {
+            self.discover_course_generalized_parameters(&obligation.value)?;
             let build = self.start_course_of_values(expected.clone())?;
             let term = self.term(syntax, Some(expected))?;
             return self.finish_course_of_values(build, obligation.clone(), term);
@@ -205,9 +206,119 @@ impl Context {
             );
         }
         let obligation = self.original_recursive_body_obligation(syntax, Some(expected.clone()))?;
+        self.discover_course_generalized_parameters(&obligation.value)?;
         let build = self.start_course_of_values(expected.clone())?;
         let term = self.term(syntax, Some(expected))?;
         self.finish_course_of_values(build, obligation, term)
+    }
+
+    /// Inspect an already-elaborated original body obligation
+    /// (`fun self => let _ := body; proof`, where `#0` is `self`) and pre-populate
+    /// `recursion.generalized_parameters` with every non-decreasing, non-uniform
+    /// parameter position that varies at any recursive call site.
+    ///
+    /// Eliminates redundant `GeneralizeParameter` retries of the entire course
+    /// body whenever the original body was already elaborated.
+    pub(in crate::source) fn discover_course_generalized_parameters(
+        &mut self,
+        obligation_value: &Expr,
+    ) -> Result<(), NatDefinitionElabError> {
+        let ExprNode::Lam { body: outer, .. } = obligation_value.node() else {
+            return Ok(());
+        };
+        let ExprNode::LetE { value: body, .. } = outer.node() else {
+            return Ok(());
+        };
+        let Some(recursion) = self.recursion.clone() else {
+            return Ok(());
+        };
+        let major = &recursion.parameters[recursion.decreasing];
+        // Never pre-generalize uniform parameters or indices of the decreasing
+        // inductive family; `recursive_indices` keeps uniform parameters fixed
+        // and rejects any genuine change in `lower_course_call`.
+        let mut uniform = self.elimination_reads(&major.type_)?;
+        for local in recursion.parameters.iter().rev() {
+            self.tick()?;
+            if uniform.contains(&local.id) {
+                uniform.extend(self.elimination_reads(&local.type_)?);
+            }
+        }
+        let mut discovered = recursion.generalized_parameters.clone();
+        let mut pending: Vec<(&Expr, u32)> = vec![(body, 0)];
+        let mut visited: HashSet<(usize, u32)> = HashSet::new();
+        while let Some((expr, depth)) = pending.pop() {
+            self.tick()?;
+            if !visited.insert((expr.allocation_identity(), depth)) {
+                continue;
+            }
+            match expr.node() {
+                ExprNode::App { .. } => {
+                    let mut head = expr;
+                    let mut args = Vec::new();
+                    while let ExprNode::App { f, a } = head.node() {
+                        args.push(a);
+                        head = f;
+                    }
+                    args.reverse();
+                    for arg in &args {
+                        pending.push((arg, depth));
+                    }
+                    if matches!(head.node(), ExprNode::BVar { idx } if *idx == depth) {
+                        for (position, parameter) in recursion.parameters.iter().enumerate() {
+                            self.tick()?;
+                            if position == recursion.decreasing
+                                || discovered.contains(&position)
+                                || uniform.contains(&parameter.id)
+                            {
+                                continue;
+                            }
+                            let fixed = match args.get(position) {
+                                Some(arg) => self.fixed_recursive_argument(arg, parameter)?,
+                                None => false,
+                            };
+                            if !fixed {
+                                discovered.insert(position);
+                            }
+                        }
+                    } else {
+                        pending.push((head, depth));
+                    }
+                }
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    pending.push((binder_type, depth));
+                    if let Some(next) = depth.checked_add(1) {
+                        pending.push((body, next));
+                    }
+                }
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => {
+                    pending.push((type_, depth));
+                    pending.push((value, depth));
+                    if let Some(next) = depth.checked_add(1) {
+                        pending.push((body, next));
+                    }
+                }
+                ExprNode::Proj { expr, .. } | ExprNode::MData { expr, .. } => {
+                    pending.push((expr, depth));
+                }
+                ExprNode::BVar { .. }
+                | ExprNode::FVar { .. }
+                | ExprNode::MVar { .. }
+                | ExprNode::Sort { .. }
+                | ExprNode::Const { .. }
+                | ExprNode::Lit { .. } => {}
+            }
+        }
+        if let Some(recursion) = self.recursion.as_mut() {
+            recursion.generalized_parameters = discovered;
+        }
+        Ok(())
     }
 
     pub(in crate::source) fn start_course_of_values(
@@ -767,9 +878,50 @@ impl Context {
         }
 
         let f_type_closed = matcher::replace_expr_level_atoms(&f_type, &ordered_atoms, &renamed)?;
-        let f_value_closed = matcher::replace_expr_level_atoms(&f_value, &ordered_atoms, &renamed)?;
+        let mut f_value_closed =
+            matcher::replace_expr_level_atoms(&f_value, &ordered_atoms, &renamed)?;
         if f_type_closed.has_level_mvar() || f_value_closed.has_level_mvar() {
             return Ok(fallback());
+        }
+        // Mirror Lean 4's `abstractNestedProofs` on extracted `<fn>._f` functionals
+        // before admitting `<fn>._f`: nested `by omega` / `by simp` proofs inside a
+        // structurally recursive `brecOn` body would otherwise stay inline inside the
+        // `@[reducible]` functional and get re-walked on every recursive reduction step.
+        if self.allow_auxiliary_declarations {
+            let aux_before = self.auxiliary_declarations.len();
+            let saved_lctx = std::mem::take(&mut self.txn.lctx);
+            let saved_levels = std::mem::replace(&mut self.level_params, f_level_params.clone());
+            let need_aux_names = self
+                .aux_names
+                .as_ref()
+                .is_none_or(|aux| aux.prefix().to_display_string().starts_with("_fln"));
+            let saved_aux_names = need_aux_names.then(|| {
+                self.aux_names.replace(tactics::AuxNames::new(
+                    f_name.parent(),
+                    self.auxiliary_declarations_are_private(),
+                ))
+            });
+            let abstract_result =
+                self.abstract_nested_proofs_in_context(&mut f_value_closed, &f_type_closed);
+            self.txn.lctx = saved_lctx;
+            self.level_params = saved_levels;
+            if let Some(saved) = saved_aux_names {
+                self.aux_names = saved;
+            }
+            abstract_result?;
+            if let Some(mut env) = self
+                .private_decl_world
+                .as_ref()
+                .map(|(environment, _)| environment.clone())
+            {
+                let added: Vec<Declaration> = self.auxiliary_declarations[aux_before..].to_vec();
+                for aux_decl in added {
+                    env = self.admit_auxiliary_into_env(&env, aux_decl)?;
+                }
+                if let Some((environment, _)) = &mut self.private_decl_world {
+                    *environment = env;
+                }
+            }
         }
 
         let declaration = Declaration::Defn(DefinitionVal {
@@ -854,6 +1006,7 @@ impl Context {
             .iter()
             .map(|argument| self.instantiate(argument))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut generalize = Vec::new();
         for (position, parameter) in recursion.parameters.iter().enumerate() {
             self.tick()?;
             if position != recursion.decreasing
@@ -864,11 +1017,14 @@ impl Context {
                     None => true,
                 }
             {
-                return Err(error(RecursionError::GeneralizeParameter {
-                    owner: recursion.parameters[recursion.decreasing].id.clone(),
-                    position,
-                }));
+                generalize.push(position);
             }
+        }
+        if !generalize.is_empty() {
+            return Err(error(RecursionError::GeneralizeParameter {
+                owner: recursion.parameters[recursion.decreasing].id.clone(),
+                positions: generalize,
+            }));
         }
         let argument = self.instantiate(&arguments[recursion.decreasing])?;
         if self

@@ -111,6 +111,15 @@ impl<'c> PendingInstances<'c> {
 }
 
 impl crate::constraint::unify::PendingSynthesis for PendingInstances<'_> {
+    fn owns_postponed_proof(&self, goal: &MVarId) -> bool {
+        self.fault.is_none()
+            && self
+                .context
+                .postponed_tactics
+                .iter()
+                .any(|tactic| &tactic.id == goal)
+    }
+
     fn owns_pending(&self, goal: &MVarId) -> bool {
         self.fault.is_none()
             && (self.context.instance_goals.contains(goal)
@@ -219,6 +228,25 @@ impl Context {
         self.registry_cache
             .read(&self.txn.env)
             .map_err(registry_error)
+    }
+
+    /// Mirror `synthPendingImp` (`Lean/Meta/SynthInstance.lean:1382`):
+    /// a non-opaque implicit class binder (such as `{inst : Zero R}` in
+    /// `NeZero.out` or `{inst : Applicative f}` in
+    /// `LawfulApplicative.toLawfulFunctor`) can be synthesized on demand when a
+    /// projection on it blocks unification.
+    pub(super) fn register_pending_synth_hole(
+        &mut self,
+        hole: &Expr,
+        binder_type: &Expr,
+    ) -> Result<(), NatDefinitionElabError> {
+        if let ExprNode::MVar { id } = hole.node()
+            && let Some(class) = result_head(binder_type)
+            && self.instance_registry()?.is_class(&class)
+        {
+            self.pending_synth_holes.insert(id.clone());
+        }
+        Ok(())
     }
 
     /// Source and imported instances share one ordered index. Computing native

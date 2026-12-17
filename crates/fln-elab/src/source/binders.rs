@@ -525,6 +525,12 @@ impl Context {
                         current = body;
                         continue;
                     }
+                    if kind == &parser_kind(&["Term", "matrixNamedEq"])
+                        && let [_, _, _, body] = args.as_slice()
+                    {
+                        current = body;
+                        continue;
+                    }
                     if kind == &parser_kind(&["Term", "matchMatrix"])
                         && let [
                             _,

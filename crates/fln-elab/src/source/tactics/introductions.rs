@@ -169,7 +169,12 @@ impl Context {
             Some(syntax) => simple(syntax),
         };
         if let Some(name) = name {
+            // Mirror Lean 4's `evalIntro.introStep` (`Lean/Elab/Tactic/BuiltinTactic.lean:360-392`):
+            // `intro rfl` (and `intro (rfl : T)`) introduces the equality under a hygienic name,
+            // checks any type annotation, and immediately runs `substEq`.
+            let is_rfl = matches!(&name, Some(n) if *n == Name::from_components(["rfl"]));
             let name = match name {
+                Some(_) if is_rfl => self.fresh_name()?,
                 Some(name) => name,
                 None => self.fresh_name()?,
             };
@@ -202,6 +207,16 @@ impl Context {
                 self.txn.lctx = context.clone();
                 goal.lctx = context;
                 goal.introduced.last_mut().expect("introduced binder").type_ = annotation;
+            }
+            if is_rfl {
+                let local = goal
+                    .introduced
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| error(TacticError::MalformedScript))?;
+                let mut proof = frame(&goal);
+                self.substitute_rcases_equality(&mut proof, goal, &local.id)?;
+                return Ok(proof.work);
             }
             return Ok(vec![Work::Goal(goal)]);
         }

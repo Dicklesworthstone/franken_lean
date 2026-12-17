@@ -456,6 +456,9 @@ impl Context {
         if let Some(tag) = self.goal_tags.get(&parent.id).cloned() {
             self.goal_tags.insert(next.id.clone(), tag);
         }
+        if self.unnamed_fields.contains(&local.id) {
+            self.unnamed_fields.insert(id.clone());
+        }
         // The pin asserts the rewritten hypothesis and applies the new goal to its proof, which
         // `instantiateMVars` beta-reduces away when nothing reads it; so does this binding.
         self.discarded_lets.insert(id.clone());
@@ -482,7 +485,7 @@ impl Context {
         };
         let rules = self.rewrite_rules(args, close)?;
         if locations.all {
-            return self.rewrite_at_all(proof, initial, rules, locations.hypotheses, close);
+            return self.rewrite_at_all(proof, initial, rules, close);
         }
         let goal = self.rewrite_explicit_locations(proof, initial.clone(), rules, &locations)?;
         if !close || !self.rewrite_reflexivity(&goal)? {
@@ -511,14 +514,7 @@ impl Context {
         if locations.all {
             let start = goal.clone();
             return self.first_rule_term(proof, &terms, &equations, |cx, proof, term| {
-                cx.rewrite_rule_everywhere(
-                    proof,
-                    start.clone(),
-                    term,
-                    rule.reverse,
-                    &rule.occs,
-                    &locations.hypotheses,
-                )
+                cx.rewrite_rule_everywhere(proof, start.clone(), term, rule.reverse, &rule.occs)
             });
         }
         let mut single = VecDeque::with_capacity(1);
@@ -629,7 +625,21 @@ impl Context {
         expect_atom(keyword, "rwa", "rwa keyword")?;
         let rules = self.rewrite_rule_sequence(sequence)?;
         let boundary = proof.work.len();
-        let goal = self.rewrite_explicit_locations(proof, initial, rules, &locations)?;
+        let goal = if locations.all {
+            let mut goal = initial;
+            for rule in rules {
+                self.txn.lctx = goal.lctx.clone();
+                let equations = self.rewrite_rule_equations(rule.syntax)?;
+                let terms = self.rule_terms(rule.syntax, &equations);
+                let start = goal.clone();
+                goal = self.first_rule_term(proof, &terms, &equations, |cx, proof, term| {
+                    cx.rewrite_rule_everywhere(proof, start.clone(), term, rule.reverse, &rule.occs)
+                })?;
+            }
+            goal
+        } else {
+            self.rewrite_explicit_locations(proof, initial, rules, &locations)?
+        };
         self.txn.lctx = goal.lctx.clone();
         if !self.rewrite_reflexivity(&goal)? {
             let value = if single_hypothesis && let Some(name) = locations.hypotheses.first() {
@@ -757,7 +767,6 @@ impl Context {
         proof: &mut ProofState<'a>,
         initial: &ProofGoal,
         rules: VecDeque<RewriteRule<'a>>,
-        hypotheses: Vec<Name>,
         close: bool,
     ) -> Result<bool, NatDefinitionElabError> {
         let mut goal = initial.clone();
@@ -767,14 +776,7 @@ impl Context {
             let terms = self.rule_terms(rule.syntax, &equations);
             let start = goal.clone();
             goal = self.first_rule_term(proof, &terms, &equations, |cx, proof, term| {
-                cx.rewrite_rule_everywhere(
-                    proof,
-                    start.clone(),
-                    term,
-                    rule.reverse,
-                    &rule.occs,
-                    &hypotheses,
-                )
+                cx.rewrite_rule_everywhere(proof, start.clone(), term, rule.reverse, &rule.occs)
             })?;
         }
         if !close || !self.rewrite_reflexivity(&goal)? {
@@ -783,8 +785,10 @@ impl Context {
         Ok(true)
     }
 
-    /// One rule at every hypothesis that does not support it, then the target; it must
-    /// rewrite at least one of them.
+    /// One rule at the target and every non-implementation-detail hypothesis
+    /// (including inaccessible/hygienic locals from `split`/`cases`, matching
+    /// `Lean.Elab.Tactic.withLocation`), skipping hypotheses that support the rule;
+    /// at least one location must rewrite.
     fn rewrite_rule_everywhere<'a>(
         &mut self,
         proof: &mut ProofState<'a>,
@@ -792,7 +796,6 @@ impl Context {
         rule: RuleTerm<'_>,
         reverse: bool,
         occs: &RewriteOccs,
-        hypotheses: &[Name],
     ) -> Result<ProofGoal, NatDefinitionElabError> {
         {
             self.txn.lctx = goal.lctx.clone();
@@ -807,17 +810,83 @@ impl Context {
             self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
             let protected = inspected?;
             let mut changed = false;
-            for name in hypotheses {
-                self.tick()?;
+            // Mirror `Lean.Elab.Tactic.withLocation`: try target first, then live
+            // hypotheses in reverse context order by identity (so inaccessible
+            // locals like `h✝` from `split` and shadowed binders are rewritten).
+            {
                 self.txn.lctx = goal.lctx.clone();
-                let local = goal
-                    .lctx
-                    .find_by_user_name(name)
-                    .cloned()
-                    .ok_or_else(|| error(TacticError::RewriteLocation))?;
-                if protected.contains(&local.id) {
+                let mut trial = self.rewrite_trial();
+                let result: Result<_, NatDefinitionElabError> = (|| {
+                    let term = trial.located_rule(rule)?;
+                    trial.flush(false)?;
+                    let target = trial.instantiate(&goal.target)?;
+                    let Some(RewriteMatch {
+                        rule: term,
+                        occurrence,
+                        mut premises,
+                        pre_abstracted,
+                        ..
+                    }) = trial.instantiate_rewrite_rule_occs(
+                        term,
+                        &target,
+                        reverse,
+                        false,
+                        &[],
+                        occs,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    trial.settle_rewrite_postponed_tactics(&mut premises)?;
+                    let (next, value) = trial.rewrite_transport_with_template(
+                        &goal,
+                        term,
+                        &occurrence,
+                        reverse,
+                        true,
+                        pre_abstracted,
+                    )?;
+                    Ok(Some((next, value, premises)))
+                })();
+                self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+                match result {
+                    Ok(Some((next, value, premises))) => {
+                        *self = trial;
+                        proof.work.push(Work::Close(goal, value));
+                        proof
+                            .work
+                            .extend(premises.into_iter().rev().map(Work::Goal));
+                        goal = next;
+                        changed = true;
+                    }
+                    Ok(None) => {}
+                    Err(problem) if backtrack::recoverable(&problem) => {}
+                    Err(problem) => return Err(problem),
+                }
+            }
+            let internal = Name::from_components(["_fln_source"]);
+            let hypothesis_ids: Vec<FVarId> = goal
+                .lctx
+                .decls()
+                .iter()
+                .rev()
+                .filter(|local| {
+                    !self.is_matrix_hypothesis(local)
+                        && local.user_name.parent() != internal
+                        && (!local.user_name.is_anonymous()
+                            || self.unnamed_fields.contains(&local.id))
+                })
+                .map(|local| local.id.clone())
+                .collect();
+            for hyp_id in hypothesis_ids {
+                self.tick()?;
+                if protected.contains(&hyp_id) {
                     continue;
                 }
+                self.txn.lctx = goal.lctx.clone();
+                let Some(local) = goal.lctx.find(&hyp_id).cloned() else {
+                    continue;
+                };
                 let mut trial = self.rewrite_trial();
                 let result: Result<_, NatDefinitionElabError> = (|| {
                     let term = trial.located_rule(rule)?;
@@ -858,60 +927,20 @@ impl Context {
                     Ok(Some((next, parent, value, premises)))
                 })();
                 self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-                let Some((next, parent, value, premises)) = result? else {
-                    continue;
-                };
-                *self = trial;
-                proof.work.push(Work::Close(parent, value));
-                proof
-                    .work
-                    .extend(premises.into_iter().rev().map(Work::Goal));
-                goal = next;
-                changed = true;
-            }
-            self.txn.lctx = goal.lctx.clone();
-            let mut trial = self.rewrite_trial();
-            let result: Result<_, NatDefinitionElabError> = (|| {
-                let term = trial.located_rule(rule)?;
-                trial.flush(false)?;
-                let target = trial.instantiate(&goal.target)?;
-                let Some(RewriteMatch {
-                    rule: term,
-                    occurrence,
-                    mut premises,
-                    pre_abstracted,
-                    ..
-                }) = trial.instantiate_rewrite_rule_occs(
-                    term,
-                    &target,
-                    reverse,
-                    false,
-                    &[],
-                    occs,
-                )?
-                else {
-                    return Ok(None);
-                };
-                trial.settle_rewrite_postponed_tactics(&mut premises)?;
-                let (next, value) = trial.rewrite_transport_with_template(
-                    &goal,
-                    term,
-                    &occurrence,
-                    reverse,
-                    true,
-                    pre_abstracted,
-                )?;
-                Ok(Some((next, value, premises)))
-            })();
-            self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-            if let Some((next, value, premises)) = result? {
-                *self = trial;
-                proof.work.push(Work::Close(goal, value));
-                proof
-                    .work
-                    .extend(premises.into_iter().rev().map(Work::Goal));
-                goal = next;
-                changed = true;
+                match result {
+                    Ok(Some((next, parent, value, premises))) => {
+                        *self = trial;
+                        proof.work.push(Work::Close(parent, value));
+                        proof
+                            .work
+                            .extend(premises.into_iter().rev().map(Work::Goal));
+                        goal = next;
+                        changed = true;
+                    }
+                    Ok(None) => {}
+                    Err(problem) if backtrack::recoverable(&problem) => {}
+                    Err(problem) => return Err(problem),
+                }
             }
             if !changed {
                 return Err(error(TacticError::RewriteNoMatch));

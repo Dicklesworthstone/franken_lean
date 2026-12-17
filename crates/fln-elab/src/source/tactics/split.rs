@@ -33,6 +33,7 @@ use fln_env::constants::ConstantInfo;
 use std::collections::{HashMap, HashSet};
 mod matcher;
 mod matches;
+pub(in crate::source::tactics) use matcher::FunIndMatcherPlan;
 
 /// Reductions in one case: each eliminates one decided dictionary or `Bool`.
 const MAX_REDUCTIONS: usize = 256;

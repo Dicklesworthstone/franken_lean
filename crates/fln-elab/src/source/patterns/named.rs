@@ -3,13 +3,15 @@
 //! The pin's `Term.namedPattern` and `CollectPatternVars.collect` in
 //! Lean/Elab/PatternVar.lean retain an atomic alias as well as the payload.
 //! The payload still supplies constructor/literal decisions and every original
-//! row still needs a typing witness. This bounded lane has no named equality
-//! assumptions (`x@h:p`); those must not be silently discarded.
+//! row still needs a typing witness. For `x@h:p`, retain the equality name,
+//! alias and original pattern for the branch that introduces the proof.
 use super::*;
+
+type NamedPattern<'a> = (Name, Option<Name>, &'a Syntax);
 
 pub(in crate::source) fn parts(
     syntax: &Syntax,
-) -> Result<Option<(Name, &Syntax)>, NatDefinitionElabError> {
+) -> Result<Option<NamedPattern<'_>>, NatDefinitionElabError> {
     if syntax.kind() != Some(&parser_kind(&["Term", "namedPattern"])) {
         return Ok(None);
     }
@@ -21,8 +23,15 @@ pub(in crate::source) fn parts(
     )?;
     let name = matching::pattern_name(&args[0])?.ok_or_else(invalid)?;
     expect_atom(&args[1], "@", "named pattern separator")?;
-    expect_empty_null(&args[2], "named pattern equality assumption")?;
-    Ok(Some((name, &args[3])))
+    let eq_name = match expect_null_args(&args[2], "named pattern equality assumption")? {
+        [] => None,
+        [ident, colon] => {
+            expect_atom(colon, ":", "named pattern equality colon")?;
+            Some(matching::pattern_name(ident)?.ok_or_else(invalid)?)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(Some((name, eq_name, &args[3])))
 }
 
 pub(in crate::source) fn typed_pattern_parts(
@@ -89,10 +98,23 @@ impl Context {
             let column = row.patterns.first_mut().ok_or_else(invalid)?;
             loop {
                 match &arena[*column] {
-                    Pattern::Named { name, pattern } => {
+                    Pattern::Named {
+                        name,
+                        eq_name,
+                        pattern,
+                        pattern_syntax,
+                    } => {
                         self.tick()?;
                         row.bindings.push((name.clone(), subject.clone()));
                         row.named_pattern_columns.insert(subject.clone());
+                        if let Some(eq_name) = eq_name {
+                            self.matrix_equality_columns.insert(subject.clone());
+                            row.named_equalities.push((
+                                eq_name.clone(),
+                                name.clone(),
+                                *pattern_syntax,
+                            ));
+                        }
                         *column = *pattern;
                     }
                     Pattern::Typed { type_, pattern } => {
@@ -130,11 +152,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_complete_atomic_alias_without_an_equality_annotation_is_admitted() {
+    fn alias_and_optional_equality_require_complete_atomic_binders() {
         let x = identifier(Name::from_components(["x"]));
         let good = named(x.clone(), null(vec![]), wildcard());
         assert!(parts(&good).unwrap().is_some());
         assert!(parts(&wildcard()).unwrap().is_none());
+        let with_eq = named(
+            x.clone(),
+            null(vec![identifier(Name::from_components(["h"])), atom(":")]),
+            wildcard(),
+        );
+        assert!(matches!(
+            parts(&with_eq).unwrap(),
+            Some((ref alias, Some(ref eq), _))
+                if *alias == Name::from_components(["x"]) && *eq == Name::from_components(["h"])
+        ));
         for bad in [
             named(wildcard(), null(vec![]), wildcard()),
             named(
@@ -144,9 +176,10 @@ mod tests {
             ),
             named(
                 x.clone(),
-                null(vec![identifier(Name::from_components(["h"])), atom(":")]),
+                null(vec![identifier(Name::from_components(["h"]))]),
                 wildcard(),
             ),
+            named(x.clone(), null(vec![wildcard(), atom(":")]), wildcard()),
             Syntax::node(
                 parser_kind(&["Term", "namedPattern"]),
                 vec![x.clone(), atom("?"), null(vec![]), wildcard()],
@@ -169,7 +202,11 @@ mod tests {
                 for n in 0..2048 {
                     syntax = named(
                         identifier(Name::from_components([format!("alias{n}").as_str()])),
-                        null(vec![]),
+                        if n == 2047 {
+                            null(vec![identifier(Name::from_components(["h"])), atom(":")])
+                        } else {
+                            null(vec![])
+                        },
                         syntax,
                     );
                 }
@@ -187,6 +224,7 @@ mod tests {
                         bindings: vec![],
                         type_checks: vec![],
                         named_pattern_columns: HashSet::new(),
+                        named_equalities: Vec::new(),
                         body: &body,
                         witness: Name::anonymous(),
                     }],
@@ -200,6 +238,13 @@ mod tests {
                 ));
                 let aliases = &matrix.rows[0].bindings;
                 assert_eq!(aliases.len(), 2048);
+                let [(proof, alias, payload)] = matrix.rows[0].named_equalities.as_slice() else {
+                    panic!("one annotated alias must contribute exactly one equality");
+                };
+                assert_eq!(*proof, Name::from_components(["h"]));
+                assert_eq!(*alias, aliases[0].0);
+                let rhs = context.named_equality_rhs_syntax(payload).unwrap();
+                assert!(matches!(&rhs, Syntax::Ident { val, .. } if *val == aliases[1].0));
                 for (n, (name, receiver)) in aliases.iter().enumerate() {
                     assert_eq!(
                         *name,
@@ -243,6 +288,7 @@ mod tests {
                 bindings: vec![],
                 type_checks: vec![],
                 named_pattern_columns: HashSet::new(),
+                named_equalities: Vec::new(),
                 body: &body,
                 witness: Name::anonymous(),
             }],

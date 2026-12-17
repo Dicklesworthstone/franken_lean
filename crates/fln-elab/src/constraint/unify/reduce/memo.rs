@@ -182,7 +182,7 @@ fn same_demand(left: &Expr, right: &Expr, meter: &mut Meter<'_>) -> Result<bool,
 }
 
 impl DemandMemo {
-    fn find(
+    pub(super) fn find(
         &self,
         subject: &Expr,
         meter: &mut Meter<'_>,
@@ -264,20 +264,16 @@ impl Engine<'_> {
         locals: &LocalContext,
         transparency: UnificationTransparency,
         lazy_outer_delta: bool,
-        lazy_projection_delta: bool,
+        _lazy_projection_delta: bool,
         memo: &mut DemandMemo,
         continuations: &mut Vec<Continuation>,
     ) -> Result<(Expr, Vec<Expr>, bool), UnificationError> {
         if let Some((head, args)) = memo.find(&subject, &mut self.meter)? {
             return Ok((head, args, true));
         }
-        if let Some((head, args)) = self.lookup_ground_whnf_demand(
-            &subject,
-            locals,
-            transparency,
-            lazy_outer_delta,
-            lazy_projection_delta,
-        )? {
+        if let Some((head, args)) =
+            self.lookup_ground_whnf_demand(&subject, locals, transparency, lazy_outer_delta, false)?
+        {
             self.meter.tick()?;
             for _ in 0..args.len() {
                 self.meter.node()?;

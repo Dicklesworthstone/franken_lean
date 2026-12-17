@@ -1422,7 +1422,7 @@ impl Context {
     /// Contradiction from an explicit set of checked evidence. Empty matches
     /// pass only their discriminants and exposed constructor fields: the pin's
     /// matcher closure does not capture unrelated ambient hypotheses.
-    pub(super) fn contradict_evidence_goal(
+    pub(in crate::source) fn contradict_evidence_goal(
         &mut self,
         goal: ProofGoal,
         original: Vec<Typed>,

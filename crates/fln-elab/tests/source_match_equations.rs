@@ -120,8 +120,19 @@ fn invalid_evidence_and_unselected_branches_cannot_be_erased() {
 
 #[test]
 fn unsupported_matrix_annotations_are_not_silently_dropped() {
-    refused("def f (n : Nat) : Nat := match h : n with | Nat.zero => 0 | _ => 1");
-    refused("def f (n m : Nat) : Nat := match h : n, m with | Nat.zero, Nat.zero => 0 | _, _ => 1");
+    // Split matrix matches genuinely bind the discriminant equality annotation `h`.
+    accepted(
+        "def f (n : Nat) : Nat := match h : n with | Nat.zero => (let p : n = Nat.zero := h; 0) | _ => 1",
+    );
+    accepted(
+        "def f (n m : Nat) : Nat := match h : n, m with | Nat.zero, Nat.zero => (let p : n = Nat.zero := h; 0) | _, _ => 1",
+    );
+    // Negative controls: wrong equality type for `h` and unconsumed wildcard-only
+    // matrix annotations must still be refused rather than silently dropped.
+    refused(
+        "def bad (n : Nat) : Nat := match h : n with | Nat.zero => (let p : n = Nat.succ Nat.zero := h; 0) | _ => 1",
+    );
+    refused("def f (n : Nat) : Nat := match h : n with | _ => 1");
 }
 
 #[test]

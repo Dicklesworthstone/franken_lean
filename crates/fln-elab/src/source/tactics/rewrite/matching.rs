@@ -607,7 +607,7 @@ impl Context {
                     post_index,
                     failed_discharges
                         .as_mut()
-                        .map(|(map, scope)| (&mut **map, *scope)),
+                        .map(super::simplify::FailedDischargeCache::reborrow),
                 )?;
                 if let Some(value) = value {
                     self.txn
@@ -915,7 +915,7 @@ impl Context {
                     post_index,
                     failed_discharges
                         .as_mut()
-                        .map(|(map, scope)| (&mut **map, *scope)),
+                        .map(super::simplify::FailedDischargeCache::reborrow),
                 )?;
                 self.charge_rewrite_trial(&trial);
                 if let Some(matched) = found {
@@ -1091,7 +1091,7 @@ impl Context {
                     post_index,
                     failed_discharges
                         .as_mut()
-                        .map(|(map, scope)| (&mut **map, *scope)),
+                        .map(super::simplify::FailedDischargeCache::reborrow),
                 )?;
                 self.charge_rewrite_trial(&trial);
                 if let Some(matched) = found {
@@ -1171,42 +1171,71 @@ impl Context {
             let mut implicit_holes = Vec::new();
             // Rule elaboration has already inserted implicit arguments. They are
             // obligations too, even when equality transport later erases the rule.
-            rule.value = template.instantiate(&rule.value)?;
-            let mut pending = vec![&rule.value];
-            let mut visited = HashSet::new();
-            while let Some(term) = pending.pop() {
-                template.tick()?;
-                if !visited.insert(term.allocation_identity()) {
-                    continue;
+            if rule.value.has_expr_mvar() {
+                rule.value = template.instantiate(&rule.value)?;
+                if rule.value.has_expr_mvar() {
+                    let mut pending = vec![&rule.value];
+                    let mut visited = HashSet::new();
+                    while let Some(term) = pending.pop() {
+                        template.tick()?;
+                        if !visited.insert(term.allocation_identity()) {
+                            continue;
+                        }
+                        if let ExprNode::MVar { id } = term.node()
+                            && !template
+                                .well_founded
+                                .as_ref()
+                                .is_some_and(|wf| wf.is_transport(id))
+                            && !implicit_holes.contains(id)
+                        {
+                            implicit_holes.push(id.clone());
+                        }
+                        pending.extend(children(term).into_iter().rev().flatten());
+                    }
                 }
-                if let ExprNode::MVar { id } = term.node()
-                    && !implicit_holes.contains(id)
-                {
-                    implicit_holes.push(id.clone());
-                }
-                pending.extend(children(term).into_iter().rev().flatten());
             }
             let mut holes = Vec::new();
             let mut rule_instances = Vec::new();
             loop {
                 template.tick()?;
-                // The pin prepares simp theorems at reducible transparency without
-                // unfolding local lets. Preserve the final proposition's head too:
-                // unfolding Nat.lt here would hide it from the occurrence matcher.
-                rule.type_ = if inside_out {
-                    template.whnf_with_transparency(
-                        &rule.type_,
-                        UnificationTransparency::Abbreviations,
-                        false,
-                    )?
-                } else {
-                    template.whnf(&rule.type_)?
-                };
+                // A `ForallE` or `@Eq` head is already in WHNF at both reducible
+                // and default transparency; avoid entering `whnf` on every binder
+                // of every candidate simp theorem.
+                let already_whnf_forall = matches!(rule.type_.node(), ExprNode::ForallE { .. });
+                let already_eq = !already_whnf_forall && equality_target(&rule.type_).is_some();
+                if !already_whnf_forall && !already_eq {
+                    // The pin prepares simp theorems at reducible transparency without
+                    // unfolding local lets. Preserve the final proposition's head too:
+                    // unfolding Nat.lt here would hide it from the occurrence matcher.
+                    rule.type_ = if inside_out {
+                        template.whnf_with_transparency(
+                            &rule.type_,
+                            UnificationTransparency::Abbreviations,
+                            false,
+                        )?
+                    } else {
+                        template.whnf(&rule.type_)?
+                    };
+                }
+                if already_eq {
+                    break;
+                }
                 // A refutation is a rewrite of its proposition to False, not an
                 // implication whose antecedent simp must first prove. Stop before
                 // consuming that final proof binder; outer parameters still infer
                 // normally from the selected occurrence.
-                if inside_out && template.simp_negated_proposition(&rule.type_)?.is_some() {
+                let may_be_negated = match rule.type_.node() {
+                    ExprNode::ForallE { body, .. } => matches!(
+                        body.node(),
+                        ExprNode::Const { name, levels }
+                            if name == &Name::from_components(["False"]) && levels.is_empty()
+                    ),
+                    _ => true,
+                };
+                if inside_out
+                    && may_be_negated
+                    && template.simp_negated_proposition(&rule.type_)?.is_some()
+                {
                     break;
                 }
                 let ExprNode::ForallE {
@@ -1247,17 +1276,21 @@ impl Context {
                 self.charge_rewrite_trial(&template);
                 resolution?;
             }
-            let compiled = (|| {
-                let rule = template.equivalence_rewrite_rule(rule)?;
-                if inside_out {
-                    let rule = template.simp_proposition_rewrite_rule(rule, reverse)?;
-                    template.equivalence_rewrite_rule(rule)
-                } else {
-                    Ok(rule)
-                }
-            })();
-            self.charge_rewrite_trial(&template);
-            let rule = compiled?;
+            let rule = if equality_target(&rule.type_).is_some() {
+                rule
+            } else {
+                let compiled = (|| {
+                    let rule = template.equivalence_rewrite_rule(rule)?;
+                    if inside_out {
+                        let rule = template.simp_proposition_rewrite_rule(rule, reverse)?;
+                        template.equivalence_rewrite_rule(rule)
+                    } else {
+                        Ok(rule)
+                    }
+                })();
+                self.charge_rewrite_trial(&template);
+                compiled?
+            };
             let Some((_, alpha, lhs, rhs)) = equality_target(&rule.type_) else {
                 // An explicitly selected proposition proof can discharge another
                 // rule's premise without itself being an equality rewrite.
@@ -1271,22 +1304,7 @@ impl Context {
                 }
                 return Err(error(TacticError::ExpectedEquality));
             };
-            // `mkSimpTheoremKeys` marks the rule `perm` from its prepared sides (vendored
-            // `src/Lean/Meta/Tactic/Simp/SimpTheorems.lean:384-404`). Instantiating charges
-            // nothing here: every simp rule is prepared at every step.
-            let perm = inside_out
-                && {
-                    let left = template.txn.instantiate_expr(&lhs);
-                    let right = template.txn.instantiate_expr(&rhs);
-                    matches!((left, right), (Ok(left), Ok(right)) if template.simp_is_perm(&left, &right))
-                };
-            let pattern = if reverse { rhs } else { lhs };
-            // The pattern its holes open, as the pin's discrimination tree keys it.
-            let key_pattern = if inside_out {
-                template.txn.instantiate_expr(&pattern).ok()
-            } else {
-                None
-            };
+            let pattern = if reverse { rhs.clone() } else { lhs.clone() };
             if root_only {
                 // Dsimp's rule lookup is head-directed. A conversion-based
                 // occurrence match must not unfold a named pattern into an
@@ -1311,24 +1329,31 @@ impl Context {
                         _ => break,
                     }
                 }
-                let table = crate::reducibility::table(&template.txn.env).map_err(|error| {
-                    failure(SourceInferenceError::Unification(Box::new(
-                        UnificationError::Reducibility(error),
-                    )))
-                })?;
-                let reducible = |name: &Name| {
-                    super::simplify::simp_key_unfolds(&template.txn.env, &table, name)
-                };
-                let mismatch = match pattern_head.node() {
-                    ExprNode::Const { name, .. } => match target_head.node() {
-                        ExprNode::Const { name: actual, .. } if actual == name => false,
-                        ExprNode::Const { name: actual, .. } => {
-                            !reducible(name) && !reducible(actual)
+                let mismatch = match (pattern_head.node(), target_head.node()) {
+                    (ExprNode::Const { name, .. }, ExprNode::Const { name: actual, .. })
+                        if actual == name =>
+                    {
+                        false
+                    }
+                    (ExprNode::Const { name, .. }, other) => {
+                        let table =
+                            crate::reducibility::table(&template.txn.env).map_err(|error| {
+                                failure(SourceInferenceError::Unification(Box::new(
+                                    UnificationError::Reducibility(error),
+                                )))
+                            })?;
+                        let reducible = |n: &Name| {
+                            super::simplify::simp_key_unfolds(&template.txn.env, &table, n)
+                        };
+                        match other {
+                            ExprNode::Const { name: actual, .. } => {
+                                !reducible(name) && !reducible(actual)
+                            }
+                            _ => !reducible(name),
                         }
-                        _ => !reducible(name),
-                    },
-                    ExprNode::FVar { id } => !matches!(
-                        target_head.node(),
+                    }
+                    (ExprNode::FVar { id }, other) => !matches!(
+                        other,
                         ExprNode::FVar { id: actual }
                             if actual == id
                                 || (template.has_matrix_aliases()
@@ -1341,6 +1366,21 @@ impl Context {
                     return Ok(None);
                 }
             }
+            // `mkSimpTheoremKeys` marks the rule `perm` from its prepared sides (vendored
+            // `src/Lean/Meta/Tactic/Simp/SimpTheorems.lean:384-404`). Instantiating charges
+            // nothing here: every simp rule is prepared at every step.
+            let perm = inside_out
+                && {
+                    let left = template.txn.instantiate_expr(&lhs);
+                    let right = template.txn.instantiate_expr(&rhs);
+                    matches!((left, right), (Ok(left), Ok(right)) if template.simp_is_perm(&left, &right))
+                };
+            // The pattern its holes open, as the pin's discrimination tree keys it.
+            let key_pattern = if inside_out {
+                template.txn.instantiate_expr(&pattern).ok()
+            } else {
+                None
+            };
 
             self.charge_rewrite_trial(&template);
             if !inside_out {
@@ -1700,7 +1740,7 @@ impl Context {
                         post_index,
                         failed_discharges
                             .as_mut()
-                            .map(|(map, scope)| (&mut **map, *scope)),
+                            .map(super::simplify::FailedDischargeCache::reborrow),
                     )?
                 {
                     return Ok(None);
@@ -1847,12 +1887,14 @@ impl Context {
             })();
             self.charge_rewrite_trial(&trial);
             match attempt {
-                Ok(Some(rule)) => {
+                Ok(Some(mut rule)) => {
                     if let Some(saved) = saved_level_scope {
                         trial.txn.universes.restore_assignment_scope(saved);
                     }
                     trial.pending_synth_holes = self.pending_synth_holes.clone();
                     *self = trial;
+                    let lowered = self.instantiate(&rule.rule.value)?;
+                    rule.rule.value = self.lower_well_founded_call(&lowered)?;
                     return Ok(Some(rule));
                 }
                 Ok(None) => {}
@@ -2053,6 +2095,9 @@ impl Context {
         self.charge_rewrite_trial(&winning_trial);
         winning_trial.pending_synth_holes = self.pending_synth_holes.clone();
         *self = winning_trial;
+        let mut rule = rule;
+        let lowered = self.instantiate(&rule.value)?;
+        rule.value = self.lower_well_founded_call(&lowered)?;
         Ok(Some(RewriteMatch {
             rule,
             occurrence,

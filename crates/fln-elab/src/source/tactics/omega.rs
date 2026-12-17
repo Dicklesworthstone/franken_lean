@@ -25,10 +25,24 @@ pub(super) struct Comparison {
     pub(super) left: Expr,
     pub(super) right: Expr,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FactOrigin {
+    Goal,
+    Hypothesis,
+    Tautology,
+}
+impl FactOrigin {
+    fn is_goal(self) -> bool {
+        matches!(self, Self::Goal)
+    }
+    fn is_nontautological(self) -> bool {
+        !matches!(self, Self::Tautology)
+    }
+}
 #[derive(Clone)]
 struct Facts {
-    pending: VecDeque<(Expr, Expr, bool)>,
-    disjunctions: VecDeque<(Expr, Expr, Expr, bool)>,
+    pending: VecDeque<(Expr, Expr, FactOrigin)>,
+    disjunctions: VecDeque<(Expr, Expr, Expr, FactOrigin)>,
     processed: HashMap<Expr, Expr>,
     subtractions: HashSet<Expr>,
     /// `Fin.val n i` atoms whose bound `i < n` is already a fact.
@@ -41,9 +55,19 @@ struct Facts {
     to_nats: HashSet<Expr>,
     linear: Vec<(Expr, Expr)>,
     checked_linear_len: usize,
+    /// True once at least one linear row originating from the negated goal or a
+    /// context hypothesis (not purely an auto-emitted tautology) is in `linear`.
+    has_nontautological_linear: bool,
+    /// When true, skip emitting `max a 0` bounds/dichotomies for `Int.toNat a`
+    /// atoms while still emitting paired `Int.toNat_sub_toNat_neg` linear
+    /// identities (used for a lightweight fast-path pass before full fallback).
+    to_nat_lightweight: bool,
 }
 impl Facts {
-    fn new(pending: VecDeque<(Expr, Expr, bool)>) -> Self {
+    fn new_with_mode(
+        pending: VecDeque<(Expr, Expr, FactOrigin)>,
+        to_nat_lightweight: bool,
+    ) -> Self {
         Self {
             pending,
             disjunctions: VecDeque::new(),
@@ -55,16 +79,18 @@ impl Facts {
             to_nats: HashSet::new(),
             linear: Vec::new(),
             checked_linear_len: 0,
+            has_nontautological_linear: false,
+            to_nat_lightweight,
         }
     }
     fn push(&mut self, proposition: Expr, evidence: Expr) -> Result<(), NatDefinitionElabError> {
-        self.push_with_origin(proposition, evidence, false)
+        self.push_with_origin(proposition, evidence, FactOrigin::Tautology)
     }
     fn push_with_origin(
         &mut self,
         proposition: Expr,
         evidence: Expr,
-        from_goal: bool,
+        origin: FactOrigin,
     ) -> Result<(), NatDefinitionElabError> {
         let size = self.pending.len().saturating_add(self.processed.len());
         if size >= OmegaLimits::default().max_rows {
@@ -77,7 +103,27 @@ impl Facts {
         self.pending
             .try_reserve(1)
             .map_err(|_| resource(OmegaResource::Allocation, 0, 1))?;
-        self.pending.push_back((proposition, evidence, from_goal));
+        self.pending.push_back((proposition, evidence, origin));
+        Ok(())
+    }
+    fn push_front_with_origin(
+        &mut self,
+        proposition: Expr,
+        evidence: Expr,
+        origin: FactOrigin,
+    ) -> Result<(), NatDefinitionElabError> {
+        let size = self.pending.len().saturating_add(self.processed.len());
+        if size >= OmegaLimits::default().max_rows {
+            return Err(resource(
+                OmegaResource::Rows,
+                OmegaLimits::default().max_rows,
+                size + 1,
+            ));
+        }
+        self.pending
+            .try_reserve(1)
+            .map_err(|_| resource(OmegaResource::Allocation, 0, 1))?;
+        self.pending.push_front((proposition, evidence, origin));
         Ok(())
     }
 }
@@ -605,6 +651,23 @@ fn collect_additive_atoms(
                 stack.push((apply(constant("Int.ofNat"), [inner_nat]), sign));
                 continue;
             }
+            if let Some(a) = unary(&arg, "Int.toNat") {
+                let max_a_0 = apply(
+                    Expr::const_(Name::from_components(["Max", "max"]), vec![Level::zero()]),
+                    [
+                        constant("Int"),
+                        constant("Int.instMax"),
+                        a,
+                        integer(&BigInt::zero()),
+                    ],
+                );
+                if sign {
+                    pos.insert(max_a_0);
+                } else {
+                    neg.insert(max_a_0);
+                }
+                continue;
+            }
             let normalized = if let Some((sub_l, sub_r)) = normalize::nat_subtraction(&arg) {
                 apply(
                     constant("Int.ofNat"),
@@ -699,16 +762,16 @@ fn disjunction_priority(left: &Expr, right: &Expr, from_goal: bool, pol: &Linear
             .iter()
             .any(|atom| pol.strict_pos.contains(atom) || pol.strict_neg.contains(atom))
         {
-            return 1;
+            return 2;
         }
         if atoms.iter().any(|atom| pol.in_eq.contains(atom)) {
-            return 2;
+            return 3;
         }
         if atoms
             .iter()
             .any(|atom| pol.pos.contains(atom) || pol.neg.contains(atom))
         {
-            return 3;
+            return 4;
         }
         return 6;
     }
@@ -741,13 +804,13 @@ fn disjunction_priority(left: &Expr, right: &Expr, from_goal: bool, pol: &Linear
             && unary(&inner, "Int.natAbs").is_some()
         {
             if pol.strict_pos.contains(&c.left) || pol.strict_neg.contains(&c.left) {
-                return 2;
+                return 1;
             }
             if pol.in_eq.contains(&c.left) {
-                return 3;
+                return 2;
             }
             if pol.pos.contains(&c.left) || pol.neg.contains(&c.left) {
-                return 4;
+                return 3;
             }
             return 7;
         }
@@ -898,7 +961,7 @@ fn direct_refutation_lambda(prop: &Expr, processed: &HashMap<Expr, Expr>) -> Opt
     None
 }
 
-fn select_disjunction(facts: &mut Facts) -> (Expr, Expr, Expr, bool) {
+fn select_disjunction(facts: &mut Facts) -> (Expr, Expr, Expr, FactOrigin) {
     if facts.disjunctions.len() <= 1 {
         return facts
             .disjunctions
@@ -908,8 +971,8 @@ fn select_disjunction(facts: &mut Facts) -> (Expr, Expr, Expr, bool) {
     let pol = linear_polarity(&facts.linear);
     let mut best_index = 0;
     let mut best_score = u8::MAX;
-    for (index, (left, right, _, from_goal)) in facts.disjunctions.iter().enumerate() {
-        let score = disjunction_priority(left, right, *from_goal, &pol);
+    for (index, (left, right, _, origin)) in facts.disjunctions.iter().enumerate() {
+        let score = disjunction_priority(left, right, origin.is_goal(), &pol);
         if score < best_score {
             best_score = score;
             best_index = index;
@@ -1156,6 +1219,12 @@ fn omega_hyp_is_goal_focused(
     for helper in [
         Name::from_components(["Int", "natAbs"]),
         Name::from_components(["Int", "sign"]),
+    ] {
+        if hyp_consts.contains(&helper) && !goal_consts.contains(&helper) {
+            return false;
+        }
+    }
+    let div_mod_helpers = [
         Name::from_components(["HMod", "hMod"]),
         Name::from_components(["Int", "emod"]),
         Name::from_components(["Int", "tmod"]),
@@ -1164,12 +1233,9 @@ fn omega_hyp_is_goal_focused(
         Name::from_components(["Int", "ediv"]),
         Name::from_components(["Int", "tdiv"]),
         Name::from_components(["Int", "fdiv"]),
-    ] {
-        if hyp_consts.contains(&helper) && !goal_consts.contains(&helper) {
-            return false;
-        }
-    }
-    true
+    ];
+    let goal_has_div_mod = div_mod_helpers.iter().any(|h| goal_consts.contains(h));
+    goal_has_div_mod || !div_mod_helpers.iter().any(|h| hyp_consts.contains(h))
 }
 
 impl Context {
@@ -2142,21 +2208,58 @@ impl Context {
         if let Some(proof) = self.try_direct_nat_omega_proof(&goal.target, &pending)? {
             return self.close_proof_goal(goal, proof);
         }
+        // For goals mentioning `Int.toNat`, try a lightweight pass first that
+        // emits paired `Int.toNat_sub_toNat_neg` linear equalities without
+        // expanding every `Int.toNat` into `max a 0` bounds and dichotomies
+        // (falling back to the full pass when bounds or case splits are needed).
+        let mut goal_fvars = HashSet::new();
+        let mut goal_consts = HashSet::new();
+        let need_goal_analysis = !is_constant(&goal.target, "False")
+            || (!pending.is_empty() && !introduced_locals.is_empty());
+        if need_goal_analysis {
+            collect_fvars_and_consts(&goal.target, &mut goal_fvars, &mut goal_consts);
+            for (ty, _) in &introduced_locals {
+                collect_fvars_and_consts(ty, &mut goal_fvars, &mut goal_consts);
+            }
+        }
+        let focused_pending = if !pending.is_empty() && !goal_fvars.is_empty() {
+            let mut focused = VecDeque::new();
+            for (ty, proof) in &pending {
+                let is_introduced = introduced_locals
+                    .iter()
+                    .any(|(_, intro_proof)| intro_proof == proof);
+                if is_introduced || omega_hyp_is_goal_focused(ty, &goal_fvars, &goal_consts) {
+                    focused.push_back((ty.clone(), proof.clone()));
+                }
+            }
+            (focused.len() < pending.len()).then_some(focused)
+        } else {
+            None
+        };
+        if !is_constant(&goal.target, "False")
+            && goal_consts.contains(&Name::from_components(["Int", "toNat"]))
+        {
+            let light_facts = focused_pending.clone().unwrap_or_else(|| pending.clone());
+            match self.omega_proof_from_facts_configured(&goal.target, light_facts, 16, true) {
+                Ok(value) => return self.close_proof_goal(goal, value),
+                Err(NatDefinitionElabError::Inference(
+                    SourceInferenceError::Tactic(
+                        TacticError::ArithmeticNoContradiction | TacticError::ArithmeticUnsupported,
+                    )
+                    | SourceInferenceError::ArithmeticInconclusive(_),
+                )) => {}
+                Err(err) => return Err(err),
+            }
+        }
         // When the context carries unrelated hypotheses (e.g. auxiliary `div`/`mod`/
         // `natAbs`/`sign`/`Iff` facts from earlier proof steps), try solving first
         // with only the goal-relevant subset of hypotheses (those whose free
         // variables and non-linear helper constants are contained in the goal and
         // its introduced negation binders), falling back to the full context on
         // `ArithmeticNoContradiction` or fuel exhaustion.
-        if pending.len() > 2
+        if !pending.is_empty()
             && (!is_constant(&goal.target, "False") || !introduced_locals.is_empty())
         {
-            let mut goal_fvars = HashSet::new();
-            let mut goal_consts = HashSet::new();
-            collect_fvars_and_consts(&goal.target, &mut goal_fvars, &mut goal_consts);
-            for (ty, _) in &introduced_locals {
-                collect_fvars_and_consts(ty, &mut goal_fvars, &mut goal_consts);
-            }
             // For conditional arithmetic goals (e.g. `a/d + 1 = a/d + ite .. + ite ..`),
             // try proving the goal purely from itself + introduced binders first so
             // unrelated context hypotheses (`div`/`mod`/divisibility) do not bloat
@@ -2177,28 +2280,17 @@ impl Context {
                     Err(err) => return Err(err),
                 }
             }
-            if !goal_fvars.is_empty() {
-                let mut focused = VecDeque::new();
-                for (ty, proof) in &pending {
-                    let is_introduced = introduced_locals
-                        .iter()
-                        .any(|(_, intro_proof)| intro_proof == proof);
-                    if is_introduced || omega_hyp_is_goal_focused(ty, &goal_fvars, &goal_consts) {
-                        focused.push_back((ty.clone(), proof.clone()));
-                    }
-                }
-                if focused.len() < pending.len() {
-                    match self.omega_proof_from_facts_with_fuel(&goal.target, focused, 64) {
-                        Ok(value) => return self.close_proof_goal(goal, value),
-                        Err(NatDefinitionElabError::Inference(
-                            SourceInferenceError::Tactic(
-                                TacticError::ArithmeticNoContradiction
-                                | TacticError::ArithmeticUnsupported,
-                            )
-                            | SourceInferenceError::ArithmeticInconclusive(_),
-                        )) => {}
-                        Err(err) => return Err(err),
-                    }
+            if let Some(focused) = focused_pending {
+                match self.omega_proof_from_facts_with_fuel(&goal.target, focused, 64) {
+                    Ok(value) => return self.close_proof_goal(goal, value),
+                    Err(NatDefinitionElabError::Inference(
+                        SourceInferenceError::Tactic(
+                            TacticError::ArithmeticNoContradiction
+                            | TacticError::ArithmeticUnsupported,
+                        )
+                        | SourceInferenceError::ArithmeticInconclusive(_),
+                    )) => {}
+                    Err(err) => return Err(err),
                 }
             }
         }
@@ -2377,15 +2469,30 @@ impl Context {
         &mut self,
         target: &Expr,
         pending: VecDeque<(Expr, Expr)>,
-        mut fuel: usize,
+        fuel: usize,
     ) -> Result<Expr, NatDefinitionElabError> {
-        let mut tagged: VecDeque<(Expr, Expr, bool)> = pending
+        self.omega_proof_from_facts_configured(target, pending, fuel, false)
+    }
+
+    fn omega_proof_from_facts_configured(
+        &mut self,
+        target: &Expr,
+        pending: VecDeque<(Expr, Expr)>,
+        mut fuel: usize,
+        to_nat_lightweight: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut tagged: VecDeque<(Expr, Expr, FactOrigin)> = pending
             .into_iter()
-            .map(|(prop, proof)| (prop, proof, false))
+            .map(|(prop, proof)| (prop, proof, FactOrigin::Hypothesis))
             .collect();
         let mut decidable_cache = HashMap::new();
         let value = if is_constant(target, "False") {
-            self.omega_refute(Facts::new(tagged), &mut fuel, &mut decidable_cache, 0)?
+            self.omega_refute(
+                Facts::new_with_mode(tagged, to_nat_lightweight),
+                &mut fuel,
+                &mut decidable_cache,
+                0,
+            )?
         } else {
             let (dictionary, classical) =
                 self.omega_decidable_cached(target, &mut decidable_cache, true)?;
@@ -2401,8 +2508,13 @@ impl Context {
             // Put the negated goal first so goal atoms receive the lowest
             // coordinates in `Normalization` (shrinking used `LinearCombo`
             // vectors when unrelated hypotheses are also in context).
-            tagged.push_front((negative.clone(), Expr::fvar(id.clone()), true));
-            let result = self.omega_refute(Facts::new(tagged), &mut fuel, &mut decidable_cache, 0);
+            tagged.push_front((negative.clone(), Expr::fvar(id.clone()), FactOrigin::Goal));
+            let result = self.omega_refute(
+                Facts::new_with_mode(tagged, to_nat_lightweight),
+                &mut fuel,
+                &mut decidable_cache,
+                0,
+            );
             self.txn.lctx = saved;
             let body = result?
                 .abstract_fvar(&id, 0)
@@ -2431,6 +2543,7 @@ impl Context {
         let mut pending = vec![proposition.clone()];
         let mut visited = HashSet::new();
         let mut deferred_subtractions = Vec::new();
+        let mut deferred_to_nat_neg_bases = Vec::new();
         while let Some(value) = pending.pop() {
             self.tick()?;
             if !visited.insert(value.clone()) {
@@ -2765,9 +2878,9 @@ impl Context {
                     ));
                 }
             }
-            // The pin's `Frontend.lean:289`: `(a.toNat : Int) = max a 0` via `Int.toNat_eq_max`,
-            // then scan `max a 0` so `omega_conditional_parts` emits both its non-branching
-            // bounds and its branch dichotomy.
+            // The pin's `Frontend.lean:289`: `normalize.rs` rewrites `(a.toNat : Int)`
+            // directly to `max a 0` via `Int.toNat_eq_max`; scan `max a 0` here so
+            // `omega_conditional_parts` emits its non-branching bounds and dichotomy.
             if !value.has_loose_bvars()
                 && let Some(a) = unary(&value, "Int.toNat")
                 && self
@@ -2780,21 +2893,47 @@ impl Context {
                     .contains(&Name::from_components(["Int", "instMax"]))
                 && facts.to_nats.insert(a.clone())
             {
-                let max_a_0 = apply(
-                    Expr::const_(Name::from_components(["Max", "max"]), vec![Level::zero()]),
-                    [
-                        constant("Int"),
-                        constant("Int.instMax"),
-                        a.clone(),
-                        integer(&BigInt::zero()),
-                    ],
-                );
-                let cast_to_nat = apply(constant("Int.ofNat"), [value.clone()]);
-                facts.push(
-                    replay::equation(constant("Int"), cast_to_nat, max_a_0.clone()),
-                    apply(constant("Int.toNat_eq_max"), [a]),
-                )?;
-                pending.push(max_a_0);
+                if !facts.to_nat_lightweight {
+                    let max_a_0 = apply(
+                        Expr::const_(Name::from_components(["Max", "max"]), vec![Level::zero()]),
+                        [
+                            constant("Int"),
+                            constant("Int.instMax"),
+                            a.clone(),
+                            integer(&BigInt::zero()),
+                        ],
+                    );
+                    pending.push(max_a_0);
+                }
+                // When both `base.toNat` and `(-base).toNat` appear in the same goal
+                // (e.g. `toRat_mul` with 6 `.toNat` terms), add the non-branching
+                // linear identity `Int.toNat_sub_toNat_neg base : ↑base.toNat - ↑(-base).toNat = base`
+                // so the linear solver discharges paired casts without 2^k case splits.
+                let neg_base = unary(&a, "Int.neg").or_else(|| {
+                    let (head, args) = application(&a)?;
+                    (head == Name::from_components(["Neg", "neg"])
+                        && args.len() == 3
+                        && is_constant(&args[0], "Int")
+                        && is_constant(&args[1], "Int.instNegInt"))
+                    .then(|| args[2].clone())
+                });
+                if let Some(base) = neg_base
+                    && facts.to_nats.contains(&base)
+                {
+                    deferred_to_nat_neg_bases.push(base);
+                } else {
+                    let neg_a = apply(
+                        Expr::const_(Name::from_components(["Neg", "neg"]), vec![Level::zero()]),
+                        [constant("Int"), constant("Int.instNegInt"), a.clone()],
+                    );
+                    if facts.to_nats.contains(&neg_a)
+                        || facts
+                            .to_nats
+                            .contains(&apply(constant("Int.neg"), [a.clone()]))
+                    {
+                        deferred_to_nat_neg_bases.push(a);
+                    }
+                }
             }
             // The pin's `analyzeAtom` (vendored `Lean/Elab/Tactic/Omega/OmegaM.lean:178-179`): a
             // `Fin.val n i` atom brings its bound `↑i < n`, `Fin.isLt n i`.
@@ -2843,6 +2982,32 @@ impl Context {
                 _ => {}
             }
         }
+        // Emit paired `Int.toNat_sub_toNat_neg` linear identities before
+        // dichotomies so `↑n.toNat - ↑(-n).toNat = n` resolves paired casts
+        // without branching. Match both `Thm` and proof-erased module-imported
+        // `Axiom` signatures (`info.constant_val().type_`).
+        if !deferred_to_nat_neg_bases.is_empty()
+            && let Some(info) = self
+                .txn
+                .env
+                .find(&Name::from_components(["Int", "toNat_sub_toNat_neg"]))
+                .cloned()
+            && matches!(info, ConstantInfo::Thm(_) | ConstantInfo::Axiom(_))
+            && info.constant_val().level_params.is_empty()
+            && let ExprNode::ForallE { body, .. } = info.constant_val().type_.node()
+        {
+            let mut emitted = HashSet::new();
+            for base in deferred_to_nat_neg_bases {
+                if emitted.insert(base.clone()) {
+                    let proposition = self.substitute(body, &base)?;
+                    facts.push_front_with_origin(
+                        proposition,
+                        apply(constant("Int.toNat_sub_toNat_neg"), [base]),
+                        FactOrigin::Tautology,
+                    )?;
+                }
+            }
+        }
         // Enqueue `Nat.sub` dichotomies after `min`/`max`/`ite` conditionals so
         // conditional identities collapse equal subterms before case-splitting
         // truncated subtractions.
@@ -2856,6 +3021,7 @@ impl Context {
         &mut self,
         mut c: Comparison,
         mut proof: Expr,
+        origin: FactOrigin,
         facts: &mut Facts,
     ) -> Result<(), NatDefinitionElabError> {
         if c.natural {
@@ -2887,6 +3053,9 @@ impl Context {
             ));
         }
         facts.linear.push((term, proof));
+        if origin.is_nontautological() {
+            facts.has_nontautological_linear = true;
+        }
         Ok(())
     }
 
@@ -2894,11 +3063,11 @@ impl Context {
         &mut self,
         c: Comparison,
         proof: Expr,
-        from_goal: bool,
+        origin: FactOrigin,
         facts: &mut Facts,
     ) -> Result<(), NatDefinitionElabError> {
         match c.relation {
-            Relation::Le | Relation::Lt => self.omega_linear_fact(c, proof, facts),
+            Relation::Le | Relation::Lt => self.omega_linear_fact(c, proof, origin, facts),
             Relation::Eq => {
                 let symmetric = apply(
                     Expr::const_(Name::from_components(["Eq", "symm"]), vec![Level::one()]),
@@ -2927,12 +3096,61 @@ impl Context {
                             right,
                         },
                         evidence,
+                        origin,
                         facts,
                     )?;
                 }
                 Ok(())
             }
             Relation::Ne => {
+                // Over `Nat`, `a ≠ 0` (and `0 ≠ a`) is directly `0 < a` via
+                // `Nat.pos_of_ne_zero`, avoiding a spurious `a < 0 ∨ 0 < a` split.
+                if c.natural
+                    && self
+                        .txn
+                        .env
+                        .contains(&Name::from_components(["Nat", "pos_of_ne_zero"]))
+                {
+                    if small_numeral(&c.right) == Some(0) {
+                        let evidence =
+                            apply(constant("Nat.pos_of_ne_zero"), [c.left.clone(), proof]);
+                        return self.omega_linear_fact(
+                            Comparison {
+                                relation: Relation::Lt,
+                                natural: true,
+                                left: standard_zero(true),
+                                right: c.left,
+                            },
+                            evidence,
+                            origin,
+                            facts,
+                        );
+                    }
+                    if small_numeral(&c.left) == Some(0)
+                        && self
+                            .txn
+                            .env
+                            .contains(&Name::from_components(["Ne", "symm"]))
+                    {
+                        let symm = apply(
+                            Expr::const_(Name::from_components(["Ne", "symm"]), vec![Level::one()]),
+                            [constant("Nat"), c.left, c.right.clone(), proof],
+                        );
+                        let evidence =
+                            apply(constant("Nat.pos_of_ne_zero"), [c.right.clone(), symm]);
+                        return self.omega_linear_fact(
+                            Comparison {
+                                relation: Relation::Lt,
+                                natural: true,
+                                left: standard_zero(true),
+                                right: c.right,
+                            },
+                            evidence,
+                            origin,
+                            facts,
+                        );
+                    }
+                }
                 let first = Comparison {
                     relation: Relation::Lt,
                     ..c.clone()
@@ -2953,7 +3171,7 @@ impl Context {
                         }),
                         [c.left, c.right, proof],
                     ),
-                    from_goal,
+                    origin,
                 )
             }
         }
@@ -2963,7 +3181,7 @@ impl Context {
         &mut self,
         mut c: Comparison,
         proof: Expr,
-        from_goal: bool,
+        origin: FactOrigin,
         facts: &mut Facts,
         decidable_cache: &mut HashMap<Expr, (Expr, bool)>,
         branch_depth: usize,
@@ -2971,7 +3189,7 @@ impl Context {
         match c.relation {
             Relation::Eq => {
                 c.relation = Relation::Ne;
-                self.omega_comparison_fact(c, proof, from_goal, facts)
+                self.omega_comparison_fact(c, proof, origin, facts)
             }
             Relation::Ne => {
                 c.relation = Relation::Eq;
@@ -2984,7 +3202,7 @@ impl Context {
                         constant("Decidable.of_not_not"),
                         [equality, dictionary, proof],
                     ),
-                    from_goal,
+                    origin,
                     facts,
                 )
             }
@@ -3002,7 +3220,7 @@ impl Context {
                     Relation::Le
                 };
                 std::mem::swap(&mut c.left, &mut c.right);
-                self.omega_linear_fact(c, evidence, facts)
+                self.omega_linear_fact(c, evidence, origin, facts)
             }
         }
     }
@@ -3011,7 +3229,7 @@ impl Context {
         &mut self,
         mut facts: Facts,
         proposition: Expr,
-        from_goal: bool,
+        origin: FactOrigin,
         fuel: &mut usize,
         decidable_cache: &mut HashMap<Expr, (Expr, bool)>,
         branch_depth: usize,
@@ -3025,7 +3243,7 @@ impl Context {
             BinderInfo::Default,
         );
         let result = (|| {
-            facts.push_with_origin(proposition.clone(), Expr::fvar(id.clone()), from_goal)?;
+            facts.push_with_origin(proposition.clone(), Expr::fvar(id.clone()), origin)?;
             self.omega_refute(facts, fuel, decidable_cache, branch_depth + 1)
         })();
         self.txn.lctx = saved;
@@ -3047,7 +3265,7 @@ impl Context {
             return Err(resource(OmegaResource::Rows, 256, 257));
         }
         *fuel -= 1;
-        while let Some((proposition, proof, from_goal)) = facts.pending.pop_front() {
+        while let Some((proposition, proof, origin)) = facts.pending.pop_front() {
             self.tick()?;
             let proposition = self.omega_proposition(&proposition)?;
             if is_direct_arithmetic_atom(&proposition) {
@@ -3071,7 +3289,7 @@ impl Context {
             facts.processed.insert(proposition.clone(), proof.clone());
             self.omega_scan_subtractions(&proposition, &mut facts)?;
             if let Some(c) = comparison(&proposition) {
-                self.omega_comparison_fact(c, proof, from_goal, &mut facts)?;
+                self.omega_comparison_fact(c, proof, origin, &mut facts)?;
                 continue;
             }
             if let Some((natural, k, x)) = dvd_expression(&proposition) {
@@ -3090,7 +3308,7 @@ impl Context {
                     facts.push_with_origin(
                         eq_zero,
                         apply(Expr::const_(lemma, Vec::new()), [k, x, proof]),
-                        from_goal,
+                        origin,
                     )?;
                     continue;
                 }
@@ -3102,12 +3320,12 @@ impl Context {
                         constant("And.left"),
                         [left.clone(), right.clone(), proof.clone()],
                     ),
-                    from_goal,
+                    origin,
                 )?;
                 facts.push_with_origin(
                     right.clone(),
                     apply(constant("And.right"), [left, right, proof]),
-                    from_goal,
+                    origin,
                 )?;
                 continue;
             }
@@ -3116,14 +3334,11 @@ impl Context {
                 // `pending` have been extracted into `linear`. Goal-derived and
                 // atomic comparison dichotomies go to the front so tie-breaking
                 // favors them over unrelated compound disjunctions.
-                if from_goal || (comparison(&left).is_some() && comparison(&right).is_some()) {
-                    facts
-                        .disjunctions
-                        .push_front((left, right, proof, from_goal));
+                if origin.is_goal() || (comparison(&left).is_some() && comparison(&right).is_some())
+                {
+                    facts.disjunctions.push_front((left, right, proof, origin));
                 } else {
-                    facts
-                        .disjunctions
-                        .push_back((left, right, proof, from_goal));
+                    facts.disjunctions.push_back((left, right, proof, origin));
                 }
                 continue;
             }
@@ -3133,7 +3348,7 @@ impl Context {
                     self.omega_negative_comparison(
                         c,
                         proof,
-                        from_goal,
+                        origin,
                         &mut facts,
                         decidable_cache,
                         branch_depth,
@@ -3167,7 +3382,7 @@ impl Context {
                         facts.push_with_origin(
                             derived,
                             apply(Expr::const_(lemma, Vec::new()), [k, x, proof]),
-                            from_goal,
+                            origin,
                         )?;
                         continue;
                     }
@@ -3181,7 +3396,7 @@ impl Context {
                             constant("Decidable.of_not_not"),
                             [positive, dictionary, proof],
                         ),
-                        from_goal,
+                        origin,
                     )?;
                     continue;
                 }
@@ -3192,7 +3407,7 @@ impl Context {
                             constant("Lean.Omega.and_not_not_of_not_or"),
                             [left, right, proof],
                         ),
-                        from_goal,
+                        origin,
                     )?;
                     continue;
                 }
@@ -3207,7 +3422,7 @@ impl Context {
                             constant("Lean.Omega.Decidable.or_not_not_of_not_and"),
                             [left, right, dl, dr, proof],
                         ),
-                        from_goal,
+                        origin,
                     )?;
                     continue;
                 }
@@ -3225,7 +3440,7 @@ impl Context {
                             constant("Lean.Omega.Decidable.and_not_or_not_and_of_not_iff"),
                             [left, right, dl, dr, proof],
                         ),
-                        from_goal,
+                        origin,
                     )?;
                     continue;
                 }
@@ -3241,7 +3456,7 @@ impl Context {
                         [left.clone(), right, dictionary, proof],
                     );
                     // In `¬(P → Q)`, `P` is a hypothesis (antecedent) while `¬Q`
-                    // is the negated conclusion; keep `from_goal` only on `¬Q` so
+                    // is the negated conclusion; keep `Goal` only on `¬Q` so
                     // unrelated antecedent inequalities (e.g. `c ≠ 0`) do not
                     // pre-empt active conclusion or `ite` splits.
                     facts.push_with_origin(
@@ -3250,12 +3465,12 @@ impl Context {
                             constant("And.left"),
                             [left.clone(), not_right.clone(), pair_proof.clone()],
                         ),
-                        false,
+                        FactOrigin::Hypothesis,
                     )?;
                     facts.push_with_origin(
                         not_right.clone(),
                         apply(constant("And.right"), [left, not_right, pair_proof]),
-                        from_goal,
+                        origin,
                     )?;
                 }
                 continue;
@@ -3277,7 +3492,7 @@ impl Context {
                     facts.push_with_origin(
                         right.clone(),
                         apply(constant("Iff.mp"), [left, right, proof, h_left]),
-                        from_goal,
+                        origin,
                     )?;
                     continue;
                 }
@@ -3291,7 +3506,7 @@ impl Context {
                     facts.push_with_origin(
                         left.clone(),
                         apply(constant("Iff.mpr"), [left, right, proof, h_right]),
-                        from_goal,
+                        origin,
                     )?;
                     continue;
                 }
@@ -3314,7 +3529,7 @@ impl Context {
                         Expr::app(h_not_left, to_left),
                         BinderInfo::Default,
                     );
-                    facts.push_with_origin(not(right), not_right_proof, from_goal)?;
+                    facts.push_with_origin(not(right), not_right_proof, origin)?;
                     continue;
                 }
                 if right_arith
@@ -3336,7 +3551,7 @@ impl Context {
                         Expr::app(h_not_right, to_right),
                         BinderInfo::Default,
                     );
-                    facts.push_with_origin(not(left), not_left_proof, from_goal)?;
+                    facts.push_with_origin(not(left), not_left_proof, origin)?;
                     continue;
                 }
                 facts.push_with_origin(
@@ -3348,7 +3563,7 @@ impl Context {
                         constant("Lean.Omega.Decidable.and_or_not_and_not_of_iff"),
                         [left, right, dictionary, proof],
                     ),
-                    from_goal,
+                    origin,
                 )?;
                 continue;
             }
@@ -3365,7 +3580,7 @@ impl Context {
                         .get(&left_norm)
                         .or_else(|| facts.processed.get(&left))
                 {
-                    facts.push_with_origin(right, Expr::app(proof, h_left.clone()), from_goal)?;
+                    facts.push_with_origin(right, Expr::app(proof, h_left.clone()), origin)?;
                     continue;
                 }
                 let right_norm = self.omega_proposition(&right)?;
@@ -3384,7 +3599,7 @@ impl Context {
                         Expr::app(h_not_right, Expr::app(proof, bvar0)),
                         BinderInfo::Default,
                     );
-                    facts.push_with_origin(not(left), not_left_proof, from_goal)?;
+                    facts.push_with_origin(not(left), not_left_proof, origin)?;
                     continue;
                 }
                 facts.push_with_origin(
@@ -3393,7 +3608,7 @@ impl Context {
                         constant("Decidable.not_or_of_imp"),
                         [left, right, dictionary, proof],
                     ),
-                    from_goal,
+                    origin,
                 )?;
             }
         }
@@ -3420,8 +3635,10 @@ impl Context {
         }
         // Check linear arithmetic before unit-propagating irrelevant disjunctions
         // (such as an unused `Iff` hypothesis), so already-unsat goals close
-        // without pulling unrelated atoms into the solver.
-        if facts.linear.len() > facts.checked_linear_len {
+        // without pulling unrelated atoms into the solver. Skip when `linear`
+        // contains only auto-emitted tautologies (provably satisfiable before
+        // splitting the negated goal equality `A < B ∨ B < A`).
+        if facts.has_nontautological_linear && facts.linear.len() > facts.checked_linear_len {
             facts.checked_linear_len = facts.linear.len();
             match self.omega_contradiction(facts.linear.clone()) {
                 Ok(proof) => return Ok(proof),
@@ -3439,14 +3656,14 @@ impl Context {
             let refute_right = direct_refutation_lambda(right, &facts.processed);
             match (refute_left, refute_right) {
                 (Some(rl), None) => {
-                    let (left, right, proof, from_goal) = facts
+                    let (left, right, proof, origin) = facts
                         .disjunctions
                         .remove(index)
                         .expect("unit disjunction index in bounds");
                     let second = self.omega_branch(
                         facts,
                         right.clone(),
-                        from_goal,
+                        origin,
                         fuel,
                         decidable_cache,
                         branch_depth,
@@ -3457,14 +3674,14 @@ impl Context {
                     ));
                 }
                 (None, Some(rr)) => {
-                    let (left, right, proof, from_goal) = facts
+                    let (left, right, proof, origin) = facts
                         .disjunctions
                         .remove(index)
                         .expect("unit disjunction index in bounds");
                     let first = self.omega_branch(
                         facts,
                         left.clone(),
-                        from_goal,
+                        origin,
                         fuel,
                         decidable_cache,
                         branch_depth,
@@ -3477,13 +3694,13 @@ impl Context {
                 _ => {}
             }
         }
-        let (left, right, proof, from_goal) = select_disjunction(&mut facts);
+        let (left, right, proof, origin) = select_disjunction(&mut facts);
         // Both branches inherit the processed original and all generated
         // dichotomies, so this disjunction cannot regenerate itself.
         let first = self.omega_branch(
             facts.clone(),
             left.clone(),
-            from_goal,
+            origin,
             fuel,
             decidable_cache,
             branch_depth,
@@ -3491,7 +3708,7 @@ impl Context {
         let second = self.omega_branch(
             facts,
             right.clone(),
-            from_goal,
+            origin,
             fuel,
             decidable_cache,
             branch_depth,

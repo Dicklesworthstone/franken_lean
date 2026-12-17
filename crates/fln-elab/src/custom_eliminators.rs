@@ -430,9 +430,18 @@ fn extract_with_binders(
     let info = env
         .find(elim_name)
         .ok_or_else(|| CustomEliminatorError::UnknownDeclaration(elim_name.clone()))?;
+    extract_type_with_binders(env, elim_name, &info.constant_val().type_, remaining)
+}
+
+fn extract_type_with_binders(
+    env: &Environment,
+    elim_name: &Name,
+    raw_type: &Expr,
+    remaining: &mut usize,
+) -> Result<(ElimInfo, Vec<Binder>), CustomEliminatorError> {
     let invalid = || CustomEliminatorError::InvalidEliminator(elim_name.clone());
-    scan(&info.constant_val().type_, remaining)?;
-    let (mut binders, result) = telescope(env, elim_name, &info.constant_val().type_, remaining)?;
+    scan(raw_type, remaining)?;
+    let (mut binders, result) = telescope(env, elim_name, raw_type, remaining)?;
     let (motive_head, motive_args) = app_spine(&result, remaining)?;
     let ExprNode::BVar { idx: motive_idx } = motive_head.node() else {
         return Err(invalid());
@@ -512,6 +521,18 @@ pub fn extract_elim_info(
 ) -> Result<ElimInfo, CustomEliminatorError> {
     let mut remaining = MAX_VALIDATION_STEPS;
     let (info, _) = extract_with_binders(env, elim_name, &mut remaining)?;
+    Ok(info)
+}
+
+/// Extract [`ElimInfo`] for an already partially-applied eliminator expression's
+/// type (mirrors `Lean.Meta.getElimExprInfo`, `Lean/Meta/Tactic/ElimInfo.lean`).
+pub fn extract_elim_info_from_type(
+    env: &Environment,
+    elim_name: &Name,
+    elim_type: &Expr,
+) -> Result<ElimInfo, CustomEliminatorError> {
+    let mut remaining = MAX_VALIDATION_STEPS;
+    let (info, _) = extract_type_with_binders(env, elim_name, elim_type, &mut remaining)?;
     Ok(info)
 }
 

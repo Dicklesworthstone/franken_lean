@@ -223,7 +223,11 @@ impl Context {
             super::Suffix::Def
         };
         let saved = std::mem::take(&mut self.txn.lctx);
+        let saved_reductions = self.simp_reductions.take();
+        let saved_active = self.simp_active_reductions.take();
         let result = self.structural_unfold(definition, companion, suffix);
+        self.simp_reductions = saved_reductions;
+        self.simp_active_reductions = saved_active;
         self.txn.lctx = saved;
         let declarations = result?;
         let params = &definition.base.level_params;
@@ -1008,6 +1012,9 @@ impl Context {
             return Ok(Some(proof));
         }
         let unfolded = self.unfold_head(lhs)?;
+        if let Some(proof) = self.prove_from_empty_eliminator(&unfolded, &goal)? {
+            return Ok(Some(proof));
+        }
         let stuck = self.stuck(&unfolded)?;
         match stuck {
             Some(Stuck::Variable(id)) => {
@@ -1016,8 +1023,86 @@ impl Context {
             Some(Stuck::Comparison(comparison)) => {
                 self.split_comparison(&comparison, &unfolded, rhs, hypotheses, level_params, depth)
             }
-            None => Ok(None),
+            None => {
+                let unfolded_rhs = self.unfold_head(rhs)?;
+                self.prove_from_empty_eliminator(&unfolded_rhs, &goal)
+            }
         }
+    }
+
+    /// When a branch reduces to an elimination of a 0-constructor inductive (e.g.
+    /// `False.rec` from an impossible-branch `absurd`/`False.elim`), reuse that
+    /// exact witness to discharge `goal` directly without needing the two sides'
+    /// `False.rec` motives to be definitionally identical.
+    fn prove_from_empty_eliminator(
+        &mut self,
+        term: &Expr,
+        goal: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut current = term.clone();
+        for _ in 0..MAX_DEPTH {
+            self.tick()?;
+            let (head, args) = spine(&current);
+            if let ExprNode::Proj { expr, .. } = head.node() {
+                current = self.whnf(expr)?;
+                continue;
+            }
+            let ExprNode::Const { name, levels } = head.node() else {
+                return Ok(None);
+            };
+            let Some(ConstantInfo::Rec(recursor)) = self.txn.env.find(name).cloned() else {
+                return Ok(None);
+            };
+            let num_params = recursor.num_params as usize;
+            let num_motives = recursor.num_motives as usize;
+            let num_minors = recursor.num_minors as usize;
+            let num_indices = recursor.num_indices as usize;
+            let major_idx = num_params + num_motives + num_minors + num_indices;
+            let Some(major) = args.get(major_idx) else {
+                return Ok(None);
+            };
+            if recursor.rules.is_empty() && num_motives == 1 && num_indices == 0 {
+                let Some(ind_name) = recursor.all.first() else {
+                    return Ok(None);
+                };
+                let Some(ConstantInfo::Induct(ind)) = self.txn.env.find(ind_name).cloned() else {
+                    return Ok(None);
+                };
+                if levels.len() != recursor.base.level_params.len() {
+                    return Ok(None);
+                }
+                let mut new_levels = levels.clone();
+                if recursor.base.level_params.len() == ind.base.level_params.len() + 1 {
+                    new_levels[0] = Level::zero();
+                } else if recursor.base.level_params.len() != ind.base.level_params.len() {
+                    return Ok(None);
+                }
+                let major_ty = match args[num_params].node() {
+                    ExprNode::Lam { binder_type, .. } => binder_type.clone(),
+                    _ => {
+                        let Some(ty) = self.known_type(major)? else {
+                            return Ok(None);
+                        };
+                        ty
+                    }
+                };
+                let new_motive = Expr::lam(
+                    Name::anonymous(),
+                    major_ty,
+                    goal.clone(),
+                    BinderInfo::Default,
+                );
+                return Ok(Some(app_n(
+                    Expr::const_(name.clone(), new_levels),
+                    args[..num_params]
+                        .iter()
+                        .cloned()
+                        .chain([new_motive, major.clone()]),
+                )));
+            }
+            current = self.whnf(major)?;
+        }
+        Ok(None)
     }
 
     /// `term` in weak head normal form, its head definition unfolded once by delta even where

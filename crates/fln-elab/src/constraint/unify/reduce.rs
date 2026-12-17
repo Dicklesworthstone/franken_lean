@@ -210,6 +210,7 @@ impl Engine<'_> {
                         idx,
                         expr,
                     } if self.budget.proj => {
+                        let at_outer_proj = continuations.is_empty();
                         continuations.push(Continuation::Projection {
                             structure: struct_name.clone(),
                             index: *idx,
@@ -218,9 +219,15 @@ impl Engine<'_> {
                             transparency,
                         });
                         // `whnfCoreAtDefEq` uses `yesWithDeltaI`: preserve
-                        // ordinary receiver definitions until projection comparison
-                        // can infer an unknown record from the whole receiver.
+                        // ordinary outer receiver definitions until projection
+                        // comparison can infer an unknown record from the whole
+                        // receiver. Nested demands (`Nat` operands, recursor or
+                        // quotient majors) already require full projection
+                        // reduction (e.g. `Nat.brecOn`'s `(Nat.brecOn.go ...).1`)
+                        // and cannot be handled by `compare_projection_delta`'s
+                        // `Proj`/`Proj` receiver alignment anyway.
                         if lazy_projection_delta
+                            && at_outer_proj
                             && transparency > UnificationTransparency::Instances
                         {
                             transparency = UnificationTransparency::Instances;
@@ -383,8 +390,14 @@ impl Engine<'_> {
                                     nat::NatSmartStep::Plain => {}
                                 }
                                 if transparency == self.budget.transparency
-                                    && self
-                                        .is_stuck_matcher_application(name, &value, &args, locals)?
+                                    && self.is_stuck_matcher_application(
+                                        name,
+                                        &value,
+                                        &args,
+                                        locals,
+                                        lazy_outer_delta,
+                                        Some(&mut memo),
+                                    )?
                                 {
                                     break;
                                 }
@@ -631,8 +644,19 @@ impl Engine<'_> {
                             locals,
                             transparency,
                             lazy_outer_delta,
-                            lazy_projection_delta,
+                            false,
                         )? {
+                            self.remember_ground_whnf_demand(key, &head, &args);
+                        }
+                        if self.is_ctor_or_lit_head(&head)
+                            && let Some(key) = self.ground_whnf_key(
+                                &subject,
+                                locals,
+                                transparency,
+                                !lazy_outer_delta,
+                                false,
+                            )?
+                        {
                             self.remember_ground_whnf_demand(key, &head, &args);
                         }
                     }
@@ -848,6 +872,21 @@ impl Engine<'_> {
                 // Unwind blocked majors without resubmitting the same
                 // expression to the reduction loop.
             }
+            if !lazy_outer_delta
+                && !lazy_projection_delta
+                && let Some(key) =
+                    self.ground_whnf_key(expr, locals, self.budget.transparency, false, false)?
+            {
+                self.remember_ground_whnf_demand(key, &head, &args);
+            }
+            if !lazy_outer_delta
+                && !lazy_projection_delta
+                && self.is_ctor_or_lit_head(&head)
+                && let Some(key) =
+                    self.ground_whnf_key(expr, locals, self.budget.transparency, true, false)?
+            {
+                self.remember_ground_whnf_demand(key, &head, &args);
+            }
             let result = self.rebuild_application(head, args)?;
             if let Some(key) = self.ground_whnf_key(
                 expr,
@@ -1000,11 +1039,14 @@ impl Engine<'_> {
             nat::NatSmartStep::Folded => return Ok(None),
             nat::NatSmartStep::Plain => {}
         }
+        let lazy = self.budget.transparency == UnificationTransparency::Default;
         if self.is_stuck_matcher_application(
             &candidate.name,
             &candidate.value,
             &candidate.arguments,
             locals,
+            lazy,
+            None,
         )? {
             return Ok(None);
         }
@@ -1345,6 +1387,66 @@ impl Engine<'_> {
         }
     }
 
+    fn is_ctor_or_lit_head(&self, head: &Expr) -> bool {
+        match head.node() {
+            ExprNode::Lit { .. } => true,
+            ExprNode::Const { name, .. } => {
+                matches!(self.work.env.find(name), Some(ConstantInfo::Ctor(_)))
+            }
+            _ => false,
+        }
+    }
+
+    fn reduce_matcher_discriminant(
+        &mut self,
+        ind_name: &Name,
+        disc: &Expr,
+        locals: &LocalContext,
+        lazy_outer_delta: bool,
+        memo: Option<&mut memo::DemandMemo>,
+    ) -> Result<Option<usize>, UnificationError> {
+        if let Some(cidx) = self.ctor_index_for_inductive(ind_name, disc) {
+            return Ok(Some(cidx));
+        }
+        let transparency = self.budget.transparency;
+        if let Some(memo) = memo.as_deref()
+            && let Some((dhead, _)) = memo.find(disc, &mut self.meter)?
+        {
+            return Ok(self.ctor_index_for_inductive(ind_name, &dhead));
+        }
+        if let Some((dhead, _)) =
+            self.lookup_ground_whnf_demand(disc, locals, transparency, lazy_outer_delta, false)?
+        {
+            self.meter.tick()?;
+            return Ok(self.ctor_index_for_inductive(ind_name, &dhead));
+        }
+        let reduced = self.whnf(disc, locals)?;
+        let cidx = self.ctor_index_for_inductive(ind_name, &reduced);
+        if cidx.is_some() {
+            // A constructor/literal WHNF has no stuck multi-rule recursor and
+            // is definitionally equal to `disc` at `transparency`; seed the
+            // caller's memo and ground demand cache so the immediate recursor
+            // demand after unfolding hits in O(1) instead of re-reducing `disc`
+            // (eliminating 2^d blowup on nested matchers).
+            let mut dhead = reduced;
+            let mut dargs = Vec::new();
+            while let ExprNode::App { f, a } = dhead.node() {
+                self.meter.node()?;
+                dargs.push(a.clone());
+                dhead = f.clone();
+            }
+            if let Some(memo) = memo {
+                memo.remember(disc.clone(), &dhead, &dargs, &mut self.meter)?;
+            }
+            if let Some(key) =
+                self.ground_whnf_key(disc, locals, transparency, lazy_outer_delta, false)?
+            {
+                self.remember_ground_whnf_demand(key, &dhead, &dargs);
+            }
+        }
+        Ok(cidx)
+    }
+
     /// Mirrors Lean 4's `unfoldDefinition?` (`Lean/Meta/WHNF.lean:908-910`):
     /// when `smartUnfolding` is enabled, a `*.match_<digits>` matcher whose ground
     /// discriminant (or active nested discriminant) reduces to a non-constructor
@@ -1355,6 +1457,8 @@ impl Engine<'_> {
         value: &Expr,
         arguments: &[Expr],
         locals: &LocalContext,
+        lazy_outer_delta: bool,
+        mut memo: Option<&mut memo::DemandMemo>,
     ) -> Result<bool, UnificationError> {
         const MAX_MATCHER_GUARD_DEPTH: u8 = 16;
         if self.matcher_guard_depth >= MAX_MATCHER_GUARD_DEPTH
@@ -1391,8 +1495,14 @@ impl Engine<'_> {
         let disc = &arguments[n - k + idx];
         self.matcher_guard_depth += 1;
         let result = (|| -> Result<bool, UnificationError> {
-            let reduced = self.whnf(disc, locals)?;
-            let Some(cidx) = self.ctor_index_for_inductive(&ind_name, &reduced) else {
+            let Some(cidx) = self.reduce_matcher_discriminant(
+                &ind_name,
+                disc,
+                locals,
+                lazy_outer_delta,
+                memo.as_deref_mut(),
+            )?
+            else {
                 return Ok(true);
             };
             // Multi-discriminant matchers (e.g. `Int.add.match_1`): check whether
@@ -1418,8 +1528,9 @@ impl Engine<'_> {
                 return Ok(false);
             }
             let disc2 = &arguments[n - k + (idx2 - p)];
-            let reduced2 = self.whnf(disc2, locals)?;
-            Ok(self.ctor_index_for_inductive(&ind2, &reduced2).is_none())
+            Ok(self
+                .reduce_matcher_discriminant(&ind2, disc2, locals, lazy_outer_delta, memo)?
+                .is_none())
         })();
         self.matcher_guard_depth -= 1;
         result
@@ -1544,8 +1655,50 @@ impl Engine<'_> {
         if self.budget.transparency != UnificationTransparency::Default {
             return Ok(None);
         }
-        let left_candidate = self.delta_candidate_with_locals(left, locals)?;
-        let right_candidate = self.delta_candidate_with_locals(right, locals)?;
+        let mut left_candidate = self.delta_candidate_with_locals(left, locals)?;
+        let mut right_candidate = self.delta_candidate_with_locals(right, locals)?;
+        if left_candidate.is_none() && right_candidate.is_none() {
+            // Distinct stuck matchers (e.g. `Option.get!.match_1` vs `Option.getD.match_1`,
+            // or a stuck matcher against `casesOn`/`rec`) cannot unify by head congruence;
+            // unfold them here (matching Lean's `isDefEqApp` unfolding bare matcher heads
+            // in `ExprDefEq.lean:2339`). Same-head stuck matchers remain folded.
+            let raw_left = self.delta_candidate(left)?;
+            let raw_right = self.delta_candidate(right)?;
+            let head_is_eliminator = |expr: &Expr| {
+                let mut cursor = expr;
+                while let ExprNode::App { f, .. } = cursor.node() {
+                    cursor = f;
+                }
+                matches!(cursor.node(), ExprNode::Const { name, .. }
+                if matches!(
+                    name.leaf_view(),
+                    fln_core::name::LeafView::Str("casesOn" | "rec" | "recOn")
+                ))
+            };
+            match (raw_left, raw_right) {
+                (Some(l), Some(r))
+                    if l.name != r.name
+                        && (crate::source::matcher::journal::matcher_shaped(&l.name)
+                            || crate::source::matcher::journal::matcher_shaped(&r.name)) =>
+                {
+                    left_candidate = Some(l);
+                    right_candidate = Some(r);
+                }
+                (Some(l), None)
+                    if crate::source::matcher::journal::matcher_shaped(&l.name)
+                        && head_is_eliminator(right) =>
+                {
+                    left_candidate = Some(l);
+                }
+                (None, Some(r))
+                    if crate::source::matcher::journal::matcher_shaped(&r.name)
+                        && head_is_eliminator(left) =>
+                {
+                    right_candidate = Some(r);
+                }
+                _ => {}
+            }
+        }
         let (left_candidate, right_candidate) = match (left_candidate, right_candidate) {
             (None, None) => return Ok(None),
             (Some(candidate), None) => {

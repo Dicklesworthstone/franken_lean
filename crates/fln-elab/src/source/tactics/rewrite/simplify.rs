@@ -54,6 +54,7 @@ struct SimpaCompletion {
 /// be reparsed or captured by a same-named local or a later namespace scope.
 #[derive(Clone)]
 pub(in crate::source) struct PreelaboratedSimpRule {
+    pub(super) level_params: Vec<Name>,
     pub(super) term: Typed,
     pub(super) keys: [Option<SimpKey>; 2],
     pub(super) fvars: Vec<FVarId>,
@@ -151,8 +152,20 @@ pub(in crate::source) enum SimpRule<'a> {
     AutoUnfold(Arc<AutoUnfold>),
 }
 
-pub(in crate::source::tactics::rewrite) type FailedDischargeCache<'a> =
-    (&'a mut HashMap<(usize, Expr), usize>, usize);
+pub(in crate::source::tactics::rewrite) struct FailedDischargeCache<'a> {
+    pub(super) failed_discharges: &'a mut HashMap<(usize, Expr), usize>,
+    pub(super) no_match_entries: &'a HashSet<(usize, Expr, bool)>,
+    pub(super) scope: usize,
+}
+impl<'a> FailedDischargeCache<'a> {
+    pub(super) fn reborrow(&mut self) -> FailedDischargeCache<'_> {
+        FailedDischargeCache {
+            failed_discharges: &mut *self.failed_discharges,
+            no_match_entries: self.no_match_entries,
+            scope: self.scope,
+        }
+    }
+}
 type SimpTargetStep = (usize, (ProofGoal, Expr));
 
 struct SimpRuleSelection<'a> {
@@ -758,6 +771,11 @@ impl Context {
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
         let mut trial = self.rewrite_trial();
+        // Mirror Lean 4's `withoutModifyingElabMetaStateWithInfo` + `abstractMVars`:
+        // prevent the isolated pre-elaboration trial from assigning outer universe
+        // metavariables so fresh level holes created for polymorphic rules
+        // (e.g. `ite_eq_right (by omega)`) can be abstracted into `level_params`.
+        trial.txn.universes.restrict_assignments_to_new();
         if has_by {
             trial.simp_reductions = None;
             trial.simp_active_reductions = None;
@@ -816,36 +834,65 @@ impl Context {
             }
             _ => {}
         }
-        if !trial.equations.is_empty()
-            || !trial.postponed_eliminators.is_empty()
-            || term.value.has_level_mvar()
-            || term.type_.has_level_mvar()
-        {
+        if !trial.equations.is_empty() || !trial.postponed_eliminators.is_empty() {
             return Ok(None);
         }
         // Mirror Lean 4's `elabSimpTheorem` (`abstractMVars`): abstract fresh
-        // unassigned placeholder metavariables (such as `_` in
-        // `simp [(Nat.succ_ne_self _).symm]` or dependent instance holes like
+        // unassigned universe level metavariables (`paramNames`) and expression
+        // placeholder metavariables (such as `_` in
+        // `simp [(Nat.succ_ne_self _).symm]`, polymorphic `{α : Sort ?u}` in
+        // `simp [ite_eq_right (by omega)]`, or dependent instance holes like
         // `[NeZero ?b]` in `simp [Int.mul_ediv_cancel _ (NeZero.ne _)]`) into
-        // implicit/instance-implicit binders in dependency order so the rule is
-        // closed, indexed by head in `PostRuleIndex`, and never re-elaborated
-        // from syntax at every subterm.
-        let term = if term.value.has_expr_mvar() || term.type_.has_expr_mvar() {
-            let mut mvar_set = trial.txn.mvars.collect_mvars(&term.type_);
-            mvar_set.extend(trial.txn.mvars.collect_mvars(&term.value));
-            let mut pending_collect: Vec<MVarId> = mvar_set.iter().cloned().collect();
+        // closed `level_params` and implicit/instance-implicit binders in
+        // dependency order so the rule is closed, indexed by head in
+        // `PostRuleIndex`, and never re-elaborated from syntax at every subterm.
+        let mut level_params = Vec::new();
+        let mut mvar_set = if term.value.has_expr_mvar() || term.type_.has_expr_mvar() {
+            let mut set = trial.txn.mvars.collect_mvars(&term.type_);
+            set.extend(trial.txn.mvars.collect_mvars(&term.value));
+            let mut pending_collect: Vec<MVarId> = set.iter().cloned().collect();
             while let Some(id) = pending_collect.pop() {
                 self.tick()?;
                 if let Some(raw_ty) = trial.txn.mvars.get_decl(&id).map(|decl| decl.type_.clone()) {
                     let decl_ty = trial.instantiate(&raw_ty)?;
                     for dep in trial.txn.mvars.collect_mvars(&decl_ty) {
-                        if mvar_set.insert(dep.clone()) {
+                        if set.insert(dep.clone()) {
                             pending_collect.push(dep);
                         }
                     }
                 }
             }
-            let mut remaining: Vec<MVarId> = mvar_set.into_iter().collect();
+            set
+        } else {
+            HashSet::new()
+        };
+        let mut lmvar_set = super::level_mvars(&term.value);
+        lmvar_set.extend(super::level_mvars(&term.type_));
+        for id in &mvar_set {
+            self.tick()?;
+            if let Some(raw_ty) = trial.txn.mvars.get_decl(id).map(|decl| decl.type_.clone()) {
+                let decl_ty = trial.instantiate(&raw_ty)?;
+                lmvar_set.extend(super::level_mvars(&decl_ty));
+            }
+        }
+        let mut term = term;
+        if !lmvar_set.is_empty() {
+            let mut lmvars: Vec<LMVarId> = lmvar_set.into_iter().collect();
+            lmvars.sort_by(|a, b| a.0.cmp(&b.0));
+            for id in lmvars {
+                self.tick()?;
+                if !trial.txn.universes.assignment_permitted(&id) {
+                    return Ok(None);
+                }
+                let param = trial.fresh_name()?;
+                trial.txn.universes.assign(id, Level::param(param.clone()));
+                level_params.push(param);
+            }
+            term.value = trial.instantiate(&term.value)?;
+            term.type_ = trial.instantiate(&term.type_)?;
+        }
+        let term = if !mvar_set.is_empty() {
+            let mut remaining: Vec<MVarId> = std::mem::take(&mut mvar_set).into_iter().collect();
             remaining.sort_by(|a, b| a.0.cmp(&b.0));
             let mut binders: Vec<(FVarId, Name, Expr, BinderInfo)> = Vec::new();
             let mut abstracted_fvars: HashSet<FVarId> = HashSet::new();
@@ -929,6 +976,13 @@ impl Context {
             }
             Typed { value, type_ }
         } else {
+            if term.value.has_expr_mvar()
+                || term.value.has_level_mvar()
+                || term.type_.has_expr_mvar()
+                || term.type_.has_level_mvar()
+            {
+                return Ok(None);
+            }
             term
         };
         let Ok(table) = crate::reducibility::table(&self.txn.env) else {
@@ -945,7 +999,12 @@ impl Context {
             key.args.clear();
         }
         let fvars = collect_expr_fvars(&[&term.value, &term.type_]);
-        Ok(Some(Arc::new(PreelaboratedSimpRule { term, keys, fvars })))
+        Ok(Some(Arc::new(PreelaboratedSimpRule {
+            level_params,
+            term,
+            keys,
+            fvars,
+        })))
     }
 
     pub(super) fn preelaborated_simp_rule_valid(&self, pre: &PreelaboratedSimpRule) -> bool {
@@ -2235,7 +2294,25 @@ impl Context {
                 if let Some(pre) = &rule.preelaborated
                     && self.preelaborated_simp_rule_valid(pre)
                 {
-                    return Ok(pre.term.clone());
+                    if pre.level_params.is_empty() {
+                        return Ok(pre.term.clone());
+                    }
+                    let mut levels = Vec::with_capacity(pre.level_params.len());
+                    for _ in &pre.level_params {
+                        levels.push(self.level()?);
+                    }
+                    return Ok(Typed {
+                        value: self.instantiate_params(
+                            &pre.term.value,
+                            &pre.level_params,
+                            &levels,
+                        )?,
+                        type_: self.instantiate_params(
+                            &pre.term.type_,
+                            &pre.level_params,
+                            &levels,
+                        )?,
+                    });
                 }
                 self.simp_rule_term(rule.syntax)
             }
@@ -2304,8 +2381,29 @@ impl Context {
                 .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
             self.simp_discharge_depth += 1;
         }
+        let tactic_start = self.postponed_tactics.len();
         let check = std::mem::replace(&mut self.check_deprecated, false);
-        let term = self.term(syntax, None);
+        let term = (|| -> Result<Typed, NatDefinitionElabError> {
+            let term = self.term(syntax, None)?;
+            if self.postponed_tactics.len() > tactic_start {
+                self.resolve_instances(false)?;
+                self.resume_postponed_eliminators(false)?;
+                self.flush(false)?;
+                if self.resume_postponed_tactics_from(tactic_start, false)? {
+                    self.resolve_instances(false)?;
+                    self.flush(false)?;
+                }
+                if self.resume_postponed_tactics_from(tactic_start, true)? {
+                    self.resolve_instances(false)?;
+                    self.flush(false)?;
+                }
+                return Ok(Typed {
+                    value: self.instantiate(&term.value)?,
+                    type_: self.instantiate(&term.type_)?,
+                });
+            }
+            Ok(term)
+        })();
         self.check_deprecated = check;
         if has_by {
             self.simp_discharge_depth -= 1;
@@ -2434,13 +2532,18 @@ impl Context {
             matches!(keyword, Syntax::Atom { val, .. } if val == "simp_all" || val == "simp_all!");
         let dsimp =
             matches!(keyword, Syntax::Atom { val, .. } if val == "dsimp" || val == "dsimp!");
+        let push_cast = matches!(keyword, Syntax::Atom { val, .. } if val == "push_cast");
         let auto_unfold = bang
             || matches!(keyword, Syntax::Atom { val, .. } if val == "simp!" || val == "simp_all!" || val == "dsimp!");
-        if !matches!(keyword, Syntax::Atom { val, .. } if matches!(val.as_str(), "simp" | "simp!" | "simp_all" | "simp_all!" | "dsimp" | "dsimp!" | "simpa" | "simpa!"))
+        if !matches!(keyword, Syntax::Atom { val, .. } if matches!(val.as_str(), "simp" | "simp!" | "simp_all" | "simp_all!" | "dsimp" | "dsimp!" | "simpa" | "simpa!" | "push_cast"))
         {
             return Err(error(TacticError::MalformedScript));
         }
         let mut config = self.simp_config_with_default(config, dsimp, simp_all)?;
+        // `Lean/Elab/Tactic/NormCast.lean:274`: `push_cast` always clears `failIfUnchanged`.
+        if push_cast {
+            config.fail_if_unchanged = false;
+        }
         // The pin's bang macros append their setting after the user's config; `simpa!`
         // likewise sets it on the completed context. Even `-autoUnfold` cannot undo `!`.
         config.auto_unfold |= auto_unfold;
@@ -2465,7 +2568,7 @@ impl Context {
             mut erased,
             cond_ite,
             cond_dite,
-        } = self.simp_rule_selection(dsimp, only, arguments)?;
+        } = self.simp_rule_selection(dsimp, push_cast, only, arguments)?;
         if config.auto_unfold {
             // Attribute re-registration does not un-erase its origin in the pin. Retain
             // default tombstones, including the validated equation origins erased with a
@@ -2610,6 +2713,7 @@ impl Context {
     fn simp_rule_selection<'a>(
         &mut self,
         dsimp: bool,
+        push_cast: bool,
         only: &'a Syntax,
         arguments: &'a Syntax,
     ) -> Result<SimpRuleSelection<'a>, NatDefinitionElabError> {
@@ -2624,7 +2728,21 @@ impl Context {
         // Even `simp []` reads the default set; `simp only` never reads it. A
         // malformed registry therefore cannot silently become an empty success.
         let mut erased = HashSet::new();
-        let mut defaults = if use_default {
+        let mut defaults = if use_default && push_cast {
+            let push_cast_set = Name::from_components([scope::simp::norm_cast::PUSH_CAST_SET]);
+            let (entries, set_erased) = scope::simp::named::read_with_erased(
+                &self.txn.env,
+                &self.source_scope,
+                &push_cast_set,
+            )
+            .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
+            erased.extend(set_erased);
+            let mut rules: Vec<_> = entries.into_iter().map(|entry| entry.rule).collect();
+            let original_kinds = self.cached_original_const_kinds();
+            rules
+                .retain(|rule| !is_unexposed_simp_definition(&self.txn.env, &original_kinds, rule));
+            rules.into_iter().map(SimpRule::Global).collect()
+        } else if use_default {
             let (mut rules, default_erased, mut suppressed) = self.cached_default_simp_set()?;
             erased.extend(default_erased);
             let mut directions: BTreeSet<_> = rules
@@ -2734,6 +2852,8 @@ impl Context {
         // when they appear after a named set in the argument list.
         let mut extensions = Vec::new();
         let mut wildcard_ids = std::collections::HashSet::new();
+        let mut erased_defaults: HashSet<Name> = HashSet::new();
+        let mut overridden_defaults: HashMap<Name, Vec<(bool, bool)>> = HashMap::new();
         for (index, row) in rows.iter().enumerate() {
             self.tick()?;
             if index % 2 == 1 {
@@ -2809,13 +2929,11 @@ impl Context {
                 // The pin keeps declaration erasures for auto-unfolding even when a later
                 // explicit argument re-adds an equation theorem for the same declaration.
                 erased.insert(name.clone());
-                for _ in 0..rules.len().saturating_add(defaults.len()) {
+                for _ in 0..rules.len() {
                     self.tick()?;
                 }
                 rules.retain(|(origin, _, _)| origin.as_ref() != Some(&name));
-                defaults.retain(
-                    |rule| !matches!(rule, SimpRule::Global(entry) if entry.declaration == name),
-                );
+                erased_defaults.insert(name);
                 continue;
             }
             let parts = expect_node(row, &parser_kind(&["Tactic", "simpLemma"]), 3, "simp lemma")?;
@@ -2941,17 +3059,17 @@ impl Context {
             if let Some(name) = &origin {
                 // One selected direction per named rule. In particular,
                 // `simp [← lemma]` must not retain the default forward rule.
-                for _ in 0..rules.len().saturating_add(defaults.len()) {
+                for _ in 0..rules.len() {
                     self.tick()?;
                 }
                 rules.retain(|(previous, _, rule)| {
                     previous.as_ref() != Some(name)
                         || (rule.reverse() == reverse && rule.post() != post)
                 });
-                defaults.retain(|rule| {
-                    !matches!(rule, SimpRule::Global(entry) if &entry.declaration == name
-                        && (entry.reverse != reverse || entry.post == post))
-                });
+                overridden_defaults
+                    .entry(name.clone())
+                    .or_default()
+                    .push((reverse, post));
                 // The source request pass already realized these equations.
                 // Keep them under the argument's origin for erasure and put
                 // them before the fallback that expands the matcher itself.
@@ -3067,6 +3185,27 @@ impl Context {
         // 5. Recursive definition equation theorems follow so conditional/equality
         //    simplifications run before recursive unfolding can spin.
         // 6. Named simp extensions follow last as separate theorem sets.
+        if !erased_defaults.is_empty() || !overridden_defaults.is_empty() {
+            for _ in 0..defaults.len() {
+                self.tick()?;
+            }
+            defaults.retain(|rule| {
+                let SimpRule::Global(entry) = rule else {
+                    return true;
+                };
+                if erased_defaults.contains(&entry.declaration) {
+                    return false;
+                }
+                if let Some(overrides) = overridden_defaults.get(&entry.declaration)
+                    && overrides
+                        .iter()
+                        .any(|&(rev, post)| entry.reverse != rev || entry.post == post)
+                {
+                    return false;
+                }
+                true
+            });
+        }
         let mut unfolds = Vec::new();
         let mut local_thms = Vec::new();
         let mut global_thms = Vec::new();
@@ -3301,7 +3440,15 @@ impl Context {
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         let index = self.simp_target_index(target)?;
         let target_rigid_head = simp_strictly_rigid_const_head(&self.txn.env, target);
-        for rule in rules {
+        let indexed = post_index
+            .filter(|pi| pi.groups.len() == rules.len())
+            .map(|pi| pi.prove_rules.as_slice());
+        let count = indexed.map_or(rules.len(), <[usize]>::len);
+        for pos in 0..count {
+            let rule = match indexed {
+                Some(list) => &rules[list[pos]],
+                None => &rules[pos],
+            };
             if rule.is_cleared_local()
                 || matches!(
                     rule,
@@ -3414,20 +3561,55 @@ impl Context {
         post_index: Option<&PostRuleIndex>,
         mut failed_discharges: Option<FailedDischargeCache<'_>>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        if let Some(body) = rules.iter().find_map(|rule| match rule {
-            SimpRule::Discharger(body) => Some(*body),
-            _ => None,
-        }) {
+        let matching_index = post_index.filter(|pi| pi.groups.len() == rules.len());
+        let discharger = match matching_index {
+            Some(pi) => pi.discharger_rule.and_then(|idx| match &rules[idx] {
+                SimpRule::Discharger(body) => Some(*body),
+                _ => None,
+            }),
+            None => rules.iter().find_map(|rule| match rule {
+                SimpRule::Discharger(body) => Some(*body),
+                _ => None,
+            }),
+        };
+        if let Some(body) = discharger {
             // A custom discharger replaces `dischargeDefault?`. In particular,
             // a failing custom script cannot fall back to selected simp facts.
             return self.simp_tactic_discharge(body, target);
         }
-        let target = self.simp_premise_target(target, rules, post_index)?;
-        if rules
-            .iter()
-            .any(|rule| matches!(rule, SimpRule::LocalAssumption))
-            && let Some(value) = self.find_local_assumption_proof(&target)?
+        let saved_depth = self.simp_premise_depth;
+        let raw_ground =
+            !target.has_expr_mvar() && !target.has_level_mvar() && !target.has_loose_bvars();
+        if raw_ground
+            && let Some(ref cache) = failed_discharges
+            && cache
+                .failed_discharges
+                .get(&(cache.scope, target.clone()))
+                .is_some_and(|&d| d <= saved_depth)
         {
+            return Ok(None);
+        }
+        let raw_target = target;
+        let target = self.simp_premise_target(target, rules, post_index)?;
+        let ground =
+            !target.has_expr_mvar() && !target.has_level_mvar() && !target.has_loose_bvars();
+        if ground
+            && target != *raw_target
+            && let Some(ref cache) = failed_discharges
+            && cache
+                .failed_discharges
+                .get(&(cache.scope, target.clone()))
+                .is_some_and(|&d| d <= saved_depth)
+        {
+            return Ok(None);
+        }
+        let has_local_assumption = match matching_index {
+            Some(pi) => pi.has_local_assumption,
+            None => rules
+                .iter()
+                .any(|rule| matches!(rule, SimpRule::LocalAssumption)),
+        };
+        if has_local_assumption && let Some(value) = self.find_local_assumption_proof(&target)? {
             return Ok(Some(value));
         }
         if let Some(value) = self.simp_selected_proof(&target, rules, post_index)? {
@@ -3453,18 +3635,6 @@ impl Context {
         if self.simp_premise_depth >= MAX_DEFAULT_DISCHARGE_DEPTH {
             return Ok(None);
         }
-        let saved_depth = self.simp_premise_depth;
-        let ground = !goal.target.has_expr_mvar()
-            && !goal.target.has_level_mvar()
-            && !goal.target.has_loose_bvars();
-        if ground
-            && let Some((ref map, scope)) = failed_discharges
-            && map
-                .get(&(scope, goal.target.clone()))
-                .is_some_and(|&d| d <= saved_depth)
-        {
-            return Ok(None);
-        }
         self.simp_premise_depth = saved_depth + 1;
         let original = self.rewrite_trial();
         let value = self.rewrite_simp_premise(
@@ -3473,20 +3643,28 @@ impl Context {
             post_index,
             failed_discharges
                 .as_mut()
-                .map(|(map, scope)| (&mut **map, *scope)),
+                .map(FailedDischargeCache::reborrow),
         );
         self.simp_premise_depth = saved_depth;
         let value = value?;
         if value.is_none() {
             self.restore_simp_trial(original);
-            if ground && let Some((map, scope)) = failed_discharges {
-                let key = (scope, goal.target);
-                if let Some(prev) = map.get_mut(&key) {
-                    if saved_depth < *prev {
-                        *prev = saved_depth;
+            if let Some(cache) = failed_discharges {
+                let record = |map: &mut HashMap<(usize, Expr), usize>, expr: Expr| {
+                    let key = (cache.scope, expr);
+                    if let Some(prev) = map.get_mut(&key) {
+                        if saved_depth < *prev {
+                            *prev = saved_depth;
+                        }
+                    } else if map.len() < 4096 {
+                        map.insert(key, saved_depth);
                     }
-                } else if map.len() < 4096 {
-                    map.insert(key, saved_depth);
+                };
+                if raw_ground && *raw_target != goal.target {
+                    record(cache.failed_discharges, raw_target.clone());
+                }
+                if ground {
+                    record(cache.failed_discharges, goal.target);
                 }
             }
         }
@@ -3670,11 +3848,14 @@ impl Context {
         let mut unfold_rules = Vec::new();
         let mut premise_unfold_rules = Vec::new();
         let mut procedure_rules = Vec::new();
+        let mut prove_rules = Vec::new();
         let mut pre_theorems: Vec<(usize, Option<SimpKey>)> = Vec::new();
         let mut conditionals: Vec<(bool, bool)> = Vec::new();
         let mut conditional_rules: Vec<usize> = Vec::new();
         let mut conditional_selections = conditional::Selections::default();
         let mut unfold_def_names: HashSet<Name> = HashSet::new();
+        let mut discharger_rule = None;
+        let mut has_local_assumption = false;
         let mut has_decide = false;
         let mut has_auto_unfold = false;
         let mut groups = Vec::with_capacity(rules.len());
@@ -3688,13 +3869,44 @@ impl Context {
                 group += 1;
                 continue;
             }
-            if matches!(rule, SimpRule::Discharger(_) | SimpRule::LocalAssumption) {
+            if matches!(rule, SimpRule::Discharger(_)) {
+                discharger_rule.get_or_insert(idx);
+                continue;
+            }
+            if matches!(rule, SimpRule::LocalAssumption) {
+                has_local_assumption = true;
                 continue;
             }
             if let SimpRule::Conditional { ite, dite, .. } = rule {
                 conditionals.push((*ite, *dite));
                 conditional_rules.push(idx);
                 continue;
+            }
+            let may_prove_directly = match rule {
+                SimpRule::Arith
+                | SimpRule::Ac
+                | SimpRule::Decide
+                | SimpRule::Simprocs(_)
+                | SimpRule::AutoUnfold(_)
+                | SimpRule::SetBoundary(_)
+                | SimpRule::Discharger(_)
+                | SimpRule::LocalAssumption
+                | SimpRule::Conditional { .. } => false,
+                SimpRule::Global(entry) => self
+                    .txn
+                    .env
+                    .find(entry.proof.as_ref().unwrap_or(&entry.declaration))
+                    .is_some_and(|info| {
+                        let mut admitted = &info.constant_val().type_;
+                        while let ExprNode::MData { expr, .. } = admitted.node() {
+                            admitted = expr;
+                        }
+                        !matches!(admitted.node(), ExprNode::ForallE { .. })
+                    }),
+                SimpRule::Local(_) | SimpRule::Explicit(_) => !rule.is_cleared_local(),
+            };
+            if may_prove_directly {
+                prove_rules.push(idx);
             }
             if let SimpRule::Explicit(explicit) = rule
                 && !explicit.reverse
@@ -3848,11 +4060,14 @@ impl Context {
             unfold_rules,
             premise_unfold_rules,
             procedure_rules,
+            prove_rules,
             pre_theorems,
             conditionals,
             conditional_rules,
             conditional_selections: Arc::new(conditional_selections),
             unfold_def_names,
+            discharger_rule,
+            has_local_assumption,
             has_decide,
             has_auto_unfold,
             groups,
@@ -3884,6 +4099,7 @@ impl Context {
                 }
             }
         }
+        post_index.prove_rules.retain(|&i| i != idx);
         post_index.local_permutes.remove(&idx);
         post_index.permute = post_index.global_permute || !post_index.local_permutes.is_empty();
     }
@@ -3901,6 +4117,8 @@ impl Context {
         if rule.is_cleared_local() {
             return Ok(());
         }
+        let prove_pos = post_index.prove_rules.partition_point(|&i| i < idx);
+        post_index.prove_rules.insert(prove_pos, idx);
         let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
             failure(SourceInferenceError::Unification(Box::new(
                 UnificationError::Reducibility(error),
@@ -4180,6 +4398,20 @@ impl Context {
                             }
                         }
                         pending.push((head, false, false));
+                    } else if let ExprNode::LetE {
+                        type_,
+                        value,
+                        body,
+                        non_dep: true,
+                        ..
+                    } = term.node()
+                    {
+                        // Mirror Lean 4's `simpImpl` (`Simp/Main.lean:717`: `if (← isProof e) then return`):
+                        // never simplify the proof value of a `Prop`-typed `have` binding.
+                        pending.push((body, false, false));
+                        if !self.simp_known_proposition(type_)? {
+                            pending.push((value, false, false));
+                        }
                     } else {
                         pending.extend(
                             self.simp_visited_children(term)
@@ -4345,9 +4577,12 @@ impl Context {
                 let mut trial = Box::new(self.rewrite_trial());
                 let matched = (|| {
                     let rule_term = trial.selected_simp_term(rule)?;
-                    let failed_discharges = no_match
-                        .as_deref_mut()
-                        .map(|cache| (&mut cache.failed_discharges, scope_id));
+                    let failed_discharges =
+                        no_match.as_deref_mut().map(|cache| FailedDischargeCache {
+                            failed_discharges: &mut cache.failed_discharges,
+                            no_match_entries: &cache.entries,
+                            scope: scope_id,
+                        });
                     let Some(found) = trial.instantiate_simp_rule_at_node(
                         rule_term,
                         term,
@@ -4628,15 +4863,40 @@ impl Context {
             Some(pi) => pi.permute,
             None => self.simp_rules_permute(rules)?,
         };
-        let mut no_match = self
-            .simp_can_cache_no_match(&goal.lctx, rules)?
-            .then(SimpNoMatchCache::default);
+        // When invoked from a caller `SimpNoMatchCache` under the same local
+        // context (`caller.scope`), skip re-running `simp_can_cache_no_match`
+        // over all rules and seed `entries` with a read-only copy of the caller's
+        // proven no-match subterms for `caller.scope` (mapped to root scope `0`,
+        // never writing depth-1/2 misses back to the caller). Also carry
+        // `failed_discharges` in and out for both `scope == 0` and opened-binder
+        // scopes (`scope > 0`).
+        let mut no_match = if caller_failed_discharges.is_some() {
+            Some(SimpNoMatchCache::default())
+        } else {
+            self.simp_can_cache_no_match(&goal.lctx, rules)?
+                .then(SimpNoMatchCache::default)
+        };
         let mut swapped_failed = false;
-        if let (Some(cache), Some((caller_map, 0))) =
-            (no_match.as_mut(), caller_failed_discharges.as_mut())
+        let mut copied_binder_scope: Option<usize> = None;
+        if let (Some(cache), Some(caller)) = (no_match.as_mut(), caller_failed_discharges.as_mut())
         {
-            std::mem::swap(&mut cache.failed_discharges, caller_map);
-            swapped_failed = true;
+            let caller_scope = caller.scope;
+            for &(entry_scope, ref expr, prefix_only) in caller.no_match_entries {
+                if entry_scope == caller_scope && cache.entries.len() < 4096 {
+                    cache.entries.insert((0, expr.clone(), prefix_only));
+                }
+            }
+            if caller_scope == 0 {
+                std::mem::swap(&mut cache.failed_discharges, caller.failed_discharges);
+                swapped_failed = true;
+            } else {
+                for (&(entry_scope, ref expr), &depth) in caller.failed_discharges.iter() {
+                    if entry_scope == caller_scope && cache.failed_discharges.len() < 4096 {
+                        cache.failed_discharges.insert((0, expr.clone()), depth);
+                    }
+                }
+                copied_binder_scope = Some(caller_scope);
+            }
         }
         let inner_premises: &[SimpRule<'_>] = if self.simp_premise_depth < 2 {
             rules
@@ -4649,12 +4909,26 @@ impl Context {
                 self.tick()?;
                 self.txn.lctx = goal.lctx.clone();
                 if goal.lctx.len() != cached_lctx_len {
-                    if swapped_failed
-                        && let (Some(cache), Some((caller_map, 0))) =
-                            (no_match.as_mut(), caller_failed_discharges.as_mut())
+                    if let (Some(cache), Some(caller)) =
+                        (no_match.as_mut(), caller_failed_discharges.as_mut())
                     {
-                        std::mem::swap(&mut cache.failed_discharges, caller_map);
-                        swapped_failed = false;
+                        if swapped_failed && caller.scope == 0 {
+                            std::mem::swap(&mut cache.failed_discharges, caller.failed_discharges);
+                            swapped_failed = false;
+                        } else if let Some(scope) = copied_binder_scope.take() {
+                            for (&(entry_scope, ref expr), &depth) in &cache.failed_discharges {
+                                if entry_scope == 0 {
+                                    let key = (scope, expr.clone());
+                                    if let Some(prev) = caller.failed_discharges.get_mut(&key) {
+                                        if depth < *prev {
+                                            *prev = depth;
+                                        }
+                                    } else if caller.failed_discharges.len() < 4096 {
+                                        caller.failed_discharges.insert(key, depth);
+                                    }
+                                }
+                            }
+                        }
                     }
                     if let Some(cache) = no_match.as_mut() {
                         cache.clear();
@@ -4810,11 +5084,24 @@ impl Context {
                 return Ok(Some(self.instantiate(&root)?));
             }
         })();
-        if swapped_failed
-            && let (Some(cache), Some((caller_map, 0))) =
-                (no_match.as_mut(), caller_failed_discharges.as_mut())
+        if let (Some(cache), Some(caller)) = (no_match.as_mut(), caller_failed_discharges.as_mut())
         {
-            std::mem::swap(&mut cache.failed_discharges, caller_map);
+            if swapped_failed && caller.scope == 0 {
+                std::mem::swap(&mut cache.failed_discharges, caller.failed_discharges);
+            } else if let Some(scope) = copied_binder_scope {
+                for (&(entry_scope, ref expr), &depth) in &cache.failed_discharges {
+                    if entry_scope == 0 {
+                        let key = (scope, expr.clone());
+                        if let Some(prev) = caller.failed_discharges.get_mut(&key) {
+                            if depth < *prev {
+                                *prev = depth;
+                            }
+                        } else if caller.failed_discharges.len() < 4096 {
+                            caller.failed_discharges.insert(key, depth);
+                        }
+                    }
+                }
+            }
         }
         result
     }
@@ -6012,6 +6299,9 @@ impl Context {
                 }
             }
         }
+        if let Some(wf) = &self.well_founded {
+            wf.remove_transports(&mut unresolved);
+        }
         if !unresolved.is_empty() {
             return Err(failure(SourceInferenceError::UnresolvedHoles {
                 count: unresolved.len(),
@@ -6294,7 +6584,7 @@ struct BinderScopeKey {
 /// beneath nested `∀`/`fun` binders are not re-matched on every rewrite step.
 #[derive(Default)]
 pub(super) struct SimpNoMatchCache {
-    entries: HashSet<(usize, Expr, bool)>,
+    pub(super) entries: HashSet<(usize, Expr, bool)>,
     cond_no_progress: HashSet<(usize, bool, Expr)>,
     pub(super) failed_discharges: HashMap<(usize, Expr), usize>,
     binder_scopes: HashMap<BinderScopeKey, (usize, FVarId)>,
@@ -6458,11 +6748,14 @@ pub(super) struct PostRuleIndex {
     unfold_rules: Vec<usize>,
     premise_unfold_rules: Vec<usize>,
     procedure_rules: Vec<usize>,
+    prove_rules: Vec<usize>,
     pre_theorems: Vec<(usize, Option<SimpKey>)>,
     conditionals: Vec<(bool, bool)>,
     conditional_rules: Vec<usize>,
     conditional_selections: Arc<conditional::Selections>,
     unfold_def_names: HashSet<Name>,
+    discharger_rule: Option<usize>,
+    has_local_assumption: bool,
     has_decide: bool,
     has_auto_unfold: bool,
     groups: Vec<usize>,

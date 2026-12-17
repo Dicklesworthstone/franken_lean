@@ -1049,7 +1049,7 @@ impl Context {
         for _ in 0..MAX_REDUCTIONS {
             self.tick()?;
             e = self.ac_whnf_core(&e)?;
-            if let Some(next) = self.ac_unfold_reducible(&e, &state.table)? {
+            if let Some(next) = self.ac_unfold_reducible(&e, state)? {
                 e = next;
                 continue;
             }
@@ -1098,22 +1098,26 @@ impl Context {
         Err(failure(SourceInferenceError::ResourceLimit))
     }
 
-    /// `unfoldDefinition?` at reducible transparency (`src/Lean/Meta/WHNF.lean:871-950`): a
-    /// reducible definition at the head, instantiated at its universe arguments and
-    /// beta-reduced with the application's arguments. Structure projections, matchers and
-    /// definitions with smart unfolding are not unfolded here, as the simplifier's key path
-    /// does not unfold them (`simp_key_unfolds`).
+    /// `unfoldDefinition?` at reducible transparency (`src/Lean/Meta/WHNF.lean:845`,
+    /// `src/Lean/Meta/GetUnfoldableConst.lean:17-31`, `src/Lean/Meta/ACLt.lean:36-37`):
+    /// unfold a `.reducible` definition at the head, instantiated at its universe arguments
+    /// and beta-reduced with the application's arguments. Non-class structure projections
+    /// (such as `Rat.num`, `Prod.fst`, `Subtype.val`) have `.reducible` status and reduce
+    /// to `ExprNode::Proj` (weight 7), while class projections (`OfNat.ofNat`, `HAdd.hAdd`,
+    /// `LE.le`) are `.semireducible` (`fromClass = true`) and stay folded.
     fn ac_unfold_reducible(
         &mut self,
         e: &Expr,
-        table: &crate::reducibility::ReducibilityTable,
+        state: &AcState,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         let (head, args) = app_spine(e);
+        if args.is_empty() {
+            return Ok(None);
+        }
         let ExprNode::Const { name, levels } = head.node() else {
             return Ok(None);
         };
-        if !simp_key_unfolds(&self.txn.env, table, name)
-            || matches!(name.leaf_view(), LeafView::Str(text) if text.starts_with("match_"))
+        if matches!(name.leaf_view(), LeafView::Str(text) if text.starts_with("match_"))
             || self.txn.env.contains(&Name::str(name.clone(), "_sunfold"))
         {
             return Ok(None);
@@ -1121,6 +1125,21 @@ impl Context {
         let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned() else {
             return Ok(None);
         };
+        let mut body = &definition.value;
+        while let ExprNode::Lam { body: next, .. } = body.node() {
+            body = next;
+        }
+        let is_class_proj = matches!(
+            body.node(),
+            ExprNode::Proj { struct_name, .. } if state.registry.is_class(struct_name)
+        );
+        let reducible = match state.table.get(name) {
+            Some(status) => status == crate::reducibility::Reducibility::Reducible,
+            None => definition.hints == ReducibilityHints::Abbrev && !is_class_proj,
+        };
+        if !reducible || is_class_proj {
+            return Ok(None);
+        }
         if definition.base.level_params.len() != levels.len() {
             return Ok(None);
         }

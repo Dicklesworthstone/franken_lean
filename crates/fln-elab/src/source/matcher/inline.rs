@@ -128,6 +128,8 @@ impl Context {
         for (col, discr) in discr_syntaxes.iter().enumerate() {
             self.tick()?;
             let typed = self.term(discr.term, None)?;
+            self.resolve_instances(false)?;
+            self.flush(false)?;
             let discr_value = self.instantiate(&typed.value)?;
             let mut discr_type = self.instantiate(&typed.type_)?;
             if discr_type.has_expr_mvar() {
@@ -258,6 +260,27 @@ impl Context {
                 };
                 elaborated_pats.push(pat);
             }
+            // A single constructor column needs the family's tagged casesOn
+            // in compile_constructors. Check before visiting its RHS. In a
+            // declaration-only environment, failing after the visit would
+            // re-elaborate every nested arm twice per enclosing match.
+            if arms.is_empty()
+                && let [pat] = elaborated_pats.as_slice()
+                && discriminants[0].h_name.is_none()
+            {
+                let mut head = pat;
+                while let ExprNode::App { f, .. } = head.node() {
+                    head = f;
+                }
+                if let ExprNode::Const { name, .. } = head.node()
+                    && let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(name)
+                    && matches!(self.txn.env.find(&ctor.induct), Some(ConstantInfo::Induct(ind)) if ind.num_indices == 0)
+                    && !self.is_auxiliary_recursor(&Name::str(ctor.induct.clone(), "casesOn"))?
+                {
+                    self.txn.lctx.truncate(opened);
+                    return Ok(None);
+                }
+            }
             let mut h_fields: Vec<Option<FVarId>> = vec![None; discriminants.len()];
             for (col, (discr, pat)) in discriminants.iter().zip(&elaborated_pats).enumerate() {
                 let Some(h_name) = &discr.h_name else {
@@ -303,9 +326,9 @@ impl Context {
                 builder.fields.push((h_id.clone(), field_name));
                 h_fields[col] = Some(h_id);
             }
-            // Bind `x@p` aliases for RHS elaboration, then inline them back.
+            // Bind `x@p` / `x@h:p` aliases for RHS elaboration, then inline them back.
             let mut lets = Vec::new();
-            for (alias, value) in &builder.named {
+            for (alias, value, eq_name) in &builder.named {
                 let id = FVarId(self.fresh_name()?);
                 let Some(type_) = self.known_type(value)? else {
                     self.txn.lctx.truncate(opened);
@@ -313,8 +336,34 @@ impl Context {
                 };
                 self.txn
                     .lctx
-                    .add_let(id.clone(), alias.clone(), type_, value.clone());
-                lets.push((id, value.clone()));
+                    .add_let(id.clone(), alias.clone(), type_.clone(), value.clone());
+                lets.push((id.clone(), value.clone()));
+                if let Some(eq_name) = eq_name
+                    && let Ok(level) = self.sort_level_of(&type_)
+                {
+                    let eq_ty = Expr::app(
+                        Expr::app(
+                            Expr::app(
+                                Expr::const_(Name::from_components(["Eq"]), vec![level.clone()]),
+                                type_.clone(),
+                            ),
+                            Expr::fvar(id),
+                        ),
+                        value.clone(),
+                    );
+                    let eq_refl = Expr::app(
+                        Expr::app(
+                            Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
+                            type_,
+                        ),
+                        value.clone(),
+                    );
+                    let eq_id = FVarId(self.fresh_name()?);
+                    self.txn
+                        .lctx
+                        .add_let(eq_id.clone(), eq_name.clone(), eq_ty, eq_refl.clone());
+                    lets.push((eq_id, eq_refl));
+                }
             }
             let arm_expected = match &known_result {
                 Some(res) => {
@@ -328,8 +377,17 @@ impl Context {
                 }
                 None => None,
             };
+            let tactic_start = self.postponed_tactics.len();
             let term = self.term(rhs_syntax, arm_expected.clone())?;
             let term = self.finish_term(term, arm_expected.as_ref())?;
+            if self.resume_postponed_tactics_from(tactic_start, false)? {
+                self.resolve_instances_with_defaults()?;
+                self.flush(false)?;
+            }
+            if self.resume_postponed_tactics_from(tactic_start, true)? {
+                self.resolve_instances_with_defaults()?;
+                self.flush(false)?;
+            }
             if known_result.is_none() {
                 let inferred = self.instantiate(&term.type_)?;
                 let escapes = builder.fields.iter().any(|(id, _)| mentions(&inferred, id))

@@ -24,6 +24,7 @@ mod empty;
 mod equality;
 mod extensionality;
 mod false_or_by_contra;
+mod fun_ind;
 mod grind;
 mod guard;
 mod guard_hyp;
@@ -43,6 +44,7 @@ mod trivial;
 mod unfold;
 pub(in crate::source) use auxiliary::{AuxLemmaCache, PrivateDeclState};
 pub(in crate::source) use decision::AuxNames;
+pub(in crate::source) use fun_ind::FunIndCache;
 pub(in crate::source) use refine::RefinementFrame;
 pub(in crate::source) use rewrite::SimpKeyCache;
 
@@ -1035,7 +1037,10 @@ pub(super) enum ProofAction<'a> {
 }
 
 impl Context {
-    fn proof_goal(&mut self, target: Expr) -> Result<(Expr, ProofGoal), NatDefinitionElabError> {
+    pub(super) fn proof_goal(
+        &mut self,
+        target: Expr,
+    ) -> Result<(Expr, ProofGoal), NatDefinitionElabError> {
         let hole = self.hole(target.clone())?;
         let ExprNode::MVar { id } = hole.node() else {
             unreachable!("fresh hole");
@@ -1309,10 +1314,22 @@ impl Context {
         let (left, right) = stripped
             .as_ref()
             .map_or((left, right), |(left, right)| (left, right));
-        // A `simpa using!` comparison may fix the inputs of a deferred
-        // `by` proof before that tactic can run. Preserve its owner here
-        // just as for source equations. The tactic still has to finish.
-        let result = if self.postponed_tactics.is_empty() {
+        // A `simpa using!` or `apply NeZero.out` comparison may fix the inputs
+        // of a deferred `by` proof or an implicit class hole (`{inst : Zero R}`)
+        // before that tactic/instance can run. Preserve its owner here just as
+        // for source equations while keeping ground comparisons on the fast path.
+        let has_mvars = left.has_expr_mvar() || right.has_expr_mvar();
+        let result = if self.postponed_tactics.is_empty()
+            && !(has_mvars
+                && (self
+                    .pending_synth_holes
+                    .iter()
+                    .any(|id| !self.txn.mvars.is_assigned(id))
+                    || self
+                        .instance_goals
+                        .iter()
+                        .any(|id| !self.txn.mvars.is_assigned(id))))
+        {
             self.txn.unify(left, right, budget)
         } else {
             self.unify_pending(&[(left.clone(), right.clone())], budget)?
@@ -2156,7 +2173,15 @@ impl Context {
             )?;
             expect_empty_null(&options[0], "default local configuration")?;
             if needs_refine_lift_local_decl(declaration) {
-                self.local_let_proof_goal(proof, goal, opaque, keyword, config, declaration)?;
+                self.local_let_proof_goal(
+                    proof,
+                    goal,
+                    opaque,
+                    keyword,
+                    config,
+                    declaration,
+                    false,
+                )?;
                 return Ok(None);
             }
             let (name, annotation, value) = local_declaration(declaration, opaque)?;
@@ -2170,6 +2195,54 @@ impl Context {
                 annotation,
                 value,
             }));
+        } else if kind == &parser_kind(&["Tactic", "tacticHave'"])
+            || kind == &parser_kind(&["Tactic", "tacticLet'__"])
+        {
+            // `macro (name := tacticHave') "have'" c:letConfig d:letDecl : tactic =>
+            //   `(tactic| refine_lift' have $c:letConfig $d:letDecl; ?_)`
+            // `macro "let'" c:letConfig d:letDecl : tactic =>
+            //   `(tactic| refine_lift' let $c:letConfig $d:letDecl; ?_)`
+            // (vendored src/Init/Tactics.lean:996-998).
+            let opaque = kind == &parser_kind(&["Tactic", "tacticHave'"]);
+            let [keyword, config, declaration] = args.as_slice() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            expect_atom(
+                keyword,
+                if opaque { "have'" } else { "let'" },
+                "local tactic declaration",
+            )?;
+            self.require_declared_tactic(&[
+                "Lean",
+                "Parser",
+                "Tactic",
+                if opaque {
+                    "tacticHave'"
+                } else {
+                    "tacticLet'__"
+                },
+            ])?;
+            let options = expect_node(
+                config,
+                &parser_kind(&["Term", "letConfig"]),
+                1,
+                "local tactic configuration",
+            )?;
+            expect_empty_null(&options[0], "default local configuration")?;
+            let term_keyword = Syntax::atom(
+                fln_syntax::source::SourceInfo::None,
+                if opaque { "have" } else { "let" },
+            );
+            self.local_let_proof_goal(
+                proof,
+                goal,
+                opaque,
+                &term_keyword,
+                config,
+                declaration,
+                true,
+            )?;
+            return Ok(None);
         } else if kind == &parser_kind(&["Tactic", "replace"]) {
             // `replace decl` (`evalReplace`, vendored src/Lean/Elab/Tactic/BuiltinTactic.lean)
             // is `have decl`, after which the hypothesis that had the name is cleared when
@@ -2197,6 +2270,7 @@ impl Context {
                     &have_keyword,
                     &empty_config,
                     declaration,
+                    false,
                 )?;
                 if let Some(replaced) = replaces
                     && matches!(proof.work.last(), Some(Work::Goal(_)))
@@ -2526,6 +2600,11 @@ impl Context {
                 induction,
                 targets,
             }));
+        } else if kind == &parser_kind(&["Tactic", "funInduction"])
+            || kind == &parser_kind(&["Tactic", "funCases"])
+        {
+            let cases = kind == &parser_kind(&["Tactic", "funCases"]);
+            self.fun_ind_proof_goal(proof, goal, args, cases)?;
         } else if kind == &parser_kind(&["Tactic", "simpAll"])
             || kind == &parser_kind(&["Tactic", "simpAllAutoUnfold"])
         {
@@ -2664,6 +2743,7 @@ impl Context {
             }
         } else if kind == &parser_kind(&["Tactic", "simp"])
             || kind == &parser_kind(&["Tactic", "simpAutoUnfold"])
+            || kind == &parser_kind(&["Tactic", "pushCast"])
         {
             if kind == &parser_kind(&["Tactic", "simpAutoUnfold"]) {
                 self.require_declared_tactic(&["Lean", "Parser", "Tactic", "simpAutoUnfold"])?;
@@ -2672,6 +2752,8 @@ impl Context {
                         "`simp!` with `trace.Meta.Tactic.simp.*`",
                     )));
                 }
+            } else if kind == &parser_kind(&["Tactic", "pushCast"]) {
+                self.require_declared_tactic(&["Lean", "Parser", "Tactic", "pushCast"])?;
             }
             let trace_enabled =
                 kind == &parser_kind(&["Tactic", "simp"]) && self.simp_trace_enabled();
@@ -3651,7 +3733,8 @@ impl Context {
             let argument = if *binder_info == BinderInfo::InstImplicit {
                 self.instance_hole(domain)?
             } else {
-                let (argument, subgoal) = self.proof_goal(domain)?;
+                let (argument, subgoal) = self.proof_goal(domain.clone())?;
+                self.register_pending_synth_hole(&argument, &domain)?;
                 // Tags are kept whether or not traces are recorded: `case` selects by them.
                 self.goal_tags.insert(subgoal.id.clone(), tag);
                 arguments.push(subgoal);
@@ -3773,6 +3856,8 @@ impl Context {
             let instantiated = self.instantiate(&subgoal.target)?;
             subgoal.target = self.head_beta(instantiated)?;
         }
+        let lowered = self.instantiate(&term.value)?;
+        term.value = self.lower_well_founded_call(&lowered)?;
         proof.work.push(Work::Close(goal, term.value));
         if order == ApplyGoalOrder::Telescope {
             // SolveByElim.constructorAfter explicitly uses newGoals := .all.

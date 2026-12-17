@@ -48,8 +48,16 @@ struct Constructor<'a> {
 }
 enum Pattern<'a> {
     Bind(Option<Name>),
-    Named { name: Name, pattern: usize },
-    Typed { type_: &'a Syntax, pattern: usize },
+    Named {
+        name: Name,
+        eq_name: Option<Name>,
+        pattern: usize,
+        pattern_syntax: &'a Syntax,
+    },
+    Typed {
+        type_: &'a Syntax,
+        pattern: usize,
+    },
     Constructor(Constructor<'a>),
     Literal(literals::LiteralPattern<'a>),
 }
@@ -59,6 +67,7 @@ struct Row<'a> {
     bindings: Vec<(Name, Name)>,
     type_checks: Vec<(Name, &'a Syntax)>,
     named_pattern_columns: HashSet<Name>,
+    named_equalities: Vec<(Name, Name, &'a Syntax)>,
     body: &'a Syntax,
     witness: Name,
 }
@@ -952,6 +961,135 @@ impl Context {
         Ok(syntax.clone())
     }
 
+    /// Copy the inner pattern of `x@h:p` as an ordinary term syntax for the RHS of
+    /// `h : x = p`, rewriting any nested `y@hy:q` to its alias identifier `y` and
+    /// restoring internal pattern-form nodes (`flnOffsetSucc`, `flnLitZero`, etc.)
+    /// back into ordinary term syntax.
+    fn named_equality_rhs_syntax(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        enum Task<'a> {
+            Visit(&'a Syntax),
+            Build(fln_syntax::source::SourceInfo, Name, usize),
+            BuildOffset(u32),
+            BuildApp(Name),
+        }
+        let offset_succ_kind = parser_kind(&["Term", "flnOffsetSucc"]);
+        let lit_zero_kind = parser_kind(&["Term", "flnLitZero"]);
+        let int_lit_zero_kind = parser_kind(&["Term", "flnIntLitZero"]);
+        let int_nat_cast_kind = parser_kind(&["Term", "flnIntNatCast"]);
+        let int_neg_nat_cast_kind = parser_kind(&["Term", "flnIntNegNatCast"]);
+        let has_hadd = self
+            .txn
+            .env
+            .contains(&Name::from_components(["HAdd", "hAdd"]));
+        let has_of_nat = self
+            .txn
+            .env
+            .contains(&Name::from_components(["OfNat", "ofNat"]));
+        let mut pending = vec![Task::Visit(syntax)];
+        let mut values = Vec::new();
+        while let Some(task) = pending.pop() {
+            self.tick()?;
+            match task {
+                Task::Visit(node) => {
+                    if let Some((alias, _, _)) = named::parts(node)? {
+                        values.push(identifier(alias));
+                    } else if let Syntax::Node { kind, args, .. } = node
+                        && kind == &offset_succ_kind
+                        && args.len() == 1
+                    {
+                        let mut count = 0u32;
+                        let mut cur = node;
+                        while let Syntax::Node {
+                            kind: k, args: a, ..
+                        } = cur
+                            && k == &offset_succ_kind
+                            && let [inner] = a.as_slice()
+                        {
+                            self.tick()?;
+                            count = count.saturating_add(1);
+                            cur = inner;
+                        }
+                        pending.push(Task::BuildOffset(count));
+                        pending.push(Task::Visit(cur));
+                    } else if let Syntax::Node { kind, args, .. } = node
+                        && (kind == &lit_zero_kind || kind == &int_lit_zero_kind)
+                        && args.is_empty()
+                    {
+                        values.push(if has_of_nat {
+                            Syntax::node(Name::from_components(["num"]), vec![atom("0")])
+                        } else {
+                            identifier(Name::from_components(["_root_", "Nat", "zero"]))
+                        });
+                    } else if let Syntax::Node { kind, args, .. } = node
+                        && kind == &int_nat_cast_kind
+                        && let [inner] = args.as_slice()
+                    {
+                        pending.push(Task::BuildApp(Name::from_components([
+                            "_root_", "Int", "ofNat",
+                        ])));
+                        pending.push(Task::Visit(inner));
+                    } else if let Syntax::Node { kind, args, .. } = node
+                        && kind == &int_neg_nat_cast_kind
+                        && let [inner] = args.as_slice()
+                    {
+                        pending.push(Task::BuildApp(Name::from_components([
+                            "_root_", "Int", "negSucc",
+                        ])));
+                        pending.push(Task::Visit(inner));
+                    } else if let Syntax::Node { info, kind, args } = node {
+                        pending.push(Task::Build(*info, kind.clone(), values.len()));
+                        pending.extend(args.iter().rev().map(Task::Visit));
+                    } else {
+                        values.push(node.clone());
+                    }
+                }
+                Task::Build(info, kind, start) => {
+                    let args = values.split_off(start);
+                    values.push(Syntax::Node { info, kind, args });
+                }
+                Task::BuildOffset(count) => {
+                    let mut expr = values.pop().ok_or_else(invalid)?;
+                    if has_hadd {
+                        expr = Syntax::node(
+                            Name::from_components(["term_+_"]),
+                            vec![
+                                expr,
+                                atom("+"),
+                                Syntax::node(
+                                    Name::from_components(["num"]),
+                                    vec![atom(&count.to_string())],
+                                ),
+                            ],
+                        );
+                    } else {
+                        for _ in 0..count {
+                            self.tick()?;
+                            expr = Syntax::node(
+                                parser_kind(&["Term", "app"]),
+                                vec![
+                                    identifier(Name::from_components(["_root_", "Nat", "succ"])),
+                                    null(vec![expr]),
+                                ],
+                            );
+                        }
+                    }
+                    values.push(expr);
+                }
+                Task::BuildApp(head) => {
+                    let arg = values.pop().ok_or_else(invalid)?;
+                    values.push(Syntax::node(
+                        parser_kind(&["Term", "app"]),
+                        vec![identifier(head), null(vec![arg])],
+                    ));
+                }
+            }
+        }
+        values.pop().ok_or_else(invalid)
+    }
+
     /// Parse constructor structure without recursive calls or source reparsing.
     /// Unknown qualified names are not downgraded to binders. Relative heads are
     /// deliberately not merged with a guessed family: the typed backend decides.
@@ -971,7 +1109,7 @@ impl Context {
                 bool,
                 PatternForm,
             ),
-            Named(Name),
+            Named(Name, Option<Name>, &'a Syntax),
             Typed(&'a Syntax),
         }
         let mut pending = vec![Task::Visit(syntax)];
@@ -979,10 +1117,15 @@ impl Context {
         while let Some(task) = pending.pop() {
             self.tick()?;
             match task {
-                Task::Named(name) => {
+                Task::Named(name, eq_name, pattern_syntax) => {
                     let pattern = values.pop().ok_or_else(invalid)?;
                     values.push(arena.len());
-                    arena.push(Pattern::Named { name, pattern });
+                    arena.push(Pattern::Named {
+                        name,
+                        eq_name,
+                        pattern,
+                        pattern_syntax,
+                    });
                 }
                 Task::Typed(type_) => {
                     let pattern = values.pop().ok_or_else(invalid)?;
@@ -1014,8 +1157,8 @@ impl Context {
                         pending.push(Task::Visit(pattern));
                         continue;
                     }
-                    if let Some((name, pattern)) = named::parts(syntax)? {
-                        pending.push(Task::Named(name));
+                    if let Some((name, eq_name, pattern)) = named::parts(syntax)? {
+                        pending.push(Task::Named(name, eq_name, pattern));
                         pending.push(Task::Visit(pattern));
                         continue;
                     }
@@ -1453,16 +1596,29 @@ impl Context {
                 .collect::<Result<Vec<_>, _>>()?;
             let mut bound = HashSet::new();
             for pattern in &arena[start..] {
-                let name = match pattern {
-                    Pattern::Bind(Some(name)) | Pattern::Named { name, .. } => Some(name),
-                    _ => None,
-                };
-                if let Some(name) = name
-                    && !bound.insert(name.clone())
-                {
-                    return Err(failure(SourceInferenceError::Match(
-                        matching::MatchError::DuplicateVariable,
-                    )));
+                match pattern {
+                    Pattern::Bind(Some(name)) => {
+                        if !bound.insert(name.clone()) {
+                            return Err(failure(SourceInferenceError::Match(
+                                matching::MatchError::DuplicateVariable,
+                            )));
+                        }
+                    }
+                    Pattern::Named { name, eq_name, .. } => {
+                        if !bound.insert(name.clone()) {
+                            return Err(failure(SourceInferenceError::Match(
+                                matching::MatchError::DuplicateVariable,
+                            )));
+                        }
+                        if let Some(eq_name) = eq_name
+                            && !bound.insert(eq_name.clone())
+                        {
+                            return Err(failure(SourceInferenceError::Match(
+                                matching::MatchError::DuplicateVariable,
+                            )));
+                        }
+                    }
+                    _ => {}
                 }
             }
             let witness = self.fresh_name()?;
@@ -1474,6 +1630,7 @@ impl Context {
                 bindings: Vec::new(),
                 type_checks: Vec::new(),
                 named_pattern_columns: HashSet::new(),
+                named_equalities: Vec::new(),
                 witness,
             });
         }
@@ -1750,6 +1907,16 @@ impl Context {
                             parser_kind(&["Term", "matrixBranch"]),
                             vec![identifier(row.witness), body],
                         );
+                        for (eq_name, alias_name, pattern_syntax) in
+                            row.named_equalities.into_iter().rev()
+                        {
+                            self.tick()?;
+                            let rhs = self.named_equality_rhs_syntax(pattern_syntax)?;
+                            body = Syntax::node(
+                                parser_kind(&["Term", "matrixNamedEq"]),
+                                vec![identifier(eq_name), identifier(alias_name), rhs, body],
+                            );
+                        }
                         for (subject, type_) in row.type_checks.into_iter().rev() {
                             self.tick()?;
                             body = Syntax::node(

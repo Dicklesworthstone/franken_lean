@@ -188,7 +188,11 @@ impl Context {
             };
         if try_closed {
             let term = self.selected_simp_term(rule)?;
-            let failed_discharges = no_match.map(|cache| (&mut cache.failed_discharges, 0));
+            let failed_discharges = no_match.map(|cache| FailedDischargeCache {
+                failed_discharges: &mut cache.failed_discharges,
+                no_match_entries: &cache.entries,
+                scope: 0,
+            });
             if let Some(found) = self.instantiate_simp_rule(
                 term,
                 target,

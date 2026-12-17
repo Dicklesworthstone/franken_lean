@@ -120,6 +120,12 @@ pub(in crate::source) struct State {
 }
 
 impl State {
+    pub(in crate::source) fn is_transport(&self, id: &MVarId) -> bool {
+        self.goals
+            .iter()
+            .any(|obligation| &obligation.transport == id)
+    }
+
     pub(in crate::source) fn remove_transports(&self, holes: &mut HashSet<MVarId>) {
         for obligation in &self.goals {
             holes.remove(&obligation.transport);

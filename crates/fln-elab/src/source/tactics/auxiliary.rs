@@ -33,6 +33,268 @@ struct CachedPrivateProof {
     type_: Expr,
     levels: Vec<Name>,
     value: Expr,
+    admitted_name: Name,
+    capture_fvars: Vec<FVarId>,
+    capture_names: Vec<Name>,
+    target_only: bool,
+}
+
+/// Expand local `let`-bindings from `lctx` inside `expr` (bounded recursion) so
+/// cached private proof conclusions that wrapped pattern `let` aliases match
+/// targets referencing fresh `let` aliases in retry contexts.
+fn zeta_expand_local_lets(expr: &Expr, lctx: &LocalContext, fuel: &mut usize) -> Option<Expr> {
+    if *fuel == 0 {
+        return None;
+    }
+    *fuel -= 1;
+    if !expr.has_fvar() {
+        return Some(expr.clone());
+    }
+    match expr.node() {
+        ExprNode::FVar { id } => {
+            if let Some(val) = lctx.find(id).and_then(|decl| decl.value.as_ref()) {
+                zeta_expand_local_lets(val, lctx, fuel)
+            } else {
+                Some(expr.clone())
+            }
+        }
+        ExprNode::App { f, a } => {
+            let nf = zeta_expand_local_lets(f, lctx, fuel)?;
+            let na = zeta_expand_local_lets(a, lctx, fuel)?;
+            if nf == *f && na == *a {
+                Some(expr.clone())
+            } else {
+                Some(Expr::app(nf, na))
+            }
+        }
+        ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => {
+            let nt = zeta_expand_local_lets(binder_type, lctx, fuel)?;
+            let nb = zeta_expand_local_lets(body, lctx, fuel)?;
+            if nt == *binder_type && nb == *body {
+                Some(expr.clone())
+            } else {
+                Some(Expr::lam(binder_name.clone(), nt, nb, *binder_info))
+            }
+        }
+        ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => {
+            let nt = zeta_expand_local_lets(binder_type, lctx, fuel)?;
+            let nb = zeta_expand_local_lets(body, lctx, fuel)?;
+            if nt == *binder_type && nb == *body {
+                Some(expr.clone())
+            } else {
+                Some(Expr::forall_e(binder_name.clone(), nt, nb, *binder_info))
+            }
+        }
+        ExprNode::LetE {
+            decl_name,
+            type_,
+            value,
+            body,
+            non_dep,
+        } => {
+            let nt = zeta_expand_local_lets(type_, lctx, fuel)?;
+            let nv = zeta_expand_local_lets(value, lctx, fuel)?;
+            let nb = zeta_expand_local_lets(body, lctx, fuel)?;
+            if nt == *type_ && nv == *value && nb == *body {
+                Some(expr.clone())
+            } else {
+                Some(Expr::let_e(decl_name.clone(), nt, nv, nb, *non_dep))
+            }
+        }
+        ExprNode::Proj {
+            struct_name,
+            idx,
+            expr: inner,
+        } => {
+            let ni = zeta_expand_local_lets(inner, lctx, fuel)?;
+            if ni == *inner {
+                Some(expr.clone())
+            } else {
+                Some(Expr::proj(struct_name.clone(), *idx, ni))
+            }
+        }
+        ExprNode::MData { data, expr: inner } => {
+            let ni = zeta_expand_local_lets(inner, lctx, fuel)?;
+            if ni == *inner {
+                Some(expr.clone())
+            } else {
+                Some(Expr::mdata(data.clone(), ni))
+            }
+        }
+        _ => Some(expr.clone()),
+    }
+}
+
+/// Structurally match `pattern` (a cached theorem conclusion with `n` leading
+/// `ForallE` binders abstracted at de Bruijn indices `0..n`) against `actual`,
+/// recording the exact `FVar` expression bound to each outer binder `0..n`.
+fn match_abstracted_target(
+    pattern: &Expr,
+    actual: &Expr,
+    binder_count: usize,
+    matched: &mut [Option<Expr>],
+) -> bool {
+    let mut stack = vec![(pattern, actual, 0u32)];
+    while let Some((pat, act, depth)) = stack.pop() {
+        match pat.node() {
+            ExprNode::BVar { idx } if *idx >= depth => {
+                let outer = (*idx - depth) as usize;
+                if outer >= binder_count {
+                    return false;
+                }
+                let slot = binder_count - 1 - outer;
+                if !matches!(act.node(), ExprNode::FVar { .. }) {
+                    return false;
+                }
+                match &matched[slot] {
+                    Some(prev) if prev != act => return false,
+                    Some(_) => {}
+                    None => matched[slot] = Some(act.clone()),
+                }
+            }
+            ExprNode::BVar { idx } => {
+                if !matches!(act.node(), ExprNode::BVar { idx: b } if b == idx) {
+                    return false;
+                }
+            }
+            ExprNode::FVar { id } => {
+                if !matches!(act.node(), ExprNode::FVar { id: b } if b == id) {
+                    return false;
+                }
+            }
+            ExprNode::MVar { id } => {
+                if !matches!(act.node(), ExprNode::MVar { id: b } if b == id) {
+                    return false;
+                }
+            }
+            ExprNode::Sort { level } => {
+                if !matches!(act.node(), ExprNode::Sort { level: b } if b == level) {
+                    return false;
+                }
+            }
+            ExprNode::Const { name, levels } => {
+                if !matches!(act.node(), ExprNode::Const { name: b, levels: bl } if b == name && bl == levels)
+                {
+                    return false;
+                }
+            }
+            ExprNode::Lit { literal } => {
+                if !matches!(act.node(), ExprNode::Lit { literal: b } if b == literal) {
+                    return false;
+                }
+            }
+            ExprNode::App { f: pf, a: pa } => {
+                let ExprNode::App { f: af, a: aa } = act.node() else {
+                    return false;
+                };
+                stack.push((pa, aa, depth));
+                stack.push((pf, af, depth));
+            }
+            ExprNode::Lam {
+                binder_type: pt,
+                body: pb,
+                ..
+            } => {
+                let ExprNode::Lam {
+                    binder_type: at,
+                    body: ab,
+                    ..
+                } = act.node()
+                else {
+                    return false;
+                };
+                let Some(next) = depth.checked_add(1) else {
+                    return false;
+                };
+                stack.push((pb, ab, next));
+                stack.push((pt, at, depth));
+            }
+            ExprNode::ForallE {
+                binder_type: pt,
+                body: pb,
+                ..
+            } => {
+                let ExprNode::ForallE {
+                    binder_type: at,
+                    body: ab,
+                    ..
+                } = act.node()
+                else {
+                    return false;
+                };
+                let Some(next) = depth.checked_add(1) else {
+                    return false;
+                };
+                stack.push((pb, ab, next));
+                stack.push((pt, at, depth));
+            }
+            ExprNode::LetE {
+                type_: pt,
+                value: pv,
+                body: pb,
+                ..
+            } => {
+                let ExprNode::LetE {
+                    type_: at,
+                    value: av,
+                    body: ab,
+                    ..
+                } = act.node()
+                else {
+                    return false;
+                };
+                let Some(next) = depth.checked_add(1) else {
+                    return false;
+                };
+                stack.push((pb, ab, next));
+                stack.push((pv, av, depth));
+                stack.push((pt, at, depth));
+            }
+            ExprNode::Proj {
+                struct_name: ps,
+                idx: pi,
+                expr: pe,
+            } => {
+                let ExprNode::Proj {
+                    struct_name: as_,
+                    idx: ai,
+                    expr: ae,
+                } = act.node()
+                else {
+                    return false;
+                };
+                if ps != as_ || pi != ai {
+                    return false;
+                }
+                stack.push((pe, ae, depth));
+            }
+            ExprNode::MData {
+                data: pd, expr: pe, ..
+            } => {
+                let ExprNode::MData {
+                    data: ad, expr: ae, ..
+                } = act.node()
+                else {
+                    return false;
+                };
+                if pd != ad {
+                    return false;
+                }
+                stack.push((pe, ae, depth));
+            }
+        }
+    }
+    true
 }
 
 fn syntax_original_span(syntax: &Syntax) -> Option<(usize, usize)> {
@@ -65,6 +327,175 @@ fn syntax_original_span(syntax: &Syntax) -> Option<(usize, usize)> {
 }
 
 impl Context {
+    /// Match a previously hoisted `aux_lemma_cache` theorem (`∀ x₀ … x_{m-1}, body`,
+    /// already instantiated to `self.level_params`) against the current open proof
+    /// target and captured locals, allowing binder renaming, binder permutation, and
+    /// definitional equality of binder domains (e.g. `Nat.succ k` vs `k + 1` between
+    /// `Nat.brecOn` and `f.match_1` in `<f>._sunfold`).
+    fn match_cached_aux_lemma_args(
+        &mut self,
+        cached_type: &Expr,
+        open_target: &Expr,
+        open_captures: &[(FVarId, Expr)],
+    ) -> Result<Option<Vec<Expr>>, NatDefinitionElabError> {
+        const MAX_BINDERS: usize = 16;
+        const MAX_SEARCH_STEPS: usize = 256;
+
+        let mut target_foralls = 0usize;
+        let mut tcur = open_target;
+        while let ExprNode::ForallE { body, .. } = tcur.node() {
+            target_foralls += 1;
+            tcur = body;
+        }
+        let mut cached_foralls = 0usize;
+        let mut ccur = cached_type;
+        while let ExprNode::ForallE { body, .. } = ccur.node() {
+            cached_foralls += 1;
+            ccur = body;
+        }
+        let Some(m) = cached_foralls.checked_sub(target_foralls) else {
+            return Ok(None);
+        };
+        if m == 0 || m > MAX_BINDERS || m > open_captures.len() {
+            return Ok(None);
+        }
+        let mut domains = Vec::with_capacity(m);
+        let mut cursor = cached_type;
+        for _ in 0..m {
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = cursor.node()
+            else {
+                return Ok(None);
+            };
+            domains.push(binder_type);
+            cursor = body;
+        }
+        let mut prefilled = vec![None; m];
+        if !match_abstracted_target(cursor, open_target, m, &mut prefilled) {
+            return Ok(None);
+        }
+        for slot in prefilled.iter().flatten() {
+            let ExprNode::FVar { id } = slot.node() else {
+                return Ok(None);
+            };
+            if !open_captures.iter().any(|(fid, _)| fid == id) {
+                return Ok(None);
+            }
+        }
+        let level_params = self.level_params.clone();
+
+        struct AuxMatchSpec<'a> {
+            level_params: &'a [Name],
+            domains: &'a [&'a Expr],
+            body: &'a Expr,
+            open_target: &'a Expr,
+            open_captures: &'a [(FVarId, Expr)],
+            prefilled: &'a [Option<Expr>],
+        }
+
+        fn types_match(
+            ctx: &mut Context,
+            a: &Expr,
+            b: &Expr,
+            level_params: &[Name],
+        ) -> Result<bool, NatDefinitionElabError> {
+            if a.is_alpha_equiv(b) {
+                return Ok(true);
+            }
+            ctx.closed_defeq(a, b, level_params)
+        }
+
+        fn solve(
+            ctx: &mut Context,
+            spec: &AuxMatchSpec<'_>,
+            resolved: &mut Vec<Expr>,
+            steps: &mut usize,
+        ) -> Result<bool, NatDefinitionElabError> {
+            if *steps == 0 {
+                return Ok(false);
+            }
+            *steps -= 1;
+            let idx = resolved.len();
+            if idx == spec.domains.len() {
+                let Ok(inst_body) = spec.body.subst_loose(0, resolved) else {
+                    return Ok(false);
+                };
+                if inst_body.has_loose_bvars() {
+                    return Ok(false);
+                }
+                return types_match(ctx, &inst_body, spec.open_target, spec.level_params);
+            }
+            let expected_ty = if idx == 0 {
+                spec.domains[idx].clone()
+            } else {
+                let Ok(sub) = spec.domains[idx].subst_loose(0, resolved) else {
+                    return Ok(false);
+                };
+                sub
+            };
+            if expected_ty.has_loose_bvars() {
+                return Ok(false);
+            }
+            if let Some(arg) = &spec.prefilled[idx] {
+                let ExprNode::FVar { id } = arg.node() else {
+                    return Ok(false);
+                };
+                let Some((_, cap_ty)) = spec.open_captures.iter().find(|(fid, _)| fid == id) else {
+                    return Ok(false);
+                };
+                if !types_match(ctx, cap_ty, &expected_ty, spec.level_params)? {
+                    return Ok(false);
+                }
+                resolved.push(arg.clone());
+                if solve(ctx, spec, resolved, steps)? {
+                    return Ok(true);
+                }
+                resolved.pop();
+                return Ok(false);
+            }
+            // Prefer exact alpha-equiv captures before falling back to defeq so
+            // trivial binder hits avoid `closed_defeq` checks.
+            for pass in 0..2 {
+                for (fid, ty) in spec.open_captures {
+                    let ok = if pass == 0 {
+                        ty.is_alpha_equiv(&expected_ty)
+                    } else {
+                        !ty.is_alpha_equiv(&expected_ty)
+                            && ctx.closed_defeq(ty, &expected_ty, spec.level_params)?
+                    };
+                    if !ok {
+                        continue;
+                    }
+                    resolved.push(Expr::fvar(fid.clone()));
+                    if solve(ctx, spec, resolved, steps)? {
+                        return Ok(true);
+                    }
+                    resolved.pop();
+                    if *steps == 0 {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        let spec = AuxMatchSpec {
+            level_params: &level_params,
+            domains: &domains,
+            body: cursor,
+            open_target,
+            open_captures,
+            prefilled: &prefilled,
+        };
+        let mut resolved = Vec::with_capacity(m);
+        let mut steps = MAX_SEARCH_STEPS;
+        if solve(self, &spec, &mut resolved, &mut steps)? {
+            Ok(Some(resolved))
+        } else {
+            Ok(None)
+        }
+    }
     /// A child proof owns one fresh goal. Its sibling work and outer control
     /// barriers remain on the ordinary term task stack until this child closes.
     pub(in crate::source) fn start_auxiliary_proof<'a>(
@@ -242,7 +673,10 @@ impl Context {
         for index in 0..self.aux_lemma_cache.0.len() {
             self.tick()?;
             let entry = &self.aux_lemma_cache.0[index];
-            if (!entry.private || private) && entry.type_ == type_ && entry.levels == levels {
+            if (!entry.private || private)
+                && entry.type_.is_alpha_equiv(&type_)
+                && entry.levels == levels
+            {
                 return Ok(entry.name.clone());
             }
         }
@@ -345,93 +779,326 @@ impl Context {
         if target.has_expr_mvar() || target.has_level_mvar() {
             return Ok(None);
         }
-        let mut sig_sources = Vec::new();
-        for source in decision::level_sources_in_order(&target, || self.tick())? {
-            if matches!(source, decision::LevelSource::MVar(_)) {
-                return Ok(None);
-            }
-            if !sig_sources.contains(&source) {
-                sig_sources.push(source);
-            }
+        struct ProofMatch {
+            entry_index: usize,
+            cached_value: Expr,
+            closed_type: Expr,
+            levels: Vec<Name>,
+            arguments: Vec<Expr>,
+            old_params: Vec<Name>,
         }
-        let mut reads = self.elimination_reads(&target)?;
-        let lctx = self.txn.lctx.clone();
-        let mut captures = Vec::new();
-        for local in lctx.decls().iter().rev() {
-            self.tick()?;
-            if !reads.remove(&local.id) {
-                continue;
-            }
-            if local.value.is_some() {
-                return Ok(None);
-            }
-            let mut local = local.clone();
-            local.type_ = self.instantiate(&local.type_)?;
-            if local.type_.has_expr_mvar() || local.type_.has_level_mvar() {
-                return Ok(None);
-            }
-            reads.extend(self.elimination_reads(&local.type_)?);
-            for source in decision::level_sources_in_order(&local.type_, || self.tick())? {
+        let mut matched_entry = None;
+        if self
+            .private_proof_cache
+            .0
+            .iter()
+            .any(|entry| entry.span == span && entry.target_only)
+        {
+            let mut sig_sources = Vec::new();
+            let mut sig_ok = true;
+            for source in decision::level_sources_in_order(&target, || self.tick())? {
                 if matches!(source, decision::LevelSource::MVar(_)) {
-                    return Ok(None);
+                    sig_ok = false;
+                    break;
                 }
                 if !sig_sources.contains(&source) {
                     sig_sources.push(source);
                 }
             }
-            captures.push(local);
+            let mut reads = self.elimination_reads(&target)?;
+            let lctx = self.txn.lctx.clone();
+            let mut captures = Vec::new();
+            if sig_ok {
+                for local in lctx.decls().iter().rev() {
+                    self.tick()?;
+                    if !reads.remove(&local.id) {
+                        continue;
+                    }
+                    if local.value.is_some() {
+                        sig_ok = false;
+                        break;
+                    }
+                    let mut local = local.clone();
+                    local.type_ = self.instantiate(&local.type_)?;
+                    if local.type_.has_expr_mvar() || local.type_.has_level_mvar() {
+                        sig_ok = false;
+                        break;
+                    }
+                    reads.extend(self.elimination_reads(&local.type_)?);
+                    for source in decision::level_sources_in_order(&local.type_, || self.tick())? {
+                        if matches!(source, decision::LevelSource::MVar(_)) {
+                            sig_ok = false;
+                            break;
+                        }
+                        if !sig_sources.contains(&source) {
+                            sig_sources.push(source);
+                        }
+                    }
+                    if !sig_ok {
+                        break;
+                    }
+                    captures.push(local);
+                }
+            }
+            if sig_ok && reads.is_empty() {
+                let arguments: Vec<_> = captures
+                    .iter()
+                    .rev()
+                    .map(|local| Expr::fvar(local.id.clone()))
+                    .collect();
+                let mut closed_type = target.clone();
+                for local in captures {
+                    self.tick()?;
+                    closed_type = Expr::forall_e(
+                        local.user_name,
+                        local.type_,
+                        closed_type
+                            .abstract_fvar(&local.id, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        local.binder_info,
+                    );
+                }
+                if !closed_type.has_fvar() && !closed_type.has_loose_bvars() {
+                    let levels: Vec<_> = sig_sources
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| Name::str(Name::anonymous(), format!("u_{}", index + 1)))
+                        .collect();
+                    let old_params: Vec<_> = sig_sources
+                        .iter()
+                        .map(|source| match source {
+                            decision::LevelSource::Param(name) => name.clone(),
+                            decision::LevelSource::MVar(_) => unreachable!(),
+                        })
+                        .collect();
+                    let new_param_levels: Vec<_> =
+                        levels.iter().cloned().map(Level::param).collect();
+                    if !old_params.is_empty() {
+                        closed_type =
+                            self.instantiate_params(&closed_type, &old_params, &new_param_levels)?;
+                    }
+                    for index in 0..self.private_proof_cache.0.len() {
+                        self.tick()?;
+                        let entry = &self.private_proof_cache.0[index];
+                        if entry.target_only
+                            && entry.span == span
+                            && entry.type_ == closed_type
+                            && entry.levels == levels
+                        {
+                            matched_entry = Some(ProofMatch {
+                                entry_index: index,
+                                cached_value: entry.value.clone(),
+                                closed_type,
+                                levels,
+                                arguments,
+                                old_params,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        if !reads.is_empty() {
-            return Ok(None);
-        }
-        let arguments: Vec<_> = captures
-            .iter()
-            .rev()
-            .map(|local| Expr::fvar(local.id.clone()))
-            .collect();
-        let mut closed_type = target.clone();
-        for local in captures {
-            self.tick()?;
-            closed_type = Expr::forall_e(
-                local.user_name,
-                local.type_,
-                closed_type
-                    .abstract_fvar(&local.id, 0)
-                    .map_err(|_| failure(SourceInferenceError::Scope))?,
-                local.binder_info,
-            );
-        }
-        if closed_type.has_fvar() || closed_type.has_loose_bvars() {
-            return Ok(None);
-        }
-        let levels: Vec<_> = sig_sources
-            .iter()
-            .enumerate()
-            .map(|(index, _)| Name::str(Name::anonymous(), format!("u_{}", index + 1)))
-            .collect();
-        let old_params: Vec<_> = sig_sources
-            .iter()
-            .map(|source| match source {
-                decision::LevelSource::Param(name) => name.clone(),
-                decision::LevelSource::MVar(_) => unreachable!(),
-            })
-            .collect();
-        let new_param_levels: Vec<_> = levels.iter().cloned().map(Level::param).collect();
-        if !old_params.is_empty() {
-            closed_type = self.instantiate_params(&closed_type, &old_params, &new_param_levels)?;
-        }
-        let mut cached_value = None;
-        for index in 0..self.private_proof_cache.0.len() {
-            self.tick()?;
-            let entry = &self.private_proof_cache.0[index];
-            if entry.span == span && entry.type_ == closed_type && entry.levels == levels {
-                cached_value = Some(entry.value.clone());
+        // General path: entries that also captured extra context hypotheses (e.g.
+        // `by omega` inside a recursive `where` helper using `hi : i ≠ 0`, `hk`, `h`).
+        // Match the conclusion against `target` to bind target FVars, then resolve
+        // every remaining hypothesis binder against exact type matches in `lctx`.
+        if matched_entry.is_none() {
+            let mut zeta_fuel = 1024usize;
+            let target_zeta = zeta_expand_local_lets(&target, &self.txn.lctx, &mut zeta_fuel)
+                .unwrap_or_else(|| target.clone());
+            let lctx_decls: Vec<_> = self.txn.lctx.decls().to_vec();
+            let mut instantiated_locals: Vec<(FVarId, Name, Expr, Expr, bool)> =
+                Vec::with_capacity(lctx_decls.len());
+            for local in &lctx_decls {
+                self.tick()?;
+                let ty = self.instantiate(&local.type_)?;
+                let mut local_fuel = 512usize;
+                let ty_zeta = zeta_expand_local_lets(&ty, &self.txn.lctx, &mut local_fuel)
+                    .unwrap_or_else(|| ty.clone());
+                instantiated_locals.push((
+                    local.id.clone(),
+                    local.user_name.clone(),
+                    ty,
+                    ty_zeta,
+                    local.value.is_none(),
+                ));
+            }
+            let cache_len = self.private_proof_cache.0.len();
+            for index in 0..cache_len {
+                self.tick()?;
+                let entry = self.private_proof_cache.0[index].clone();
+                if entry.target_only || entry.span != span || !entry.levels.is_empty() {
+                    continue;
+                }
+                let capture_count = entry.capture_fvars.len();
+                let mut binder_types = Vec::with_capacity(capture_count);
+                let mut cursor = entry.type_.clone();
+                let mut peeled = true;
+                while binder_types.len() < capture_count {
+                    match cursor.node() {
+                        ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            binder_types.push(binder_type.clone());
+                            cursor = body.clone();
+                        }
+                        ExprNode::LetE { value, body, .. } => {
+                            let Ok(next) = body.subst_loose(0, std::slice::from_ref(value)) else {
+                                peeled = false;
+                                break;
+                            };
+                            cursor = next;
+                        }
+                        _ => {
+                            peeled = false;
+                            break;
+                        }
+                    }
+                }
+                if !peeled {
+                    continue;
+                }
+                while let ExprNode::LetE { value, body, .. } = cursor.node() {
+                    let Ok(next) = body.subst_loose(0, std::slice::from_ref(value)) else {
+                        peeled = false;
+                        break;
+                    };
+                    cursor = next;
+                }
+                if !peeled {
+                    continue;
+                }
+                let mut matched = vec![None; capture_count];
+                if !match_abstracted_target(&cursor, &target_zeta, capture_count, &mut matched) {
+                    continue;
+                }
+                let mut resolved_args: Vec<Expr> = Vec::with_capacity(capture_count);
+                let mut all_ok = true;
+                for (j, raw_binder_ty) in binder_types.iter().enumerate() {
+                    self.tick()?;
+                    let expected_ty = if j == 0 {
+                        raw_binder_ty.clone()
+                    } else {
+                        let Ok(sub) = raw_binder_ty.subst_loose(0, &resolved_args) else {
+                            all_ok = false;
+                            break;
+                        };
+                        sub
+                    };
+                    if expected_ty.has_loose_bvars() {
+                        all_ok = false;
+                        break;
+                    }
+                    if let Some(arg) = matched[j].clone() {
+                        let ExprNode::FVar { id } = arg.node() else {
+                            all_ok = false;
+                            break;
+                        };
+                        let found_ok =
+                            instantiated_locals.iter().any(|(fid, _, ty, ty_zeta, _)| {
+                                fid == id && (ty == &expected_ty || ty_zeta == &expected_ty)
+                            });
+                        if !found_ok {
+                            all_ok = false;
+                            break;
+                        }
+                        resolved_args.push(arg);
+                    } else {
+                        let orig_id = &entry.capture_fvars[j];
+                        let orig_name = &entry.capture_names[j];
+                        let ty_matches = |ty: &Expr, ty_zeta: &Expr| {
+                            ty == &expected_ty || ty_zeta == &expected_ty
+                        };
+                        let chosen = instantiated_locals
+                            .iter()
+                            .find(|(fid, _, ty, ty_zeta, _)| {
+                                fid == orig_id && ty_matches(ty, ty_zeta)
+                            })
+                            .or_else(|| {
+                                (!orig_name.is_anonymous())
+                                    .then(|| {
+                                        instantiated_locals.iter().rev().find(
+                                            |(_, uname, ty, ty_zeta, is_param)| {
+                                                *is_param
+                                                    && uname == orig_name
+                                                    && ty_matches(ty, ty_zeta)
+                                            },
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                instantiated_locals.iter().rev().find(
+                                    |(_, _, ty, ty_zeta, is_param)| {
+                                        *is_param && ty_matches(ty, ty_zeta)
+                                    },
+                                )
+                            })
+                            .or_else(|| {
+                                instantiated_locals
+                                    .iter()
+                                    .rev()
+                                    .find(|(_, _, ty, ty_zeta, _)| ty_matches(ty, ty_zeta))
+                            });
+                        let Some((fid, _, _, _, _)) = chosen else {
+                            all_ok = false;
+                            break;
+                        };
+                        resolved_args.push(Expr::fvar(fid.clone()));
+                    }
+                }
+                if !all_ok {
+                    continue;
+                }
+                let Ok(instantiated_body) = cursor.subst_loose(0, &resolved_args) else {
+                    continue;
+                };
+                if instantiated_body != target_zeta {
+                    continue;
+                }
+                matched_entry = Some(ProofMatch {
+                    entry_index: index,
+                    cached_value: entry.value,
+                    closed_type: entry.type_,
+                    levels: entry.levels,
+                    arguments: resolved_args,
+                    old_params: Vec::new(),
+                });
                 break;
             }
         }
-        let Some(cached_value) = cached_value else {
+        let Some(ProofMatch {
+            entry_index,
+            cached_value,
+            closed_type,
+            levels,
+            arguments,
+            old_params,
+        }) = matched_entry
+        else {
             return Ok(None);
         };
+        let call_levels: Vec<_> = old_params.into_iter().map(Level::param).collect();
+        let existing_name = self.private_proof_cache.0[entry_index]
+            .admitted_name
+            .clone();
+        if let Some(info) = self.txn.env.find(&existing_name)
+            && info.constant_val().type_ == closed_type
+            && info.constant_val().level_params == levels
+            && self
+                .private_decl_world
+                .as_ref()
+                .is_some_and(|(priv_env, _)| priv_env.contains(&existing_name))
+        {
+            let value = arguments
+                .into_iter()
+                .fold(Expr::const_(existing_name, call_levels), Expr::app);
+            return Ok(Some(Typed {
+                value,
+                type_: target,
+            }));
+        }
         let aux_name = self.reserve_private_proof_name()?;
         let base = ConstantVal {
             name: aux_name.clone(),
@@ -467,7 +1134,7 @@ impl Context {
         self.auxiliary_visibility
             .private_bridge
             .insert(aux_name.clone());
-        let call_levels: Vec<_> = old_params.into_iter().map(Level::param).collect();
+        self.private_proof_cache.0[entry_index].admitted_name = aux_name.clone();
         let value = arguments
             .into_iter()
             .fold(Expr::const_(aux_name, call_levels), Expr::app);
@@ -756,7 +1423,7 @@ impl Context {
                 continue;
             }
             let in_type_closure = type_closure_reads.remove(&local.id);
-            if !in_type_closure || local.value.is_some() {
+            if local.value.is_some() || !in_type_closure {
                 target_only_captures = false;
             }
             let mut local = local.clone();
@@ -802,6 +1469,18 @@ impl Context {
             .rev()
             .filter(|local| local.value.is_none())
             .map(|local| Expr::fvar(local.id.clone()))
+            .collect();
+        let capture_fvars: Vec<_> = captures
+            .iter()
+            .rev()
+            .filter(|local| local.value.is_none())
+            .map(|local| local.id.clone())
+            .collect();
+        let capture_names: Vec<_> = captures
+            .iter()
+            .rev()
+            .filter(|local| local.value.is_none())
+            .map(|local| local.user_name.clone())
             .collect();
         for local in captures {
             self.tick()?;
@@ -1000,7 +1679,6 @@ impl Context {
         if let (Some(span), Declaration::Thm(thm)) = (state.syntax_span, &full_decl)
             && state.for_proof_tactic
             && is_prop
-            && target_only_captures
             && levels_from_sig_only
             && nested_aux_empty
             && parameters.is_empty()
@@ -1016,6 +1694,10 @@ impl Context {
                 type_: thm.base.type_.clone(),
                 levels: thm.base.level_params.clone(),
                 value: thm.value.clone(),
+                admitted_name: state.aux_name.clone(),
+                capture_fvars,
+                capture_names,
+                target_only: target_only_captures,
             });
         }
         self.auxiliary_declarations.push(full_decl);
@@ -1555,7 +2237,8 @@ impl Context {
         for index in 0..self.aux_lemma_cache.0.len() {
             self.tick()?;
             let entry = &self.aux_lemma_cache.0[index];
-            if !entry.private && entry.type_ == closed_type && entry.levels == levels {
+            if !entry.private && entry.type_.is_alpha_equiv(&closed_type) && entry.levels == levels
+            {
                 aux_name = Some(entry.name.clone());
                 break;
             }
@@ -1714,7 +2397,7 @@ impl Context {
                                 let body = body.clone();
                                 let non_dep = *non_dep;
                                 let synthetic_internal =
-                                    name.to_display_string().starts_with("_fln");
+                                    name.to_display_string().starts_with("_fln_structural");
                                 let (visited_ty, visited_val) = if synthetic_internal {
                                     (raw_ty, raw_val)
                                 } else {
@@ -2114,6 +2797,12 @@ impl Context {
                 }
             }
         }
+        let open_type = closed_type.clone();
+        let open_captures: Vec<(FVarId, Expr)> = param_captures
+            .iter()
+            .rev()
+            .map(|local| (local.id.clone(), local.type_.clone()))
+            .collect();
         let arguments: Vec<Expr> = param_captures
             .iter()
             .rev()
@@ -2189,17 +2878,53 @@ impl Context {
             return Ok(None);
         }
         let private = self.auxiliary_declarations_are_private();
-        let mut aux_name = None;
+        let mut aux_hit: Option<(Name, Vec<Expr>)> = None;
         for index in 0..self.aux_lemma_cache.0.len() {
             self.tick()?;
             let entry = &self.aux_lemma_cache.0[index];
-            if (!entry.private || private) && entry.type_ == closed_type && entry.levels == levels {
-                aux_name = Some(entry.name.clone());
+            if (!entry.private || private)
+                && !state.forbidden_consts.contains(&entry.name)
+                && entry.levels == levels
+                && entry.type_.is_alpha_equiv(&closed_type)
+            {
+                aux_hit = Some((entry.name.clone(), arguments.clone()));
                 break;
             }
         }
-        let aux_name = match aux_name {
-            Some(name) => name,
+        if aux_hit.is_none() {
+            let param_levels: Vec<Level> = parameters.iter().cloned().map(Level::param).collect();
+            let cache_len = self.aux_lemma_cache.0.len();
+            for index in 0..cache_len {
+                self.tick()?;
+                let (entry_private, entry_levels, entry_name, entry_type) = {
+                    let entry = &self.aux_lemma_cache.0[index];
+                    (
+                        entry.private,
+                        entry.levels.clone(),
+                        entry.name.clone(),
+                        entry.type_.clone(),
+                    )
+                };
+                if (!entry_private || private)
+                    && !state.forbidden_consts.contains(&entry_name)
+                    && entry_levels == levels
+                {
+                    let cached_inst = if parameters.is_empty() {
+                        entry_type
+                    } else {
+                        self.instantiate_params(&entry_type, &entry_levels, &param_levels)?
+                    };
+                    if let Some(reordered) =
+                        self.match_cached_aux_lemma_args(&cached_inst, &open_type, &open_captures)?
+                    {
+                        aux_hit = Some((entry_name, reordered));
+                        break;
+                    }
+                }
+            }
+        }
+        let (aux_name, call_arguments) = match aux_hit {
+            Some(hit) => hit,
             None => {
                 let name = self.aux_decl_name(&Name::from_components(["_proof"]))?;
                 let theorem = Declaration::Thm(TheoremVal {
@@ -2219,7 +2944,7 @@ impl Context {
                             name: name.clone(),
                             private,
                         });
-                        name
+                        (name, arguments)
                     }
                     Err(NatDefinitionElabError::Inference(
                         SourceInferenceError::TypeObligation(outcome),
@@ -2236,7 +2961,7 @@ impl Context {
             }
         };
         let call_levels: Vec<Level> = parameters.into_iter().map(Level::param).collect();
-        let replacement = arguments
+        let replacement = call_arguments
             .into_iter()
             .fold(Expr::const_(aux_name, call_levels), Expr::app);
         Ok(Some(replacement))

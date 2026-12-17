@@ -311,9 +311,18 @@ impl Context {
                 Pattern::Typed(_, type_) => Some(self.type_term(type_)?),
                 _ => None,
             };
+            let tactic_start = self.postponed_tactics.len();
             let term = self.term(expression, expected.clone())?;
             self.resolve_instances_with_defaults()?;
             self.flush(false)?;
+            if self.resume_postponed_tactics_from(tactic_start, false)? {
+                self.resolve_instances_with_defaults()?;
+                self.flush(false)?;
+            }
+            if self.resume_postponed_tactics_from(tactic_start, true)? {
+                self.resolve_instances_with_defaults()?;
+                self.flush(false)?;
+            }
             let term = Typed {
                 value: self.instantiate(&term.value)?,
                 type_: self.instantiate(&term.type_)?,

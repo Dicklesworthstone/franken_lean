@@ -130,6 +130,7 @@ impl Context {
             if recursion.course_name.is_some() {
                 let active = self.recursion.replace(recursion.clone());
                 let check = (|| -> Result<(), NatDefinitionElabError> {
+                    let mut generalize = Vec::new();
                     for (position, parameter) in recursion.parameters.iter().enumerate() {
                         self.tick()?;
                         if position != recursion.decreasing
@@ -140,11 +141,14 @@ impl Context {
                             && !arg.has_loose_bvars()
                             && !self.fixed_recursive_argument(arg, parameter)?
                         {
-                            return Err(error(RecursionError::GeneralizeParameter {
-                                owner: recursion.parameters[recursion.decreasing].id.clone(),
-                                position,
-                            }));
+                            generalize.push(position);
                         }
+                    }
+                    if !generalize.is_empty() {
+                        return Err(error(RecursionError::GeneralizeParameter {
+                            owner: recursion.parameters[recursion.decreasing].id.clone(),
+                            positions: generalize,
+                        }));
                     }
                     Ok(())
                 })();

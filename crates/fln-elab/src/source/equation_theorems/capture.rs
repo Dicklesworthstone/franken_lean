@@ -29,7 +29,11 @@ use super::journal::{self, Record};
 use fln_env::constants::{ConstantInfo, DefinitionVal};
 
 /// One elaborated alternative, over the opened parameters.
-use crate::source::matcher::Arm as Alternative;
+use crate::source::matcher::{Arm as Alternative, closed_nat_index};
+
+fn compare_nat_indices(env: &Environment, left: &Expr, right: &Expr) -> Option<bool> {
+    Some(closed_nat_index(env, left)? == closed_nat_index(env, right)?)
+}
 
 /// A written discriminant in a `Term.match` expression: its optional `h :`
 /// equality binder name and its discriminant term syntax.
@@ -376,7 +380,9 @@ impl Context {
             return Ok(None);
         }
         let written_positions = positions;
-        let written_discr_count = written_positions.len();
+        // The parameter scan stops at the first computed or repeated
+        // discriminant. Every written column still consumes a pattern.
+        let written_discr_count = discriminants.len();
         let mut prepended_indices: Vec<usize> = Vec::new();
         let mut written_index_specs: Vec<Option<IndexedDiscrSpec>> =
             (0..written_discr_count).map(|_| None).collect();
@@ -535,6 +541,7 @@ impl Context {
             }
             out
         } else {
+            let mut active_param_positions = Vec::new();
             let mut out = Vec::with_capacity(discriminants.len());
             for discr in discriminants {
                 let elaborated_discr = self
@@ -555,26 +562,72 @@ impl Context {
                 {
                     return Ok(None);
                 }
+                let param_pos = if discr.h_name.is_none()
+                    && let ExprNode::FVar { id } = discr_value.node()
+                    && let Some(pos) = parameters.iter().position(|p| p == id)
+                    && !active_param_positions.contains(&pos)
+                {
+                    active_param_positions.push(pos);
+                    Some(pos)
+                } else {
+                    None
+                };
                 out.push(crate::source::matcher::Discriminant {
                     value: discr_value,
                     type_: discr_type,
-                    parameter: None,
+                    parameter: param_pos,
                     binder_info: BinderInfo::Default,
                     is_index: false,
                     h_name: None,
                 });
             }
+            if !active_param_positions.is_empty() {
+                let mut dependent_positions = Vec::new();
+                loop {
+                    let mut grew = false;
+                    for pos in 0..parameters.len() {
+                        if active_param_positions.contains(&pos) {
+                            continue;
+                        }
+                        let Some(local) = self.txn.lctx.find(&parameters[pos]) else {
+                            return Ok(None);
+                        };
+                        if active_param_positions
+                            .iter()
+                            .any(|&p| mentions(&local.type_, &parameters[p]))
+                        {
+                            active_param_positions.push(pos);
+                            dependent_positions.push(pos);
+                            grew = true;
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                dependent_positions.sort_unstable();
+                for pos in dependent_positions {
+                    let local = self
+                        .txn
+                        .lctx
+                        .find(&parameters[pos])
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    out.push(crate::source::matcher::Discriminant {
+                        value: Expr::fvar(parameters[pos].clone()),
+                        type_: local.type_.clone(),
+                        parameter: Some(pos),
+                        binder_info: local.binder_info,
+                        is_index: false,
+                        h_name: None,
+                    });
+                }
+            }
             out
-        };
-        let expected_pattern_count = if all_param_discrs {
-            written_discr_count
-        } else {
-            site_discrs.len()
         };
         let opened = self.txn.lctx.len();
         let mut elaborated = Vec::new();
         for (index, (patterns, rhs)) in alternatives.iter().enumerate() {
-            if patterns.len() != expected_pattern_count {
+            if patterns.len() != written_discr_count {
                 return Ok(None);
             }
             let recorded = match macros {
@@ -613,10 +666,16 @@ impl Context {
             .iter()
             .any(|alternative| mentions_constant(&alternative.rhs, &definition.base.name));
         if !all_param_discrs {
-            if recursive {
-                return Ok(None);
-            }
-            let motive_names = vec![wildcard(); site_discrs.len()];
+            let motive_names: Vec<Name> = site_discrs
+                .iter()
+                .map(|discr| {
+                    discr
+                        .parameter
+                        .and_then(|pos| self.txn.lctx.find(&parameters[pos]))
+                        .map(|local| motive_name(&local.user_name))
+                        .unwrap_or_else(wildcard)
+                })
+                .collect();
             let matcher = self.build_matcher(&crate::source::matcher::Site {
                 definition,
                 parameters: &parameters,
@@ -625,10 +684,157 @@ impl Context {
                 result: &result,
                 arms: &elaborated,
             })?;
+            // If every non-parameter discriminant column (e.g. `(by omega : k ≠ 0)` in
+            // `match k, (by omega : k ≠ 0) with | k + 1, _ => ...`) is matched by a
+            // wildcard/variable field across every arm, substitute its specialized
+            // discriminant expression (`discr.value[param := pat]`) into the arm's RHS
+            // and field types and emit a pattern-equation `Record` over the remaining
+            // parameter-discriminant columns so `f.eq_1` specializes on `k + 1` instead
+            // of falling back to an unspecialized `f k = ...` equation.
+            let mut record = None;
+            let param_cols: Vec<(usize, usize)> = site_discrs
+                .iter()
+                .enumerate()
+                .filter_map(|(col, discr)| discr.parameter.map(|pos| (col, pos)))
+                .collect();
+            if !has_named_eq && !param_cols.is_empty() && matcher.is_some() {
+                let mut filtered_arms = Vec::with_capacity(elaborated.len());
+                let mut can_project = true;
+                for alternative in &elaborated {
+                    let mut dropped_subs: Vec<(FVarId, Expr)> = Vec::new();
+                    for (col, discr) in site_discrs.iter().enumerate() {
+                        if discr.parameter.is_some() {
+                            continue;
+                        }
+                        let Some(pat) = alternative.patterns.get(col) else {
+                            can_project = false;
+                            break;
+                        };
+                        let ExprNode::FVar { id } = pat.node() else {
+                            can_project = false;
+                            break;
+                        };
+                        if !alternative.fields.iter().any(|f| &f.id == id)
+                            || param_cols
+                                .iter()
+                                .any(|(p_col, _)| mentions(&alternative.patterns[*p_col], id))
+                        {
+                            can_project = false;
+                            break;
+                        }
+                        let mut specialized = discr.value.clone();
+                        for (p_col, p_pos) in &param_cols {
+                            let Some(next) = replace_fvar(
+                                &specialized,
+                                &parameters[*p_pos],
+                                &alternative.patterns[*p_col],
+                            ) else {
+                                can_project = false;
+                                break;
+                            };
+                            specialized = next;
+                        }
+                        if !can_project {
+                            break;
+                        }
+                        for (prev_id, prev_val) in &dropped_subs {
+                            let Some(next) = replace_fvar(&specialized, prev_id, prev_val) else {
+                                can_project = false;
+                                break;
+                            };
+                            specialized = next;
+                        }
+                        if !can_project || mentions(&specialized, id) {
+                            can_project = false;
+                            break;
+                        }
+                        dropped_subs.push((id.clone(), specialized));
+                    }
+                    if !can_project {
+                        break;
+                    }
+                    let mut kept_fields: Vec<LocalDecl> = alternative
+                        .fields
+                        .iter()
+                        .filter(|f| !dropped_subs.iter().any(|(d, _)| d == &f.id))
+                        .cloned()
+                        .collect();
+                    let mut rhs = alternative.rhs.clone();
+                    for (drop_id, repl) in &dropped_subs {
+                        let Some(next_rhs) = replace_fvar(&rhs, drop_id, repl) else {
+                            can_project = false;
+                            break;
+                        };
+                        rhs = next_rhs;
+                        for field in &mut kept_fields {
+                            let Some(next_ty) = replace_fvar(&field.type_, drop_id, repl) else {
+                                can_project = false;
+                                break;
+                            };
+                            field.type_ = next_ty;
+                        }
+                        if !can_project {
+                            break;
+                        }
+                    }
+                    if !can_project {
+                        break;
+                    }
+                    let kept_patterns: Vec<Expr> = param_cols
+                        .iter()
+                        .map(|(col, _)| alternative.patterns[*col].clone())
+                        .collect();
+                    filtered_arms.push((kept_fields, kept_patterns, rhs));
+                }
+                if can_project {
+                    let rec_positions: Vec<usize> =
+                        param_cols.iter().map(|(_, pos)| *pos).collect();
+                    let mut rec_closed = Vec::with_capacity(filtered_arms.len());
+                    let mut rec_key_parts =
+                        Vec::with_capacity(rec_positions.len() + filtered_arms.len());
+                    for position in &rec_positions {
+                        rec_key_parts.push(
+                            self.txn
+                                .lctx
+                                .find(&parameters[*position])
+                                .map(|local| local.type_.clone())
+                                .ok_or_else(|| failure(SourceInferenceError::Scope))?,
+                        );
+                    }
+                    for (kept_fields, kept_patterns, rhs) in &filtered_arms {
+                        let body = pack(kept_patterns.iter().cloned().chain([rhs.clone()]));
+                        let fields = self.close_fields(kept_fields, body)?;
+                        rec_closed.push(self.close_parameters(&parameters, fields)?);
+                        let shape =
+                            self.close_fields(kept_fields, pack(kept_patterns.iter().cloned()))?;
+                        rec_key_parts.push(shape);
+                    }
+                    let rec_key =
+                        self.shape_key(&parameters, rec_key_parts, &definition.base.level_params)?;
+                    let rec_motive_names: Vec<Name> = rec_positions
+                        .iter()
+                        .map(|position| {
+                            self.txn
+                                .lctx
+                                .find(&parameters[*position])
+                                .map(|local| motive_name(&local.user_name))
+                                .unwrap_or_else(wildcard)
+                        })
+                        .collect();
+                    record = Some(Record {
+                        declaration: definition.base.name.clone(),
+                        arity: parameters.len(),
+                        discriminants: rec_positions,
+                        motive_names: rec_motive_names,
+                        key: rec_key,
+                        alternatives: rec_closed,
+                    });
+                }
+            }
             return Ok(matcher.map(|matcher| Captured {
-                record: None,
+                record,
                 matcher: Some(matcher),
-                recursive: false,
+                recursive,
             }));
         }
         // Rebuild the alternatives' locals to close them.
@@ -879,13 +1085,14 @@ impl Context {
             }
             let id = FVarId(self.fresh_name()?);
             let field_name = orig_local.user_name.clone();
-            let shadowed_by_pattern =
-                builder.fields.iter().any(|(fid, _)| {
-                    self.txn
-                        .lctx
-                        .find(fid)
-                        .is_some_and(|local| local.user_name == field_name)
-                }) || builder.named.iter().any(|(name, _)| name == &field_name);
+            let shadowed_by_pattern = builder.fields.iter().any(|(fid, _)| {
+                self.txn
+                    .lctx
+                    .find(fid)
+                    .is_some_and(|local| local.user_name == field_name)
+            }) || builder.named.iter().any(|(name, _, eq_name)| {
+                name == &field_name || eq_name.as_ref() == Some(&field_name)
+            });
             let lctx_name = if shadowed_by_pattern {
                 self.fresh_inaccessible(&field_name)?
             } else {
@@ -970,10 +1177,9 @@ impl Context {
                     .lctx
                     .find(fid)
                     .is_some_and(|local| local.user_name == orig_local.user_name)
-            }) || builder
-                .named
-                .iter()
-                .any(|(name, _)| name == &orig_local.user_name);
+            }) || builder.named.iter().any(|(name, _, eq_name)| {
+                name == &orig_local.user_name || eq_name.as_ref() == Some(&orig_local.user_name)
+            });
             if shadowed || orig_local.user_name.is_anonymous() {
                 continue;
             }
@@ -988,7 +1194,7 @@ impl Context {
                 .add_let(id.clone(), orig_local.user_name, type_, value.clone());
             lets.push((id, value));
         }
-        for (name, value) in &builder.named {
+        for (name, value, eq_name) in &builder.named {
             let id = FVarId(self.fresh_name()?);
             let type_ = match self.known_type(value)? {
                 Some(type_) => type_,
@@ -996,8 +1202,34 @@ impl Context {
             };
             self.txn
                 .lctx
-                .add_let(id.clone(), name.clone(), type_, value.clone());
-            lets.push((id, value.clone()));
+                .add_let(id.clone(), name.clone(), type_.clone(), value.clone());
+            lets.push((id.clone(), value.clone()));
+            if let Some(eq_name) = eq_name
+                && let Ok(level) = self.sort_level_of(&type_)
+            {
+                let eq_ty = Expr::app(
+                    Expr::app(
+                        Expr::app(
+                            Expr::const_(Name::from_components(["Eq"]), vec![level.clone()]),
+                            type_.clone(),
+                        ),
+                        Expr::fvar(id),
+                    ),
+                    value.clone(),
+                );
+                let eq_refl = Expr::app(
+                    Expr::app(
+                        Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
+                        type_,
+                    ),
+                    value.clone(),
+                );
+                let eq_id = FVarId(self.fresh_name()?);
+                self.txn
+                    .lctx
+                    .add_let(eq_id.clone(), eq_name.clone(), eq_ty, eq_refl.clone());
+                lets.push((eq_id, eq_refl));
+            }
         }
         let term = match recorded {
             Some(row) => match self.replay_equation_rhs(row, expected)? {
@@ -1081,14 +1313,20 @@ impl Context {
         let paren = parser_kind(&["Term", "paren"]);
         let mut syntax = syntax;
         let mut aliases = Vec::new();
+        let attach_aliases =
+            |builder: &mut PatternBuilder, aliases: Vec<(Name, Option<Name>)>, value: &Expr| {
+                for (alias, eq_name) in aliases.into_iter().rev() {
+                    builder.named.push((alias, value.clone(), eq_name));
+                }
+            };
         loop {
             self.tick()?;
             if let Some([_, inner, _]) = node_args(syntax, &paren) {
                 syntax = inner;
                 continue;
             }
-            if let Some((alias, inner)) = super::super::patterns::named::parts(syntax)? {
-                aliases.push(alias);
+            if let Some((alias, eq_name, inner)) = super::super::patterns::named::parts(syntax)? {
+                aliases.push((alias, eq_name));
                 syntax = inner;
                 continue;
             }
@@ -1106,23 +1344,34 @@ impl Context {
                         let Some(value) = self.pattern(builder, &coerced, expected, name)? else {
                             return Ok(None);
                         };
-                        for alias in aliases.into_iter().rev() {
-                            builder.named.push((alias, value.clone()));
-                        }
+                        attach_aliases(builder, aliases, &value);
                         return Ok(Some(value));
                     }
                 }
                 syntax = inner;
                 continue;
             }
+            if syntax.kind() == Some(&Name::from_components(["term-_"]))
+                && let Some(target_family) = self.inductive_family_of_type(expected)?
+            {
+                let tags = crate::match_pattern::read(&self.txn.env)
+                    .map_err(super::super::scope::executable::match_pattern_error)?;
+                if let Some(coerced) =
+                    self.expand_neg_coercion_pattern(syntax, expected, &target_family, &tags)?
+                {
+                    let Some(value) = self.pattern(builder, &coerced, expected, name)? else {
+                        return Ok(None);
+                    };
+                    attach_aliases(builder, aliases, &value);
+                    return Ok(Some(value));
+                }
+            }
             break;
         }
         let Some(value) = self.pattern_inner(builder, syntax, expected, name)? else {
             return Ok(None);
         };
-        for alias in aliases.into_iter().rev() {
-            builder.named.push((alias, value.clone()));
-        }
+        attach_aliases(builder, aliases, &value);
         Ok(Some(value))
     }
 
@@ -1164,14 +1413,31 @@ impl Context {
             )?));
         }
         if is_decimal_numeral(syntax) {
-            if !self.is_nat(expected)? {
-                return Ok(None);
+            if self.is_nat(expected)? {
+                let result = self.term(syntax, Some(expected.clone()));
+                let Some(term) = super::macro_replay::capture_result(result)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(self.instantiate(&term.value)?));
             }
-            let result = self.term(syntax, Some(expected.clone()));
-            let Some(term) = super::macro_replay::capture_result(result)? else {
-                return Ok(None);
-            };
-            return Ok(Some(self.instantiate(&term.value)?));
+            let expected_whnf = self.whnf(expected)?;
+            if matches!(
+                expected_whnf.node(),
+                ExprNode::Const { name, levels }
+                    if *name == Name::from_components(["Int"]) && levels.is_empty()
+            ) && let Some(n) = numeral(syntax)
+            {
+                let nat_expr = if n == 0 {
+                    Expr::const_(Name::from_components(["Nat", "zero"]), Vec::new())
+                } else {
+                    Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(n)))
+                };
+                return Ok(Some(Expr::app(
+                    Expr::const_(Name::from_components(["Int", "ofNat"]), Vec::new()),
+                    nat_expr,
+                )));
+            }
+            return Ok(None);
         }
         if let Some([base, plus, offset]) = node_args(syntax, &Name::from_components(["term_+_"]))
             && matches!(plus, Syntax::Atom { val, .. } if val == "+")
@@ -1501,7 +1767,7 @@ impl Context {
                 syntax = inner;
                 continue;
             }
-            if let Some((_, inner)) = super::super::patterns::named::parts(syntax)? {
+            if let Some((_, _, inner)) = super::super::patterns::named::parts(syntax)? {
                 syntax = inner;
                 continue;
             }
@@ -1543,6 +1809,9 @@ impl Context {
                 return Ok(true);
             }
             return Ok(false);
+        }
+        if closed_nat_index(&self.txn.env, expr).is_some() {
+            return Ok(true);
         }
         let ctor_app = match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, expr) {
             Some(app) => app,
@@ -1600,6 +1869,9 @@ impl Context {
         out_slots: &mut [Option<Expr>],
     ) -> Result<bool, NatDefinitionElabError> {
         self.tick()?;
+        if let Some(equal) = compare_nat_indices(&self.txn.env, expected_idx, ctor_idx) {
+            return Ok(equal);
+        }
         if let ExprNode::FVar { id } = expected_idx.node()
             && let Some(&(_, slot_idx)) = param_to_slot.iter().find(|(p, _)| p == id)
         {
@@ -1713,14 +1985,14 @@ impl Context {
                 syntax = inner;
                 continue;
             }
-            if let Some((alias, inner)) = super::super::patterns::named::parts(syntax)? {
-                aliases.push(alias);
+            if let Some((alias, eq_name, inner)) = super::super::patterns::named::parts(syntax)? {
+                aliases.push((alias, eq_name));
                 syntax = inner;
                 continue;
             }
             break;
         }
-        let pattern_name = aliases.last().unwrap_or(name);
+        let pattern_name = aliases.last().map(|(alias, _)| alias).unwrap_or(name);
         let Some((value, indices)) = self.indexed_pattern_inner(
             builder,
             syntax,
@@ -1734,8 +2006,8 @@ impl Context {
         else {
             return Ok(None);
         };
-        for alias in aliases.into_iter().rev() {
-            builder.named.push((alias, value.clone()));
+        for (alias, eq_name) in aliases.into_iter().rev() {
+            builder.named.push((alias, value.clone(), eq_name));
         }
         Ok(Some((value, indices)))
     }
@@ -1948,6 +2220,9 @@ impl Context {
         if a == b {
             return Ok(true);
         }
+        if let Some(equal) = compare_nat_indices(&self.txn.env, a, b) {
+            return Ok(equal);
+        }
         let c1 = match crate::source::matcher::non_indexed_ctor_app(&self.txn.env, a) {
             Some(app) => Some(app),
             None => {
@@ -1993,6 +2268,9 @@ impl Context {
         solved: &mut [Option<Expr>],
     ) -> Result<bool, NatDefinitionElabError> {
         self.tick()?;
+        if let Some(equal) = compare_nat_indices(&self.txn.env, expected_idx, ctor_idx) {
+            return Ok(equal);
+        }
         if let ExprNode::FVar { id } = ctor_idx.node()
             && let Some(pos) = temp_fields.iter().position(|f| f == id)
         {
@@ -2539,7 +2817,7 @@ impl Context {
 #[derive(Default)]
 pub(in crate::source) struct PatternBuilder {
     pub fields: Vec<(FVarId, Name)>,
-    pub named: Vec<(Name, Expr)>,
+    pub named: Vec<(Name, Expr, Option<Name>)>,
 }
 
 impl PatternBuilder {
@@ -2564,7 +2842,7 @@ impl PatternBuilder {
         for pattern in slots.iter_mut().flatten() {
             refine(pattern)?;
         }
-        for (_, alias) in &mut self.named {
+        for (_, alias, _) in &mut self.named {
             refine(alias)?;
         }
         let Some(locals) = cx.txn.lctx.decls().get(start..) else {

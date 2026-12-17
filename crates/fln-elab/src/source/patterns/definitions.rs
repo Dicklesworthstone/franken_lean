@@ -153,6 +153,45 @@ fn column_has_candidate_dot_tag(alts: &[Syntax], column: usize, tags: &BTreeSet<
     false
 }
 
+fn column_has_candidate_coercion_pattern(alts: &[Syntax], column: usize) -> bool {
+    let ascription = parser_kind(&["Term", "typeAscription"]);
+    let neg = Name::from_components(["term-_"]);
+    let mut pending = Vec::new();
+    for alt in alts {
+        if alt.kind() == Some(&parser_kind(&["Term", "matchAlt"]))
+            && let Syntax::Node { args, .. } = alt
+            && let Some(row_group) = args.get(1)
+            && let Ok([group]) = expect_null_args(row_group, "one pattern row")
+            && let Ok(cols) = sequence(group)
+            && let Some(col) = cols.get(column)
+        {
+            pending.push(*col);
+        }
+    }
+    while let Some(node) = pending.pop() {
+        if let Syntax::Node { kind, args, .. } = node {
+            if kind == &ascription || kind == &neg {
+                return true;
+            }
+            if kind == &parser_kind(&["Term", "app"])
+                && let [head, rest] = args.as_slice()
+            {
+                pending.push(head);
+                if let Ok(items) = expect_null_args(rest, "args") {
+                    pending.extend(items);
+                }
+            } else {
+                for (i, arg) in args.iter().enumerate() {
+                    if child_is_pattern(kind, i) {
+                        pending.push(arg);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 impl Context {
     pub(in crate::source) fn pattern_definition(
         &mut self,
@@ -268,6 +307,7 @@ impl Context {
         } else {
             BTreeSet::new()
         };
+        let try_coercions = allow_speculative && self.has_coercion_class("CoeT")?;
         for (col_idx, discriminant) in discriminants.iter().enumerate() {
             self.tick()?;
             let parts = expect_node(
@@ -346,10 +386,15 @@ impl Context {
             };
             if family.is_none()
                 && allow_speculative
-                && !tags.is_empty()
-                && alts.is_some_and(|alts| column_has_candidate_dot_tag(alts, col_idx, &tags))
+                && alts.is_some_and(|alts| {
+                    (!tags.is_empty() && column_has_candidate_dot_tag(alts, col_idx, &tags))
+                        || (try_coercions && column_has_candidate_coercion_pattern(alts, col_idx))
+                })
                 && let Some(type_) = self.pattern_column_trial(|trial| {
-                    trial.term(&parts[1], None).map(|typed| typed.type_)
+                    let typed = trial.term(&parts[1], None)?;
+                    trial.resolve_instances(false)?;
+                    trial.flush(false)?;
+                    trial.instantiate(&typed.type_)
                 })?
             {
                 family = self.inductive_family_of_type(&type_)?;
@@ -399,7 +444,7 @@ impl Context {
             let columns = sequence(row)?;
             for (col_idx, pattern) in columns.iter().enumerate() {
                 if families.get(col_idx).and_then(Option::as_ref).is_none()
-                    && syntax_has_type_ascription(pattern)
+                    && syntax_has_coercion_candidate(pattern)
                 {
                     return Ok(true);
                 }
@@ -1653,11 +1698,12 @@ fn wrap_int_neg_nat_cast_pattern(rebuilt: Syntax) -> Syntax {
     rebuilt
 }
 
-fn syntax_has_type_ascription(syntax: &Syntax) -> bool {
+fn syntax_has_coercion_candidate(syntax: &Syntax) -> bool {
     let ascription = parser_kind(&["Term", "typeAscription"]);
+    let neg = Name::from_components(["term-_"]);
     let mut stack = vec![syntax];
     while let Some(node) = stack.pop() {
-        if node.kind() == Some(&ascription) {
+        if node.kind() == Some(&ascription) || node.kind() == Some(&neg) {
             return true;
         }
         if let Syntax::Node { args, .. } = node {

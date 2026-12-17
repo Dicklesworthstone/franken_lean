@@ -267,6 +267,13 @@ pub const ROWS: &[Row] = &[
         "Lean/Elab/Tactic/Induction.lean:23",
         Honored,
     ),
+    // Read by `fun_induction` and `fun_cases` (`tactics/fun_ind.rs`).
+    row(
+        "tactic.fun_induction.unfolding",
+        Bool(true),
+        "Lean/Elab/Tactic/Induction.lean:1019",
+        Honored,
+    ),
     // Read by the elaborator's monad-lift coercion (`coercions/monad.rs`).
     row("autoLift", Bool(true), "Lean/Meta/Coe.lean:72", Honored),
     // `#eval` may derive a checked Repr instance in its private evaluation world.
@@ -1352,6 +1359,7 @@ mod tests {
                 "simprocs",
                 "tactic.skipAssignedInstances",
                 "tactic.customEliminators",
+                "tactic.fun_induction.unfolding",
                 "autoLift",
                 "eval.derive.repr",
                 "stderrAsMessages",

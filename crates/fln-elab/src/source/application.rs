@@ -285,7 +285,11 @@ impl Context {
                         .iter()
                         .any(|kind| syntax.kind() == Some(&parser_kind(kind)))
                 );
-                if state.positional.is_empty()
+                // Mirror Lean 4's `shouldPropagateExpectedTypeFor` (`Lean/Elab/App.lean:516-524`):
+                // an already-elaborated receiver (`ApplicationValue::Elaborated`, e.g. `(normalize_self _).symm`)
+                // must never trigger early expected-type propagation before its own type constrains the head.
+                if !matches!(&value, ApplicationValue::Elaborated(_))
+                    && state.positional.is_empty()
                     && state.named.is_empty()
                     && !state.ellipsis
                     && !codomain.has_loose_bvar(0)

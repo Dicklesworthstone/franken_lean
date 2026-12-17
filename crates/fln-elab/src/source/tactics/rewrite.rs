@@ -1497,14 +1497,14 @@ impl Context {
                                 if info.kinds[j] == simplify::SimpArgKind::Cast
                                     && has_eq_rec
                                     && let Some(cast) = cast_ctx
-                                    && !arg.has_loose_bvars()
                                     && !cast.alpha.has_loose_bvars()
                                     && !cast.start.has_loose_bvars()
-                                    && new_args.iter().all(|a| !a.has_loose_bvars())
                                     && let Ok(expected_prop) =
                                         info.binder_types[j].subst_loose(0, &new_args)
-                                    && !expected_prop.has_loose_bvars()
-                                    && let Ok(body) = expected_prop.abstract_fvar(marker, 1)
+                                    && let Ok(lifted) = expected_prop.lift_loose(0, 2)
+                                    && let Ok(body) = lifted
+                                        .abstract_fvar(cast.witness, 0)
+                                        .and_then(|expr| expr.abstract_fvar(marker, 1))
                                 {
                                     let eq_domain_bvar = equality::equation(
                                         cast.u.clone(),

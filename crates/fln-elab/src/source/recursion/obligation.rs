@@ -184,7 +184,7 @@ impl Context {
     /// body over the abstract self `#0`. Every reader of `_fln_structural.<h>` (the executable
     /// companion, `_sunfold`, source smart unfolding) takes that `let` value as the original body,
     /// so a contextual match's obligation has this same shape over `C[match]`.
-    pub(super) fn original_body_obligation(
+    pub(in crate::source) fn original_body_obligation(
         &mut self,
         domain: Expr,
         value: Expr,

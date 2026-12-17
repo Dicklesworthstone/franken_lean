@@ -389,6 +389,44 @@ impl Context {
                     helper_def.value = self
                         .mark_source_recursors(&helper_def.value, &self.source_recursors.clone())?;
                 }
+                if helper_def.safety == DefinitionSafety::Safe
+                    && self.allow_auxiliary_declarations
+                    && !helper_def.base.name.to_display_string().starts_with("_fln")
+                {
+                    let saved_lctx = std::mem::take(&mut self.txn.lctx);
+                    let saved_levels = std::mem::replace(
+                        &mut self.level_params,
+                        helper_def.base.level_params.clone(),
+                    );
+                    let need_aux_names = self
+                        .aux_names
+                        .as_ref()
+                        .is_none_or(|aux| aux.prefix().to_display_string().starts_with("_fln"));
+                    let saved_aux_names = need_aux_names.then(|| {
+                        self.aux_names.replace(tactics::AuxNames::new(
+                            helper_def.base.name.clone(),
+                            self.auxiliary_declarations_are_private(),
+                        ))
+                    });
+                    let mut abstract_result = self.abstract_nested_proofs_in_context(
+                        &mut helper_def.value,
+                        &helper_def.base.type_,
+                    );
+                    if abstract_result.is_ok()
+                        && let Some((ref mut matcher_value, _)) = helper_sunfold_matcher
+                    {
+                        abstract_result = self.abstract_nested_proofs_in_context(
+                            matcher_value,
+                            &helper_def.base.type_,
+                        );
+                    }
+                    self.txn.lctx = saved_lctx;
+                    self.level_params = saved_levels;
+                    if let Some(saved) = saved_aux_names {
+                        self.aux_names = saved;
+                    }
+                    abstract_result?;
+                }
                 if helper_def.safety == DefinitionSafety::Safe {
                     lifted_defs.push((helper_def.clone(), helper_sunfold_matcher));
                 }

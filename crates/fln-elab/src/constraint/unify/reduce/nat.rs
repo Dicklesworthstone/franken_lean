@@ -614,15 +614,22 @@ impl Engine<'_> {
         // Bound this shortcut by the pin's recursion cost. Measuring
         // isDefEq in both orientations with varying currRecDepth at
         // v4.36.0 takes four levels per predecessor plus three to finish
-        // (99 needs 399, 127 needs 511, 128 needs 515). Leave longer
-        // chains to ordinary reduction and its resource checks.
+        // (99 needs 399, 127 needs 511, 128 needs 515). A positive chain
+        // exceeding the remaining recursion depth exhausts the pin's
+        // recursion budget and yields a typed resource non-answer.
+        if BigNatView::from_limbs_le(k.limbs_le()).is_zero() {
+            return Ok(false);
+        }
         let budget = &self.work.budget;
         let depth = budget
             .max_rec_depth
             .saturating_sub(budget.current_rec_depth);
         let max_predecessors = u64::from(depth.saturating_sub(3) / 4);
-        let Some(k) = k.to_u64().filter(|k| *k > 0 && *k <= max_predecessors) else {
-            return Ok(false);
+        let Some(k) = k.to_u64().filter(|k| *k <= max_predecessors) else {
+            self.charge_nat_work(u128::from(max_predecessors.saturating_add(1)))?;
+            return Err(UnificationError::StepLimit {
+                limit: self.budget.max_steps,
+            });
         };
         self.charge_nat_work(u128::from(k))?;
         Ok(true)
@@ -783,6 +790,18 @@ impl Engine<'_> {
         if let Some(value) = self.nat_operand(&second)? {
             if BigNatView::from_limbs_le(value.limbs_le()).is_zero() {
                 return Ok(NatSmartStep::Reduced(first.clone()));
+            }
+            // Match `rigid_nat_subtraction`'s pin recursion-depth boundary: leave
+            // deeper symbolic `Nat.sub` chains to ordinary reduction and its resource checks.
+            if matches!(op_name.leaf_view(), fln_core::name::LeafView::Str("sub")) {
+                let budget = &self.work.budget;
+                let depth = budget
+                    .max_rec_depth
+                    .saturating_sub(budget.current_rec_depth);
+                let max_predecessors = u64::from(depth.saturating_sub(3) / 4);
+                if value.to_u64().is_none_or(|k| k > max_predecessors) {
+                    return Ok(NatSmartStep::Plain);
+                }
             }
             let previous = self.combine_nat_offsets(&value, &NatLit::from_u64(1), true)?;
             for _ in 0..4 {

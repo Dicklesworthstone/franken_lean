@@ -31,6 +31,7 @@ use crate::source::equation_theorems::capture::{erase_names, mentions};
 use fln_core::expr::NatLit;
 use fln_core::level::{LMVarId, LevelView};
 use fln_env::constants::{ConstantInfo, DefinitionVal};
+use std::collections::HashSet;
 
 pub(in crate::source) mod inline;
 pub mod journal;
@@ -129,6 +130,11 @@ struct Plan<'a> {
     owner_name: &'a Name,
     arms: &'a [Arm],
     alternatives: Vec<FVarId>,
+    /// Matcher discriminant FVars and the `lctx` boundary where `compile_match`
+    /// branch fields/dependents begin, so impossible empty branches only use
+    /// matcher-scoped evidence for contradiction proofs.
+    initial_discriminants: Vec<FVarId>,
+    branch_lctx_start: usize,
     /// The universe the motive eliminates into, a parameter of the matcher being built.
     motive_level: Level,
     sparse: std::cell::RefCell<SparseCasesState>,
@@ -209,6 +215,21 @@ fn strict_nat_literal(expr: &Expr) -> Option<NatLit> {
         }
     }
     None
+}
+
+/// A compact numeral is a closed index. Variable collection and comparison
+/// need only its value, even when the corresponding successor chain would
+/// exceed the address space. Require the same constructors as a full walk.
+pub(in crate::source) fn closed_nat_index(env: &Environment, expr: &Expr) -> Option<NatLit> {
+    let value = strict_nat_literal(expr)?;
+    if !matches!(env.find(&name("Nat")), Some(ConstantInfo::Induct(_)))
+        || !matches!(env.find(&name("Nat.zero")), Some(ConstantInfo::Ctor(_)))
+        || (value != NatLit::from_u64(0)
+            && !matches!(env.find(&name("Nat.succ")), Some(ConstantInfo::Ctor(_))))
+    {
+        return None;
+    }
+    Some(value)
 }
 
 /// A constructor application of a non-indexed inductive type (including `Nat`
@@ -942,6 +963,8 @@ impl Context {
             owner_name,
             arms,
             alternatives: alternatives.clone(),
+            initial_discriminants: matcher_discriminants.clone(),
+            branch_lctx_start: self.txn.lctx.len(),
             motive_level: motive_level.clone(),
             sparse: std::cell::RefCell::new(SparseCasesState::default()),
         };
@@ -1290,6 +1313,61 @@ impl Context {
         }))
     }
 
+    /// Discharge an impossible empty branch of a declared matcher (e.g. the `0`
+    /// branch of `match k, (hk : k ≠ 0) with | k + 1, _ => ...`) using only
+    /// matcher-scoped evidence (`vars`, matcher discriminants, and branch locals).
+    fn refute_empty_match_branch(
+        &mut self,
+        plan: &Plan<'_>,
+        vars: &[Expr],
+        goal: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut seen = HashSet::new();
+        let mut evidence = Vec::new();
+        let mut push_local = |id: &FVarId| {
+            if seen.insert(id.clone())
+                && let Some(local) = self.txn.lctx.find(id)
+            {
+                evidence.push(Typed {
+                    value: Expr::fvar(id.clone()),
+                    type_: local.type_.clone(),
+                });
+            }
+        };
+        for var in vars {
+            if let ExprNode::FVar { id } = var.node() {
+                push_local(id);
+            }
+        }
+        for local in self.txn.lctx.decls().iter().skip(plan.branch_lctx_start) {
+            push_local(&local.id);
+        }
+        for id in &plan.initial_discriminants {
+            push_local(id);
+        }
+        if evidence.is_empty() {
+            return Ok(None);
+        }
+        let mut trial = self.clone();
+        let solved = (|| -> Result<Option<Expr>, NatDefinitionElabError> {
+            let (hole, proof_goal) = trial.proof_goal(goal.clone())?;
+            trial.contradict_evidence_goal(proof_goal, evidence)?;
+            trial.resolve_instances(false)?;
+            trial.flush(false)?;
+            let value = trial.instantiate(&hole)?;
+            if value.has_expr_mvar() || value.has_level_mvar() {
+                return Ok(None);
+            }
+            Ok(Some(value))
+        })();
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        match solved {
+            Ok(proof) => Ok(proof),
+            Err(problem) if super::tactics::backtrack::recoverable(&problem) => Ok(None),
+            Err(problem) => Err(problem),
+        }
+    }
+
     /// The pin's `Match.process` over `vars`, for the rows left: a leaf calls the first row's
     /// alternative; a column of variables binds them; a column with a constructor splits the
     /// variable with `casesOn`; a column of literals and variables uses `dite`/`Eq.ndrec_symm`.
@@ -1306,6 +1384,9 @@ impl Context {
         self.tick()?;
         if depth >= MAX_MATCHER_DEPTH {
             return Ok(None);
+        }
+        if rows.is_empty() {
+            return self.refute_empty_match_branch(plan, &vars, &goal);
         }
         if vars.is_empty() {
             let Some(row) = rows.first() else {
@@ -3584,6 +3665,9 @@ impl Context {
             }
             ids.push(id.clone());
             cols.push(idx_col);
+            return Ok(true);
+        }
+        if closed_nat_index(&self.txn.env, expr).is_some() {
             return Ok(true);
         }
         let ctor_app = match non_indexed_ctor_app(&self.txn.env, expr) {

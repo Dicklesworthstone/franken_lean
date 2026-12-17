@@ -1966,25 +1966,76 @@ impl Engine<'_> {
         locals: &LocalContext,
     ) -> Result<Option<Result<Name, FVarId>>, UnificationError> {
         let mut head = expr;
+        let mut arity = 0usize;
         while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
             self.meter.tick()?;
+            if matches!(head.node(), ExprNode::App { .. }) {
+                arity += 1;
+            }
             head = f;
         }
         match head.node() {
             ExprNode::Const { name, .. } => {
-                let rigid = matches!(
-                    self.work.env.find(name),
+                let rigid = match self.work.env.find(name) {
                     Some(
                         ConstantInfo::Induct(_)
-                            | ConstantInfo::Ctor(_)
-                            | ConstantInfo::Rec(_)
-                            | ConstantInfo::Axiom(_)
-                            | ConstantInfo::Opaque(_)
-                            | ConstantInfo::Quot(_)
-                            | ConstantInfo::Thm(_)
-                            | ConstantInfo::Defn(_),
-                    )
-                );
+                        | ConstantInfo::Ctor(_)
+                        | ConstantInfo::Rec(_)
+                        | ConstantInfo::Axiom(_)
+                        | ConstantInfo::Opaque(_)
+                        | ConstantInfo::Quot(_)
+                        | ConstantInfo::Thm(_),
+                    ) => true,
+                    Some(ConstantInfo::Defn(definition)) => {
+                        // Mirror `preserve_pending_application`: an overapplied class
+                        // projection (e.g. `FunctionAt.run ?key ?dict arg`) returns a
+                        // function that may reduce once its dictionary is synthesized,
+                        // so extra field arguments still need congruence to determine
+                        // pending instance inputs before deferral.
+                        let overapplied_class_proj = if self.budget.proj
+                            && arity >= 2
+                            && self.pending.has_owner()
+                            && expr.has_expr_mvar()
+                        {
+                            if let Some(proj) = crate::records::projection::class_projection(
+                                &self.work.env,
+                                definition,
+                                || self.meter.node(),
+                            )? {
+                                proj.parameters
+                                    .checked_add(1)
+                                    .is_some_and(|boundary| arity > boundary)
+                                    && self
+                                        .projection_registry
+                                        .read(&self.work.env)
+                                        .map_err(UnificationError::InstanceRegistry)?
+                                        .is_class(&proj.structure)
+                            } else if let Some(aux) =
+                                crate::records::projection::aux_parent_projection(
+                                    &self.work.env,
+                                    definition,
+                                    || self.meter.node(),
+                                )?
+                            {
+                                let registry = self
+                                    .projection_registry
+                                    .read(&self.work.env)
+                                    .map_err(UnificationError::InstanceRegistry)?;
+                                aux.parameters
+                                    .checked_add(1)
+                                    .is_some_and(|boundary| arity > boundary)
+                                    && registry.is_class(&aux.structure)
+                                    && registry.is_class(&aux.parent)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        !overapplied_class_proj
+                    }
+                    None => false,
+                };
                 Ok(rigid.then(|| Ok(name.clone())))
             }
             ExprNode::FVar { id } => {
@@ -3365,6 +3416,18 @@ impl Engine<'_> {
                     Err(UnificationError::Deferred(reason))
                         if self.fail_fast || self.is_ground_unblockable(&equation) =>
                     {
+                        if !self.fail_fast && self.budget.offset_constraints && !pending.is_empty()
+                        {
+                            for (l, r, loc) in &pending {
+                                self.meter.tick()?;
+                                if matches!(
+                                    self.class_offset_equation(l, r, loc)?,
+                                    reduce::ClassOffset::Refuted
+                                ) {
+                                    return Err(UnificationError::NatOffsetMismatch);
+                                }
+                            }
+                        }
                         return Err(UnificationError::Deferred(reason));
                     }
                     Err(UnificationError::Deferred(reason)) => {

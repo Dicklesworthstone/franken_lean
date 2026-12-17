@@ -63,6 +63,9 @@ pub(super) struct Build<'a> {
     generalized_parameters: HashSet<usize>,
     /// A whole-body below/brecOn candidate, with no selected source match.
     pub course_parameter: Option<usize>,
+    /// Precomputed original-body obligation captured when `Candidate::Nonrecursive`
+    /// elaborated a self-contained recursive body, reused by subsequent course candidates.
+    pub precomputed_obligation: Option<Typed>,
     /// A recursive local whose result type is omitted (`let rec go (i : Nat) := …`).
     pub omitted: Option<recursion::OmittedResult>,
     /// Whether `open_local_recursive_lambdas` has already inspected `value_syntax`.
@@ -95,6 +98,7 @@ pub(super) struct Checkpoint<'a> {
     candidates: Vec<Candidate>,
     next: usize,
     generalized_parameters: HashSet<usize>,
+    precomputed_obligation: Option<Typed>,
     source_body_complete: bool,
     pub tasks: usize,
     pub values: usize,
@@ -163,6 +167,7 @@ impl<'a> Checkpoint<'a> {
                 candidates,
                 next: 0,
                 generalized_parameters: HashSet::new(),
+                precomputed_obligation: None,
                 source_body_complete: false,
                 tasks,
                 values,
@@ -233,6 +238,7 @@ impl<'a> Checkpoint<'a> {
             candidates,
             next: 0,
             generalized_parameters: HashSet::new(),
+            precomputed_obligation: None,
             source_body_complete: false,
             tasks,
             values,
@@ -249,6 +255,7 @@ impl<'a> Checkpoint<'a> {
             Candidate::Primitive { column, .. } => Some(column),
             Candidate::Course { decreasing } => {
                 build.course_parameter = Some(decreasing);
+                build.precomputed_obligation = self.precomputed_obligation.clone();
                 None
             }
         };
@@ -256,12 +263,78 @@ impl<'a> Checkpoint<'a> {
     }
     pub fn restore(&self, context: &mut Context) {
         let spent = context.txn.budget.heartbeats_consumed;
+        let proof_cache = context.private_proof_cache.clone();
         *context = (*self.context).clone();
         context.txn.budget.heartbeats_consumed = spent;
+        context.private_proof_cache = proof_cache;
     }
 
     pub fn complete_source_body(&mut self) {
         self.source_body_complete |= self.next == 1;
+    }
+
+    /// Capture the already-elaborated original body from `Candidate::Nonrecursive`
+    /// when it failed only because of a self-reference and produced a self-contained
+    /// closed body (no new env constants, deferred local functions, pending equations,
+    /// or unresolved metavariables). Subsequent `Candidate::Course` attempts reuse
+    /// this obligation instead of re-elaborating the entire body a second time.
+    pub fn cache_nonrecursive_obligation(
+        &mut self,
+        context: &mut Context,
+        build: &Build<'_>,
+        value: &Typed,
+    ) -> Result<(), NatDefinitionElabError> {
+        if self.next != 1
+            || self.precomputed_obligation.is_some()
+            || build.partial
+            || build.omitted.is_some()
+        {
+            return Ok(());
+        }
+        let Some(marker) = &build.marker else {
+            return Ok(());
+        };
+        if context.txn.env.len() != self.context.txn.env.len()
+            || context.deferred_local_functions.len() != self.context.deferred_local_functions.len()
+        {
+            return Ok(());
+        }
+        context.flush(false)?;
+        if !context.equations.is_empty()
+            || !context.postponed_tactics.is_empty()
+            || !context.postponed_eliminators.is_empty()
+        {
+            return Ok(());
+        }
+        let flushed_val = context.instantiate(&value.value)?;
+        let flushed_ty = context.instantiate(build.result_type.as_ref().unwrap_or(&value.type_))?;
+        if !context.elimination_reads(&flushed_val)?.contains(marker)
+            || context.elimination_reads(&flushed_ty)?.contains(marker)
+        {
+            return Ok(());
+        }
+        let Some(marker_decl) = context.txn.lctx.find(marker).cloned() else {
+            return Ok(());
+        };
+        let domain = context.instantiate(&marker_decl.type_)?;
+        if flushed_val.has_expr_mvar()
+            || flushed_val.has_level_mvar()
+            || flushed_ty.has_expr_mvar()
+            || flushed_ty.has_level_mvar()
+            || domain.has_expr_mvar()
+            || domain.has_level_mvar()
+        {
+            return Ok(());
+        }
+        let abs_val = flushed_val
+            .abstract_fvar(marker, 0)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let abs_ty = flushed_ty
+            .abstract_fvar(marker, 0)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let obligation = context.original_body_obligation(domain, abs_val, abs_ty)?;
+        self.precomputed_obligation = Some(obligation);
+        Ok(())
     }
 
     /// The pin elaborates the local body's tactics before checking its recursion.
@@ -277,7 +350,7 @@ impl<'a> Checkpoint<'a> {
 
     pub fn retry(&mut self, problem: &NatDefinitionElabError) -> bool {
         if let NatDefinitionElabError::Inference(SourceInferenceError::Recursion(
-            recursion::RecursionError::GeneralizeParameter { owner, position },
+            recursion::RecursionError::GeneralizeParameter { owner, positions },
         )) = problem
         {
             if let Some(candidate) = self
@@ -286,15 +359,22 @@ impl<'a> Checkpoint<'a> {
                 .and_then(|index| self.candidates.get(index))
                 && let Some(decreasing) = candidate.decreasing()
                 && owner == &self.build.parameters[decreasing].id
-                && (if matches!(candidate, Candidate::Course { .. }) {
-                    *position != decreasing && *position < self.build.parameters.len()
-                } else {
-                    *position < decreasing
+                && !positions.is_empty()
+                && positions.iter().all(|&position| {
+                    if matches!(candidate, Candidate::Course { .. }) {
+                        position != decreasing && position < self.build.parameters.len()
+                    } else {
+                        position < decreasing
+                    }
                 })
-                && self.generalized_parameters.insert(*position)
+                && positions
+                    .iter()
+                    .any(|position| !self.generalized_parameters.contains(position))
             {
                 // Rebuild the same candidate with a strictly larger mask.
                 // A request for an enclosing function must propagate to it.
+                self.generalized_parameters
+                    .extend(positions.iter().copied());
                 self.next -= 1;
                 return true;
             }
@@ -556,6 +636,7 @@ impl Context {
             matched_columns: Vec::new(),
             generalized_parameters: HashSet::new(),
             course_parameter: None,
+            precomputed_obligation: None,
             omitted,
             lambdas_opened: false,
             replaying_continuation: false,
@@ -1174,6 +1255,7 @@ mod tests {
             matched_columns: Vec::new(),
             generalized_parameters: HashSet::new(),
             course_parameter: None,
+            precomputed_obligation: None,
             omitted: None,
             lambdas_opened: false,
             replaying_continuation: false,

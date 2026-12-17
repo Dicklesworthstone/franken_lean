@@ -1049,6 +1049,8 @@ struct Context {
     // Only compiler-generated aliases may expose their already checked referent.
     matrix_aliases: std::collections::HashMap<FVarId, Expr>,
     pattern_equality_aliases: std::collections::HashSet<FVarId>,
+    // Private matrix receivers whose constructor is needed to prove x@h:p.
+    matrix_equality_columns: std::collections::HashSet<Name>,
     // Distinct symbolic columns can select one constructor field. Only the typed matcher
     // creates these aliases, and both names are unspellable generated column identities.
     matrix_field_aliases: std::collections::HashMap<Name, Name>,
@@ -1265,6 +1267,7 @@ struct Context {
     private_auxiliary_declarations: bool,
     aux_lemma_cache: tactics::AuxLemmaCache,
     private_proof_cache: tactics::auxiliary::PrivateProofCache,
+    fun_ind_cache: tactics::FunIndCache,
     // The pin's `DeclNameGenerator` for the declaration being elaborated (`mkAuxDeclName`).
     aux_names: Option<tactics::AuxNames>,
     // Header quotations share their own generator before the body starts its
@@ -1388,6 +1391,7 @@ impl Context {
             where_finally_refinement_depth: None,
             matrix_aliases: std::collections::HashMap::new(),
             pattern_equality_aliases: std::collections::HashSet::new(),
+            matrix_equality_columns: std::collections::HashSet::new(),
             matrix_field_aliases: std::collections::HashMap::new(),
             matrix_record_projections: std::collections::HashMap::new(),
             matrix_shared_columns: std::collections::HashSet::new(),
@@ -1467,6 +1471,7 @@ impl Context {
             private_auxiliary_declarations: false,
             aux_lemma_cache: Default::default(),
             private_proof_cache: Default::default(),
+            fun_ind_cache: Default::default(),
             aux_names: None,
             header_aux_names: None,
             equation_info: None,
@@ -3193,10 +3198,13 @@ impl Context {
                 }
             }
             let body = body.clone();
+            let domain = binder_type.clone();
             let argument = if *binder_info == BinderInfo::InstImplicit {
-                self.instance_hole(binder_type.clone())?
+                self.instance_hole(domain)?
             } else {
-                self.hole(binder_type.clone())?
+                let hole = self.hole(domain.clone())?;
+                self.register_pending_synth_hole(&hole, &domain)?;
+                hole
             };
             term.value = Expr::app(term.value, argument.clone());
             term.type_ = self.substitute(&body, &argument)?;
@@ -3697,6 +3705,14 @@ impl Context {
                 expected: Option<Expr>,
                 finish: bool,
                 hint_only: bool,
+            },
+            MatrixNamedEq {
+                eq_name: Name,
+                alias_name: Name,
+                lhs: Typed,
+                body: &'a Syntax,
+                expected: Option<Expr>,
+                finish: bool,
             },
             RestoreLocalFunctionRow(Option<Name>),
             CaptureRecursiveContext,
@@ -4323,6 +4339,86 @@ impl Context {
                                     }
                                 }
                             }
+                            Task::MatrixNamedEq {
+                                eq_name,
+                                alias_name,
+                                lhs,
+                                body,
+                                expected,
+                                finish,
+                            } => {
+                                let rhs = values.pop().expect("named pattern equality rhs");
+                                self.constrain(&lhs.value, &rhs.value)?;
+                                self.flush(false)?;
+                                let lhs_type = self.instantiate(&lhs.type_)?;
+                                let lhs_val = self.instantiate(&lhs.value)?;
+                                let rhs_val = self.instantiate(&rhs.value)?;
+                                let level = self.sort_level_of(&lhs_type)?;
+                                // Inside the alternative, x is an independent
+                                // binder. Only h witnesses x = p. Substitute the
+                                // checked receiver when closing the branch so
+                                // the reflexivity proof has exactly that type.
+                                let outer = self.txn.lctx.clone();
+                                let alias = FVarId(self.fresh_name()?);
+                                self.txn.lctx.add_param(
+                                    alias.clone(),
+                                    alias_name.clone(),
+                                    lhs_type.clone(),
+                                    BinderInfo::Default,
+                                );
+                                self.pattern_equality_aliases.insert(alias.clone());
+                                self.opaque_locals.insert(alias.clone());
+                                tasks.push(Task::LetBody(
+                                    outer,
+                                    alias.clone(),
+                                    alias_name,
+                                    lhs,
+                                    LetKind::HaveI,
+                                ));
+                                let eq_type = Expr::app(
+                                    Expr::app(
+                                        Expr::app(
+                                            Expr::const_(
+                                                Name::from_components(["Eq"]),
+                                                vec![level.clone()],
+                                            ),
+                                            lhs_type.clone(),
+                                        ),
+                                        Expr::fvar(alias),
+                                    ),
+                                    rhs_val,
+                                );
+                                let eq_proof = Expr::app(
+                                    Expr::app(
+                                        Expr::const_(
+                                            Name::from_components(["Eq", "refl"]),
+                                            vec![level],
+                                        ),
+                                        lhs_type,
+                                    ),
+                                    lhs_val,
+                                );
+                                let saved = self.txn.lctx.clone();
+                                let id = FVarId(self.fresh_name()?);
+                                self.txn.lctx.add_param(
+                                    id.clone(),
+                                    eq_name.clone(),
+                                    eq_type.clone(),
+                                    BinderInfo::Default,
+                                );
+                                self.opaque_locals.insert(id.clone());
+                                tasks.push(Task::LetBody(
+                                    saved,
+                                    id,
+                                    eq_name,
+                                    Typed {
+                                        value: eq_proof,
+                                        type_: eq_type,
+                                    },
+                                    LetKind::Have,
+                                ));
+                                tasks.push(Task::Visit(body, expected, finish));
+                            }
                             Task::MatrixTypeCheck {
                                 subject,
                                 body,
@@ -4867,6 +4963,31 @@ impl Context {
                                             LetKind::Let,
                                         ));
                                         tasks.push(Task::Visit(body, expected, finish));
+                                        continue;
+                                    }
+                                    if kind == &parser_kind(&["Term", "matrixNamedEq"]) {
+                                        let [
+                                            Syntax::Ident { val: eq_name, .. },
+                                            alias_syntax @ Syntax::Ident {
+                                                val: alias_name, ..
+                                            },
+                                            rhs_syntax,
+                                            body,
+                                        ] = args.as_slice()
+                                        else {
+                                            return Err(failure(SourceInferenceError::Scope));
+                                        };
+                                        let lhs = self.atom(alias_syntax, None)?;
+                                        let lhs_type = self.instantiate(&lhs.type_)?;
+                                        tasks.push(Task::MatrixNamedEq {
+                                            eq_name: eq_name.clone(),
+                                            alias_name: alias_name.clone(),
+                                            lhs,
+                                            body,
+                                            expected,
+                                            finish,
+                                        });
+                                        tasks.push(Task::Visit(rhs_syntax, Some(lhs_type), true));
                                         continue;
                                     }
                                     if kind == &parser_kind(&["Term", "matrixBranch"]) {
@@ -7749,22 +7870,41 @@ impl Context {
                                 let value = build.value_syntax;
                                 let expected = build.result_type.clone();
                                 let postponed_start = self.postponed_application_errors.len();
-                                tasks.push(if build.course_parameter.is_some() {
-                                    Task::LocalCourseOriginal(
-                                        build,
-                                        Box::new(self.start_recursive_body_obligation()),
-                                        postponed_start,
-                                    )
+                                if build.course_parameter.is_some() {
+                                    if let Some(obligation) = build.precomputed_obligation.take() {
+                                        self.discover_course_generalized_parameters(
+                                            &obligation.value,
+                                        )?;
+                                        let expected_expr =
+                                            expected.clone().expect("local course result");
+                                        let course = self.start_course_of_values(expected_expr)?;
+                                        tasks
+                                            .push(Task::LocalFunctionValue(build, postponed_start));
+                                        tasks.push(Task::LocalCourseValue(
+                                            Box::new(course),
+                                            obligation,
+                                            postponed_start,
+                                        ));
+                                        tasks.push(Task::Visit(value, expected, true));
+                                    } else {
+                                        tasks.push(Task::LocalCourseOriginal(
+                                            build,
+                                            Box::new(self.start_recursive_body_obligation()),
+                                            postponed_start,
+                                        ));
+                                        tasks.push(Task::Visit(value, expected, true));
+                                    }
                                 } else {
-                                    Task::LocalFunctionValue(build, postponed_start)
-                                });
-                                tasks.push(Task::Visit(value, expected, true));
+                                    tasks.push(Task::LocalFunctionValue(build, postponed_start));
+                                    tasks.push(Task::Visit(value, expected, true));
+                                }
                             }
                             Task::LocalCourseOriginal(build, saved, postponed_start) => {
                                 self.require_no_postponed_recursion_since(postponed_start)?;
                                 let original = values.pop().expect("local course original body");
                                 let obligation =
                                     self.finish_recursive_body_obligation(*saved, original)?;
+                                self.discover_course_generalized_parameters(&obligation.value)?;
                                 let expected =
                                     build.result_type.clone().expect("local course result");
                                 let course = self.start_course_of_values(expected.clone())?;
@@ -7798,6 +7938,8 @@ impl Context {
                                         attempts.get_mut(index)
                                 {
                                     checkpoint.complete_source_body();
+                                    checkpoint
+                                        .cache_nonrecursive_obligation(self, &build, &value)?;
                                 }
                                 let used_recursion = build.binding.recursive
                                     && (build.partial
@@ -12036,15 +12178,38 @@ fn definition_elaboration(
             if let Some(built) = captured.matcher
                 && context.local_function_lifting.roots().next().is_none()
             {
-                let state = context
-                    .matcher_state
-                    .get_or_insert_with(|| Box::new(MatcherState::default()));
                 if !captured.recursive {
+                    let state = context
+                        .matcher_state
+                        .get_or_insert_with(|| Box::new(MatcherState::default()));
                     state.compiled_value =
                         Some(std::mem::replace(&mut definition.value, built.value));
                     state.matchers.push(built.matcher);
                 } else {
-                    state.sunfold_matcher = Some((built.value, built.matcher.info.clone()));
+                    let mut sunfold_value = built.value;
+                    if context.allow_auxiliary_declarations
+                        && context.aux_names.as_ref().is_some_and(|aux| {
+                            !aux.has_parents()
+                                && *aux.prefix() != Name::from_components(["_example"])
+                        })
+                    {
+                        let saved_lctx = std::mem::take(&mut context.txn.lctx);
+                        let saved_levels = std::mem::replace(
+                            &mut context.level_params,
+                            definition.base.level_params.clone(),
+                        );
+                        let abstract_result = context.abstract_nested_proofs_in_context(
+                            &mut sunfold_value,
+                            &definition.base.type_,
+                        );
+                        context.txn.lctx = saved_lctx;
+                        context.level_params = saved_levels;
+                        abstract_result?;
+                    }
+                    let state = context
+                        .matcher_state
+                        .get_or_insert_with(|| Box::new(MatcherState::default()));
+                    state.sunfold_matcher = Some((sunfold_value, built.matcher.info.clone()));
                     state.matchers.push(built.matcher);
                 }
             }

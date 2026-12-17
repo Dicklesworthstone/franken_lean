@@ -754,7 +754,7 @@ impl Model<'_> {
                 pending.push(inner);
                 continue;
             }
-            if let Some((name, inner)) = patterns::named::parts(syntax)? {
+            if let Some((name, _, inner)) = patterns::named::parts(syntax)? {
                 let index = order.len();
                 order.entry(name).or_insert(index);
                 pending.push(inner);
@@ -1637,10 +1637,14 @@ impl Model<'_> {
                 syntax = inner;
                 continue;
             }
-            if let Some((name, inner)) = patterns::named::parts(syntax)? {
+            if let Some((name, eq_name, inner)) = patterns::named::parts(syntax)? {
                 // The real matrix binds the alias to its checked receiver. It
                 // is not a fresh unification variable or a wildcard payload.
-                if variables.values.contains_key(&name) {
+                if variables.values.contains_key(&name)
+                    || eq_name
+                        .as_ref()
+                        .is_some_and(|eq| eq == &name || variables.values.contains_key(eq))
+                {
                     return Ok(Err(Stop::Unknown));
                 }
                 let id = self.fresh_id("v");
@@ -2207,7 +2211,7 @@ impl Model<'_> {
                 Task::Visit(syntax) => {
                     if let Some(name) = self.source_holes.get(&syntax_address(syntax)) {
                         values.push(patterns::identifier(name.clone()));
-                    } else if let Some((name, _)) = patterns::named::parts(syntax)? {
+                    } else if let Some((name, _, _)) = patterns::named::parts(syntax)? {
                         values.push(patterns::identifier(name));
                     } else if let Syntax::Node { info, kind, args } = syntax {
                         pending.push(Task::Build(*info, kind.clone(), values.len()));

@@ -214,9 +214,13 @@ impl Context {
             .as_ref()
             .and_then(|name| self.named_refinement_holes.get(name).cloned());
         // Compare exactly the telescope captured by a fresh hole. A private
-        // recursive self omitted at creation must not make the same context
-        // look unrelated when a named hole leaves a lambda.
+        // recursive self omitted from the applied spine must not make the same
+        // context look unrelated when a named hole leaves a lambda, while closed
+        // private self placeholders remain in the goal's local context so earlier
+        // natural holes (e.g. under `have'` / `refine'`) that captured them stay
+        // valid residuals inside `?_` without leaking into non-recursive terms.
         let mut locals = Vec::new();
+        let mut hidden_private_selves = Vec::new();
         for local in self.txn.lctx.decls().to_vec() {
             self.tick()?;
             if self.private_self_ids.contains(&local.id)
@@ -225,6 +229,21 @@ impl Context {
                     .map_err(|_| failure(SourceInferenceError::Scope))?
                     .has_loose_bvar(0)
             {
+                let domain = self.instantiate(&local.type_)?;
+                let value = local
+                    .value
+                    .as_ref()
+                    .map(|v| self.instantiate(v))
+                    .transpose()?;
+                if !domain.has_fvar()
+                    && !domain.has_expr_mvar()
+                    && !domain.has_level_mvar()
+                    && value
+                        .as_ref()
+                        .is_none_or(|v| !v.has_fvar() && !v.has_expr_mvar() && !v.has_level_mvar())
+                {
+                    hidden_private_selves.push(local);
+                }
                 continue;
             }
             locals.push(local);
@@ -232,13 +251,13 @@ impl Context {
         let goal = if let Some(goal) = existing {
             // The pin first reuses a hole whose captured context is a prefix.
             // A name never silently becomes fresh in another branch/frame.
-            if !locals.starts_with(goal.lctx.decls()) {
+            if !locals.starts_with(&goal.introduced) {
                 // An assigned value may retain locals shared with this scope. Our
                 // representation applies a closed telescope to captured locals,
                 // so expose that value before checking whether it still captures.
                 if self.txn.mvars.is_assigned(&goal.id) {
                     let mut value = Expr::mvar(goal.id.clone());
-                    for local in goal.lctx.decls() {
+                    for local in &goal.introduced {
                         self.tick()?;
                         if local.value.is_none() {
                             value = Expr::app(value, Expr::fvar(local.id.clone()));
@@ -264,7 +283,7 @@ impl Context {
                             type_: actual,
                         });
                     }
-                } else if goal.lctx.decls().starts_with(&locals)
+                } else if goal.introduced.starts_with(&locals)
                     && self
                         .txn
                         .mvars
@@ -299,7 +318,12 @@ impl Context {
             }
             goal
         } else {
+            let mut mvar_lctx = LocalContext::new();
             let mut goal_lctx = LocalContext::new();
+            for local in &hidden_private_selves {
+                eliminate::add_local(&mut mvar_lctx, local);
+                eliminate::add_local(&mut goal_lctx, local);
+            }
             for local in &locals {
                 eliminate::add_local(&mut goal_lctx, local);
             }
@@ -331,7 +355,7 @@ impl Context {
                 id.clone(),
                 name.clone().unwrap_or_else(|| id.0.clone()),
                 closed_type,
-                LocalContext::new(),
+                mvar_lctx,
                 MetavarKind::SyntheticOpaque,
                 0,
                 None,
@@ -355,7 +379,7 @@ impl Context {
             goal
         };
         let mut value = Expr::mvar(goal.id);
-        for local in goal.lctx.decls() {
+        for local in &goal.introduced {
             self.tick()?;
             if local.value.is_none() {
                 value = Expr::app(value, Expr::fvar(local.id.clone()));
@@ -804,7 +828,10 @@ impl Context {
 
     /// A tactic `have`/`let` with binders, patterns (`letPatDecl`), or equations
     /// (`letEqnsDecl`) elaborates through the term elaborator via
-    /// `refine_lift have/let $c $d; ?_` (vendored src/Init/Tactics.lean:942,980).
+    /// `refine_lift have/let $c $d; ?_` (vendored src/Init/Tactics.lean:942,980);
+    /// `have'`/`let'` use `refine_lift'` (`placeholders = true`, lines 996-998)
+    /// so remaining natural holes in the value become subgoals after the continuation.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn local_let_proof_goal(
         &mut self,
         proof: &mut ProofState<'_>,
@@ -813,6 +840,7 @@ impl Context {
         keyword: &Syntax,
         config: &Syntax,
         declaration: &Syntax,
+        placeholders: bool,
     ) -> Result<(), NatDefinitionElabError> {
         let atom = |text: &str| Syntax::atom(fln_syntax::source::SourceInfo::None, text);
         let syntax = Syntax::node(
@@ -828,7 +856,7 @@ impl Context {
                 ),
             ],
         );
-        self.refine_lift_term(proof, goal, &syntax)
+        self.refine_lift_term(proof, goal, &syntax, placeholders)
     }
 
     /// Tactic `let rec d`, the pin's `refine_lift let rec d; ?_` (vendored
@@ -862,7 +890,7 @@ impl Context {
                 ),
             ],
         );
-        self.refine_lift_term(proof, goal, &syntax)
+        self.refine_lift_term(proof, goal, &syntax, false)
     }
 
     fn refine_lift_term(
@@ -870,9 +898,14 @@ impl Context {
         proof: &mut ProofState<'_>,
         goal: ProofGoal,
         syntax: &Syntax,
+        placeholders: bool,
     ) -> Result<(), NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
-        let depth = self.begin_refinement();
+        let depth = if placeholders {
+            self.begin_placeholder_refinement()
+        } else {
+            self.begin_refinement()
+        };
         let term = self.term_without_implicit_lambda(syntax, Some(goal.target.clone()))?;
         let start = proof.work.len();
         self.finish_refinement(proof, goal, term, depth)?;
