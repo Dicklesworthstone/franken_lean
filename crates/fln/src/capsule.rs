@@ -27,7 +27,7 @@ use fln_hash::domain::{Digest, Domain, hash};
 use crate::{
     Budget, CheckedOleanSet, ContentRoot, Engine, EpochId, Inconclusive, KVMap, LogicalRoot, Mode,
     Name, OLEAN_PIN_COMMIT, OLEAN_PIN_TAG, OleanCheckError, OleanCheckLimits, OleanModuleInput,
-    Outcome, ReproducibilityProfile,
+    Outcome, ReproducibilityProfile, VerificationPolicy,
 };
 
 /// The numeric epoch used by the pinned v4.36.0 toolchain's public artifacts.
@@ -101,6 +101,7 @@ pub enum CapsuleError {
     ProfileCodec(CanonError),
     UnsupportedProfileVersion { seen: u16 },
     UnsupportedEpoch { seen: EpochId },
+    UnsupportedPolicy { policy: VerificationPolicy },
     RootMismatch { subject: &'static str },
     Check(Box<OleanCheckError>),
 }
@@ -149,6 +150,7 @@ impl CapsuleError {
             Self::UnsupportedProfileVersion { .. } | Self::UnsupportedEpoch { .. } => {
                 ("unsupported-profile", false, 1)
             }
+            Self::UnsupportedPolicy { .. } => ("unsupported-policy", false, 1),
             Self::Transport(_) | Self::IncompleteTransport => ("transport", false, 1),
             Self::MalformedProfile(_) | Self::ProfileCodec(_) | Self::RootMismatch { .. } => {
                 ("semantic-profile", false, 1)
@@ -173,6 +175,12 @@ impl fmt::Display for CapsuleError {
                     "unsupported capsule epoch {}; expected {}",
                     seen.get(),
                     PINNED_EPOCH.get()
+                )
+            }
+            Self::UnsupportedPolicy { policy } => {
+                write!(
+                    f,
+                    "capsule semantic verification requires Release or Paranoid policy (got {policy})"
                 )
             }
             Self::RootMismatch { subject } => {
@@ -427,6 +435,14 @@ pub fn seal_olean_capsule(
     if epoch != PINNED_EPOCH {
         return Err(CapsuleError::UnsupportedEpoch { seen: epoch });
     }
+    if !matches!(
+        limits.check.admission.policy,
+        VerificationPolicy::Release | VerificationPolicy::Paranoid
+    ) {
+        return Err(CapsuleError::UnsupportedPolicy {
+            policy: limits.check.admission.policy,
+        });
+    }
     if modules.iter().any(|module| module.name.is_anonymous()) {
         return Err(CapsuleError::MalformedProfile(
             "module names must be nonempty",
@@ -439,6 +455,16 @@ pub fn seal_olean_capsule(
     let payload_bytes: usize = payloads.values().map(|bytes| bytes.len()).sum();
     let checked =
         completed!(engine(options).check_olean_modules(modules, options, limits.check)?);
+    if checked
+        .modules
+        .iter()
+        .flat_map(|module| module.declarations.iter())
+        .any(|declaration| !declaration.is_checker_reviewed())
+    {
+        return Err(CapsuleError::MalformedProfile(
+            "independent checker did not review every declaration",
+        ));
+    }
     let input: BTreeMap<_, _> = modules.iter().map(|module| (module.name, module)).collect();
     let mut rows = Vec::with_capacity(checked.modules.len());
     for module in &checked.modules {
@@ -575,6 +601,14 @@ pub fn verify_olean_capsule(
     bytes: &[u8],
     limits: CapsuleLimits,
 ) -> Result<Outcome<CapsuleVerification>, CapsuleError> {
+    if !matches!(
+        limits.check.admission.policy,
+        VerificationPolicy::Release | VerificationPolicy::Paranoid
+    ) {
+        return Err(CapsuleError::UnsupportedPolicy {
+            policy: limits.check.admission.policy,
+        });
+    }
     if bytes.len() > limits.max_archive_bytes {
         return Ok(limit(
             "capsule archive bytes",
@@ -705,6 +739,16 @@ pub fn verify_olean_capsule(
         &profile.options,
         limits.check
     )?);
+    if checked
+        .modules
+        .iter()
+        .flat_map(|module| module.declarations.iter())
+        .any(|declaration| !declaration.is_checker_reviewed())
+    {
+        return Err(CapsuleError::MalformedProfile(
+            "independent checker did not review every declaration",
+        ));
+    }
     compare_roots(&archive, &profile, &checked)?;
     Ok(Outcome::Complete(CapsuleVerification::Semantic(report(
         &archive, bytes, &checked,

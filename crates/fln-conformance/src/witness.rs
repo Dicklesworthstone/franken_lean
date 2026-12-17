@@ -560,25 +560,25 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
         sites: &SITES_CONSENSUS_HALTS,
         claim_type: ClaimType::Invariant,
         state: ClaimState::Targeted,
-        evidence: "SUPERSEDED EVIDENCE, corrected 2026-07-25: this row previously said 'there \
-                   is no council to disagree'. That became false when bead fln-uc44 landed \
-                   crates/fln-kernel/src/council.rs (commit 10c9a2e3), and the matrix did not \
-                   notice — which is why Citation exists. The seat is real and well made: \
-                   `convene` CONSUMES the Admitted capability and on a halt simply never hands \
-                   the non-Clone CheckedDecl back, so halting is not a flag anyone can ignore; \
-                   and there is no quorum, no tally and no seat count anywhere in the module, \
-                   so agreement is required rather than counted. Corrected again 2026-08-09: \
-                   `fln::Engine::execute_definition` now projects the complete base environment \
-                   and candidate through canonical wire into checker-owned values, runs \
-                   `fln-checker`, and presents its result as an IndependentImplementation seat. \
-                   The positive facade test requires the body-checked admission ground; the \
-                   constrained control proves a checker non-answer halts and publishes nothing. \
-                   Corrected again 2026-08-12: the embeddable Nat seed now enters through that \
-                   same facade council and retains the independent checker's successor \
-                   projection. This row remains TARGETED because the raw fln-elab seed fixture \
-                   and reflected-theorem publisher still name empty councils, no \
-                   sampled/release/paranoid policy dispatcher exists, and the canonical \
-                   Judgment substrate from plan §8.3c is absent. Moved 2026-10-26 (bead fln-import-reuse-composes-4ngt): that facade council and its `convene` call now live verbatim in crates/fln-admission, which fln::Engine wraps.",
+        evidence: "Corrected 2026-12-17: `crates/fln-kernel/src/council.rs` enforces that \
+                   `convene` consumes `Admitted` and only returns non-Clone `CheckedDecl` on \
+                   agreement (no quorum or tally). Every public publication door in `fln` and \
+                   `fln-admission` now routes through K1 + `fln-checker` (`IndependentImplementation`): \
+                   `admit_declaration`, `admit_decl`, `admit_declarations`, source admission and \
+                   execution (`admit_source_declaration`, `execute_definition`), reflected theorems \
+                   (`Engine::decide_bv` -> `admit_declaration`; `fln-verdict::check_reflected_theorem` \
+                   returns a non-publishing candidate), module imports (`check_olean_*`), verified \
+                   import reuse (`import_olean_modules_with_posture`), and `.flnpack` capsules \
+                   (`seal_olean_capsule`, `verify_olean_capsule`). Single-declaration, reuse, and \
+                   capsule doors refuse `Standard`/`CompatBench` upfront; `Paranoid` appends an \
+                   unavailable second-witness seat and halts fail-closed. `ConsensusReceiptV1`, \
+                   `BoundExternalWitnessReport`, and `TransparencyLogStoreV1` implement canonical \
+                   opt-in consensus halting and quarantine. This row remains TARGETED because no \
+                   K2 engine or live automated `Paranoid` foreign witness exists, receipts are \
+                   opt-in rather than default, and internal non-publishing scratch \
+                   environments (`fln-elab::seed::bootstrap_nat_environment` and \
+                   `decision.rs` tactic scratch) still name \
+                   `Council::nobody_was_asked()`.",
         enforcement: Enforcement::Acknowledged,
     },
     ClaimRow {
@@ -586,32 +586,32 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
         sites: &SITES_INDEPENDENT_CHECKER,
         claim_type: ClaimType::BoundedModel,
         state: ClaimState::Targeted,
-        evidence: "SUPERSEDED EVIDENCE, corrected 2026-07-25: this row said \
-                   crates/fln-checker/src/lib.rs was 'a 6-line charter stub'. It is 149 lines \
-                   — the independence-boundary work (franken_lean-r0xu) filled it in while the \
-                   matrix went on asserting the stub, green. Its INDEPENDENCE has been enforced \
-                   throughout: structure-guard walks fln-checker ->* fln-kernel, ->* fln-olean, \
-                   ->* fln-rt, ->* fln-unsafe-*. Corrected again 2026-08-09: the crate now owns \
-                   its decoder, environment, universe/reduction/equality/inference machinery \
-                   and declaration admission, and it decides definition verdicts. The bounded \
-                   `fln` facade now makes that verdict a mandatory veto seat for user \
-                   definitions and returns its exact admission ground on success. What remains \
-                   beyond the tree is full product coverage: other publication paths still use \
-                   empty councils, general declaration/module/corpus execution is not wired, \
-                   and the planned WASM and policy-driven release-closure lanes are absent. The \
-                   Reference-kernel-oracle lane (scripts/tribunal/leanchecker_witness.sh) \
-                   is run by the weekly contract-drift workflow, not by scripts/check.sh, and \
-                   one real run's receipt is retained (franken_lean-z8j.1.17). Even when run \
-                   it re-executes the \
-                   Reference implementation and therefore does NOT satisfy the \
-                   foreign-independent-witness half. The authority classification \
-                   is recorded by the fln-hfch verification-manifest row. Corrected 2026-07-25 \
-                   (franken_lean-4o3n) from \
-                   'a separate, Supported row', which named a row that has never existed: \
-                   B3-KERNEL-LOC-COVENANT is the only Supported row here. Moved 2026-10-26 \
-                   (bead fln-import-reuse-composes-4ngt): the facade's checker seat, its \
-                   projection and the IndependentImplementation seat it presents now live \
-                   verbatim in crates/fln-admission, which fln::Engine wraps.",
+        evidence: "Corrected 2026-12-17: `fln-checker` owns an independent wire decoder, \
+                   environment, universe/reduction/defeq/inference engine, and declaration \
+                   admission, with structure-guard enforcing zero edges to `fln-kernel`, \
+                   `fln-olean`, `fln-rt`, or `fln-unsafe-*`. `crates/fln-admission` wires \
+                   `fln-checker` as an `IndependentImplementation` veto seat across all public \
+                   publication doors: single/batch declarations, source definitions/theorems, \
+                   reflected theorems (`Engine::decide_bv` -> `admit_declaration`; \
+                   `fln-verdict::check_reflected_theorem` is non-publishing), module imports \
+                   (`check_olean_*` under `VerificationPolicy::{Standard, Release, Paranoid, \
+                   CompatBench}`), reusable verified imports (`reuse.rs`, `Release`-only), and \
+                   reusable `.flnpack` capsules (`capsule.rs`, `Release`/`Paranoid`-gated). \
+                   `crates/fln-wasm` separately compiles and qualifies the offline \
+                   `wasm32-wasip1` `fln-wasm-judge.wasm` proof-capsule consumer. \
+                   `fln-admission::receipt_bridge` explicitly separates `ReferenceKernelOracle` \
+                   (`ext-lean4checker`, which re-runs the pinned Reference kernel and never \
+                   counts as an independent implementation) from `IndependentImplementation` \
+                   (`fln-checker`, `ext-lean4lean`, `ext-nanoda`, `ext-fln-wasm-judge`) and \
+                   binds external witness reports to provenance roots via \
+                   `BoundExternalWitnessReport`. `scripts/tribunal/leanchecker_witness.sh` runs \
+                   in the weekly contract-drift workflow (not `scripts/check.sh`) and remains \
+                   `ReferenceKernelOracle` evidence. This row stays TARGETED because no live \
+                   automated foreign-witness runner sits on the default council (`Paranoid` \
+                   halts fail-closed), internal non-publishing `fln-elab` seed/tactic scratch \
+                   environments still use empty councils, and full corpus-wide external witness \
+                   automation remains open. `B3-KERNEL-LOC-COVENANT` remains the only Supported \
+                   row here.",
         enforcement: Enforcement::Acknowledged,
     },
     ClaimRow {
@@ -619,16 +619,15 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
         sites: &SITES_RECEIPTS,
         claim_type: ClaimType::BoundedModel,
         state: ClaimState::Targeted,
-        evidence: "`crates/fln-kernel/src/verdict.rs`'s module header states receipts are a \
-                   follow-up slice — \"Bootstrap slice: receipts and the full typestate \
-                   envelope (§8.2b) are follow-up slices recorded on the bead\" — and the \
-                   admitted variant repeats it as \"(Receipts: follow-up slice.)\". There is no \
-                   transparency log anywhere in the workspace. QUOTED, NOT LINE-CITED, and \
-                   re-derived at `a025c3cb`: this row said `verdict.rs:10` and `:273`, and both \
-                   had drifted onto unrelated code — :10 onto a blank `//!` (the sentence moved \
-                   to 11) and :273 onto `StackMeasurement`'s fields (the admission-site repeat \
-                   moved to 974), each by an insertion above it. A line number is a claim with \
-                   an expiry; a quoted construct is one a reader can still find.",
+        evidence: "Corrected 2026-12-17: `crates/fln-kernel/src/verdict.rs` still states \
+                   receipts are a follow-up slice — \"Bootstrap slice: receipts and the full \
+                   typestate envelope (§8.2b) are follow-up slices recorded on the bead\" — and \
+                   does not emit proof certificates by default on every admission. Opt-in \
+                   multi-seat consensus receipts (`fln_hash::receipt::ConsensusReceiptV1`), \
+                   admission receipt bridging (`fln_admission::receipt_bridge`), and an \
+                   append-only transparency log (`fln_hash::transparency::TransparencyLogStoreV1`) \
+                   now exist in-tree, but they remain opt-in rather than default-emitted, so \
+                   the \"by default\" claim stays Targeted/Acknowledged.",
         enforcement: Enforcement::Acknowledged,
     },
     ClaimRow {
@@ -861,13 +860,16 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
         sites: &SITES_README_TRUST_BULLETS,
         claim_type: ClaimType::BoundedModel,
         state: ClaimState::Targeted,
-        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19). Two bullets under \
-                   Determinism, trust & verification described a council of two kernel \
-                   engines with foreign witnesses and a Merkle transparency log, and a WASM \
-                   Judge, as current. Today there is one kernel engine (K1) plus the \
-                   independent checker, no foreign witness on the council and no transparency \
-                   log (see B3-DUAL-ENGINE), and no workflow or script builds a WASM artifact. \
-                   Each bullet now opens with a 1.0-target note.",
+        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19), reconciled 2026-12-17. \
+                   Two bullets under Determinism, trust & verification previously described a \
+                   dual-engine council with live foreign witnesses and a default Merkle \
+                   transparency log, plus a shipped browser WASM Judge, as current. Today K1 \
+                   plus `fln-checker` guard public publication paths under `Release` policy, \
+                   opt-in `ConsensusReceiptV1` / `TransparencyLogStoreV1` exist, and \
+                   `crates/fln-wasm` builds the offline `wasm32-wasip1` `fln-wasm-judge.wasm` \
+                   capsule consumer, while K2, default-emitted receipts, live automated \
+                   `Paranoid` foreign witnesses, and CI/browser WASM distribution remain open. \
+                   Each bullet opens with a 1.0-target note reflecting current reality.",
         enforcement: Enforcement::Enforced,
     },
     ClaimRow {
@@ -973,7 +975,7 @@ pub const CONCEPT_CENSUS: [ConceptCensus; 3] = [
 /// floor under it.
 ///
 /// [`every_row_cites_a_checkable_fact`]: ../../tests/witness_claim_matrix.rs
-pub const EVIDENCE_CITATIONS: [(&str, Citation); 27] = [
+pub const EVIDENCE_CITATIONS: [(&str, Citation); 31] = [
     // How many rows depend on the disputed definition. The sites pin the two definitions;
     // this pins the population, and it fires the moment ANY row's level moves — which is
     // exactly when "85 of 94, and zero under the plan's reading" stops being true.
@@ -985,12 +987,37 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 27] = [
             count: 85,
         },
     ),
-    // Corrected 2026-08-09 after the checker became a real facade veto seat.
+    // Corrected 2026-08-09 after the checker became a real facade veto seat;
+    // reconciled 2026-12-17 across capsule, witness-origin, stale-witness, and wasm paths.
     (
         "B3-INDEPENDENT-CHECKER",
         Citation::OccursExactly {
             path: "crates/fln-admission/src/lib.rs",
             needle: "SeatOrigin::IndependentImplementation",
+            count: 1,
+        },
+    ),
+    (
+        "B3-INDEPENDENT-CHECKER",
+        Citation::OccursExactly {
+            path: "crates/fln/src/capsule.rs",
+            needle: "CapsuleError::UnsupportedPolicy",
+            count: 2,
+        },
+    ),
+    (
+        "B3-INDEPENDENT-CHECKER",
+        Citation::OccursExactly {
+            path: "crates/fln-admission/src/receipt_bridge.rs",
+            needle: "pub struct BoundExternalWitnessReport",
+            count: 1,
+        },
+    ),
+    (
+        "B3-INDEPENDENT-CHECKER",
+        Citation::OccursExactly {
+            path: "crates/fln-admission/src/receipt_bridge.rs",
+            needle: "ExternalWitnessKind::Lean4Checker => SeatOrigin::ReferenceKernelOracle",
             count: 1,
         },
     ),
@@ -1000,6 +1027,14 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 27] = [
         Citation::OccursExactly {
             path: "crates/fln-admission/src/lib.rs",
             needle: "convene(&checker_review.council, admitted)",
+            count: 1,
+        },
+    ),
+    (
+        "B3-CONSENSUS-HALTS",
+        Citation::OccursExactly {
+            path: "crates/fln-wasm/src/consumer.rs",
+            needle: "pub const SCHEMA_OFFLINE_CAPSULE_JUDGMENT",
             count: 1,
         },
     ),
@@ -1201,7 +1236,7 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 27] = [
         "README-TRUST-BULLETS-PRESENT-TENSE",
         Citation::OccursExactly {
             path: "README.md",
-            needle: "(1.0 target. No WASM artifact is built today.)",
+            needle: "(1.0 target. Today: `crates/fln-wasm` builds the offline `wasm32-wasip1` `fln-wasm-judge.wasm` proof-capsule consumer",
             count: 1,
         },
     ),

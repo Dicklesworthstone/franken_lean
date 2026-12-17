@@ -7021,6 +7021,15 @@ impl Admitted {
                     if let Some(objection) = objection {
                         return unreviewed_reading_refusal(&name, objection);
                     }
+                    if limits.policy == VerificationPolicy::Paranoid {
+                        return Err(OleanCheckError::Admission(
+                            EngineAdmissionError::CouncilNoAnswer {
+                                summary: format!(
+                                    "paranoid-second-witness: {PARANOID_WITNESS_UNAVAILABLE_REASON}"
+                                ),
+                            },
+                        ));
+                    }
                     (
                         Some(CheckerAgreement {
                             schema: "fln-checker/v1",
@@ -7066,6 +7075,17 @@ impl Admitted {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
+        if !matches!(
+            limits.policy,
+            VerificationPolicy::Release | VerificationPolicy::Paranoid
+        ) {
+            return Err(EngineAdmissionError::CheckerBridge {
+                detail: format!(
+                    "admit_declaration requires Release or Paranoid policy for unconditional independent-checker agreement (got {}); use check_olean_* or admit_declaration_unrooted for sampled policies",
+                    limits.policy
+                ),
+            });
+        }
         let mut admitted = match self.admit_declaration_unrooted(
             declaration,
             options,

@@ -38,13 +38,14 @@ use fln_core::outcome::{InconclusiveCause, Outcome};
 use fln_hash::certificate::{ClaimedRejectionV1, ConsensusPolicyV1, FuelProfileV1};
 use fln_hash::domain::{Digest, Domain, DomainHasher, hash};
 use fln_hash::receipt::{
-    ConsensusReceiptV1, ConsensusStatusV1, OperationalEnvelopeV1, PublishedReceiptV1,
-    ReceiptProvenanceV1, ReceiptPublishError, ReceiptPublisherV1, ReceiptRefusalV1,
-    ReceiptSeatKindV1, SeatEvidenceV1, SeatNoAnswerReasonV1, SeatOutcomeV1, SeatResourceKindV1,
-    WitnessAttestationV1,
+    ConsensusHaltReasonV1, ConsensusReceiptV1, ConsensusStatusV1, OperationalEnvelopeV1,
+    PublishedReceiptV1, ReceiptProvenanceV1, ReceiptPublishError, ReceiptPublisherV1,
+    ReceiptRefusalV1, ReceiptSeatKindV1, SeatEvidenceV1, SeatNoAnswerReasonV1, SeatOutcomeV1,
+    SeatResourceKindV1, WitnessAttestationV1,
 };
 use fln_hash::root::LogicalRoot;
 use fln_hash::transparency::{LogStoreError, TransparencyEntryV1, TransparencyLogStoreV1};
+use fln_kernel::council::SeatOrigin;
 use fln_kernel::verdict::{RejectClass, Verdict as KernelVerdict};
 
 use crate::{AUTHORITY, CheckedOlean, CheckedOleanModule, CheckedOleanSet, DeclarationAdmission};
@@ -64,21 +65,49 @@ pub const ENGINE_ID_KERNEL_K2: &str = "fln-kernel-k2";
 /// Default engine identifier for the simple proof-certificate verifier seat.
 pub const ENGINE_ID_SIMPLE_VERIFIER: &str = "fln-simple-verifier";
 
-/// Foreign independent witness tools supported by the §8.3c sampling seam.
+/// Execution substrate on which a checker or external witness ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExecutionSubstrate {
+    /// Native host binary or in-process Rust library execution.
+    Native,
+    /// Offline WebAssembly WASI preview-1 execution (`wasm32-wasip1`).
+    Wasm32Wasip1,
+}
+
+impl ExecutionSubstrate {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ExecutionSubstrate::Native => "native",
+            ExecutionSubstrate::Wasm32Wasip1 => "wasm32-wasip1",
+        }
+    }
+}
+
+/// External witness tools supported by the §8.3c sampling seam.
+///
+/// Only witnesses whose [`Self::seat_origin`] is
+/// [`SeatOrigin::IndependentImplementation`] provide genuine checker
+/// independence. [`ExternalWitnessKind::Lean4Checker`] re-executes the pinned
+/// Reference C++ kernel (`SeatOrigin::ReferenceKernelOracle`) and never counts
+/// as an independent implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExternalWitnessKind {
-    /// Upstream `lean4checker` running over exported declarations.
+    /// Upstream `lean4checker` re-running the pinned Reference kernel
+    /// (`ReferenceKernelOracle`, NOT an independent implementation).
     Lean4Checker,
     /// Independent Lean-in-Lean `lean4lean` checker over exported declarations.
     Lean4Lean,
-    /// Standalone WASM/WASI Judge executing on a foreign execution substrate.
+    /// Independent Rust `nanoda_bin` checker over exported declarations.
+    Nanoda,
+    /// Standalone offline WASM/WASI Judge executing on a foreign execution substrate.
     WasmJudge,
 }
 
 impl ExternalWitnessKind {
-    pub const ALL: [ExternalWitnessKind; 3] = [
+    pub const ALL: [ExternalWitnessKind; 4] = [
         ExternalWitnessKind::Lean4Checker,
         ExternalWitnessKind::Lean4Lean,
+        ExternalWitnessKind::Nanoda,
         ExternalWitnessKind::WasmJudge,
     ];
 
@@ -86,7 +115,45 @@ impl ExternalWitnessKind {
         match self {
             ExternalWitnessKind::Lean4Checker => "ext-lean4checker",
             ExternalWitnessKind::Lean4Lean => "ext-lean4lean",
+            ExternalWitnessKind::Nanoda => "ext-nanoda",
             ExternalWitnessKind::WasmJudge => "ext-fln-wasm-judge",
+        }
+    }
+
+    pub fn from_engine_id(engine_id: &str) -> Option<Self> {
+        match engine_id {
+            "ext-lean4checker" => Some(ExternalWitnessKind::Lean4Checker),
+            "ext-lean4lean" => Some(ExternalWitnessKind::Lean4Lean),
+            "ext-nanoda" => Some(ExternalWitnessKind::Nanoda),
+            "ext-fln-wasm-judge" => Some(ExternalWitnessKind::WasmJudge),
+            _ => None,
+        }
+    }
+
+    /// Constitutional origin classification separating genuine independent
+    /// implementations from re-execution of the pinned Reference kernel.
+    pub const fn seat_origin(self) -> SeatOrigin {
+        match self {
+            ExternalWitnessKind::Lean4Checker => SeatOrigin::ReferenceKernelOracle,
+            ExternalWitnessKind::Lean4Lean
+            | ExternalWitnessKind::Nanoda
+            | ExternalWitnessKind::WasmJudge => SeatOrigin::IndependentImplementation,
+        }
+    }
+
+    /// Whether this witness is a genuinely independent implementation rather
+    /// than a Reference-kernel oracle re-run.
+    pub const fn is_independent_implementation(self) -> bool {
+        matches!(self.seat_origin(), SeatOrigin::IndependentImplementation)
+    }
+
+    /// Execution substrate on which this witness executes.
+    pub const fn execution_substrate(self) -> ExecutionSubstrate {
+        match self {
+            ExternalWitnessKind::WasmJudge => ExecutionSubstrate::Wasm32Wasip1,
+            ExternalWitnessKind::Lean4Checker
+            | ExternalWitnessKind::Lean4Lean
+            | ExternalWitnessKind::Nanoda => ExecutionSubstrate::Native,
         }
     }
 }
@@ -252,6 +319,224 @@ impl ExternalWitnessReport {
             witness_attestation: self.attestation,
         }
     }
+}
+
+/// Provenance roots an external witness verdict must match before it may speak
+/// for a candidate declaration or module closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WitnessBinding {
+    pub epoch: EpochId,
+    pub environment_root: ContentRoot,
+    pub declaration_root: ContentRoot,
+    pub input_root: ContentRoot,
+}
+
+impl WitnessBinding {
+    pub const fn from_provenance(provenance: &ReceiptProvenanceV1) -> Self {
+        Self {
+            epoch: provenance.epoch,
+            environment_root: provenance.environment_root,
+            declaration_root: provenance.declaration_root,
+            input_root: provenance.input_root,
+        }
+    }
+}
+
+/// Refusal returned when an external witness report was produced for a
+/// different epoch, base environment, declaration, or input artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleWitnessError {
+    EpochMismatch {
+        witness: ExternalWitnessKind,
+        expected: EpochId,
+        observed: EpochId,
+    },
+    EnvironmentRootMismatch {
+        witness: ExternalWitnessKind,
+        expected: ContentRoot,
+        observed: ContentRoot,
+    },
+    DeclarationRootMismatch {
+        witness: ExternalWitnessKind,
+        expected: ContentRoot,
+        observed: ContentRoot,
+    },
+    InputRootMismatch {
+        witness: ExternalWitnessKind,
+        expected: ContentRoot,
+        observed: ContentRoot,
+    },
+}
+
+impl fmt::Display for StaleWitnessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EpochMismatch {
+                witness,
+                expected,
+                observed,
+            } => write!(
+                f,
+                "stale witness {} epoch mismatch: expected {}, observed {}",
+                witness.engine_id(),
+                expected.get(),
+                observed.get()
+            ),
+            Self::EnvironmentRootMismatch { witness, .. } => write!(
+                f,
+                "stale witness {} environment root mismatch",
+                witness.engine_id()
+            ),
+            Self::DeclarationRootMismatch { witness, .. } => write!(
+                f,
+                "stale witness {} declaration root mismatch",
+                witness.engine_id()
+            ),
+            Self::InputRootMismatch { witness, .. } => write!(
+                f,
+                "stale witness {} input root mismatch",
+                witness.engine_id()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StaleWitnessError {}
+
+/// An [`ExternalWitnessReport`] explicitly bound to the provenance roots it
+/// checked so stale witness results cannot be replayed onto a newer artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundExternalWitnessReport {
+    pub binding: WitnessBinding,
+    pub report: ExternalWitnessReport,
+}
+
+impl BoundExternalWitnessReport {
+    /// Verify that this witness report checked the exact expected provenance.
+    pub fn verify_binding(&self, expected: &WitnessBinding) -> Result<(), StaleWitnessError> {
+        if self.binding.epoch != expected.epoch {
+            return Err(StaleWitnessError::EpochMismatch {
+                witness: self.report.witness,
+                expected: expected.epoch,
+                observed: self.binding.epoch,
+            });
+        }
+        if self.binding.environment_root != expected.environment_root {
+            return Err(StaleWitnessError::EnvironmentRootMismatch {
+                witness: self.report.witness,
+                expected: expected.environment_root,
+                observed: self.binding.environment_root,
+            });
+        }
+        if self.binding.declaration_root != expected.declaration_root {
+            return Err(StaleWitnessError::DeclarationRootMismatch {
+                witness: self.report.witness,
+                expected: expected.declaration_root,
+                observed: self.binding.declaration_root,
+            });
+        }
+        if self.binding.input_root != expected.input_root {
+            return Err(StaleWitnessError::InputRootMismatch {
+                witness: self.report.witness,
+                expected: expected.input_root,
+                observed: self.binding.input_root,
+            });
+        }
+        Ok(())
+    }
+
+    /// Convert into [`SeatEvidenceV1`] only if the witness binding matches
+    /// `expected`; otherwise return [`StaleWitnessError`].
+    pub fn into_checked_seat_evidence(
+        self,
+        expected: &WitnessBinding,
+    ) -> Result<SeatEvidenceV1, StaleWitnessError> {
+        self.verify_binding(expected)?;
+        Ok(self.report.into_seat_evidence())
+    }
+
+    /// Fail-closed conversion into [`SeatEvidenceV1`]: if the witness binding is
+    /// stale, replace its outcome with [`SeatOutcomeV1::NoAnswer`]
+    /// (`IncompatibleVersion`) so consensus halts instead of silently approving.
+    pub fn into_fail_closed_seat_evidence(self, expected: &WitnessBinding) -> SeatEvidenceV1 {
+        let stale = self.verify_binding(expected).is_err();
+        let mut evidence = self.report.into_seat_evidence();
+        if stale {
+            evidence.outcome = SeatOutcomeV1::NoAnswer {
+                reason: SeatNoAnswerReasonV1::IncompatibleVersion,
+            };
+        }
+        evidence
+    }
+}
+
+/// Four-way operator disposition derived from [`ConsensusStatusV1`], keeping
+/// rejection, budget exhaustion (`Inconclusive`), and missing/stale/empty-seat
+/// failures (`Unavailable`) strictly separate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptDisposition {
+    Accepted,
+    Rejected,
+    Inconclusive,
+    Unavailable,
+}
+
+/// Classify a [`ConsensusStatusV1`] into [`ReceiptDisposition`].
+pub const fn classify_consensus_status(status: &ConsensusStatusV1) -> ReceiptDisposition {
+    match status {
+        ConsensusStatusV1::AgreedAccepted => ReceiptDisposition::Accepted,
+        ConsensusStatusV1::AgreedRejected { .. }
+        | ConsensusStatusV1::Halted(ConsensusHaltReasonV1::Disagreement(_)) => {
+            ReceiptDisposition::Rejected
+        }
+        ConsensusStatusV1::Halted(
+            ConsensusHaltReasonV1::ResourceExhausted { .. }
+            | ConsensusHaltReasonV1::ExhaustionNotComparable { .. },
+        ) => ReceiptDisposition::Inconclusive,
+        ConsensusStatusV1::Halted(
+            ConsensusHaltReasonV1::SeatNoAnswer { .. }
+            | ConsensusHaltReasonV1::MissingRequiredSeat { .. }
+            | ConsensusHaltReasonV1::NoAuthoritativeEngineSeat,
+        ) => ReceiptDisposition::Unavailable,
+    }
+}
+
+/// Whether `seat` comes from a genuinely independent implementation (as opposed
+/// to K1, K2, or a `ReferenceKernelOracle` re-run such as `ext-lean4checker`).
+pub fn seat_is_independent_implementation(seat: &SeatEvidenceV1) -> bool {
+    match seat.seat {
+        ReceiptSeatKindV1::IndependentChecker => true,
+        ReceiptSeatKindV1::ExternalWitness => ExternalWitnessKind::from_engine_id(&seat.engine_id)
+            .is_some_and(ExternalWitnessKind::is_independent_implementation),
+        ReceiptSeatKindV1::KernelK1
+        | ReceiptSeatKindV1::KernelK2
+        | ReceiptSeatKindV1::SimpleCertificateVerifier => false,
+    }
+}
+
+/// Whether `receipt` includes at least one participating accepted/rejected seat
+/// from an independent implementation (`fln-checker`, `lean4lean`, `nanoda`, or
+/// `fln-wasm-judge`). Re-running `lean4checker` alone returns `false`.
+pub fn receipt_has_independent_implementation(receipt: &ConsensusReceiptV1) -> bool {
+    receipt.seats.iter().any(|seat| {
+        seat_is_independent_implementation(seat)
+            && matches!(
+                seat.outcome,
+                SeatOutcomeV1::Accepted { .. } | SeatOutcomeV1::Rejected { .. }
+            )
+    })
+}
+
+/// Convert a batch of bound external witness reports into fail-closed
+/// [`SeatEvidenceV1`] entries checked against `expected`.
+pub fn collect_bound_external_witness_seats(
+    expected: &WitnessBinding,
+    witnesses: Vec<BoundExternalWitnessReport>,
+) -> Vec<SeatEvidenceV1> {
+    witnesses
+        .into_iter()
+        .map(|witness| witness.into_fail_closed_seat_evidence(expected))
+        .collect()
 }
 
 /// Convert `fln-checker`'s [`VerificationPolicy`] to `fln-hash`'s canonical
