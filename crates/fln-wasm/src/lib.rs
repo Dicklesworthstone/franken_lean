@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod browse;
+pub mod consumer;
 mod declaration_plan;
 mod import_repeats;
 pub mod package;
@@ -34,6 +35,17 @@ pub use browse::{
     DEFAULT_MAX_DEP_SLICE_DEPTH, DEFAULT_MAX_DEP_SLICE_NODES, DeclarationKind, DeclarationPage,
     DeclarationSummary, DependencyClosureSlice, DependencySliceNode, MAX_BROWSE_PAGE_SIZE,
     ModuleSummary, SCHEMA_WASM_JUDGE_BROWSE, SCHEMA_WASM_JUDGE_DEPS, inspect_flnpack_capsule,
+};
+pub use consumer::{
+    ArtifactBinding, AxiomPolicy, BudgetKind, CONSUMER_SCOPE_STATEMENT, ConsumerBudget,
+    ConsumerPolicy, GateDecision, JudgmentStatus, ModuleBinding, OfflineJudgment, RejectClass,
+    SCHEMA_OFFLINE_CAPSULE_JUDGMENT, SUPPORTED_CARTRIDGE_ARCHIVE_VERSION,
+    SUPPORTED_CARTRIDGE_MANIFEST_VERSION, SUPPORTED_OLEAN_VERSIONS,
+    SUPPORTED_SEMANTIC_PROFILE_VERSION, StatementBinding, StatementExpectation,
+    SupportedInputVersions, UnsupportedClass, decl_content_digest_from_checker,
+    judge_flnpack_capsule, judge_flnpack_capsule_json, judge_flnpack_capsule_with_cancel,
+    judge_olean_parts, judge_olean_parts_json, judge_olean_parts_with_cancel,
+    statement_identity_digest,
 };
 pub use package::{
     CacheAuditDecision, CacheGenerationError, CacheReplacementPlan, ConsensusVerdict, EngineSeat,
@@ -70,7 +82,7 @@ use fln_core::outcome::Outcome;
 use fln_hash::canon::{CanonReader, CanonWriter, Canonical, DecodeBudget, SchemaId};
 use fln_hash::cartridge::{
     CartridgeArchiveV1, CartridgeDecodeBudgetsV1, CartridgeObjectIdV1, CartridgeObjectKindV1,
-    CartridgeTransportStateV1, ObjectPortabilityV1, ObjectRequirementV1,
+    CartridgeRefusalV1, CartridgeTransportStateV1, ObjectPortabilityV1, ObjectRequirementV1,
 };
 use fln_hash::domain::Digest;
 
@@ -583,7 +595,7 @@ fn read_digest(reader: &mut CanonReader<'_>) -> Result<Digest, ()> {
     Ok(Digest(bytes))
 }
 
-fn object_starts_with(
+pub(crate) fn object_starts_with(
     archive: &CartridgeArchiveV1,
     object: &fln_hash::cartridge::CartridgeObjectV1,
     prefix: &[u8],
@@ -616,6 +628,9 @@ fn decode_module_parts(parts: &[&[u8]], max_objects: u64) -> Result<OleanReading
                 verified_so_far: 0,
                 reason: format!("olean decode object budget exhausted after {visited} objects"),
             },
+            OleanReadError::UnsupportedVersion(version) => {
+                Verdict::Malformed(CapsuleError::UnsupportedVersion(version))
+            }
             _ => Verdict::Malformed(CapsuleError::Truncated),
         };
         let reader = OleanReader::new(parts, max_objects).map_err(read_error)?;
@@ -693,7 +708,7 @@ fn companion_disagreement(part: &str, entry: &ConstantEntry, reason: &str) -> Ve
 // `unsafe` definitions erase to unsafe axioms). Every body that a part does
 // expose must be the one we actually check. Reading digests ignore arena
 // layout and sharing, while binding the statement, body and kind metadata.
-fn agrees_with_private(exported: &ConstantEntry, private: &ConstantEntry) -> bool {
+pub(crate) fn agrees_with_private(exported: &ConstantEntry, private: &ConstantEntry) -> bool {
     let a = exported.declaration();
     let b = private.declaration();
     if a.kind() == b.kind() {
@@ -740,6 +755,11 @@ pub(crate) fn decode_flnpack_capsule(
         },
     ) {
         Outcome::Complete(Ok(archive)) => archive,
+        Outcome::Complete(Err(CartridgeRefusalV1::UnsupportedVersion { seen, .. })) => {
+            return Err(Verdict::Malformed(CapsuleError::UnsupportedVersion(
+                u8::try_from(seen).unwrap_or(u8::MAX),
+            )));
+        }
         Outcome::Complete(Err(_)) => return Err(Verdict::Malformed(CapsuleError::BadMagic)),
         Outcome::Inconclusive(stop) => {
             return Err(Verdict::Inconclusive {

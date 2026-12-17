@@ -29,6 +29,10 @@ if (options[0] === "--olean-parts" && options.length === 3) {
 context.verify(fs.readFileSync(wasmPath), file, options)
     .then(report => {
         process.stdout.write(report);
-        process.exitCode = ["accepted", "rejected", "malformed", "inconclusive"].indexOf(JSON.parse(report).status);
+        const parsed = JSON.parse(report);
+        const statuses = parsed.schema === "fln.offline-capsule-judgment/1"
+            ? ["accept", "reject", "unsupported", "inconclusive"]
+            : ["accepted", "rejected", "malformed", "inconclusive"];
+        process.exitCode = statuses.indexOf(parsed.status);
     })
     .catch(error => { console.error(error); process.exitCode = 99; });
