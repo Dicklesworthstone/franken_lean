@@ -62,11 +62,14 @@ VERIFICATION_EVIDENCE_REGISTRY_PATH = (
     "ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl"
 )
 VERIFICATION_RECEIPT_REFERENCE_PREFIX = "receipt:sha256:"
-# None means that the optional registry has not been adopted yet. A missing
-# registry is then a typed, visible absence when no manifest row cites a
-# receipt. If a registry appears before this authority is frozen, validation
-# refuses it rather than trusting a self-described migration boundary.
-VERIFICATION_LEGACY_ADOPTION_AUTHORITY_HASH: str | None = None
+# Adopted under U1 (`fln-rc1218-structure-guard-antirot-er27`) with zero
+# grandfathered legacy debt (`adoption_record_count = 0`,
+# `target_artifact_ceiling = 0`) at migration commit
+# `4ff845c47c149e36081b4c901c10b7d7af96ee17`. Any new non-durable artifact
+# citation or transient `target/` reference now fails closed.
+VERIFICATION_LEGACY_ADOPTION_AUTHORITY_HASH: str | None = (
+    "sha256:5cf44e47af9fdcca94b7b8605c2d405b079263993c8acc9b3670ea8534e70eff"
+)
 VERIFICATION_LEGACY_TRACKING_BEAD = (
     "franken_lean-ephemeral-manifest-artifact-povo"
 )
@@ -16419,9 +16422,7 @@ def validate_run(
     if "producer_binding" in records[0]:
         validate_producer_binding(
             records[0]["producer_binding"],
-            live_repository_root=(
-                Path(records[0]["cwd"]) if live_context else None
-            ),
+            live_repository_root=Path(records[0]["cwd"]) if live_context else None,
         )
     budgets = records[0]["budgets"]
     if (
@@ -16494,6 +16495,8 @@ def validate_run(
             raise EvidenceError(f"{path}: run lacks its Reference vendor binding")
         recorded_binding = read_json_object(path.parent / "vendor-binding.json")
         validate_vendor_binding_document(recorded_binding)
+        if schema == "fln.check/2" and records[0]["epoch"] != f"lean-{recorded_binding['tag']}":
+            raise EvidenceError(f"{path}: check epoch disagrees with Reference vendor binding")
         if live_context:
             live_binding = verify_vendor_binding(
                 Path(records[0]["cwd"]), "vendor/lean4-src"
@@ -33091,9 +33094,14 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             record for record in records if record.get("outcome") == "not_run"
         ).update(causal_reason="forged-cause"),
     )
+    wrong_epoch = clone_short_circuit_mutant(
+        "stage_short_circuit_wrong_epoch",
+        lambda records: records[0].update(epoch=records[0]["epoch"] + "-stale"),
+    )
     for mutant, expected_fragment in (
         (omitted_not_run, "non-canonical check obligation order"),
         (wrong_cause, "exact failure causality"),
+        (wrong_epoch, "check epoch disagrees with Reference vendor binding"),
     ):
         try:
             validate_run(
@@ -33112,7 +33120,7 @@ def cmd_self_test(args: argparse.Namespace) -> int:
                 f"short-circuit mutant survived: {mutant.parent.name}"
             )
     cases.append(
-        {"case": "stage_short_circuit_model", "ok": True, "mutants_killed": 2}
+        {"case": "stage_short_circuit_model", "ok": True, "mutants_killed": 3}
     )
     run_consumer_fault_case(
         "consumer_check_drift",

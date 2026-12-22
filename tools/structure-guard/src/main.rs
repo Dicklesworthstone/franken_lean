@@ -25,13 +25,14 @@ use structure_guard::{NDJSON_SCHEMA, checks, report};
 const PUBLICATION_SCENARIO_ID: &str = "fln-k5rr.contract-inventory-atomic-publication";
 const HANDOFF_SCENARIO_ID: &str = "franken_lean-w75y.contract-handoff-atomic-publication";
 
-const USAGE: &str = "usage: structure-guard [--root <path>] [--robot]\n\
+const USAGE: &str = "usage: structure-guard [--root <path>] [--as-of <RFC3339>] [--robot]\n\
        structure-guard --publish-contract-inventory [--root <path>] [--robot]\n\
        structure-guard --recover-contract-inventory [--root <path>] [--robot]\n\
        structure-guard --publish-contract-handoff [--root <path>] [--robot]\n\
        structure-guard --recover-contract-handoff [--root <path>] [--robot]\n\
-  --root <path>  workspace root to check (default: current directory)\n\
-  --robot        NDJSON output (schema structure-guard/6) on stdout\n\
+  --root <path>     workspace root to check (default: current directory)\n\
+  --as-of <RFC3339> explicit UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for expiry checks (or FLN_STRUCT_AS_OF)\n\
+  --robot           NDJSON output (schema structure-guard/6) on stdout\n\
   --publish-contract-inventory  validate, sync, and atomically publish a candidate\n\
   --recover-contract-inventory  validate and atomically promote a leftover candidate\n\
   --publish-contract-handoff  validate every rendered contract output and atomically publish their join\n\
@@ -40,12 +41,30 @@ exit codes: 0 clean, 1 findings, 2 setup failure, 3 inconclusive authority";
 
 #[derive(Debug, Eq, PartialEq)]
 enum CliAction {
-    Run { root: PathBuf, robot: bool },
-    PublishInventory { root: PathBuf, robot: bool },
-    RecoverInventory { root: PathBuf, robot: bool },
-    PublishHandoff { root: PathBuf, robot: bool },
-    RecoverHandoff { root: PathBuf, robot: bool },
-    Help { robot: bool },
+    Run {
+        root: PathBuf,
+        robot: bool,
+        as_of: Option<String>,
+    },
+    PublishInventory {
+        root: PathBuf,
+        robot: bool,
+    },
+    RecoverInventory {
+        root: PathBuf,
+        robot: bool,
+    },
+    PublishHandoff {
+        root: PathBuf,
+        robot: bool,
+    },
+    RecoverHandoff {
+        root: PathBuf,
+        robot: bool,
+    },
+    Help {
+        robot: bool,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -66,6 +85,7 @@ fn parse_cli(args: &[OsString]) -> Result<CliAction, CliError> {
     let robot = args.iter().any(|arg| arg == "--robot");
     let mut root = PathBuf::from(".");
     let mut root_seen = false;
+    let mut as_of: Option<String> = None;
     let mut help = false;
     let mut publication_action: Option<&'static str> = None;
     let mut index = 0;
@@ -101,6 +121,31 @@ fn parse_cli(args: &[OsString]) -> Result<CliAction, CliError> {
             }
             root_seen = true;
             root = PathBuf::from(value);
+        } else if arg == "--as-of" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err(CliError {
+                    root,
+                    robot,
+                    detail: "--as-of requires an RFC3339 UTC timestamp".to_string(),
+                });
+            };
+            if is_option(value) {
+                return Err(CliError {
+                    root,
+                    robot,
+                    detail: "--as-of requires an RFC3339 UTC timestamp".to_string(),
+                });
+            }
+            if as_of.is_some() {
+                return Err(CliError {
+                    root,
+                    robot,
+                    detail: "--as-of given more than once; evaluation clock must be unambiguous"
+                        .to_string(),
+                });
+            }
+            as_of = Some(value.to_string_lossy().into_owned());
         } else if arg == "--robot" {
             // Already captured by the whole-request pre-scan.
         } else if arg == "--publish-contract-inventory" {
@@ -163,7 +208,7 @@ fn parse_cli(args: &[OsString]) -> Result<CliAction, CliError> {
             Some("recover-inventory") => Ok(CliAction::RecoverInventory { root, robot }),
             Some("publish-handoff") => Ok(CliAction::PublishHandoff { root, robot }),
             Some("recover-handoff") => Ok(CliAction::RecoverHandoff { root, robot }),
-            None => Ok(CliAction::Run { root, robot }),
+            None => Ok(CliAction::Run { root, robot, as_of }),
             Some(_) => unreachable!("closed publication action parser"),
         }
     }
@@ -461,8 +506,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (root, robot) = match action {
-        CliAction::Run { root, robot } => (root, robot),
+    let (root, robot, as_of) = match action {
+        CliAction::Run { root, robot, as_of } => (root, robot, as_of),
         CliAction::PublishInventory { root, robot } => {
             return execute_publication(&root, robot, "publish", started);
         }
@@ -488,8 +533,14 @@ fn main() -> ExitCode {
         }
     };
 
+    let as_of_utc = as_of.or_else(|| {
+        std::env::var("FLN_STRUCT_AS_OF")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+    let run_options = checks::RunOptions { as_of_utc };
     let root_display = root.display().to_string();
-    match checks::run(&root) {
+    match checks::run_with_options(&root, &run_options) {
         Ok(outcome) => {
             let exit_code = outcome.exit_code();
             if robot {
@@ -573,9 +624,26 @@ mod tests {
             parse_cli(&arguments(&["--robot", "--root", "/a", "--robot"])),
             Ok(CliAction::Run {
                 root: PathBuf::from("/a"),
-                robot: true
+                robot: true,
+                as_of: None,
             })
         );
+        assert_eq!(
+            parse_cli(&arguments(&["--as-of", "2026-12-20T00:00:00Z"])),
+            Ok(CliAction::Run {
+                root: PathBuf::from("."),
+                robot: false,
+                as_of: Some("2026-12-20T00:00:00Z".to_string()),
+            })
+        );
+        let dup_as_of = parse_cli(&arguments(&[
+            "--as-of",
+            "2026-12-20T00:00:00Z",
+            "--as-of",
+            "2026-12-21T00:00:00Z",
+        ]))
+        .expect_err("duplicate --as-of must fail");
+        assert!(dup_as_of.detail.contains("--as-of given more than once"));
     }
 
     #[test]

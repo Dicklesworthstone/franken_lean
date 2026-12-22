@@ -145,17 +145,19 @@ fn publish_fresh_module(
 
 fn run_leanchecker(
     leanchecker: &Path,
+    toolchain_root: &Path,
     module: &str,
     lean_path: &OsString,
 ) -> Result<std::process::Output, String> {
     // `-v` makes the checker name each module it replays, so an exit 0 that never
-    // reached our module cannot pass for an acceptance of it.
+    // reached our module cannot pass for an acceptance of it. Without `LEAN_SYSROOT` the
+    // checker asks whichever `lean` is on `PATH` for its prefix (`Lean.findSysroot`).
     command_output(
         Command::new(leanchecker)
             .arg("-v")
             .arg(module)
             .env("LEAN_PATH", lean_path)
-            .env_remove("LEAN_SYSROOT")
+            .env("LEAN_SYSROOT", toolchain_root)
             .env("LC_ALL", "C")
             .env("TZ", "UTC"),
         &format!("run pinned leanchecker over fresh {module}.olean"),
@@ -237,7 +239,7 @@ fn olean_mixed_producer_no_mock_e2e() -> Result<(), String> {
         &reference_commit,
         &reference_lib,
     )?;
-    let checked = run_leanchecker(&leanchecker, "Demo", &good_path)?;
+    let checked = run_leanchecker(&leanchecker, toolchain_root, "Demo", &good_path)?;
     let checked_stdout = String::from_utf8_lossy(&checked.stdout);
     if !checked.status.success() || !checked_stdout.contains("replaying Demo") {
         return Err(format!(
@@ -291,7 +293,7 @@ fn olean_mixed_producer_no_mock_e2e() -> Result<(), String> {
         &reference_commit,
         &reference_lib,
     )?;
-    let refused = run_leanchecker(&leanchecker, "DemoBad", &bad_path)?;
+    let refused = run_leanchecker(&leanchecker, toolchain_root, "DemoBad", &bad_path)?;
     let refused_stderr = String::from_utf8_lossy(&refused.stderr);
     if refused.status.success()
         || !refused_stderr.contains("(kernel)")

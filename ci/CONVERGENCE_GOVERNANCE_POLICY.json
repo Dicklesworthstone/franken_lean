@@ -1,11 +1,24 @@
 {
   "schema": "fln.convergence-governance-policy/1",
-  "policy_version": "2026-09-21.1",
-  "workstreams": ["W1", "W2", "W3"],
+  "policy_version": "2026-12-19.1",
+  "workstreams": [
+    "W1",
+    "W2",
+    "W3",
+    "W4",
+    "W5",
+    "W6",
+    "W7",
+    "W8",
+    "W9",
+    "W10",
+    "W11",
+    "W12"
+  ],
   "wip": {
-    "max_active_workstreams": 3,
-    "verification_reservation": 16,
-    "incident_reservation": 1
+    "max_active_workstreams": 7,
+    "verification_reservation": 24,
+    "incident_reservation": 2
   },
   "fairness": {
     "basis": "updated-or-created-utc",
@@ -15,65 +28,1301 @@
   "review": {
     "authority": "sequencer",
     "cadence_days": 7,
-    "next_review": "2026-09-28T00:00:00Z"
+    "next_review": "2026-12-26T00:00:00Z"
   },
   "gates": [
-    {"id": "G0", "state": "failed", "root_beads": ["fln-l8f"]},
-    {"id": "G1", "state": "not_yet_runnable", "root_beads": ["franken_lean-bc7"]},
-    {"id": "G2", "state": "not_yet_runnable", "root_beads": ["fln-52h0"]},
-    {"id": "G3", "state": "not_yet_runnable", "root_beads": ["franken_lean-zis"]},
-    {"id": "G4", "state": "not_yet_runnable", "root_beads": ["franken_lean-cgt"]},
-    {"id": "G5", "state": "not_yet_runnable", "root_beads": ["franken_lean-sk0"]},
-    {"id": "G6", "state": "not_yet_runnable", "root_beads": ["fln-86m"]}
+    {
+      "id": "G0",
+      "state": "failed",
+      "root_beads": [
+        "fln-l8f",
+        "fln-rc1218-bridge-program-gtxv.3",
+        "fln-rc1218-bridge-program-gtxv.5"
+      ]
+    },
+    {
+      "id": "G1",
+      "state": "dependency_blocked",
+      "root_beads": [
+        "franken_lean-bc7",
+        "fln-rc1218-bridge-program-gtxv.7"
+      ]
+    },
+    {
+      "id": "G2",
+      "state": "dependency_blocked",
+      "root_beads": [
+        "fln-52h0",
+        "fln-rc1218-bridge-program-gtxv.17"
+      ]
+    },
+    {
+      "id": "G3",
+      "state": "dependency_blocked",
+      "root_beads": [
+        "franken_lean-zis",
+        "fln-rc1218-bridge-program-gtxv.1"
+      ]
+    },
+    {
+      "id": "G4",
+      "state": "not_yet_runnable",
+      "root_beads": [
+        "franken_lean-cgt"
+      ]
+    },
+    {
+      "id": "G5",
+      "state": "not_yet_runnable",
+      "root_beads": [
+        "franken_lean-sk0"
+      ]
+    },
+    {
+      "id": "G6",
+      "state": "not_yet_runnable",
+      "root_beads": [
+        "fln-86m"
+      ]
+    }
   ],
   "exceptions": [],
   "registry": [
-    {"id": "fln-scoped-unknown-name-route-bl77", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "fln-peer-header-incremental-4t82", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "fln-test-safety-boundaries-o8zu", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-workflow-python-isolation-1gl3", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-guard-lifetime-char-boundary-zydy", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-ersf", "class": "implementation", "workstream": "W4", "gate": "G2"},
-    {"id": "fln-zp28", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "franken_lean-shgs", "class": "verification", "workstream": "W3", "gate": "G1"},
-    {"id": "fln-4hol", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "fln-lst4", "class": "verification", "workstream": "W3", "gate": "G1"},
-    {"id": "franken_lean-3lvw", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "fln-l8f", "class": "prerequisite", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-private-index-worktree-sync-mbh9", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-xjjr", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-d3-safety-note-unenforced-cdbg", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-convergence-wip-governance-149", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-smk0", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-manifest-complete-row-preflight-gap-77xh", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-census-empty-referent-no-mock-krb0", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-cross-tree-baked-root-k60n", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-h25", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-path-classification-coverage-unbound-9teu", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-ubs-stage-no-complete-verdict-z5kt", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-build-gate-lane-governed-set-98np", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-ephemeral-manifest-artifact-povo", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-gate-lock-producer-optional-o2vz", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-odwj", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-ubs-path-sensitive-baseline-jfb8", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-workspace-graph-producer-edge-drift-8o3o", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-qw78", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "franken_lean-h40t", "class": "verification", "workstream": "W1", "gate": "G0"},
-    {"id": "fln-3gv", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "fln-8w8", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "fln-extension-merge-validation-proof-debt-dt5", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "franken_lean-83r", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "franken_lean-module-provenance-atomic-apply-as7", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "franken_lean-yzd", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "fln-amv.9.4", "class": "implementation", "workstream": "W2", "gate": "G1"},
-    {"id": "fln-attribute-real-fixtures-epj", "class": "verification", "workstream": "W2", "gate": "G1"},
-    {"id": "franken_lean-bc7", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "franken_lean-eikp", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "franken_lean-npl", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "franken_lean-gii.23", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "franken_lean-gii.26", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "franken_lean-gii.14", "class": "implementation", "workstream": "W3", "gate": "G1"},
-    {"id": "franken_lean-feo", "class": "adoption", "workstream": "adoption", "expiry": "2026-09-28T00:00:00Z"},
-    {"id": "franken_lean-parity-ledger-l2-definition-split-kl4h", "class": "adoption", "workstream": "adoption", "expiry": "2026-09-28T00:00:00Z"}
+    {
+      "id": "fln-07elk",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-0ylh",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-1ygn",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-38vjw",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-3gv",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-4hol",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-4vuy",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-5zag",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-6cu2",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-8u5p",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-8w8",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-8zkz",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-9663v",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-9f65",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-alf1w",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-amv.9.4",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-array-binder-budget-yb6x",
+      "class": "implementation",
+      "workstream": "W5",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-attribute-real-fixtures-epj",
+      "class": "verification",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-auto-bound-type-metavariable-w1il",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-census-discovery-xvz3",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-census-empty-referent-no-mock-krb0",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-constructor-no-confusion-g2ej",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-council-epoch-oyza",
+      "class": "implementation",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-cross-tree-baked-root-k60n",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-delta-deriving-decide-xkxp",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-doctor-surface-truth-gasd",
+      "class": "implementation",
+      "workstream": "W12",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-equation-lemmas-generation-silo",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-ersf",
+      "class": "prerequisite",
+      "workstream": "W4",
+      "gate": "G2"
+    },
+    {
+      "id": "fln-extension-merge-validation-proof-debt-dt5",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-f0ux",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-ffce",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-freeze-gate-blind-spot-bi3q",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-front-door-residuals-0f6x",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-fun-induction-proof-lims",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-gem2x",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-guard-lifetime-char-boundary-zydy",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-guard-msgs-failing-declarations-fiwe",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-guide-examples-c1qk",
+      "class": "implementation",
+      "workstream": "W12",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-h25",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-hashable-constructor-uiy9",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-ieej",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-ingress-node-budget-tonat-filepath-8hyq",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-init-tactics-match-4jxr",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-ir-paired-probes-upd1",
+      "class": "implementation",
+      "workstream": "W5",
+      "gate": "G2"
+    },
+    {
+      "id": "fln-j0hb",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-judge-population-slwc",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-kernel-reject-side-at-scale-bemc",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-l8f",
+      "class": "prerequisite",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-lake-door-library-journal-writers-44fg",
+      "class": "prerequisite",
+      "workstream": "W11",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-lake-legacy-macro-g317",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-lake-macro-cancel-ou3a",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-lake-manifestless-update-56no",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-lake-new-library-fu53",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-lake-source-query-2k3i",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-list-history-mode-9agq",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-literal-index-stack-dbdb",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-local-well-founded-recursion-wr7mz",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-lock-census-atomic-fvcl",
+      "class": "implementation",
+      "workstream": "W1",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-loop-gaps-9gwk",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-lst4",
+      "class": "verification",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-macro-export-05cp",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-manifest-complete-row-preflight-gap-77xh",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-matcher-auxiliary-definitions-lzxm",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-mgee",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-named-monad-argument-match-6egz",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-named-row-ep8g",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-nonempty-constructor-q0oq",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-notation-section-variable-hygiene-false-accept-di30",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-parity-run-epoch-9en0",
+      "class": "implementation",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-path-classification-coverage-unbound-9teu",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-peer-header-incremental-4t82",
+      "class": "prerequisite",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-pell",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-pin-syntax-corpus-7b5b",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-plis",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-pp-options-wvin",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-prelude-or-branches-k1u2",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-private-index-worktree-sync-mbh9",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-pszn",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-qw78",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-rc1218-alien-merkle-hamt-incremental-roots-ioi0",
+      "class": "implementation",
+      "workstream": "W8",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.1",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.10",
+      "class": "verification",
+      "workstream": "W12",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.11",
+      "class": "prerequisite",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.12",
+      "class": "verification",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.13",
+      "class": "prerequisite",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.14",
+      "class": "verification",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.15",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.16",
+      "class": "verification",
+      "workstream": "W3",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.17",
+      "class": "prerequisite",
+      "workstream": "W2",
+      "gate": "G2"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.18",
+      "class": "verification",
+      "workstream": "W2",
+      "gate": "G2"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.19",
+      "class": "prerequisite",
+      "workstream": "W4",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.2",
+      "class": "verification",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.20",
+      "class": "verification",
+      "workstream": "W4",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.21",
+      "class": "prerequisite",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.22",
+      "class": "verification",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.23",
+      "class": "prerequisite",
+      "workstream": "W1",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.24",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.25",
+      "class": "prerequisite",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.26",
+      "class": "verification",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.27",
+      "class": "implementation",
+      "workstream": "W9",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.28",
+      "class": "verification",
+      "workstream": "W9",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.29",
+      "class": "prerequisite",
+      "workstream": "W11",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.3",
+      "class": "implementation",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.30",
+      "class": "verification",
+      "workstream": "W11",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.31",
+      "class": "prerequisite",
+      "workstream": "W10",
+      "gate": "G4"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.32",
+      "class": "verification",
+      "workstream": "W10",
+      "gate": "G4"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.33",
+      "class": "implementation",
+      "workstream": "W10",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.34",
+      "class": "verification",
+      "workstream": "W10",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.35",
+      "class": "prerequisite",
+      "workstream": "W11",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.36",
+      "class": "verification",
+      "workstream": "W11",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.37",
+      "class": "prerequisite",
+      "workstream": "W1",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.38",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.39",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.4",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.40",
+      "class": "verification",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.41",
+      "class": "prerequisite",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.42",
+      "class": "verification",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.43",
+      "class": "implementation",
+      "workstream": "W4",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.44",
+      "class": "verification",
+      "workstream": "W4",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.45",
+      "class": "implementation",
+      "workstream": "W11",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.46",
+      "class": "verification",
+      "workstream": "W11",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.47",
+      "class": "implementation",
+      "workstream": "W1",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.48",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.49",
+      "class": "prerequisite",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.5",
+      "class": "prerequisite",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.50",
+      "class": "verification",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.51",
+      "class": "prerequisite",
+      "workstream": "W11",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.52",
+      "class": "verification",
+      "workstream": "W11",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.53",
+      "class": "prerequisite",
+      "workstream": "W2",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.54",
+      "class": "verification",
+      "workstream": "W2",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.55",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.56",
+      "class": "verification",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.57",
+      "class": "prerequisite",
+      "workstream": "W1",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.58",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.59",
+      "class": "implementation",
+      "workstream": "W1",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.6",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.60",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.61",
+      "class": "prerequisite",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.62",
+      "class": "verification",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.63",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.64",
+      "class": "implementation",
+      "workstream": "W9",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.65",
+      "class": "verification",
+      "workstream": "W9",
+      "gate": "G5"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.66",
+      "class": "implementation",
+      "workstream": "W12",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.67",
+      "class": "verification",
+      "workstream": "W12",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.68",
+      "class": "implementation",
+      "workstream": "W10",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.69",
+      "class": "prerequisite",
+      "workstream": "W1",
+      "gate": "G6"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.7",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.8",
+      "class": "verification",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-bridge-program-gtxv.9",
+      "class": "prerequisite",
+      "workstream": "W12",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-rc1218-structure-guard-antirot-er27",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-rc1218-u2-franken-decision-s3fifo-seqlock-test-2zvf",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-rc1218-u3-ldfi-hindsight-ring-barrier-s2kx",
+      "class": "implementation",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-reality-check-1017-9l76",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-record-macro-zrnf",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-record-parameter-binders-vlku",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-refine-final-unification-synthetic-holes-n15v",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-scoped-unknown-name-route-bl77",
+      "class": "prerequisite",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-seed-exists-never-compiled-47ga",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-simp-suggest-kbyk",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-sorry-warning-per-declaration-zzlc",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-source-csimp-la0u",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-staged-captures-5q34",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-string-closure-od42",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-suite-witness-ajn8",
+      "class": "implementation",
+      "workstream": "W12",
+      "gate": "G1"
+    },
+    {
+      "id": "fln-sznc",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-tactic-checks-0yzi",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-test-safety-boundaries-o8zu",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-text-decision-selection-yqml",
+      "class": "implementation",
+      "workstream": "W5",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-trace-options-cz38",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-trace-state-goal-display-xhtn",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-ubs-stage-no-complete-verdict-z5kt",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-unifier-defers-equations-the-pin-decides-m3m5",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-unused-simp-args-linter-fdk7",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-uyuz",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-v8m6",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-workflow-python-isolation-1gl3",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "fln-yfap",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-yxoqq",
+      "class": "implementation",
+      "workstream": "W6",
+      "gate": "G3"
+    },
+    {
+      "id": "fln-zp28",
+      "class": "prerequisite",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-3lvw",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-83r",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-bc7",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-build-gate-lane-governed-set-98np",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-convergence-wip-governance-149",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-d3-safety-note-unenforced-cdbg",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-eikp",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-ephemeral-manifest-artifact-povo",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-gate-lock-producer-optional-o2vz",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-gii",
+      "class": "verification",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-gii.14",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-gii.23",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-gii.26",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-h40t",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-m7vm",
+      "class": "verification",
+      "workstream": "W5",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-module-provenance-atomic-apply-as7",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-npl",
+      "class": "implementation",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-odwj",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-shgs",
+      "class": "verification",
+      "workstream": "W3",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-smk0",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-ubs-path-sensitive-baseline-jfb8",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-workspace-graph-producer-edge-drift-8o3o",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-xjjr",
+      "class": "verification",
+      "workstream": "W1",
+      "gate": "G0"
+    },
+    {
+      "id": "franken_lean-yzd",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G1"
+    },
+    {
+      "id": "franken_lean-z8j.1.22",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "franken_lean-z8j.1.24",
+      "class": "adoption",
+      "workstream": "adoption",
+      "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "franken_lean-zis",
+      "class": "verification",
+      "workstream": "W6",
+      "gate": "G0"
+    }
   ]
 }

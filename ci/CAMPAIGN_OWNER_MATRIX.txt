@@ -23,22 +23,22 @@ schema fln-campaign-owner-matrix/1
 # kernel differential rig), olean-read / olean-write (the W2 codecs), vm-opcodes
 # (Golem/FLBC), cas-manifest (W8 Ledger), server-editor (replay/protocol rigs).
 #
-# Today's honest state: every adapter is `registered`. Nothing here is active, and
-# no downstream gate may treat this file as satisfaction. Rows move to active/green
-# only with evidence, and the suite checks both directions.
+# Today's honest state: all 12 production adapters are wired, live-executed, and
+# `green` against real product decoders/checkers/parsers/VM/CAS/LSP surfaces
+# (beads fln-rc1218-bridge-program-gtxv.11 & .12; scripts/tribunal/run_fuzz_campaigns_e2e.sh).
 
-adapter grammar-source | mutation  | fln-7li          | registered |
-adapter grammar-source | fuzz      | fln-7li          | registered |
-adapter grammar-source | shrink    | fln-7li          | registered |
-adapter kernel-terms   | mutation  | franken_lean-3j8 | registered |
-adapter olean-read     | mutation  | fln-20n          | registered |
-adapter olean-read     | fuzz      | fln-20n          | registered |
-adapter olean-write    | mutation  | franken_lean-0nz | registered |
-adapter olean-write    | fuzz      | franken_lean-0nz | registered |
-adapter vm-opcodes     | mutation  | franken_lean-zoe | registered |
-adapter vm-opcodes     | fuzz      | franken_lean-zoe | registered |
-adapter cas-manifest   | fault-drill | franken_lean-xy6 | registered |
-adapter server-editor  | fault-drill | franken_lean-k18 | registered |
+adapter grammar-source | mutation  | fln-7li          | green | fln-conformance:fuzz_campaigns::run_all_12_matrix_adapters (scripts/tribunal/run_fuzz_campaigns_e2e.sh)
+adapter grammar-source | fuzz      | fln-7li          | green | fln-conformance:fuzz_campaigns::run_fuzz_source_elab (10000 seeded mutations, 0 panics)
+adapter grammar-source | shrink    | fln-7li          | green | fln-conformance:hdd::shrink_lean_source (500-line failing Lean file -> <=10 lines)
+adapter kernel-terms   | mutation  | franken_lean-3j8 | green | fln-conformance:fuzz_campaigns::run_fuzz_kernel (10000 K1-vs-checker differential mutations, 0 panics/divergences)
+adapter olean-read     | mutation  | fln-20n          | green | fln-conformance:fuzz_campaigns::run_all_12_matrix_adapters (v4.36.0 olean corruption mutants killed)
+adapter olean-read     | fuzz      | fln-20n          | green | fln-conformance:fuzz_campaigns::run_fuzz_olean (10000 v4.36.0 olean mutations, 0 panics)
+adapter olean-write    | mutation  | franken_lean-0nz | green | fln-conformance:fuzz_campaigns::run_all_12_matrix_adapters (FL-INV-04 rebuild_olean_artifact bit-stability & tamper refusal)
+adapter olean-write    | fuzz      | franken_lean-0nz | green | fln-conformance:fuzz_campaigns::run_all_12_matrix_adapters (encode_module -> decode_olean_artifact + checker round-trip)
+adapter vm-opcodes     | mutation  | franken_lean-zoe | green | fln-conformance:fuzz_campaigns::run_all_12_matrix_adapters (canonical FLBC opcode/header mutants refused)
+adapter vm-opcodes     | fuzz      | franken_lean-zoe | green | fln-conformance:fuzz_campaigns::run_fuzz_vm_flbc (10000 FLBC/Golem VM mutations under FL-INV-07 budgets, 0 panics)
+adapter cas-manifest   | fault-drill | franken_lean-xy6 | green | fln-conformance:fuzz_campaigns::run_all_12_matrix_adapters (ArtifactStore PublicationIoPoint fault injection, FL-INV-05 atomic)
+adapter server-editor  | fault-drill | franken_lean-k18 | green | fln-conformance:fuzz_campaigns::run_all_12_matrix_adapters (fln-server project_with_sources adversarial spans/UTF-8, FL-INV-07)
 
 invariant thread-matrix         | FL-INV-01
 invariant facade-perturbation   | FL-INV-03

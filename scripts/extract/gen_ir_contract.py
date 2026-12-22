@@ -56,6 +56,8 @@ POINTER = {
     "Option Name", "Array IRType", "Array Arg", "Array Param", "Array Alt",
     "List ExternEntry", "FVarId", "List Name", "Array (Param pu)", "Array CtorFieldInfo",
     "Code pu", "Signature pu", "DeclValue pu", "Option InlineAttributeKind",
+    "LetValue pu", "LetDecl pu", "Cases pu", "Array (Alt pu)", "LitValue",
+    "List Level", "Array (Arg pu)",
 }
 # Field types stored as one scalar byte after the pointers.
 SCALAR = {"Bool"}
@@ -84,6 +86,7 @@ STRUCTURES = [
     # Purity is a type parameter, not a stored field. Requiring this exact
     # header also refuses a drift to a relevant field or a different index.
     (LCNF_BASIC, "Param (pu : Purity)", "LCNF_PARAM"),
+    (LCNF_BASIC, "LetDecl (pu : Purity)", "LCNF_LET_DECL"),
     (LCNF_BASIC, "Signature (pu : Purity)", "LCNF_SIGNATURE"),
     (LCNF_BASIC, "Decl (pu : Purity) extends Signature pu", "LCNF_DECL"),
     (LCNF_TO_IMPURE_TYPE, "CtorLayout", "LCNF_CTOR_LAYOUT"),
@@ -171,6 +174,48 @@ def layout(owner, fields):
     return pointers, scalars
 
 
+def mono_layouts(source):
+    """Extract the pure LCNF subset used by cached constructors and projections."""
+    for name, inventory, selected in [
+        ("Code", "let fun jp jmp cases return unreach oset uset sset setTag inc dec del",
+         {"let": ["LetDecl pu", "Code pu"], "cases": ["Cases pu"], "return": ["FVarId"]}),
+        ("Cases", "mk", {"mk": ["Name", "Expr", "FVarId", "Array (Alt pu)"]}),
+        ("Alt", "alt ctorAlt default", {"alt": ["Name", "Array (Param pu)", "Code pu"]}),
+        ("Arg", "erased fvar type", {"fvar": ["FVarId"]}),
+        ("LetValue", "lit erased proj const fvar ctor oproj uproj sproj fap pap reset reuse box unbox isShared",
+         {"lit": ["LitValue"], "const": ["Name", "List Level", "Array (Arg pu)"]}),
+        ("LitValue", "nat str uint8 uint16 uint32 uint64 usize",
+         {"nat": ["Nat"], "str": ["String"], "uint64": ["UInt64"]}),
+    ]:
+        parameter = "" if name == "LitValue" else " (pu : Purity)"
+        body = declaration(source, "inductive", name + parameter + " where")
+        arms = [" ".join(line.split()) for line in body.splitlines() if line.strip()]
+        names = [arm.split()[1] if arm.startswith("| ") else None for arm in arms]
+        if names != inventory.split():
+            raise ValueError(f"LCNF.{name} constructor inventory drift: {names}")
+        for ctor, types in selected.items():
+            tag = names.index(ctor)
+            # Only these two arms have an erased proof. Require its exact form.
+            proof = " (h : pu = .pure := by purity_tac)" if ctor in ("alt", "const") else ""
+            fields = re.findall(r"\((\w+) : (.*?)\)(?= \(|$)", arms[tag].removesuffix(proof))
+            shape = "".join(f" ({field} : {ty})" for field, ty in fields)
+            if [ty for _, ty in fields] != types or arms[tag] != f"| {ctor}{shape}{proof}":
+                raise ValueError(f"unsupported LCNF.{name}.{ctor} layout: {arms[tag]}")
+            stem = f"LCNF_{screaming(name)}_{screaming(ctor)}"
+            yield f"pub const {stem}: u8 = {tag};"
+            if types == ["UInt64"]:
+                size = int(fields[0][1].removeprefix("UInt")) // 8
+                pointers = []
+            else:
+                pointers, scalars = layout(f"{name}.{ctor}", fields)
+                size = len(scalars)
+            for slot, field in enumerate(pointers):
+                yield f"pub const {stem}_{screaming(field)}: usize = {slot};"
+            yield f"pub const {stem}_POINTERS: usize = {len(pointers)};"
+            yield f"pub const {stem}_SCALAR_BYTES: usize = {size};"
+        yield ""
+
+
 def render():
     reference = [l for l in (ROOT / "SUITE.lock").read_text().splitlines() if l.startswith("reference ")]
     if len(reference) != 1:
@@ -236,6 +281,8 @@ def render():
             lines.append(f"pub const {prefix}_{screaming(field)}_SCALAR: usize = {slot};")
         lines += [f"pub const {prefix}_POINTERS: usize = {len(pointers)};",
                   f"pub const {prefix}_SCALAR_BYTES: usize = {len(scalars)};", ""]
+
+    lines.extend(mono_layouts(text[LCNF_BASIC]))
 
     compiler = text[COMPILER_M]
     if not re.search(r"^namespace Lean\.IR\b", compiler, re.M):

@@ -1485,11 +1485,80 @@ def atomic_publish(path: Path, text: str) -> str:
     return "published"
 
 
+def marrow_header(inv: dict, data: bytes, digest: str) -> str:
+    """Emit the installation's C declarations without an installed oracle.
+
+    Use the same inventory as the two compiled Rust contracts. In particular,
+    never extract an upstream inline function body into the installed header.
+    """
+    if (data != INVENTORY_PATH.read_bytes()
+            or render_rust(inv, digest).encode() != RUST_PATH.read_bytes()
+            or render_rust_boundary(inv, digest).encode() != BOUNDARY_RUST_PATH.read_bytes()):
+        die("Marrow header requires a matching ABI inventory and both Rust contracts")
+
+    lines = [
+        f"/* Generated Marrow declarations. ABI inventory SHA-256 {digest} */",
+        "#ifndef FLN_ABI_H",
+        "#define FLN_ABI_H",
+        "#include <stdbool.h>",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+    ]
+    for row in inv["layout"] + inv["tags"]:
+        if "value" in row:
+            lines.append(f"#define {row['name']} {row['value']}")
+    structs = {s["name"]: s for s in inv["structs"]}
+    for name in ("lean_object", "lean_ctor_object", "lean_string_object"):
+        lines.append("typedef struct {")
+        for field in structs[name]["fields"]:
+            width = "" if field["bits"] is None else f" : {field['bits']}"
+            suffix = field["array"] or ""
+            lines.append(f"    {field['c_type']} {field['name']}{suffix}{width};")
+        lines.append(f"}} {name};")
+    for alias in inv["ownership"]:
+        lines.append(f"typedef lean_object *{alias['name']};")
+
+    # The compiler checks the independently written inline definitions against
+    # these prototypes. Keep this list limited to the installed surface.
+    required = set("""
+        lean_alloc_small_object_core lean_inc_ref_huge_n lean_dec_ref_cold
+        lean_mark_persistent lean_mk_string_unchecked lean_cstr_to_nat
+        lean_big_uint64_to_nat lean_uint64_of_big_nat lean_nat_overflow_mul
+        lean_nat_big_add lean_nat_big_sub lean_nat_big_mul lean_nat_big_div
+        lean_nat_big_mod lean_nat_big_land lean_nat_big_lor lean_nat_big_xor
+        lean_nat_big_shiftr lean_nat_shiftl lean_nat_gcd lean_nat_pow
+        lean_is_scalar lean_box lean_unbox lean_inc_ref lean_dec_ref lean_inc lean_dec
+        lean_alloc_ctor lean_ctor_obj_cptr lean_ctor_get lean_ctor_set lean_obj_tag
+        lean_io_result_mk_ok lean_io_result_mk_error lean_io_result_is_ok
+        lean_io_result_is_error lean_io_result_get_value lean_io_result_get_error
+        lean_string_cstr lean_string_len lean_string_size lean_string_byte_size
+        lean_uint64_to_nat lean_uint64_of_nat lean_nat_add lean_nat_sub lean_nat_mul
+        lean_nat_div lean_nat_mod lean_nat_land lean_nat_lor lean_nat_lxor lean_nat_shiftr
+    """.split())
+    seen = set()
+    for fn in inv["functions"]:
+        name = fn["name"]
+        if name not in required:
+            continue
+        if name in seen:
+            die(f"ambiguous Marrow declaration: {name}")
+        seen.add(name)
+        prefix = "static inline " if fn["linkage"] == "inline" else "extern "
+        result = fn["ret_c_type"].removeprefix("LEAN_ATTR_MALLOC ")
+        args = ", ".join(p["c_type"] for p in fn["params"]) or "void"
+        lines.append(f"{prefix}{result} {name}({args});")
+    if seen != required:
+        die(f"missing Marrow declarations: {sorted(required - seen)}")
+    lines.append("#endif")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     arguments = sys.argv[1:]
+    header = arguments == ["--marrow-header"]
     unknown = [argument for argument in arguments if argument != "--check"]
-    if unknown:
-        die(f"unknown arguments: {unknown}; supported usage is optional --check")
+    if unknown and not header:
+        die(f"unknown arguments: {unknown}; use --check or --marrow-header")
     check = "--check" in arguments
     # D5/D9 provenance at the producer: establish the tree BEFORE rendering
     # anything that describes it. Typed on stderr; hard-fails only on a verdict
@@ -1499,6 +1568,9 @@ def main() -> int:
     inventory_text = render_inventory(inv)
     target_layout_text = render_target_layout(inv)
     digest = hashlib.sha256(inventory_text.encode("utf-8")).hexdigest()
+    if header:
+        sys.stdout.write(marrow_header(inv, inventory_text.encode("utf-8"), digest))
+        return 0
     outputs = [
         (INVENTORY_PATH, inventory_text),
         (TARGET_LAYOUT_PATH, target_layout_text),

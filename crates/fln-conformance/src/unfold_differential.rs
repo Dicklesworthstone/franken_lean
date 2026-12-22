@@ -255,12 +255,19 @@ pub fn run_pin_unfold_counts(
     if !script.is_file() {
         return Err(format!("missing pin script {}", script.display()));
     }
+    // The script calls `Lean.findSysroot`, which asks whichever `lean` is on `PATH` unless the
+    // prefix is named.
+    let prefix = pin_lean
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| format!("pinned lean has no toolchain root: {}", pin_lean.display()))?;
     let output = Command::new(pin_lean)
         .arg("--run")
         .arg(&script)
         .arg(module)
         .arg(declaration)
         .env("LEAN_PATH", lean_path)
+        .env("LEAN_SYSROOT", prefix)
         .output()
         .map_err(|e| format!("failed to spawn {}: {e}", pin_lean.display()))?;
     if !output.status.success() {

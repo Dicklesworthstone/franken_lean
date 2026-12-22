@@ -45,11 +45,11 @@
 //!   — the cry-wolf failure this repository has already measured twice. The file is disclosed
 //!   with a **floor** rather than an equality: it may churn upward freely and may not silently
 //!   vanish, which is a broken scan rather than a clean tree.
-//! * **binary files** — `git grep -I`. Nine `.olean` fixtures under `tribunal/fixtures/`
-//!   (three C3, six real-mathlib G0-1) match the hex shape and emit `Binary file … matches`
-//!   instead of a parsable record. Any hex inside a compiled artifact is data, not a
-//!   citation. The count is asserted, so a tenth binary joining the tree is a disclosure
-//!   change rather than a silent narrowing.
+//! * **binary files** — `git grep -I`. Compiled Lean fixtures (`.olean`, `.ir`) match the hex
+//!   shape and emit `Binary file … matches` instead of a parsable record. Any hex inside a
+//!   compiled artifact is data, not a citation. The count is asserted by
+//!   `BINARY_FILES_SKIPPED`, which lists them, so one more binary joining the tree is a
+//!   disclosure change rather than a silent narrowing.
 //!
 //! # The direction of the binding, which is not the same as its neighbour's
 //!
@@ -96,7 +96,7 @@ const BACKUP_ONLY_ALLOWANCE: &[(&str, usize)] = &[
     // for ae906-30b. The exact identity set is guarded bidirectionally by golden_vellum; these
     // per-file counts retain the independent multiplicity wall against duplicate citation growth.
     ("AGENTS.md", 3),
-    ("ci/VERIFICATION_MANIFEST.jsonl", 13),
+    ("ci/VERIFICATION_MANIFEST.jsonl", 12),
     ("ci/WORKSPACE_GRAPH.txt", 1),
     ("crates/fln-conformance/src/witness.rs", 3),
     (
@@ -133,13 +133,13 @@ const EXCLUDED: &[&str] = &[":!vendor", ":!.beads/issues.jsonl"];
 /// pane's `br` rewrites the file. Falling below it means the scan broke.
 const BEADS_BACKUP_ONLY_FLOOR: usize = 90;
 
-/// Binary files the harvest cannot parse, asserted so a fourteenth is a disclosure change rather
-/// than a silent narrowing of the denominator. Thirteen at `HEAD`: the three C3 `.olean`
-/// fixtures, the six real-mathlib G0-1 fixtures under `tribunal/fixtures/mathlib/`, the
-/// G0-5 re-emit pilot `crates/fln-olean/fixtures/g05_pilot.olean`, and the three tag-attribute
-/// fixtures under `crates/fln-conformance/fixtures/tag_attributes/` (`prelude.olean`,
-/// `prelude.olean.private`, `prelude.olean.server`).
-const BINARY_FILES_SKIPPED: usize = 13;
+/// Binary files the harvest cannot parse, asserted so one more is a disclosure change rather than
+/// a silent narrowing of the denominator. All 25 at `HEAD` are compiled Lean artifacts, so none can
+/// carry a citation: six C3 `.olean` fixtures (two pins), the six real-mathlib G0-1 fixtures under
+/// `tribunal/fixtures/mathlib/`, the G0-5 re-emit pilot, the three tag-attribute fixtures, seven
+/// `.ir`/`.ir.sig` fixtures under `crates/fln-olean/fixtures/ir/`, the grind-pattern reference, and
+/// the `fln export` test module.
+const BINARY_FILES_SKIPPED: usize = 25;
 
 /// Anti-vacuity floors on the *denominator*. A repaired population can legitimately drive the
 /// finding count to zero; nothing can legitimately drive these to zero except a broken scan.

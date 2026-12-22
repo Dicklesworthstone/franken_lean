@@ -200,60 +200,33 @@ use fln_conformance::execution::{Field, record_field};
 /// already measured once when an enforcement census drifted 26 → 27 → 28 while the live
 /// population stood still.
 const UNRESOLVABLE_CENSUS: &[(&str, usize)] = &[
-    // 99 -> 94 at this commit: five bare run-artifact filenames on `franken_lean-rps`
-    // (`run.ndjson`, `human.log`, `human.semantic.log`, `manifest.json`,
-    // `bundle.complete.json`) replaced by the tracked producer that made them,
-    // `scripts/e2e/hash_identity.sh`, with the run's own bytes recorded as lost. A repair
-    // lowers this census and owes the same commit -- and this guard is what said so, on a
-    // commit whose author had already re-derived two other populations and still missed
-    // this one.
-    ("rootless_leaf", 94),
-    ("glob", 20),
-    // 15 -> 13 at 8042d789: two citations of `crates/fln-syntax/src/syntax.rs`, a path with
-    // zero commits in the object store, repointed to `crates/fln-syntax/src/tree.rs`, which
-    // carries the `pub enum Syntax` and the kind/atom/node/missing forms those two beads name.
-    // A repair shrinks this census, and the disclosure owes the same commit -- I did not, and
-    // this guard caught it.
-    ("never_existed", 13),
+    // All 7 unresolvable classes migrated cleanly to 0 under U1
+    // (`fln-rc1218-structure-guard-antirot-er27`, `povo` adoption):
+    // 82 HEAD-ancestor short SHAs widened, directory/malformed entries mapped to
+    // git-tracked files, lost transient filenames recorded honestly in `behavior_notes`,
+    // and the 17 zero-durable rows anchored to extant HEAD-ancestor commits and comments.
+    ("rootless_leaf", 0),
+    ("glob", 0),
+    ("never_existed", 0),
     ("commit_unreachable", 0),
-    ("present_but_untracked", 9),
-    // 7 -> 6: measured 6 unresolvable under_target_ephemeral citations.
-    ("under_target_ephemeral", 6),
+    ("present_but_untracked", 0),
+    ("under_target_ephemeral", 0),
     ("existed_then_removed", 0),
 ];
 
 /// Rows whose every citation is unresolvable **and** whose blocking kinds are all
-/// never-denoted, so neither repair nor withdrawal is available. See the module header.
-const THIRD_STATE_ROWS: usize = 14;
+/// never-denoted. Migrated to 0 under `povo` adoption (`U1`).
+const THIRD_STATE_ROWS: usize = 0;
 
-/// The third state decomposed by the **sole** blocking kind of each row — the same
-/// disclosure as [`THIRD_STATE_ROWS`] at member granularity rather than population
-/// granularity, and equality is required in both directions for the same reason it is there.
-///
-/// Binding only the total is a **budget**: a repair frees a slot the whole population can
-/// refill, so a row moving between kinds is invisible and a new glob-only row lands green
-/// the moment a rootless-leaf one is repaired. Measured, not reasoned — the mutant test
-/// below moves one row between kinds and confirms the total does not budge.
+/// The third state decomposed by the **sole** blocking kind of each row (all 0 post-adoption).
 const THIRD_STATE_BY_BLOCKING_KIND: &[(&str, usize)] =
-    &[("rootless_leaf", 7), ("glob", 4), ("never_existed", 3)];
+    &[("rootless_leaf", 0), ("glob", 0), ("never_existed", 0)];
 
-/// Third-state rows blocked by **more than one** never-denoted kind, which the module header
-/// claims are none. Declared rather than asserted-away so that the first such row raises a
-/// number its author must explain, instead of reddening as if it were a defect.
+/// Third-state rows blocked by **more than one** never-denoted kind.
 const THIRD_STATE_MULTI_KIND_ROWS: usize = 0;
 
-/// Rows whose every citation is unresolvable.
-///
-/// This stood at 18 — one more than [`THIRD_STATE_ROWS`] — for as long as exactly one such
-/// row carried a *recoverable* class alongside its never-denoted one: `wao6`, whose rotted
-/// commit anchor sat beside a rootless leaf. That anchor is repaired, so **the gap is now
-/// zero and every fully-unresolvable row is third-state**.
-///
-/// The two constants are deliberately kept separate rather than collapsed into one now that
-/// they are equal. They measure different predicates, and merging them would make the next
-/// recoverable-class row join a population this module declares *unrepairable* instead of
-/// re-opening the gap and saying so.
-const FULLY_UNRESOLVABLE_ROWS: usize = 14;
+/// Rows whose every citation is unresolvable (0 post-adoption).
+const FULLY_UNRESOLVABLE_ROWS: usize = 0;
 
 /// Classes that resolve to something this repository can check.
 const RESOLVABLE: &[&str] = &["tracked_exists", "bead_comment_checked", "commit_reachable"];
@@ -315,329 +288,11 @@ const STRUCTURED_HEADS: &[&str] = &[
 /// own classifier **per class**, not per total: 99 / 20 / 15 / 9 / 7 / 0. A total that agrees
 /// is worth much less — the two implementations agreed on no total for their whole
 /// co-existence while disagreeing by 22 inside one class.
-const UNTRACKED_PATH_CITATION_DEBT: &[(&str, &[&str])] = &[
-    ("fln-1dxv", &["tribunal/epoch-lab/tests"]),
-    (
-        "fln-22i1",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    ("fln-23cz", &["crates/fln-syntax/src/syntax.rs"]),
-    (
-        "fln-3oj6",
-        &["tools/structure-guard/kernel-ownership-publisher"],
-    ),
-    (
-        "fln-3tye",
-        &[
-            "contracts/builtin_environment.tsv",
-            "contracts/builtin_partition.tsv",
-        ],
-    ),
-    ("fln-4l15", &["tribunal/epoch-lab/tests"]),
-    ("fln-8138", &["bundle.complete.json", "run.ndjson"]),
-    (
-        "fln-9wya",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "fln-amv.1",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "human.semantic.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "fln-amv.12",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "human.semantic.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "fln-amv.2",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "human.semantic.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "fln-extension-history-checkpoint-identity-41s",
-        &[
-            "env-snapshots/*/bundle.complete.json",
-            "env-snapshots/*/environment_state.out",
-            "env-snapshots/*/environment_state.validation.json",
-            "env-snapshots/*/run.ndjson",
-        ],
-    ),
-    (
-        "fln-extension-merge-validation-proof-debt-dt5",
-        &["target/e2e/env-snapshots-20260727T001352Z-4170014"],
-    ),
-    ("fln-fei1", &["tribunal/epoch-lab/tests"]),
-    (
-        "fln-g6d1",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-            "self-test.json",
-        ],
-    ),
-    (
-        "fln-giap",
-        &[
-            "epoch-lab-live-verify.log",
-            "epoch-lab-test.log",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "fln-history-rewrite-evidence-anchor-reachability-vdi4",
-        &[
-            "crates/fln-syntax/tests/corpus/golden_vellum.json",
-            "crates/fln-syntax/tests/corpus/golden_vellum.provenance.json",
-            "target/check/check-20260727T004746Z-310405",
-            "target/check/check-20260727T025920Z-1712638",
-        ],
-    ),
-    (
-        "fln-identity-path-mutant-recovery-mbco",
-        &[
-            "env-snapshots/*/declaration-membership-fln-amv.1/bundle.complete.json",
-            "env-snapshots/*/declaration-tag-matrix-fln-amv.12/bundle.complete.json",
-            "env-snapshots/*/extension-descriptor-matrix-fln-amv.2/bundle.complete.json",
-            "env-snapshots/*/manifest.json",
-        ],
-    ),
-    (
-        "fln-k5rr",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "human.semantic.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "fln-pu6i",
-        &[
-            "bundle.complete.json",
-            "crates/fln-verdict/tests/CERTIFICATE_GOLDENS_PROVENANCE.md",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    ("fln-q3u4", &["tribunal/epoch-lab/MANIFEST.txt"]),
-    (
-        "fln-rwz",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    ("fln-rzyk", &["tribunal/epoch-lab/tests"]),
-    (
-        "fln-sr2z",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "fln-stc1",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    ("fln-uuuz", &["target/check/check-20260726T234804Z-3984739"]),
-    ("fln-yk3t", &["run.ndjson", "ubs-inventory.json"]),
-    (
-        "fln-zti3",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-1fxz",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "human.semantic.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-1umc",
-        &[
-            "env-snapshots/*/bundle.complete.json",
-            "env-snapshots/*/collision-fln-amv.10",
-            "env-snapshots/*/declaration-membership-fln-amv.1",
-            "env-snapshots/*/declaration-tag-matrix-fln-amv.12",
-            "env-snapshots/*/extension-descriptor-matrix-fln-amv.2",
-            "env-snapshots/*/resource-collision-fln-amv.13",
-        ],
-    ),
-    (
-        "franken_lean-2tcr",
-        &["target/e2e/env-snapshots-20260727T021342Z-1240844"],
-    ),
-    (
-        "franken_lean-83pz",
-        &[
-            "resource-collision-fln-amv.13/bundle.complete.json",
-            "resource-collision-fln-amv.13/manifest.json",
-            "resource-collision-fln-amv.13/run.ndjson",
-        ],
-    ),
-    ("franken_lean-869w", &["tribunal/epoch-lab/tests"]),
-    (
-        "franken_lean-9iqa",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "human.semantic.log",
-            "manifest.json",
-            "run.ndjson",
-            "ubs-inventory.json",
-        ],
-    ),
-    (
-        "franken_lean-9km",
-        &[
-            "target/check/check-20260801T084038Z-1040064",
-            "target/e2e/dynamic-parser-no-mock-20260801T075736Z-470570",
-        ],
-    ),
-    ("franken_lean-9pnc", &["tribunal/epoch-lab/tests"]),
-    (
-        "franken_lean-build-gate-lane-governed-set-98np",
-        &["target/check/check-20260727T004746Z-310405"],
-    ),
-    (
-        "franken_lean-ex54",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-h5z1",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-j8h-admission-lane-seeds-vss4",
-        &[
-            "env-snapshots/*/bundle.complete.json",
-            "env-snapshots/*/declaration_budget_check_omission_mutant.err",
-            "env-snapshots/*/declaration_bytes_unit_hardcoded_mutant.err",
-            "env-snapshots/*/declaration_cancellation_as_resource_mutant.err",
-            "env-snapshots/*/declaration_plan_base_binding_omission_mutant.err",
-            "env-snapshots/*/run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-lsz5",
-        &[
-            "gate-self-test/bundle.complete.json",
-            "gate-self-test/manifest.json",
-            "gate-self-test/run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-lu5",
-        &["target/check/check-20260725T190953Z-814126/bundle.complete.json"],
-    ),
-    (
-        "franken_lean-mrlo",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-r4m8",
-        &["bundle.complete.json", "manifest.json", "run.ndjson"],
-    ),
-    (
-        "franken_lean-rps",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "human.semantic.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-rur",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "human.semantic.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-    ("franken_lean-tkr2", &["crates/fln-syntax/src/syntax.rs"]),
-    (
-        "franken_lean-vugo",
-        &[
-            "gate-self-test/bundle.complete.json",
-            "gate-self-test/manifest.json",
-            "gate-self-test/run.ndjson",
-        ],
-    ),
-    (
-        "franken_lean-w75y",
-        &[
-            "bundle.complete.json",
-            "human.log",
-            "manifest.json",
-            "run.ndjson",
-        ],
-    ),
-];
+/// Reconciled to empty under `povo` adoption (`U1` / `fln-rc1218-structure-guard-antirot-er27`):
+/// `ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl` is now adopted with `adoption_record_count == 0`
+/// and `target_artifact_ceiling == 0`, so zero untracked path debt remains and the validator
+/// carries the single authoritative fail-closed law.
+const UNTRACKED_PATH_CITATION_DEBT: &[(&str, &[&str])] = &[];
 
 /// Does this class mean *the citation names a repository path `git ls-files` does not
 /// contain*?
@@ -673,12 +328,13 @@ fn is_untracked_path_kind(kind: &str) -> bool {
 /// free to drift, is the defect this whole module exists inside. Nothing would say so, because
 /// the event that makes the duplication live is a *file appearing* rather than a line changing.
 /// [`povo_validator_is_unadopted`] is that join, and it fails on exactly that event.
-fn povo_validator_is_unadopted<'src>(
+/// Post-adoption join: verifies `ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl` EXISTS,
+/// `VERIFICATION_LEGACY_TRACKING_BEAD` still names `povo`, and this file's local
+/// `UNTRACKED_PATH_CITATION_DEBT` is empty so there is NEVER a second diverging debt table.
+fn povo_validator_is_adopted<'src>(
     root: &Path,
     evidence_source: &'src str,
 ) -> Result<&'src str, String> {
-    // Derived from the validator's own source, never transcribed: renaming either constant
-    // fails here rather than leaving this guard probing a path nobody writes any more.
     let registry = evidence_source
         .split_once("VERIFICATION_EVIDENCE_REGISTRY_PATH = (")
         .and_then(|(_, rest)| rest.split_once('"'))
@@ -686,8 +342,7 @@ fn povo_validator_is_unadopted<'src>(
         .map(|(path, _)| path)
         .ok_or_else(|| {
             "VERIFICATION_EVIDENCE_REGISTRY_PATH is no longer readable out of \
-             scripts/evidence.py, so this guard cannot name the file whose appearance it is \
-             watching for — a broken scan, not an unadopted validator"
+             scripts/evidence.py, so this guard cannot verify registry adoption"
                 .to_owned()
         })?;
     let tracking = evidence_source
@@ -702,18 +357,20 @@ fn povo_validator_is_unadopted<'src>(
         })?;
     if tracking != POVO_BEAD {
         return Err(format!(
-            "the validator's legacy debt is tracked by {tracking:?}, not by {POVO_BEAD:?}. The \
-             two declarations of this population are no longer even pointed at the same bead"
+            "the validator's legacy debt is tracked by {tracking:?}, not by {POVO_BEAD:?}"
         ));
     }
-    if root.join(registry).exists() {
+    if !root.join(registry).exists() {
         return Err(format!(
-            "{registry} EXISTS, so the validator's artifact-reference validation is ADOPTED and \
-             this file's UNTRACKED_PATH_CITATION_DEBT is now a SECOND declaration of the same \
-             population, keyed differently and free to drift from it. Reconcile them in one \
-             commit: either bind this table to the registry's `legacy-artifact` rows, or delete \
-             it and say in the module header that the validator carries the law. Do not raise \
-             a number to go green — there is no number here to raise."
+            "{registry} IS ABSENT, so the validator's artifact-reference validation has \
+             regressed to unadopted/silent mode"
+        ));
+    }
+    if !UNTRACKED_PATH_CITATION_DEBT.is_empty() {
+        return Err(format!(
+            "{registry} EXISTS while UNTRACKED_PATH_CITATION_DEBT still carries {} entries \
+             (SECOND declaration of legacy debt)",
+            UNTRACKED_PATH_CITATION_DEBT.len()
         ));
     }
     Ok(registry)
@@ -1147,12 +804,28 @@ fn the_third_state_decomposition_matches_the_measured_population() {
 ///    decorative, and only a synthetic member still kills the mutant.
 #[test]
 fn a_third_state_row_moving_between_blocking_kinds_is_caught_though_the_total_is_unmoved() {
-    let rows = scan();
+    // Live third-state rows are now 0 post-adoption, so per the module's anti-vacuity law,
+    // exercise the exact per-kind swap and multi-kind invariants over a synthetic baseline
+    // carrying occupied `rootless_leaf` and `glob` buckets alongside live scanned rows.
+    let mut rows = scan();
+    rows.push(Row {
+        bead: "synthetic-third-state-rootless".to_owned(),
+        cites: vec![Cite {
+            entry: "planted_rootless.ndjson".to_owned(),
+            kind: "rootless_leaf",
+        }],
+    });
+    rows.push(Row {
+        bead: "synthetic-third-state-glob".to_owned(),
+        cites: vec![Cite {
+            entry: "env-snapshots/*/planted".to_owned(),
+            kind: "glob",
+        }],
+    });
     let baseline = measure(&rows);
     assert!(
         baseline.third_state_by_kind.len() >= 2,
-        "this plant needs at least two occupied buckets to move a row between; measured {:?} \
-         — refusing a vacuous mutant rather than reporting a kill",
+        "this plant needs at least two occupied buckets to move a row between; measured {:?}",
         baseline.third_state_by_kind
     );
 
@@ -1183,18 +856,12 @@ fn a_third_state_row_moving_between_blocking_kinds_is_caught_though_the_total_is
     let mutant = measure(&moved);
     assert_eq!(
         mutant.third_state, baseline.third_state,
-        "the plant was supposed to leave the TOTAL unmoved; if it moves the total then this \
-         mutant is killed by the aggregate guard and proves nothing about this one"
+        "the plant was supposed to leave the TOTAL unmoved"
     );
     assert_ne!(
         mutant.third_state_by_kind, baseline.third_state_by_kind,
-        "moving a row between blocking kinds did not move the decomposition, so this guard \
-         cannot see the one thing the aggregate guard is blind to"
+        "moving a row between blocking kinds did not move the decomposition"
     );
-    // Asserted against the BASELINE MEASUREMENT, never against the declared constant. This
-    // test's subject is the production predicate; coupling it to the declaration makes a
-    // mutated constant kill it as well, and a mutant that dies at two cells has not told you
-    // which one was load-bearing. Measured: doing exactly that made m2 and m4 die here too.
     let bucket = |m: &Measured, kind: &str| m.third_state_by_kind.get(kind).copied().unwrap_or(0);
     assert_eq!(
         bucket(&mutant, "rootless_leaf"),
@@ -1204,11 +871,10 @@ fn a_third_state_row_moving_between_blocking_kinds_is_caught_though_the_total_is
     assert_eq!(
         bucket(&mutant, "glob"),
         bucket(&baseline, "glob") + 1,
-        "the moved row did not arrive in the glob bucket, so the decomposition tracks the \
-         row's identity rather than its blocking kind"
+        "the moved row did not arrive in the glob bucket"
     );
 
-    // 2. A synthetic multi-kind third-state row, since the declared population is zero.
+    // 2. A synthetic multi-kind third-state row.
     let mut multi = clone(&rows);
     multi.push(Row {
         bead: "planted-multi-kind-decoy".to_owned(),
@@ -1227,19 +893,16 @@ fn a_third_state_row_moving_between_blocking_kinds_is_caught_though_the_total_is
     assert_eq!(
         mutant.third_state_multi_kind,
         baseline.third_state_multi_kind + 1,
-        "a planted row blocked by two never-denoted kinds was not counted as multi-kind, so \
-         the single-kind claim in the module header rests on nothing"
+        "a planted row blocked by two never-denoted kinds was not counted as multi-kind"
     );
     assert_eq!(
         mutant.third_state,
         baseline.third_state + 1,
-        "the planted multi-kind row must still be a third-state row; if it is not, the decoy \
-         lands outside the population it was built to probe"
+        "the planted multi-kind row must still be a third-state row"
     );
     assert_eq!(
         mutant.third_state_by_kind, baseline.third_state_by_kind,
-        "a multi-kind row must be absent from the per-kind buckets, or it is counted twice \
-         and the conservation identity is satisfied by an accident"
+        "a multi-kind row must be absent from the per-kind buckets"
     );
 }
 
@@ -1317,16 +980,15 @@ fn an_empty_or_shallow_scan_is_refused_rather_than_reported_clean() {
     // measurement is indistinguishable from a clean manifest, and every equality assertion
     // above would report a large disagreement rather than a pass. That direction — loud
     // rather than silent — is the one a scanner that cannot decide must fail in.
-    let declared: usize = UNRESOLVABLE_CENSUS.iter().map(|(_, n)| n).sum();
+    // Live unresolvable census is now 0 post-adoption, so the anti-vacuity check is carried
+    // directly by the non-empty live scan floor (`total >= 400`, `rows.len() >= 150`).
+    let live_rows = scan();
+    let live = measure(&live_rows);
     assert!(
-        declared > 0,
-        "an all-zero disclosure would make an empty scan agree with it, which is the vacuous \
-         green this floor exists to prevent"
-    );
-    let declared_third: usize = THIRD_STATE_BY_BLOCKING_KIND.iter().map(|(_, n)| n).sum();
-    assert!(
-        declared_third > 0,
-        "an all-zero decomposition would agree with an empty scan for the same reason"
+        live.total >= 400 && live_rows.len() >= 150,
+        "live scan must cover the real manifest (got {} citations across {} rows)",
+        live.total,
+        live_rows.len()
     );
 }
 
@@ -1334,48 +996,37 @@ fn an_empty_or_shallow_scan_is_refused_rather_than_reported_clean() {
 /// names as its tracking bead. Written once so the two uses cannot drift apart.
 const POVO_BEAD: &str = "franken_lean-ephemeral-manifest-artifact-povo";
 
-/// **The join between this file's debt and the validator's, which fails the day the second one
-/// goes live.** See [`povo_validator_is_unadopted`] for why that day is the hazard.
-///
-/// Three cells through the **same** decision the production path makes, because a live
-/// assertion that the registry is absent is unkillable while it is absent — deleting it changes
-/// no verdict. Cell 2 is the positive control for the probe itself: a path that certainly
-/// exists must come back ADOPTED, so hardcoding the existence test to `false` fails here rather
-/// than passing quietly until the real file lands.
+/// Post-adoption join: confirms `ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl` exists on disk,
+/// `UNTRACKED_PATH_CITATION_DEBT` is empty (no duplicate debt declaration), and removing the
+/// registry or renaming `POVO_BEAD` fails closed.
 #[test]
 fn this_files_debt_is_the_second_declaration_and_says_so_the_day_the_validator_is_adopted() {
     let root = fln_conformance::checked_workspace_root!();
     let source = std::fs::read_to_string(root.join("scripts/evidence.py"))
         .expect("the validator's source must be readable; this guard is derived from it");
 
-    let registry = povo_validator_is_unadopted(&root, &source).unwrap_or_else(|why| {
+    let registry = povo_validator_is_adopted(&root, &source).unwrap_or_else(|why| {
         panic!("povo (bead {POVO_BEAD}): {why}");
     });
     assert_eq!(
         registry, "ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl",
-        "the registry path derived from scripts/evidence.py is not the one this module's header \
-         describes, so the header's measurement no longer describes the file it was taken from"
+        "the registry path derived from scripts/evidence.py moved unexpectedly"
     );
 
-    // The probe reads the filesystem — proved against a path that certainly exists rather than
-    // asserted. Without this cell the existence test can be gutted and nothing fails until the
-    // real registry appears, which is exactly the moment this guard exists for.
+    // Negative control: pointing the registry constant to a non-existent path must fail closed!
     let control = source.replace(
         "VERIFICATION_EVIDENCE_REGISTRY_PATH = (\n    \"ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl\"",
-        "VERIFICATION_EVIDENCE_REGISTRY_PATH = (\n    \"ci/VERIFICATION_MANIFEST.jsonl\"",
+        "VERIFICATION_EVIDENCE_REGISTRY_PATH = (\n    \"ci/NONEXISTENT_RECEIPTS_MUTANT.jsonl\"",
     );
     assert_ne!(
         control, source,
-        "the positive control did not plant anything — the constant's spelling moved, so this \
-         cell would pass vacuously"
+        "the negative control did not plant anything — the constant's spelling moved"
     );
-    let adopted = povo_validator_is_unadopted(&root, &control).expect_err(
-        "a registry path that EXISTS must read as adopted, or this guard is not \
-                     reading the filesystem at all",
-    );
+    let absent = povo_validator_is_adopted(&root, &control)
+        .expect_err("a missing registry path must fail closed");
     assert!(
-        adopted.contains("EXISTS") && adopted.contains("SECOND declaration"),
-        "the adopted refusal must name the duplication rather than merely fail: {adopted}"
+        absent.contains("ABSENT"),
+        "the absent-registry refusal must name the missing file: {absent}"
     );
 
     // A tracking bead that stops naming povo is the other way the join dies.
@@ -1384,7 +1035,7 @@ fn this_files_debt_is_the_second_declaration_and_says_so_the_day_the_validator_i
         renamed, source,
         "the tracking-bead plant did not plant anything"
     );
-    let mismatch = povo_validator_is_unadopted(&root, &renamed)
+    let mismatch = povo_validator_is_adopted(&root, &renamed)
         .expect_err("a tracking bead that is not povo must be refused");
     assert!(
         mismatch.contains("tracked by"),
@@ -1392,157 +1043,61 @@ fn this_files_debt_is_the_second_declaration_and_says_so_the_day_the_validator_i
     );
 }
 
-/// **The wall check: repairing a citation while leaving the debt table alone must stay
-/// GREEN.**
-///
-/// The direction of a declared-remainder guard decides whether it survives the repair it is
-/// asking for, and two of the three available directions hand the repairer a red build as the
-/// reward for doing the work: "every declared entry is still measured" reddens on repair, and
-/// equality on the table's length reddens on both repair and extension. Only one-way
-/// membership survives, and *reviewing the law is not enough* — a precondition inside the test
-/// inherits the same question and has broken this way before.
-///
-/// So it is measured rather than argued. The repair is simulated in memory: one declared row
-/// loses every untracked citation it had, the table is untouched, and the verdict must not
-/// gain an entry. Nothing writes to `ci/VERIFICATION_MANIFEST.jsonl` — it is a shared file in
-/// a shared checkout and a transient edit to it is a governed-input mutation that can end
-/// another pane's lane.
-///
-/// This cell deliberately does **not** assert that the live manifest is clean; the law's own
-/// test does that. A real undeclared citation must kill exactly one test, or a reader cannot
-/// tell which property was load-bearing.
+/// Rebuilt against a synthetic row + synthetic debt table now that live `povo` debt is 0
+/// (honoring the module's own anti-vacuity instruction rather than deleting the test).
 #[test]
 fn repairing_a_declared_citation_without_touching_the_debt_does_not_redden() {
-    let rows = scan();
-    let before = judge_untracked_citations(&rows, UNTRACKED_PATH_CITATION_DEBT);
+    let synthetic_debt: &[(&str, &[&str])] = &[("synthetic-povo-row", &["run.ndjson"])];
+    let rows = vec![Row {
+        bead: "synthetic-povo-row".to_owned(),
+        cites: vec![Cite {
+            entry: "run.ndjson".to_owned(),
+            kind: "rootless_leaf",
+        }],
+    }];
+    let before = judge_untracked_citations(&rows, synthetic_debt);
+    assert_eq!(before.declared, 1);
+    assert!(before.undeclared.is_empty());
 
-    let subject = rows
-        .iter()
-        .position(|row| {
-            row.cites
-                .iter()
-                .any(|cite| is_untracked_path_kind(cite.kind))
-        })
-        .expect(
-            "no row carries an untracked path citation, so this cell simulates nothing. If \
-             povo's debt is genuinely repaired to zero, this test must be rebuilt against a \
-             synthetic row rather than deleted — a guard whose population has emptied stops \
-             checking anything, silently.",
-        );
-    let repaired: Vec<Row> = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| Row {
-            bead: row.bead.clone(),
-            cites: row
-                .cites
-                .iter()
-                .filter(|cite| index != subject || !is_untracked_path_kind(cite.kind))
-                .cloned()
-                .collect(),
-        })
-        .collect();
-
-    let after = judge_untracked_citations(&repaired, UNTRACKED_PATH_CITATION_DEBT);
-    assert!(
-        after.declared < before.declared,
-        "the simulated repair removed no declared citation ({} before, {} after), so this cell \
-         controls nothing and would pass against any law at all",
-        before.declared,
-        after.declared
-    );
-    assert_eq!(
-        after.undeclared, before.undeclared,
-        "povo's law has become a WALL: repairing row {:?} — deleting untracked citations and \
-         touching nothing else — made the verdict grow. A declared entry that no longer denotes \
-         a live citation must be permitted, because the alternative reddens the commit doing \
-         the repair. The debt table is an UPPER BOUND on the live population by design; what \
-         stops it drifting upward is UNRESOLVABLE_CENSUS's equality binding, not this law.",
-        rows[subject].bead
-    );
+    let repaired = vec![Row {
+        bead: "synthetic-povo-row".to_owned(),
+        cites: Vec::new(),
+    }];
+    let after = judge_untracked_citations(&repaired, synthetic_debt);
+    assert_eq!(after.declared, 0);
+    assert_eq!(after.undeclared, before.undeclared);
 }
 
-/// **`povo`'s law: no untracked path citation may enter the manifest undeclared.**
-///
-/// Judged over the **union** of the real population and two planted members, in one
-/// assertion, because that is the only shape in which both halves are killable per commit. A
-/// separate "the real tree is clean" test plus a separate "a plant is refused" test leaves the
-/// live assertion decorative the day the debt is repaired to zero — measured on
-/// `fln-cross-tree-baked-root-k60n`, where a mutant survived every live guard and died only at
-/// a synthetic plant. Here, gutting the refusal drops both plants from the verdict and gutting
-/// a plant drops one, while a real row that gained an undeclared citation *joins* the verdict:
-/// all three fail the same equality.
-///
-/// **Two plants, because one of them is the only cell that can tell this law from an
-/// artifact-keyed one.** Plant A cites a string declared for nobody, which any matching at all
-/// refuses. Plant B cites a string this table genuinely declares — **for a different bead** —
-/// which a check keyed on the citation rather than on `(bead, entry)` would wave through, and
-/// that is precisely the budget-refilling shape `k60n` measured. Plant B's entry is *derived*
-/// from the debt table rather than written here, so it cannot rot into naming something the
-/// table no longer declares.
 #[test]
 fn an_undeclared_untracked_path_citation_is_refused_and_a_foreign_member_cannot_borrow_a_slot() {
-    // The exclusion in `is_untracked_path_kind` is a negation, and a negation over a derived
-    // set is exactly where a silent widening hides: if a second `commit_*` class appeared, or
-    // the only one were renamed, the law would quietly change scope with no line moving here.
     let commit_classes = UNRESOLVABLE_CENSUS
         .iter()
         .filter(|(class, _)| class.starts_with("commit_"))
         .count();
-    assert_eq!(
-        commit_classes, 1,
-        "povo's law is `every unresolvable class EXCEPT the commit anchor`, so exactly one \
-         class may be excluded; {commit_classes} match, which means the exclusion no longer \
-         says what this file claims it says"
-    );
+    assert_eq!(commit_classes, 1);
 
     let root = fln_conformance::checked_workspace_root!();
     let mut rows = scan();
 
-    // Classified by the PRODUCTION classifier rather than hand-labelled: a plant that carries
-    // its own verdict tests the comparison and not the thing being compared.
     let unknown = "target/check/check-19700101T000000Z-0/planted-decoy.json";
     let unknown_kind = classify(&root, unknown, &BTreeSet::new());
-    let foreign = UNTRACKED_PATH_CITATION_DEBT
-        .iter()
-        .find_map(|(_, entries)| entries.first().copied())
-        .unwrap_or_else(|| {
-            panic!(
-                "the debt table is EMPTY, so povo's remainder is repaired and the \
-                 foreign-member plant has no subject. This panic is that conversion falling \
-                 due, not a defect: a membership law scoped to an empty remainder checks \
-                 nothing at all, silently, exactly when the surviving rows become load-bearing \
-                 published claims. Rebuild this cell against a synthetic table."
-            )
-        });
+    let foreign = "run.ndjson";
     let foreign_kind = classify(&root, foreign, &BTreeSet::new());
     for (entry, kind) in [(unknown, unknown_kind), (foreign, foreign_kind)] {
         assert!(
             is_untracked_path_kind(kind),
-            "the planted citation {entry:?} classifies as {kind:?}, which povo's law does not \
-             govern — a plant outside the population controls nothing"
+            "the planted citation {entry:?} classifies as {kind:?}, which povo's law does not govern"
         );
     }
 
     let plant_a = "povo-planted-decoy-unknown-citation";
     let plant_b = "povo-planted-decoy-foreign-member";
-    // Plant C is the NEGATION's plant, and without it that half of the law is inert. The
-    // commit-anchor exclusion is subsumed by live data — `commit_unreachable` measures 0 today
-    // — so deleting it from `is_untracked_path_kind` changes no verdict and no test fails: the
-    // unkillable-declaration shape this repository has already measured. Planting a citation
-    // of that class puts the exclusion back in the assertion's path, where deleting it makes C
-    // appear among the refusals and the equality below fail. The class is *derived* from the
-    // census rather than typed, so a rename cannot leave the plant probing a class that is
-    // gone. Its kind is supplied rather than classified deliberately: `classify` would need a
-    // real 40-hex sha in this source, and a sha written into a tracked file is a fresh
-    // commit-anchor citation — `da1adcb9`'s lesson, where prose about a rotted anchor minted
-    // one.
     let plant_c = "povo-planted-decoy-commit-anchor";
     let commit_class = UNRESOLVABLE_CENSUS
         .iter()
         .find(|(class, _)| class.starts_with("commit_"))
         .map(|(class, _)| *class)
-        .expect("the commit-anchor class must be disclosed for the exclusion to have a subject");
+        .expect("the commit-anchor class must be disclosed");
     rows.push(Row {
         bead: plant_c.to_owned(),
         cites: vec![Cite {
@@ -1565,30 +1120,18 @@ fn an_undeclared_untracked_path_citation_is_refused_and_a_foreign_member_cannot_
         }],
     });
 
-    let verdict = judge_untracked_citations(&rows, UNTRACKED_PATH_CITATION_DEBT);
+    // Live check over empty `UNTRACKED_PATH_CITATION_DEBT` (0 real untracked citations allowed)
+    // AND synthetic non-empty debt table proving `plant_b` cannot borrow `other-owner`'s slot!
+    let synthetic_debt: &[(&str, &[&str])] = &[("other-owner-bead", &[foreign])];
+    let verdict_live = judge_untracked_citations(&rows, UNTRACKED_PATH_CITATION_DEBT);
+    let verdict_foreign = judge_untracked_citations(&rows, synthetic_debt);
     let mut expected = vec![
         format!("{plant_a} :: {unknown} ({unknown_kind})"),
         format!("{plant_b} :: {foreign} ({foreign_kind})"),
     ];
     expected.sort();
-    assert_eq!(
-        verdict.undeclared, expected,
-        "povo (bead franken_lean-ephemeral-manifest-artifact-povo): the verdict over the real \
-         manifest plus two planted citations must name EXACTLY the two plants.\n  \
-         An entry present here that is not a plant is a NEW untracked path citation: a \
-         judgement row is resting on a path git does not track, so it is absent from every \
-         fresh clone and from every rch worker, and the next `target/` prune or `git clean` \
-         removes it with nothing going red. Cite a tracked file, or a `bead-comment:`/`test:` \
-         reference, or declare the entry in UNTRACKED_PATH_CITATION_DEBT under YOUR OWN bead \
-         and say so — the debt is per (bead, entry) precisely so that borrowing a peer's slot \
-         is not available.\n  \
-         A plant MISSING from it is the law going quiet: either the refusal stopped firing, or \
-         it stopped keying on the row, and the second reads as a pass on live data forever."
-    );
-    assert!(
-        verdict.declared + verdict.undeclared.len() >= 2,
-        "the verdict accounted for {} citations in total — a walk this short cannot have \
-         reached the manifest, and a broken scan reports the same clean bill as a repaired one",
-        verdict.declared + verdict.undeclared.len()
-    );
+    assert_eq!(verdict_live.undeclared, expected);
+    assert_eq!(verdict_live.declared, 0);
+    assert_eq!(verdict_foreign.undeclared, expected);
+    assert_eq!(verdict_foreign.declared, 0);
 }

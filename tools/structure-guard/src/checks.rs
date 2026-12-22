@@ -88,6 +88,19 @@
 //!   its process-group primitive (`crates/fln-unsafe-abi/src/process.rs`), the Tribunal /
 //!   benchmark harnesses (`fln-conformance`, `fln-bench`), and reviewed user-command
 //!   carve-outs (`crates/fln-cli/src/lake_build/environment.rs`) (Rule D2, bead `fln-7k0`).
+//! * `FLN-STRUCT-044` `ci/PARITY_LEDGER.txt` field 12 (`<freshness>`) cites a Lean
+//!   epoch version tag older than the active `SUITE.lock` Reference pin (bead `U1` /
+//!   `fln-rc1218-structure-guard-antirot-er27`).
+//! * `FLN-STRUCT-045` `KERNEL_CONTRACT.md` cites `fixtures: stub owner=<bead>` whose
+//!   owner bead is `closed`, `tombstone`, or missing in `.beads/issues.jsonl` outside an
+//!   active, non-increasing, unexpired transition waiver (bead `U1`).
+//! * `FLN-STRUCT-046` `ci/CONVERGENCE_GOVERNANCE_POLICY.json` `review.next_review` is
+//!   not strictly after `policy_version`, precedes `SUITE.lock` nightly date, or expired
+//!   on/before explicit `--as-of <RFC3339>` / `FLN_STRUCT_AS_OF` (zero `SystemTime::now()`,
+//!   FL-INV-01, bead `U1`).
+//! * `FLN-STRUCT-047` `README.md` makes an unqualified `0 committed baselines` or
+//!   `0 bench targets` claim contradicting committed `pg1_baseline/*.json` or `[[bench]]`
+//!   evidence on disk (bead `U1`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
@@ -96,6 +109,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+pub use crate::antirot::RunOptions;
 use crate::boundary_api;
 use crate::export_status;
 use crate::graph::{self, CrateKind, GraphFile};
@@ -2046,6 +2060,10 @@ fn validate_constitutional_baseline(g: &GraphFile, findings: &mut Vec<Finding>) 
 }
 
 pub fn run(root: &Path) -> Result<RunOutcome, String> {
+    run_with_options(root, &RunOptions::default())
+}
+
+pub fn run_with_options(root: &Path, options: &RunOptions) -> Result<RunOutcome, String> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| format!("cannot resolve authoritative workspace root: {error}"))?;
     if !canonical_root.is_dir() {
@@ -2983,6 +3001,7 @@ pub fn run(root: &Path) -> Result<RunOutcome, String> {
     audit_python_import_shadowing(root, &mut findings);
     audit_checker_reading_guard(root, &mut findings);
     audit_d2_subprocess_spawn_confinement(root, &on_disk, &mut findings)?;
+    crate::antirot::audit_all(root, options, &mut findings)?;
 
     // ---- line-count covenants ----------------------------------------------------------
     let mut covenants: Vec<CovenantFact> = Vec::new();

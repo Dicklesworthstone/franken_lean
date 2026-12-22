@@ -394,7 +394,19 @@ const LANE_CITED_ROWS: usize = 1;
 /// 121 -> 171 in the deterministic generated-C Float bridge: FLN-UL-0569 through
 /// FLN-UL-0618 all cite `deterministic_bare_float_exports_route_every_pinned_symbol`,
 /// which calls every one of their binary64 and binary32 wrappers.
-const SYMBOL_RESOLVED_ROWS: usize = 171;
+/// 171 -> 239 at `4ff845c47`, by replaying the classifier at every commit that touched the
+/// ledger since `41202bda5`; those commits did not move this number, so it is moved here in one
+/// step. Sixty-two rows arrive already citing the test that drives their site:
+/// bounded stdout and its capture (0619 through 0627), file IO, getLine, stdin, counted read,
+/// binary write, directory read and flush (0628 through 0658, 0660 through 0663), the Windows
+/// and macOS mappings (0665 through 0667, 0669, 0676), process jobs (0670, 0671), file controls
+/// (0672, 0673), and the 4.36 refcount, small-heap, ST-ref and mark-mt rows (0687 through 0689,
+/// 0691, 0694 through 0698). Six older rows gain their first resolving citation: 0049 at
+/// `ff53eb230`, 0058 and 0061 at `831b11f38`, and 0267, 0268 and 0659 at `c1acdd2f3`.
+/// 239 -> 275 in the 4.36 merge: 0699 through 0734, that is the Nat, sarray and string exports,
+/// the `IO.Process` primitives and exports, and the four W^X sites of the JIT. 0710 and 0729
+/// cited the wildcard `v436_process_*`, which names no function; they now name both tests.
+const SYMBOL_RESOLVED_ROWS: usize = 275;
 
 /// Every citation token, across all rows, that resolves to a boundary-crate function.
 ///
@@ -474,7 +486,15 @@ const SYMBOL_RESOLVED_ROWS: usize = 171;
 /// citation named in the row history above; no existing resolving token moved.
 /// 146 -> 196 in the deterministic generated-C Float bridge: each of its 50 site rows
 /// gains the exact test-function citation named in the row history above.
-const RESOLVING_CITATION_TOKENS: usize = 196;
+/// 196 -> 329 at `4ff845c47`: the citations of the rows named on the symbol-row history above,
+/// plus the later test names FLN-UL-0049 gains as its array, byte-array and sarray updates land.
+/// 329 -> 370 in the 4.36 merge: 34 from the new rows as they arrived, one more on 0049
+/// (`fbip_ctor_inline_reset_and_reuse_preserve_ownership_shadows_and_heartbeats`), four from
+/// naming both process tests on 0710 and 0729, and two from 0688 and 0689, whose "export
+/// small-alloc suite" is now `export_small_heap_prefix_roundtrip`, the test that calls both.
+/// Audited row by row across the whole span: every gained name is one `#[test]` function in the
+/// boundary crates that reaches the row's site, and no row lost a resolving citation.
+const RESOLVING_CITATION_TOKENS: usize = 370;
 
 /// Rows whose evidence is prose — the permanent, named remainder.
 ///
@@ -517,13 +537,18 @@ const RESOLVING_CITATION_TOKENS: usize = 196;
 /// add nine implementation-site rows backed by the existing export suite and C4 lane.
 /// The 50 deterministic Float bridge rows are all symbol-resolved, so this remainder
 /// stays 439 rather than growing with the implementation surface.
-const PROSE_EVIDENCE_ROWS: usize = 439;
+/// 439 -> 447 at `4ff845c47`, a net of eighteen rows in and ten out. In, as suite-phrase or
+/// platform-fact prose: 0659, 0664, 0668, 0674, 0675, 0677 through 0686, 0690, 0692 and 0693.
+/// Out: the six rows named on the symbol-row history above, and FLN-UL-0473 through 0476,
+/// whose unsafe sites `a550a8c63` removed. The 4.36 merge leaves the count at 447: 0710 and
+/// 0729 would have been prose on their wildcard citation and now name real tests.
+const PROSE_EVIDENCE_ROWS: usize = 447;
 
 /// Why prose stays prose, and what that costs.
 const EVIDENCE_REMAINDER_REASON: &str = "\
 Decided 2026-07-26 (option (b) on the parked question in \
-franken_lean-d3-safety-note-unenforced-cdbg). 611 rows: 1 cites an e2e lane, 171 carry \
-symbol-resolved evidence, and 439 remain prose; 196 individual tokens resolve. The exact \
+franken_lean-d3-safety-note-unenforced-cdbg). 723 rows: 1 cites an e2e lane, 275 carry \
+symbol-resolved evidence, and 447 remain prose; 370 individual tokens resolve. The exact \
 counts live in the constants above and move only with a named, commit-anchored cause. The \
 resolvable ones are ratcheted; the prose is a \
 declared, COUNTED remainder rather than a rewrite.\n\

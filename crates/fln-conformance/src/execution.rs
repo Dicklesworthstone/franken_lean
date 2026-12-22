@@ -274,7 +274,7 @@ pub fn file_module_declarations(source: &str) -> Vec<FileModule> {
             continue;
         }
         loop {
-            let stripped = ["pub(crate) ", "pub "]
+            let stripped = ["pub(crate) ", "pub(super) ", "pub "]
                 .iter()
                 .find_map(|modifier| item.strip_prefix(modifier));
             match stripped {
@@ -1640,6 +1640,10 @@ fn discussion_only() {\n\
             "#[allow(dead_code)]\n#[path = \"support/mutual.rs\"]\nmod fixtures;\n",
             "mod common;\n",
             "pub(crate) mod shared;\n",
+            // Two `#[path]` children in one file, the second visible to its parent only:
+            // `crates/fln/src/source_check/grammar/macros/coercions.rs`.
+            "#[cfg(test)]\n#[path = \"pair_tests.rs\"]\nmod pair;\n",
+            "#[cfg(test)]\n#[path = \"kinds_tests.rs\"]\npub(super) mod kinds_tests;\n",
             "#[cfg(feature = \"dev-only\")]\nmod gated;\n",
             "#[cfg(test)]\n#[path = \"x/cfg_test.rs\"]\nmod cfg_test;\n",
             "#[path = r\"raw.rs\"]\nmod raw_path;\n",
@@ -1672,6 +1676,14 @@ fn discussion_only() {\n\
                 FileModule {
                     name: "shared".to_string(),
                     path: None,
+                },
+                FileModule {
+                    name: "pair".to_string(),
+                    path: Some("pair_tests.rs".to_string()),
+                },
+                FileModule {
+                    name: "kinds_tests".to_string(),
+                    path: Some("kinds_tests.rs".to_string()),
                 },
                 FileModule {
                     name: "cfg_test".to_string(),

@@ -266,6 +266,11 @@ pub const DECLARED_NEEDLE_DIVERGENCE: &[(&str, &str)] = &[
          failure prose names CARGO_MANIFEST_DIR (bead fln-cross-tree-baked-root-k60n)",
     ),
     (
+        "crates/fln-lake/tests/d2_subprocess_capsule.rs",
+        "the capsule tests read the variable at run time because their subject is that a child \
+         process does not inherit it; the paths they open come from the checked macro",
+    ),
+    (
         "crates/fln/src/lib.rs",
         "the public olean facade tests resolve the invoking crate directory at run time so a \
          shared target cannot bake another checkout's pinned artifact into the test binary",

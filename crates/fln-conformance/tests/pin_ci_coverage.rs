@@ -20,12 +20,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
+    fln_conformance::checked_workspace_root!()
 }
 
 #[derive(Debug, Default)]

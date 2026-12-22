@@ -21,6 +21,10 @@
 //! shrinking-allowance direction law). A seeded entry whose bead recovered is
 //! dead weight, printed for tidying, never a wall.
 //!
+//! A bead with an unfinished `blocks` dependency is not a finding: it cannot be done, and no
+//! pane can claim it. On 2026-12-21 that was 33 of the 38 the scan named; the other five were
+//! read one by one. The bead reappears here as soon as its last blocker closes.
+//!
 //! The `updated_at` staleness class was measured UNINFORMATIVE before landing
 //! (0 in-progress beads quiet for 7 days, because tracker churn refreshes
 //! `updated_at` on export and comment alike — `fln-ysvo`'s data-model limit)
@@ -58,6 +62,22 @@ const SEEDED_REMAINDER: &[(&str, &str)] = &[
         "W6 Term elaboration; multi-slice epic, constructor/app slices landed",
     ),
     (
+        "fln-5l4q",
+        "checker substitution sharing: slices landed, cross-arena sharing itself is not built",
+    ),
+    (
+        "fln-nested-inductive-source-59sb",
+        "nested inductives: structural recursion, deriving and equation lemmas remain",
+    ),
+    (
+        "fln-reality-check-1013-wzr5",
+        "an assessment record; the later checks of 12-18 and 12-21 carry its open work",
+    ),
+    (
+        "franken_lean-z8j.1.13",
+        "kernel interning: the identifier representation is parked with its state recorded",
+    ),
+    (
         "franken_lean-n8hw",
         "seeded unadjudicated at mechanism landing",
     ),
@@ -76,6 +96,8 @@ struct BeadRec {
     id: String,
     status: String,
     assignee: Option<String>,
+    /// Ids this bead waits on through a `blocks` edge.
+    blockers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +117,19 @@ enum ScanRefusal {
         joined: usize,
         floor: usize,
     },
+}
+
+/// The `blocks` targets of one tracker record. Quotes inside a description or comment are
+/// escaped in the export, so the bare key only occurs in the record's own structure.
+fn blocking_ids(line: &str) -> Vec<String> {
+    line.split(r#""depends_on_id":""#)
+        .skip(1)
+        .filter_map(|rest| {
+            let (id, tail) = rest.split_once('"')?;
+            let edge = &tail[..tail.find('}')?];
+            edge.contains(r#""type":"blocks""#).then(|| id.to_owned())
+        })
+        .collect()
 }
 
 /// Bead-shaped tokens in one commit subject, joined later against real ids.
@@ -176,7 +211,15 @@ fn stale_unclaimed_findings(
             .as_deref()
             .map(|a| a.trim().is_empty())
             .unwrap_or(true);
-        if bead.status == "open" && unclaimed && now_unix - ts > stale_secs {
+        // A bead waiting on unfinished work is not done and cannot be claimed (`br ready`
+        // withholds it), so naming it would be noise. It becomes a finding the moment its last
+        // blocker closes. A blocker missing from the tracker does not excuse anything.
+        let blocked = bead.blockers.iter().any(|blocker| {
+            by_id
+                .get(blocker.as_str())
+                .is_some_and(|b| b.status != "closed" && b.status != "tombstone")
+        });
+        if bead.status == "open" && unclaimed && !blocked && now_unix - ts > stale_secs {
             findings.push(Finding {
                 bead: (*id).to_string(),
                 newest_commit_age_days: (now_unix - ts) / 86_400,
@@ -192,6 +235,7 @@ fn rec(id: &str, status: &str, assignee: Option<&str>) -> BeadRec {
         id: id.to_string(),
         status: status.to_string(),
         assignee: assignee.map(str::to_string),
+        blockers: Vec::new(),
     }
 }
 
@@ -222,6 +266,29 @@ fn a_claimed_or_closed_bead_is_never_a_finding() {
     ];
     let found = stale_unclaimed_findings(&beads, &commits, NOW, 0).expect("scan runs");
     assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn an_open_blocker_withholds_a_finding_and_a_finished_or_unknown_one_does_not() {
+    let commits = [(NOW - 9 * DAY, "fln-xx1: landed".to_string())];
+    let line = r#"{"id":"fln-xx1","status":"open","dependencies":[{"issue_id":"fln-xx1","depends_on_id":"fln-xx2","type":"blocks","created_at":"t"},{"issue_id":"fln-xx1","depends_on_id":"fln-xx9","type":"parent-child","created_at":"t"}]}"#;
+    assert_eq!(blocking_ids(line), ["fln-xx2"], "a parent is not a blocker");
+    let waiting = BeadRec {
+        blockers: blocking_ids(line),
+        ..rec("fln-xx1", "open", None)
+    };
+    for (blocker, expected) in [
+        (Some("open"), 0),
+        (Some("in_progress"), 0),
+        (Some("closed"), 1),
+        (Some("tombstone"), 1),
+        (None, 1),
+    ] {
+        let mut beads = vec![waiting.clone()];
+        beads.extend(blocker.map(|status| rec("fln-xx2", status, None)));
+        let found = stale_unclaimed_findings(&beads, &commits, NOW, 0).expect("scan runs");
+        assert_eq!(found.len(), expected, "blocker {blocker:?}: {found:?}");
+    }
 }
 
 #[test]
@@ -301,6 +368,7 @@ fn the_done_but_open_population_is_declared_one_way_with_floors() {
                 id,
                 status,
                 assignee: json_str_field(line, "assignee"),
+                blockers: blocking_ids(line),
             });
         }
     }

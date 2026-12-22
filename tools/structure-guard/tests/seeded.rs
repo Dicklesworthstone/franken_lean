@@ -286,6 +286,98 @@ fn prohibited_transitive_path_is_flagged() {
 }
 
 #[test]
+fn prohibited_real_four_hop_jit_vm_elab_kernel_is_flagged() {
+    let ws = TempWs::new("transitive-four-hop-jit");
+    base(&ws);
+    // Real crate ranks from ci/WORKSPACE_GRAPH.txt:
+    //   fln-unsafe-jit (12) -> fln-vm (11) -> fln-elab (9) -> fln-kernel (6).
+    // Every hop is individually rank-legal (12 > 11 > 9 > 6), so ONLY the D3
+    // transitive prohibition `fln-unsafe-* ->* fln-kernel` catches wiring
+    // `fln-vm -> fln-elab` once `fln-unsafe-jit -> fln-vm` exists (U7 pin).
+    ws.write(
+        "crates/fln-unsafe-jit/Cargo.toml",
+        &manifest("fln-unsafe-jit", &["fln-vm"]),
+    );
+    ws.write(
+        "crates/fln-vm/Cargo.toml",
+        &manifest("fln-vm", &["fln-elab"]),
+    );
+    ws.write(
+        "crates/fln-elab/Cargo.toml",
+        &manifest("fln-elab", &["fln-kernel"]),
+    );
+    ws.write(
+        "Cargo.lock",
+        &fixture_cargo_lock_with_dependencies(&[
+            ("fln-unsafe-jit", &["fln-vm"]),
+            ("fln-vm", &["fln-elab"]),
+            ("fln-elab", &["fln-kernel"]),
+        ]),
+    );
+    ws.write(
+        "ci/WORKSPACE_GRAPH.txt",
+        &graph_with_edges(&[
+            "fln-unsafe-jit -> fln-vm",
+            "fln-vm -> fln-elab",
+            "fln-elab -> fln-kernel",
+        ]),
+    );
+    let out = ws.run();
+    assert_eq!(codes(&out), vec!["FLN-STRUCT-008"]);
+    assert!(
+        out.findings[0]
+            .detail
+            .contains("fln-unsafe-jit -> fln-vm -> fln-elab -> fln-kernel"),
+        "4-hop path missing from detail: {}",
+        out.findings[0].detail
+    );
+}
+
+#[test]
+fn rank19_mirror_trampoline_keeps_jit_vm_legal_without_elab_edge() {
+    let ws = TempWs::new("rank19-trampoline-green");
+    base(&ws);
+    // Green control for U7: `fln-unsafe-jit` (12) -> `fln-vm` (11) is legal when
+    // `fln-vm` has NO edge to `fln-elab`, and the Native Mirror trampoline lives
+    // above both in rank-19 `fln` (`fln -> fln-elab`, `fln -> fln-vm`).
+    ws.write(
+        "crates/fln-unsafe-jit/Cargo.toml",
+        &manifest("fln-unsafe-jit", &["fln-vm"]),
+    );
+    ws.write(
+        "crates/fln-elab/Cargo.toml",
+        &manifest("fln-elab", &["fln-kernel"]),
+    );
+    ws.write(
+        "crates/fln/Cargo.toml",
+        &manifest("fln", &["fln-elab", "fln-vm"]),
+    );
+    ws.write(
+        "Cargo.lock",
+        &fixture_cargo_lock_with_dependencies(&[
+            ("fln-unsafe-jit", &["fln-vm"]),
+            ("fln-elab", &["fln-kernel"]),
+            ("fln", &["fln-elab", "fln-vm"]),
+        ]),
+    );
+    ws.write(
+        "ci/WORKSPACE_GRAPH.txt",
+        &graph_with_edges(&[
+            "fln-unsafe-jit -> fln-vm",
+            "fln-elab -> fln-kernel",
+            "fln -> fln-elab",
+            "fln -> fln-vm",
+        ]),
+    );
+    let out = ws.run();
+    assert!(
+        out.findings.is_empty(),
+        "rank-19 trampoline green control failed: {:?}",
+        out.findings
+    );
+}
+
+#[test]
 fn allow_direct_covenant_is_enforced() {
     let ws = TempWs::new("allow-direct");
     base(&ws);
@@ -2615,5 +2707,236 @@ fn d2_spawn_confinement_permits_test_only_submodule_file_and_sanctioned_capsule(
     assert!(
         !d2_spawn_findings(&ws_bad).is_empty(),
         "mismatched #[path] must not exempt a production file"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// U1 / U1-T — Mechanical Anti-Rot Guards (FLN-STRUCT-044..047)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn struct_044_parity_ledger_epoch_freshness_kills_stale_row_and_passes_green_pin() {
+    let stale = TempWs::new("struct-044-stale");
+    base(&stale);
+    stale.write(
+        "SUITE.lock",
+        &SUITE_LOCK_FIXTURE.replace("v4.32.0", "v4.36.0"),
+    );
+    stale.write(
+        "ci/PARITY_LEDGER.txt",
+        "schema fln-parity-ledger/1\n\
+         row meta-api | Lean.Name.hash | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0\n\
+         row meta-api | Lean.Expr.mkData | function | native | L0 | faithful | pinned-source | exact | , | D0 | TARGETED | inventory-v4.32.0\n",
+    );
+    let out = stale.run();
+    assert!(
+        codes(&out).contains(&"FLN-STRUCT-044"),
+        "expected FLN-STRUCT-044 on v4.32.0 row under v4.36.0 pin, got: {:?}",
+        out.findings
+    );
+
+    let green = TempWs::new("struct-044-green");
+    base(&green);
+    green.write(
+        "SUITE.lock",
+        &SUITE_LOCK_FIXTURE.replace("v4.32.0", "v4.36.0"),
+    );
+    green.write(
+        "ci/PARITY_LEDGER.txt",
+        "schema fln-parity-ledger/1\n\
+         row meta-api | Lean.Name.hash | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0\n\
+         row meta-api | Lean.Expr.mkData | function | native | L0 | faithful | pinned-source | exact | , | D0 | TARGETED | inventory-v4.36.0\n",
+    );
+    let green_out = green.run();
+    assert!(
+        !codes(&green_out).contains(&"FLN-STRUCT-044"),
+        "v4.36.0 green control unexpectedly failed FLN-STRUCT-044: {:?}",
+        green_out.findings
+    );
+}
+
+#[test]
+fn struct_045_kernel_contract_closed_stub_owner_is_refused_and_open_owner_passes() {
+    let closed_ws = TempWs::new("struct-045-closed-owner");
+    base(&closed_ws);
+    closed_ws.write(
+        ".beads/issues.jsonl",
+        "{\"id\":\"franken_lean-z6c\",\"status\":\"closed\",\"title\":\"done\"}\n\
+         {\"id\":\"fln-live-open\",\"status\":\"open\",\"title\":\"active\"}\n",
+    );
+    closed_ws.write(
+        "KERNEL_CONTRACT.md",
+        "# Kernel Contract\n\
+         ## KR-100\n\
+         fixtures: stub owner=franken_lean-z6c\n",
+    );
+    let out = closed_ws.run();
+    assert_eq!(
+        codes(&out),
+        vec!["FLN-STRUCT-045"],
+        "closed stub owner must fail FLN-STRUCT-045: {:?}",
+        out.findings
+    );
+
+    let open_ws = TempWs::new("struct-045-open-owner");
+    base(&open_ws);
+    open_ws.write(
+        ".beads/issues.jsonl",
+        "{\"id\":\"franken_lean-z6c\",\"status\":\"closed\",\"title\":\"done\"}\n\
+         {\"id\":\"fln-live-open\",\"status\":\"open\",\"title\":\"active\"}\n",
+    );
+    open_ws.write(
+        "KERNEL_CONTRACT.md",
+        "# Kernel Contract\n\
+         ## KR-100\n\
+         fixtures: stub owner=fln-live-open\n",
+    );
+    let open_out = open_ws.run();
+    assert!(
+        open_out.findings.is_empty(),
+        "open stub owner green control failed: {:?}",
+        open_out.findings
+    );
+
+    // Retired transition waiver (max_legacy_stubs 0): passes clean past expiry and
+    // after replacement_bead closes when 0 stubs remain, and STILL fails immediately
+    // if even one closed stub is re-introduced.
+    let retired_waiver = "schema fln-struct-045-waiver/1\n\
+                          legacy_owner franken_lean-z6c\n\
+                          replacement_bead fln-rc1218-bridge-program-gtxv.39\n\
+                          max_legacy_stubs 0\n\
+                          expires_utc 2026-12-26T00:00:00Z\n";
+    let retired_clean = TempWs::new("struct-045-retired-clean");
+    base(&retired_clean);
+    retired_clean.write(
+        ".beads/issues.jsonl",
+        "{\"id\":\"franken_lean-z6c\",\"status\":\"closed\",\"title\":\"done\"}\n\
+         {\"id\":\"fln-rc1218-bridge-program-gtxv.39\",\"status\":\"closed\",\"title\":\"done\"}\n",
+    );
+    retired_clean.write("ci/STRUCT_045_TRANSITION_WAIVER.txt", retired_waiver);
+    retired_clean.write(
+        "KERNEL_CONTRACT.md",
+        "# Kernel Contract\n\
+         ### KR-100 · Closed terms\n\
+         fixtures: crates/fln-conformance/src/kernel_contract_fixtures/rules.rs\n",
+    );
+    let retired_out = retired_clean.run_with_options(&checks::RunOptions {
+        as_of_utc: Some("2026-12-27T00:00:00Z".to_string()),
+    });
+    assert!(
+        retired_out.findings.is_empty(),
+        "retired zero-ceiling waiver with zero stubs must pass past expiry: {:?}",
+        retired_out.findings
+    );
+
+    let retired_regressed = TempWs::new("struct-045-retired-regressed");
+    base(&retired_regressed);
+    retired_regressed.write(
+        ".beads/issues.jsonl",
+        "{\"id\":\"franken_lean-z6c\",\"status\":\"closed\",\"title\":\"done\"}\n\
+         {\"id\":\"fln-rc1218-bridge-program-gtxv.39\",\"status\":\"closed\",\"title\":\"done\"}\n",
+    );
+    retired_regressed.write("ci/STRUCT_045_TRANSITION_WAIVER.txt", retired_waiver);
+    retired_regressed.write(
+        "KERNEL_CONTRACT.md",
+        "# Kernel Contract\n\
+         ### KR-100 · Closed terms\n\
+         fixtures: stub owner=franken_lean-z6c\n",
+    );
+    let regressed_out = retired_regressed.run_with_options(&checks::RunOptions {
+        as_of_utc: Some("2026-12-20T00:00:00Z".to_string()),
+    });
+    assert_eq!(
+        codes(&regressed_out),
+        vec!["FLN-STRUCT-045"],
+        "re-introducing a closed stub under a retired zero-ceiling waiver must fail FLN-STRUCT-045: {:?}",
+        regressed_out.findings
+    );
+}
+
+#[test]
+fn struct_046_convergence_governance_expiry_is_deterministic_without_wall_clock() {
+    // 1. Structural inversion mutant: next_review <= policy_version date (no --as-of needed!).
+    let inverted = TempWs::new("struct-046-inverted");
+    base(&inverted);
+    inverted.write(
+        "ci/CONVERGENCE_GOVERNANCE_POLICY.json",
+        "{\n\
+           \"schema\": \"fln.convergence-governance-policy/1\",\n\
+           \"policy_version\": \"2026-12-19.1\",\n\
+           \"review\": {\n\
+             \"authority\": \"sequencer\",\n\
+             \"cadence_days\": 7,\n\
+             \"next_review\": \"2026-12-18T00:00:00Z\"\n\
+           }\n\
+         }\n",
+    );
+    assert_eq!(codes(&inverted.run()), vec!["FLN-STRUCT-046"]);
+
+    // 2. Explicit `--as-of` expiry mutant vs fresh green control (zero SystemTime::now()!).
+    let valid_policy = "{\n\
+      \"schema\": \"fln.convergence-governance-policy/1\",\n\
+      \"policy_version\": \"2026-12-19.1\",\n\
+      \"review\": {\n\
+        \"authority\": \"sequencer\",\n\
+        \"cadence_days\": 7,\n\
+        \"next_review\": \"2026-12-26T00:00:00Z\"\n\
+      }\n\
+    }\n";
+    let ws = TempWs::new("struct-046-as-of");
+    base(&ws);
+    ws.write("ci/CONVERGENCE_GOVERNANCE_POLICY.json", valid_policy);
+
+    let fresh = ws.run_with_options(&checks::RunOptions {
+        as_of_utc: Some("2026-12-20T00:00:00Z".to_string()),
+    });
+    assert!(
+        fresh.findings.is_empty(),
+        "unexpired --as-of control should pass: {:?}",
+        fresh.findings
+    );
+
+    let expired = ws.run_with_options(&checks::RunOptions {
+        as_of_utc: Some("2026-12-26T00:00:00Z".to_string()),
+    });
+    assert_eq!(
+        codes(&expired),
+        vec!["FLN-STRUCT-046"],
+        "expired --as-of mutant must fail FLN-STRUCT-046: {:?}",
+        expired.findings
+    );
+}
+
+#[test]
+fn struct_047_benchmark_baseline_disclosure_reconciliation_kills_unqualified_zero_claim() {
+    let contradict = TempWs::new("struct-047-contradiction");
+    base(&contradict);
+    contradict.write(
+        "crates/fln-conformance/evidence/pg1_baseline/v4.36.0.json",
+        "{\"schema\":\"fln.pg1-baseline/1\"}\n",
+    );
+    contradict.write(
+        "README.md",
+        "# FrankenLean\n\
+         No gate above has been measured: 0 bench targets, 0 committed baselines and 0 flame artifacts.\n",
+    );
+    assert_eq!(codes(&contradict.run()), vec!["FLN-STRUCT-047"]);
+
+    let disclosed = TempWs::new("struct-047-disclosed");
+    base(&disclosed);
+    disclosed.write(
+        "crates/fln-conformance/evidence/pg1_baseline/v4.36.0.json",
+        "{\"schema\":\"fln.pg1-baseline/1\"}\n",
+    );
+    disclosed.write(
+        "README.md",
+        "# FrankenLean\n\
+         Historically 0 committed baselines (Note: crates/fln-conformance/evidence/pg1_baseline/v4.36.0.json now exists in-tree).\n",
+    );
+    let out = disclosed.run();
+    assert!(
+        out.findings.is_empty(),
+        "disclosed baseline green control failed: {:?}",
+        out.findings
     );
 }

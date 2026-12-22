@@ -664,6 +664,8 @@ name = "fln-conformance"
 version = "0.0.0"
 dependencies = [
  "fln",
+ "fln-anvil",
+ "fln-bench",
  "fln-checker",
  "fln-cli",
  "fln-core",

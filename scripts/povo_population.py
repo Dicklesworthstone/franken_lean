@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 
-ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/data/projects/franken_lean")
+ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 
 spec = importlib.util.spec_from_file_location("ev", ROOT / "scripts" / "evidence.py")
 ev = importlib.util.module_from_spec(spec)

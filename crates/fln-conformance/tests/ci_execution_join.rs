@@ -502,6 +502,16 @@ const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/fln-conformance/tests/kernel_replay.rs",
+        "exact_module_driver_enforces_the_process_window_before_replay",
+        "not per-commit evidence, and no workflow runs it: an operator-run check that \
+         scripts/tribunal/exact_leanchecker.lean replays eight modules and refuses a ninth before \
+         replaying any. Per commit, finite_leanchecker_batches_are_exact_and_preserve_every_\
+         required_module holds the caller's half: our planner never asks for more than \
+         EXACT_ORACLE_WINDOW modules (17 split as 8, 8, 1). Nothing per commit holds the driver's \
+         own refusal, or that its exactWindowSize still equals our constant",
+    ),
+    (
+        "crates/fln-conformance/tests/kernel_replay.rs",
         "whole_mathlib_kernel_differential",
         "not per-commit evidence — the exact closed 10,000-module-scale differential is an \
          operator-run bounded observation whose oracle and native replay costs are hours. Its \
@@ -702,6 +712,47 @@ const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
          native in-process capsule verification runs per commit in the non-ignored tests of \
          `crates/fln-wasm/tests/verify_capsule.rs`",
     ),
+    (
+        "crates/fln-wasm/tests/offline_capsule_qualification.rs",
+        "wasm32_wasip1_qualify_parity_and_zero_fs_net_import_audit",
+        "needs a prebuilt wasm32-wasip1 Judge and Node. Executed per commit in `product-gate.yml`'s \
+         `lint-and-wasm` job, after the Judge build, via `cargo test --locked -p fln-wasm --test \
+         offline_capsule_qualification wasm32_wasip1_qualify_parity_and_zero_fs_net_import_audit \
+         -- --ignored --exact`. It holds the `--qualify` verdicts on WASI and that the binary \
+         imports no filesystem or network call. The non-ignored tests of the same file hold the \
+         native verdicts",
+    ),
+    (
+        "crates/fln-wasm/tests/offline_capsule_qualification.rs",
+        "upstream_lean_v4_36_0_capsule_family_matches_native_wasm_and_upstream_checkers",
+        "not run by any workflow: an operator-run differential needing the pinned toolchain's \
+         lean, leanchecker, leanexport and nanoda_bin, the wasm32-wasip1 Judge and Node. The same \
+         three native tests of this file hold our verdicts per commit on modules we encode \
+         ourselves. Nothing per commit compares them with the upstream checkers or seals a \
+         capsule from pin-compiled `.olean`s, so no coverage row may cite this function as a CI \
+         run",
+    ),
+    (
+        "crates/fln/tests/independent_checker_publication_paths.rs",
+        "at3_pinned_stdlib_closure_native_release_lane",
+        "not run by any workflow: an operator-run release lane that admits a 60-module Init \
+         closure of the pin's real `.olean`s with fln-checker reviewing every declaration. Per \
+         commit, at3_supported_module_lane_records_named_denominators_and_substrate_separation \
+         holds the same report and its forged-module refusal on modules we encode ourselves. \
+         Nothing per commit runs that closure under the Release policy, so no coverage row may \
+         cite this function as a CI run",
+    ),
+    (
+        "crates/fln/tests/independent_checker_publication_paths.rs",
+        "at3_pinned_custom_corpus_native_vs_wasm_and_external_checkers",
+        "not run by any workflow: an operator-run comparison of native, wasm32-wasip1, \
+         leanchecker and nanoda_bin verdicts on three modules the pin compiles. Per commit, \
+         at3_supported_module_lane_records_named_denominators_and_substrate_separation holds the \
+         native lane and at2_councils_missing_data_stale_witnesses_and_exhausted_budgets_\
+         distinguish_dispositions_without_silent_release_approval holds how absent seats are \
+         reported. Nothing per commit runs the external checkers, so no coverage row may cite \
+         this function as a CI run",
+    ),
 ];
 
 /// The ratchet for [`IGNORED_PRODUCER_ALLOWANCE`], by equality, for the reason
@@ -822,7 +873,14 @@ const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
 /// and `crates/fln-wasm/tests/verify_capsule.rs::wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi`,
 /// the third actively dispatched per commit in `product-gate.yml`'s `lint-and-wasm` job),
 /// alongside migrating `fln-kfdr`'s coverage row off its coarse ignored-only file citation.
-const IGNORED_PRODUCER_CEILING: usize = 37;
+///
+/// 37 -> 42 on 2026-12-21, in the 4.36 merge: five `#[ignore]`d lanes had landed undeclared.
+/// `kernel_replay`'s process-window check came with `7c9d68cfe`; the two WASI and upstream
+/// capsule lanes of `offline_capsule_qualification.rs` and the two AT3 lanes of
+/// `independent_checker_publication_paths.rs` came with the merged tree. No workflow runs any of
+/// the five. Each entry names the per-commit tests that hold part of its claim and states the
+/// part nothing holds.
+const IGNORED_PRODUCER_CEILING: usize = 42;
 
 /// Scenario tokens that name a gate stage rather than an `fln.e2e/2` lane.
 const NON_E2E_SCENARIOS: &[&str] = &["quality_gate", "gate_self_test"];
@@ -1434,6 +1492,39 @@ fn library_path_aliases_resolve_test_modules_and_physical_descendants() {
     assert!(problems.is_empty(), "{problems:?}");
 }
 
+/// The shape of `crates/fln/src/source_check/grammar/macros/coercions.rs`: two `#[path]` test
+/// children in one file, the second declared `pub(super)` so a sibling module can use it. The
+/// scan knew `pub` and `pub(crate)` only, so it counted two attributes against one module and
+/// reported the file as unmodelled.
+#[test]
+fn library_path_aliases_resolve_two_children_and_a_parent_visible_one() {
+    let surfaces = BTreeMap::from([
+        (
+            "crates/x/src/lib.rs".to_string(),
+            "mod coercions;".to_string(),
+        ),
+        (
+            "crates/x/src/coercions.rs".to_string(),
+            "#[cfg(test)]\n#[path = \"coercions_tests.rs\"]\nmod tests;\n\n\
+             #[cfg(test)]\n#[path = \"kinds_tests.rs\"]\npub(super) mod kinds_tests;"
+                .to_string(),
+        ),
+        ("crates/x/src/coercions_tests.rs".to_string(), String::new()),
+        ("crates/x/src/kinds_tests.rs".to_string(), String::new()),
+    ]);
+    let mut problems = Vec::new();
+    let prefixes = library_module_prefixes("crates/x", &surfaces, &mut problems);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        prefixes["crates/x/src/coercions_tests.rs"],
+        "coercions::tests"
+    );
+    assert_eq!(
+        prefixes["crates/x/src/kinds_tests.rs"],
+        "coercions::kinds_tests"
+    );
+}
+
 #[test]
 fn library_path_aliases_refuse_missing_unknown_escaping_ambiguous_and_cyclic_shapes() {
     for declaration in [
@@ -1804,31 +1895,13 @@ fn derive(root: &Path) -> Derivation {
     // invisible, and seven terminal rows citing `admit::<module>::<fn>` were reported unbound
     // for naming functions `cargo test --test admit -- --exact` runs. A declaration this cannot
     // resolve (a `..` path, a missing file) stays unindexed, so it fails loud, never silent.
-    let mut target_modules: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
-    for (key, path) in &targets {
-        let Some((directory, _)) = path.rsplit_once('/') else {
-            continue;
-        };
-        for module in file_module_declarations(&surfaces[path]) {
-            let candidates = match &module.path {
-                Some(relative) if relative.split('/').any(|part| part == "..") => Vec::new(),
-                Some(relative) => vec![format!("{directory}/{relative}")],
-                None => vec![
-                    format!("{directory}/{}.rs", module.name),
-                    format!("{directory}/{}/mod.rs", module.name),
-                ],
-            };
-            if let Some(file) = candidates
-                .into_iter()
-                .find(|candidate| surfaces.contains_key(candidate))
-            {
-                target_modules
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(module.name, file);
-            }
-        }
-    }
+    // Modules nest: `source_module_artifacts.rs` declares `classes`, whose file declares
+    // `executable`, and libtest runs `classes::executable::<fn>`.
+    let target_modules: BTreeMap<(String, String), BTreeMap<String, String>> = targets
+        .iter()
+        .map(|(key, path)| (key.clone(), nested_file_modules(path, &surfaces)))
+        .filter(|(_, modules)| !modules.is_empty())
+        .collect();
     let target_tests: BTreeMap<(String, String), BTreeSet<String>> = targets
         .iter()
         .map(|(key, path)| {
@@ -2346,7 +2419,7 @@ fn judge_granularity(d: &Derivation, allowance: &[&str], ceiling: usize) -> Vec<
             // A `<module>::<fn>` citation into a file module carries its `#[ignore]` in THAT
             // file, never in the target root, so the join must look there.
             let (surface, function) = path
-                .split_once("::")
+                .rsplit_once("::")
                 .and_then(|(module, function)| {
                     let modules = d
                         .target_modules
@@ -2420,7 +2493,12 @@ fn judge_granularity(d: &Derivation, allowance: &[&str], ceiling: usize) -> Vec<
     // `the_ignored_producer_citation_census_matches_the_measured_population` fails in BOTH
     // directions when any field moves without the population, or the population without it:
     //
-    // ignored-producer-citation-census: surfaces=21 rows=13 citations=14 all-rows-declared=true
+    // ignored-producer-citation-census: surfaces=23 rows=13 citations=14 all-rows-declared=true
+    //
+    // `surfaces` rose 21 -> 23 with the declarations of
+    // crates/fln-wasm/tests/offline_capsule_qualification.rs and
+    // crates/fln/tests/independent_checker_publication_paths.rs (2026-12-21). `rows` and
+    // `citations` are unmoved: no terminal row cites either surface.
     //
     // `surfaces` rose 19 -> 21 with the declarations of `crates/fln-admission/tests/pg1_phase_profile.rs`
     // and `crates/fln-wasm/tests/verify_capsule.rs` (2026-12-04; `pin_syntax_frontier.rs` was already
@@ -4873,6 +4951,129 @@ fn granularity_control_a_citation_into_a_path_submodule_is_bound() {
         !unbound_for(&findings, &citation),
         "{citation} must resolve: {findings:?}"
     );
+}
+
+/// Every file module below the test-target root at `root`, keyed by the module path libtest
+/// prints. rustc looks for a `#[path]` file, and for the children of a crate root, a `mod.rs`
+/// or a file that itself came through `#[path]`, in the declaring file's directory; the
+/// children of an ordinary `<name>.rs` live in `<name>/`.
+fn nested_file_modules(
+    root: &str,
+    surfaces: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    // (file, module path of that file, whether its children live beside it)
+    let mut work = vec![(root.to_string(), String::new(), true)];
+    while let Some((file, prefix, beside)) = work.pop() {
+        let Some((directory, name)) = file.rsplit_once('/') else {
+            continue;
+        };
+        let children = if beside {
+            directory.to_string()
+        } else {
+            format!("{directory}/{}", name.trim_end_matches(".rs"))
+        };
+        for module in file_module_declarations(&surfaces[&file]) {
+            // (candidate file, whether that file's own children live beside it)
+            let candidates = match &module.path {
+                Some(relative) if relative.split('/').any(|part| part == "..") => Vec::new(),
+                Some(relative) => vec![(format!("{directory}/{relative}"), true)],
+                None => vec![
+                    (format!("{children}/{}.rs", module.name), false),
+                    (format!("{children}/{}/mod.rs", module.name), true),
+                ],
+            };
+            let Some((child, child_beside)) = candidates
+                .into_iter()
+                .find(|(candidate, _)| surfaces.contains_key(candidate))
+            else {
+                continue;
+            };
+            let module_path = if prefix.is_empty() {
+                module.name
+            } else {
+                format!("{prefix}::{}", module.name)
+            };
+            // rustc refuses a file that includes itself; the visited test only bounds the walk.
+            if found.insert(module_path.clone(), child.clone()).is_none()
+                && module_path.split("::").count() < 16
+            {
+                work.push((child, module_path, child_beside));
+            }
+        }
+    }
+    found
+}
+
+/// The three places rustc looks for a nested module's file, on planted sources, with the
+/// neighbouring wrong place beside each: only the right one is indexed.
+#[test]
+fn nested_file_modules_follow_the_rustc_path_rule() {
+    let surfaces: BTreeMap<String, String> = [
+        (
+            "t/tests/a.rs",
+            "#[path = \"a/b.rs\"]\nmod b;\nmod c;\nmod d;\n",
+        ),
+        // Came through `#[path]`: its children live beside it.
+        (
+            "t/tests/a/b.rs",
+            "mod inner;\n#[path = \"x.rs\"]\nmod renamed;\n",
+        ),
+        ("t/tests/a/inner.rs", ""),
+        ("t/tests/a/b/inner.rs", ""),
+        ("t/tests/a/x.rs", ""),
+        // An ordinary file: its children live in `c/`.
+        ("t/tests/c.rs", "mod inner;\n"),
+        ("t/tests/c/inner.rs", ""),
+        ("t/tests/inner.rs", ""),
+        // A `mod.rs`: beside it again.
+        ("t/tests/d/mod.rs", "mod inner;\nmod absent;\n"),
+        ("t/tests/d/inner.rs", ""),
+    ]
+    .into_iter()
+    .map(|(path, source)| (path.to_string(), source.to_string()))
+    .collect();
+    let found = nested_file_modules("t/tests/a.rs", &surfaces);
+    let found: Vec<(&str, &str)> = found
+        .iter()
+        .map(|(module, file)| (module.as_str(), file.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("b", "t/tests/a/b.rs"),
+            ("b::inner", "t/tests/a/inner.rs"),
+            ("b::renamed", "t/tests/a/x.rs"),
+            ("c", "t/tests/c.rs"),
+            ("c::inner", "t/tests/c/inner.rs"),
+            ("d", "t/tests/d/mod.rs"),
+            ("d::inner", "t/tests/d/inner.rs"),
+        ]
+    );
+}
+
+/// A real two-level citation binds at the path libtest prints, and the same function without
+/// its inner module, or a name that module does not declare, stays unbound.
+#[test]
+fn granularity_control_a_citation_two_modules_deep_is_bound_and_its_neighbours_are_not() {
+    let mut d = derive(&root());
+    let target = ("fln".to_string(), "source_module_artifacts".to_string());
+    let test = d.target_tests[&target]
+        .iter()
+        .find_map(|name| name.strip_prefix("classes::executable::"))
+        .unwrap_or_else(|| fixture_panic!("classes/executable.rs declares no indexed test"))
+        .to_string();
+    let base = "test:fln::source_module_artifacts::classes";
+    let bound = format!("{base}::executable::{test}");
+    let skipped = format!("{base}::{test}");
+    let unknown = format!("{base}::executable::no_such_function");
+    a_coarse_row(&mut d)
+        .fine
+        .extend([bound.clone(), skipped.clone(), unknown.clone()]);
+    let findings = granularity_findings(&d);
+    assert!(!unbound_for(&findings, &bound), "{findings:?}");
+    assert!(unbound_for(&findings, &skipped), "{findings:?}");
+    assert!(unbound_for(&findings, &unknown), "{findings:?}");
 }
 
 /// The admission names functions, never modules: a citation into a real file module naming a

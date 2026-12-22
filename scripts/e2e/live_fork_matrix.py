@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I -S
 """No-mock process verification harness for Envoy O(1) live snapshot forks
 (`fln-live-fork-d5ii` / `fln-live-fork-test-wyby`).
 

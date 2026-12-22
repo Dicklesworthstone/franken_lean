@@ -232,7 +232,55 @@ const SELF_CLEANING: &[(&str, &str)] = &[
         "crates/fln/tests/source_io_presentation.rs",
         "remove_dir_all",
     ),
+    // Classified 2026-12-21 after reading each file, in the 4.36 merge. In these four a
+    // guard owns the root and its `Drop` removes it.
+    (
+        "crates/fln-cli/src/source_check/checked_module.rs",
+        "remove_dir_all",
+    ),
+    ("crates/fln-cli/tests/module_consumers.rs", "remove_dir_all"),
+    (
+        "crates/fln-cli/tests/source_compiler_prerequisites.rs",
+        "remove_dir_all",
+    ),
+    ("crates/fln/tests/source_ilean.rs", "remove_dir_all"),
+    // In these eight each test removes its own root by hand, after its last use and with no
+    // earlier return, so only a panic leaves one behind.
+    (
+        "crates/fln-cli/tests/provisional_frontier_cli.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-cli/tests/semantic_diff_and_search_cli.rs",
+        "remove_dir_all",
+    ),
+    (
+        "crates/fln-doc/tests/folio_e2e_and_mutants.rs",
+        "remove_dir_all",
+    ),
+    ("crates/fln-ledger/src/store.rs", "remove_dir_all"),
+    (
+        "crates/fln-ledger/tests/ledger_e2e_and_mutants.rs",
+        "remove_dir_all",
+    ),
+    // The G05 pilot's root, which is the only call in this file that the scan sees. Two pin
+    // probes here pass `std::env::temp_dir` by name as the fallback for an operator-named
+    // output directory, and what they write there stays.
+    ("crates/fln-olean/tests/ir.rs", "remove_dir_all"),
+    (
+        "crates/fln-vm/tests/calling_convention.rs",
+        "remove_dir_all",
+    ),
+    ("crates/fln/tests/source_unsafe_axioms.rs", "remove_dir_all"),
 ];
+
+/// Files that make a temporary path for a running Lean program and hand it over, with the
+/// number of calls that do so. `IO.FS.createTempDir` and `IO.FS.createTempFile` promise the
+/// program a path that outlives the call, and the pin documents removal as the caller's job,
+/// so reclaiming here would break the primitive. The count is exact because the reason covers
+/// these calls and no others the file might grow.
+const HANDED_TO_THE_PROGRAM: &[(&str, usize)] =
+    &[("crates/fln-vm/src/interpreter/runtime_native.rs", 2)];
 
 /// Unrouted CLI integration test producers (added in W5/W7/W12 batch test commits, and
 /// the 2026-09 runtime, lake and LSP batches). These call `std::env::temp_dir()` directly
@@ -560,11 +608,13 @@ fn every_temp_dir_call_site_is_classified() {
         let in_self_cleaning = SELF_CLEANING.iter().any(|(path, _)| path == found);
         let in_non_producer = NON_PRODUCER.contains(&found.as_str());
         let in_unrouted_cli = UNROUTED_CLI_PRODUCERS.contains(&found.as_str());
+        let in_handed_over = HANDED_TO_THE_PROGRAM.iter().any(|(path, _)| path == found);
         let classes = in_machinery as usize
             + in_remainder as usize
             + in_self_cleaning as usize
             + in_non_producer as usize
-            + in_unrouted_cli as usize;
+            + in_unrouted_cli as usize
+            + in_handed_over as usize;
         if classes != 1 {
             unclassified.push(format!("{found} (in {classes} classes)"));
         }
@@ -572,9 +622,10 @@ fn every_temp_dir_call_site_is_classified() {
     assert!(
         unclassified.is_empty(),
         "every {NEEDLE} call site must be in exactly one class — machinery, declared \
-         remainder, self-cleaning, non-producer, or unrouted CLI producer. An entry here is either a new \
-         scratch producer bypassing the fence (route it through ScratchRoot with a new \
-         SCRATCH_FAMILIES row) or a class this census has not been told about:\n{}",
+         remainder, self-cleaning, non-producer, unrouted CLI producer, or handed to the Lean \
+         program. An entry here is either a new scratch producer bypassing the fence (use \
+         ScratchRoot::suite in a test, or ScratchRoot::create with a new SCRATCH_FAMILIES row) \
+         or a class this census has not been told about:\n{}",
         unclassified.join("\n")
     );
 
@@ -586,6 +637,7 @@ fn every_temp_dir_call_site_is_classified() {
         .chain(NON_PRODUCER.iter())
         .chain(remainder_files.iter())
         .chain(SELF_CLEANING.iter().map(|(path, _)| path))
+        .chain(HANDED_TO_THE_PROGRAM.iter().map(|(path, _)| path))
         .chain(UNROUTED_CLI_PRODUCERS.iter())
     {
         if !needle_files.iter().any(|found| found == path) {
@@ -606,6 +658,15 @@ fn every_temp_dir_call_site_is_classified() {
             text.contains(cleanup),
             "{path} is classified self-cleaning but no longer carries `{cleanup}`: a \
              file that stops removing its own roots is a producer, not self-cleaning"
+        );
+    }
+
+    for (path, calls) in HANDED_TO_THE_PROGRAM {
+        assert_eq!(
+            read(root, path).matches(NEEDLE).count(),
+            *calls,
+            "{path} hands {calls} temporary paths to the Lean program; a further {NEEDLE} call \
+             needs its own reason or a guard"
         );
     }
 
@@ -675,13 +736,19 @@ fn every_family_row_is_bound_to_its_source() {
     // Conservation and exact membership, in both directions: the remainder cannot be
     // emptied by deleting a row instead of routing its producer, and neither side can
     // grow without a deliberate edit to this census.
+    //
+    // 19 -> 23 and 16 -> 20 on 2026-12-21, in the 4.36 merge. Three binaries that check
+    // themselves on real files left those files behind on every run and are now routed:
+    // `fln-bench self-verify`, `witness-pg-verify` and the CAS fault drill. The fourth row is
+    // `SUITE_PREFIX`, the shared family behind `ScratchRoot::suite`, which 39 test files that
+    // built and leaked a directory by hand now use.
     assert_eq!(
         SCRATCH_FAMILIES.len(),
-        19,
-        "the workspace declares exactly 19 scratch families; a change here is a \
+        23,
+        "the workspace declares exactly 23 scratch families; a change here is a \
          deliberate, disclosed act"
     );
-    assert_eq!(routed, 16, "exactly 16 producers route through ScratchRoot");
+    assert_eq!(routed, 20, "exactly 20 producers route through ScratchRoot");
     remainder_prefixes.sort_unstable();
     assert_eq!(
         remainder_prefixes,

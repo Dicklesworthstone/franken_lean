@@ -99,6 +99,25 @@ fn the_tcb_inventory_matches_what_check_links() {
         measured.other_symbols > 0,
         "no toolchain symbols: a broken scan"
     );
+    // Debug assertions can be on in a build that still optimizes, for example with
+    // `CARGO_PROFILE_DEV_OPT_LEVEL=1`. `check` calls all three of these one-line accessors, and
+    // any optimization level inlines them, so a probe that kept none of them was optimized.
+    // Measured 2026-12-21 on the 4.36 merge: all three are symbols at opt-level 0 and none is at
+    // opt-level 1, where the same tree shows 361 items instead of 800.
+    const ACCESSORS: [(&str, &str); 3] = [
+        ("fln_core", "<fln_core::expr::Expr>::node"),
+        ("fln_core", "<fln_core::level::Level>::node"),
+        ("fln_bignum", "<fln_bignum::nat::BigNat>::is_zero"),
+    ];
+    assert!(
+        ACCESSORS.iter().any(|(crate_name, item)| measured
+            .items
+            .get(*crate_name)
+            .is_some_and(|items| items.contains(*item))),
+        "the probe was built with optimization: none of the one-line accessors {ACCESSORS:?} \
+         is a symbol in it. The TCB inventory is measured at opt-level 0, so this run can neither \
+         check the disclosure nor regenerate it"
+    );
 
     let path = root.join(DISCLOSURE);
     let existing = std::fs::read_to_string(&path).unwrap_or_default();

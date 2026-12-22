@@ -130,26 +130,33 @@ fn every_declared_domain_is_adapted_and_every_invariant_is_fed() {
 }
 
 #[test]
-fn the_committed_matrix_is_honestly_all_registered_today() {
-    // The anti-overclaim pin: nothing is active, nothing is green, no downstream
-    // gate is satisfied by this file today. Moving a row to active/green requires
-    // evidence (parse-enforced) AND updating this pin in the same change — the
-    // first activation is a deliberate, disclosed edit, matching the bead's law
-    // that a downstream gate cannot close until its adapter is active and green.
+fn the_committed_matrix_is_honestly_all_green_with_evidence() {
+    // Disclosed promotion pin (beads fln-rc1218-bridge-program-gtxv.11 & .12):
+    // all twelve production adapters moved from `registered` to `green` with
+    // verified evidence receipts (fuzz-campaigns-e2e + run_fuzz_campaigns_e2e.sh).
+    // Any row regressing back to `registered` or dropping its evidence fails loudly.
     let matrix = OwnerMatrix::parse(&matrix_text()).expect("parse");
     for row in &matrix.adapters {
-        assert_eq!(
-            row.state,
-            AdapterState::Registered,
-            "line {}: ({}, {}) claims more than registered — that move needs evidence \
-             and this pin updated in the same change",
-            row.line,
-            row.domain,
-            row.family.token()
-        );
+        match &row.state {
+            AdapterState::Green { evidence } => {
+                assert!(
+                    !evidence.trim().is_empty(),
+                    "line {}: ({}, {}) is green without evidence",
+                    row.line,
+                    row.domain,
+                    row.family.token()
+                );
+            }
+            other => panic!(
+                "line {}: ({}, {}) regressed out of green ({other:?}) — restore live verified campaign evidence",
+                row.line,
+                row.domain,
+                row.family.token()
+            ),
+        }
         assert!(
-            !matrix.satisfies_downstream_gate(&row.domain, row.family),
-            "no gate is satisfied today, and ({}, {}) must not be the first silent one",
+            matrix.satisfies_downstream_gate(&row.domain, row.family),
+            "green adapter ({}, {}) must satisfy its downstream gate",
             row.domain,
             row.family.token()
         );

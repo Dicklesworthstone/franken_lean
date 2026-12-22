@@ -179,6 +179,11 @@ impl TempWs {
         let root = self.materialize().expect("materialize retained fixture");
         checks::run(&root).expect("guard runs")
     }
+
+    pub fn run_with_options(&self, options: &checks::RunOptions) -> RunOutcome {
+        let root = self.materialize().expect("materialize retained fixture");
+        checks::run_with_options(&root, options).expect("guard runs with options")
+    }
 }
 
 pub const BASE_GRAPH: &str = "\

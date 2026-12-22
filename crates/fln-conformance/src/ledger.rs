@@ -477,10 +477,10 @@ pub fn validate_oracle_backing_paths_exist(root: &Path) -> Result<(), Vec<Ledger
 /// exception cannot obscure why the original thirteen left it.
 pub const SOURCE_READ_ALLOWANCE_REASON: &str = "\
 Bead fln-parity-ledger-l2-pinned-source-qydn is repaired and the declared remainder is empty. \
-Eight option rows cite pin_option_defaults.rs and carry pin-option-defaults-v4.32.0; four \
-ctorInventory rows cite pin_ctor_inventory.rs and carry pin-ctor-inventory-v4.32.0; mixHash \
+Eight option rows cite pin_option_defaults.rs and carry pin-option-defaults-v4.36.0; four \
+ctorInventory rows cite pin_ctor_inventory.rs and carry pin-ctor-inventory-v4.36.0; mixHash \
 cites the binary-produced core_observables.txt fixture and carries its existing \
-core-observables-v4.32.0 tag. All thirteen now say pinned-binary. A future exception must \
+core-observables-v4.36.0 tag. All thirteen now say pinned-binary. A future exception must \
 name its own evidence and justification rather than inheriting this closed remainder.";
 
 /// Every way a row's level outruns the oracle that backs it, reported together and in file
@@ -604,11 +604,11 @@ pub const VALUE_PRODUCING_FRESHNESS_RUNS: [(&str, &str); 6] = [
         "crates/fln-hash/fixtures/blake3_vectors.txt",
     ),
     (
-        "core-ext-observables-v4.32.0",
+        "core-ext-observables-v4.36.0",
         "crates/fln-core/tests/pin_ext_observables.rs",
     ),
     (
-        "core-observables-v4.32.0",
+        "core-observables-v4.36.0",
         "crates/fln-conformance/fixtures/core_observables.txt",
     ),
     (
@@ -616,11 +616,11 @@ pub const VALUE_PRODUCING_FRESHNESS_RUNS: [(&str, &str); 6] = [
         "crates/fln-hash/fixtures/host_attestations.txt",
     ),
     (
-        "pin-ctor-inventory-v4.32.0",
+        "pin-ctor-inventory-v4.36.0",
         "crates/fln-conformance/tests/pin_ctor_inventory.rs",
     ),
     (
-        "pin-option-defaults-v4.32.0",
+        "pin-option-defaults-v4.36.0",
         "crates/fln-conformance/tests/pin_option_defaults.rs",
     ),
 ];
@@ -750,6 +750,55 @@ pub fn validate_value_producing_freshness_run_paths_exist(
                  in the change that moved the run."
             ),
         });
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Verify that every Lean-versioned freshness tag in the ledger matches the pinned
+/// Reference tag in `SUITE.lock` (e.g., `v4.36.0`; bead `fln-rc1218-bridge-program-gtxv.5`).
+///
+/// Non-Lean freshness tags (such as `blake3-official-vectors` or host attestation dates)
+/// carry no `-v4.` epoch suffix and are ignored. Any row carrying a stale Lean epoch tag
+/// (such as `-v4.32.0` after `SUITE.lock` moved to `v4.36.0`) fails closed.
+pub fn validate_freshness_matches_suite_lock_epoch(
+    ledger: &Ledger,
+    root: &Path,
+) -> Result<(), Vec<LedgerError>> {
+    let lock = std::fs::read_to_string(root.join("SUITE.lock")).map_err(|error| {
+        vec![LedgerError {
+            line: 0,
+            what: format!("cannot read SUITE.lock for epoch freshness check: {error}"),
+        }]
+    })?;
+    let (pin_tag, _commit) = crate::pin::reference_identity(&lock)
+        .map_err(|what| vec![LedgerError { line: 0, what }])?;
+    validate_freshness_matches_pin_tag(ledger, pin_tag)
+}
+
+/// Pure helper enforcing Lean-versioned freshness tags against an explicit pin tag.
+pub fn validate_freshness_matches_pin_tag(
+    ledger: &Ledger,
+    pin_tag: &str,
+) -> Result<(), Vec<LedgerError>> {
+    let mut errors = Vec::new();
+    for row in &ledger.rows {
+        if let Some(pos) = row.freshness.rfind("-v4.") {
+            let row_tag = &row.freshness[pos + 1..];
+            if row_tag != pin_tag {
+                errors.push(LedgerError {
+                    line: row.line,
+                    what: format!(
+                        "`{}` carries stale Lean epoch freshness tag `{}` (parsed `{row_tag}`), \
+                         which disagrees with pinned SUITE.lock tag `{pin_tag}`",
+                        row.symbol, row.freshness
+                    ),
+                });
+            }
+        }
     }
     if errors.is_empty() {
         Ok(())

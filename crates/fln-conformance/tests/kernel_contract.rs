@@ -1381,3 +1381,87 @@ fn ownership_evidence_semantic_probe() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn all_88_contract_rules_have_zero_stubs_and_live_executable_fixtures() {
+    let root = workspace_root();
+    let contract = fs::read_to_string(root.join("KERNEL_CONTRACT.md")).expect("contract exists");
+    let (rules, problems) = parse_rules(&contract);
+    assert!(
+        problems.is_empty(),
+        "malformed rule blocks:\n{}",
+        problems.join("\n")
+    );
+    assert_eq!(rules.len(), 88, "expected 88 normative KR-* rules");
+    let stub_rules: Vec<&str> = rules
+        .iter()
+        .filter(|r| r.stub_owner.is_some())
+        .map(|r| r.id.as_str())
+        .collect();
+    assert!(
+        stub_rules.is_empty(),
+        "KERNEL_CONTRACT.md must have zero stub owner bindings; found: {stub_rules:?}"
+    );
+    assert!(
+        !contract.contains("stub owner="),
+        "KERNEL_CONTRACT.md must have zero `stub owner=` occurrences"
+    );
+
+    let registration_findings =
+        fln_conformance::kernel_contract_fixtures::verify_contract_registration(&contract);
+    assert!(
+        registration_findings.is_empty(),
+        "contract registration mismatch:\n{}",
+        registration_findings.join("\n")
+    );
+
+    let evals = fln_conformance::kernel_contract_fixtures::run_all_rule_fixtures(None)
+        .expect("all 88 KR-* fixture pairs execute");
+    assert_eq!(
+        evals.len(),
+        176,
+        "expected 176 fixture evaluations (88 rules x positive/negative)"
+    );
+    let failures: Vec<String> = evals
+        .iter()
+        .filter(|ev| !ev.in_process_match)
+        .map(|ev| {
+            format!(
+                "{} [{}]: expected={:?}, k1={:?}, checker={:?}",
+                ev.rule_id, ev.fixture_kind, ev.expected, ev.k1_verdict, ev.checker_verdict
+            )
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} live KR-* fixture failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn five_planted_mutants_across_rule_families_are_killed_loudly() {
+    let pairs = fln_conformance::kernel_contract_fixtures::all_rule_fixtures();
+    assert_eq!(pairs.len(), 88, "all 88 rules must be registered");
+    let reports = fln_conformance::kernel_contract_fixtures::run_planted_mutant_suite(&pairs);
+    assert_eq!(
+        reports.len(),
+        5,
+        "expected 5 planted mutants across rule families"
+    );
+    for rep in &reports {
+        assert!(
+            rep.baseline_passed,
+            "unmutated baseline failed for {}: {}",
+            rep.mutant.id(),
+            rep.detail
+        );
+        assert!(
+            rep.killed,
+            "planted mutant {} SURVIVED instead of being killed loudly: {}",
+            rep.mutant.id(),
+            rep.detail
+        );
+    }
+}

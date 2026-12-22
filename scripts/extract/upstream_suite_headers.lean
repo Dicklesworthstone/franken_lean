@@ -3,7 +3,7 @@ upstream_suite_headers.lean: print the pinned frontend's parsed header for each 
 (bead fln-upstream-suite-scoreboard-n04o). The upstream-suite scoreboard derives each
 file's stratum from these rows, never from a regular expression over the source.
 
-    T=~/.elan/toolchains/leanprover--lean4---v4.32.0
+    T=~/.elan/toolchains/leanprover--lean4---v4.36.0
     $T/bin/lean --run scripts/extract/upstream_suite_headers.lean FILE.lean...
 
 Each file prints one row, `HEADER <file>\t<kind>\t<imports, comma-separated>`. `kind` is

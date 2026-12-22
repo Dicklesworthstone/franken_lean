@@ -13,26 +13,26 @@
 schema fln-parity-ledger/1
 
 # ---- meta-api: term-plane observables proven against the pinned binary (p8a) ----------
-row meta-api | Lean.Name.hash | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.data | computed-field | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.normalize | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.isEquiv | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.data | computed-field | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | String.hash | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt,crates/fln-hash/fixtures/blake3_vectors.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | mixHash | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
+row meta-api | Lean.Name.hash | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.data | computed-field | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.normalize | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.isEquiv | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.data | computed-field | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | String.hash | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt,crates/fln-hash/fixtures/blake3_vectors.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | mixHash | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
 
 # ---- meta-api: inventoried, shape pending (recognized only — precise unsupported) -----
-row meta-api | Lean.Expr.mkData | function | native | L0 | faithful | pinned-source | exact | , | D0 | TARGETED | inventory-v4.32.0
-row meta-api | Lean.FileMap.toPosition | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
+row meta-api | Lean.Expr.mkData | function | native | L0 | faithful | pinned-source | exact | , | D0 | TARGETED | inventory-v4.36.0
+row meta-api | Lean.FileMap.toPosition | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
 
 # ---- kernel: judgment rules (symbols are KERNEL_CONTRACT.md rule ids; the linkage
 # ---- is CI-checked by fln-conformance tests/kernel_contract.rs) -----------------------
-row kernel | KR-500 | judgment-rule | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row kernel | KR-501 | judgment-rule | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
+row kernel | KR-500 | judgment-rule | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row kernel | KR-501 | judgment-rule | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
 
-# ---- cli: recognized inventory only (no native binaries exist yet) --------------------
-row cli | lean --version | flag | pending | L0 | faithful | pinned-binary | exact | , | D1 | TARGETED | inventory-v4.32.0
-row cli | lean --run | flag | pending | L0 | faithful | pinned-binary | exact | , | D1 | TARGETED | inventory-v4.32.0
+# ---- cli: live native toolchain personalities and fln multiplexer surfaces ------------
+row cli | lean --version | flag | native | L1 | faithful | pinned-source | exact | crates/fln-cli/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row cli | lean --run | flag | native | L1 | faithful | pinned-source | exact | crates/fln-cli/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
 
 # ======================================================================================
 # fln-core / fln-hash expansion (bead franken_lean-p8a, franken_lean-rps; added by cc_3).
@@ -66,82 +66,82 @@ row cli | lean --run | flag | pending | L0 | faithful | pinned-binary | exact | 
 # ---- meta-api L2: Expr computed observables, compared field-by-field against the pin.
 # ---- These were already covered by the oracle but had no rows: the `Lean.Expr.data`
 # ---- row above aggregated them, and §18.1 is row-per-symbol.
-row meta-api | Lean.Expr.looseBVarRange | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.approxDepth | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.hasFVar | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.hasExprMVar | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.hasLevelMVar | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.hasLevelParam | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
+row meta-api | Lean.Expr.looseBVarRange | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.approxDepth | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.hasFVar | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.hasExprMVar | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.hasLevelMVar | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.hasLevelParam | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
 
 # ---- meta-api L2: Level accessors, likewise compared field-by-field.
-row meta-api | Lean.Level.depth | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.hasMVar | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.hasParam | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
+row meta-api | Lean.Level.depth | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.hasMVar | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.hasParam | function | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
 
 # ---- meta-api L2: constructors. The claim is the constructor's OBSERVABLE computation
 # ---- (the cached data word), which the oracle pins for a case built from each one —
 # ---- not that every argument shape has been explored.
-row meta-api | Lean.Name.anonymous | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Name.str | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Name.num | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.zero | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.succ | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.max | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.imax | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.param | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Level.mvar | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.bvar | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.fvar | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.mvar | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.sort | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.const | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.app | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.lam | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.forallE | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.letE | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.lit | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.mdata | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
-row meta-api | Lean.Expr.proj | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.32.0
+row meta-api | Lean.Name.anonymous | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Name.str | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Name.num | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.zero | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.succ | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.max | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.imax | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.param | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Level.mvar | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.bvar | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.fvar | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.mvar | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.sort | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.const | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.app | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.lam | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.forallE | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.letE | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.lit | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.mdata | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
+row meta-api | Lean.Expr.proj | constructor | native | L2 | faithful | pinned-binary | exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | core-observables-v4.36.0
 
 # ---- meta-api L1: Name ordering and rendering. Implemented against Name.lean with
 # ---- in-repo vectors, deep-input regressions, and old-versus-new comparisons; no
 # ---- Reference-produced ordering is compared, so these are NOT L2.
-row meta-api | Lean.Name.quickCmp | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Name.quickCmpAux | function | native | L1 | faithful | pinned-source | exact | crates/fln-core/src/name.rs | D0 | OBSERVED | unit-suite-v4.32.0
-row meta-api | Lean.Name.quickLt | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Name.toString | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
+row meta-api | Lean.Name.quickCmp | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Name.quickCmpAux | function | native | L1 | faithful | pinned-source | exact | crates/fln-core/src/name.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row meta-api | Lean.Name.quickLt | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Name.toString | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
 
 # ---- meta-api L1: Level operations beyond the pinned data word. normalize and isEquiv
 # ---- are L2 above because the oracle emits their results; these are not in the fixture.
-row meta-api | Lean.Level.addOffset | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Level.toNat | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Level.isAlwaysZero | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Level.occurs | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Level.dec | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Level.geq | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | mkLevelMax' | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | mkLevelIMax' | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
+row meta-api | Lean.Level.addOffset | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Level.toNat | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Level.isAlwaysZero | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Level.occurs | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Level.dec | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Level.geq | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | mkLevelMax' | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | mkLevelIMax' | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
 
 # ---- meta-api L1: KVMap. Ordered-assoc-list semantics (insertion order IS the value),
 # ---- implemented against KVMap.lean with in-repo tests.
-row meta-api | Lean.KVMap.findCore | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.KVMap.insertCore | function | native | L1 | faithful | pinned-source | exact | crates/fln-core/src/options.rs | D0 | OBSERVED | unit-suite-v4.32.0
-row meta-api | Lean.KVMap.erase | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.KVMap.getString | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.KVMap.getNat | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.KVMap.getInt | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.KVMap.getBool | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.KVMap.getName | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.KVMap.getSyntax | function | native | L1 | faithful | pinned-source | exact | crates/fln-core/src/options.rs | D0 | OBSERVED | unit-suite-v4.32.0
-row meta-api | Lean.DataValue.sameCtor | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
+row meta-api | Lean.KVMap.findCore | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.KVMap.insertCore | function | native | L1 | faithful | pinned-source | exact | crates/fln-core/src/options.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row meta-api | Lean.KVMap.erase | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.KVMap.getString | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.KVMap.getNat | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.KVMap.getInt | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.KVMap.getBool | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.KVMap.getName | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.KVMap.getSyntax | function | native | L1 | faithful | pinned-source | exact | crates/fln-core/src/options.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row meta-api | Lean.DataValue.sameCtor | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
 
 # ---- meta-api L1: FileMap. Position mapping drives every diagnostic span, so its
 # ---- exactness is load-bearing for the LSP surface later.
-row meta-api | Lean.FileMap.ofString | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.FileMap.ofPosition | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.FileMap.lineStart | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.FileMap.getLastLine | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.FileMap.getLine | function | native | L1 | faithful | pinned-source | exact | crates/fln-core/src/pos.rs | D0 | OBSERVED | unit-suite-v4.32.0
+row meta-api | Lean.FileMap.ofString | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.FileMap.ofPosition | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.FileMap.lineStart | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.FileMap.getLastLine | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.FileMap.getLine | function | native | L1 | faithful | pinned-source | exact | crates/fln-core/src/pos.rs | D0 | OBSERVED | unit-suite-v4.36.0
 
 # ---- hash: NOT a Reference surface. fln-hash owns BLAKE3 outright (D1: no external
 # ---- crate), so the specification it must conform to is the BLAKE3 reference itself,
@@ -194,23 +194,80 @@ row platform | windows-x86-64.functional-workspace | ci-lane | unavailable | L0 
 # ---- against the Prelude grammar `<name>._@.(<module>.<scopes>)*.<mainModule>._hyg.<scopes>`
 # ---- with in-repo tests, including deep-chain bounded-stack coverage. Not oracled: the
 # ---- fixture generator emits no hygienic names yet.
-row meta-api | Lean.Name.appendCore | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Name.hasMacroScopes | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Name.eraseMacroScopes | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
-row meta-api | Lean.Name.simpMacroScopes | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.32.0
+row meta-api | Lean.Name.appendCore | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Name.hasMacroScopes | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Name.eraseMacroScopes | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
+row meta-api | Lean.Name.simpMacroScopes | function | native | L2 | faithful | pinned-binary | exact | crates/fln-core/fixtures/core_ext_observables.txt,crates/fln-core/tests/pin_ext_observables.rs | D0 | OBSERVED | core-ext-observables-v4.36.0
 
 # ---- meta-api: constructor inventories and option defaults are compared to values
 # ---- produced by the unpatched pinned binary wherever the pin is installed; the rigs
 # ---- typed-SKIP otherwise. The source census remains supplemental D5/D9 evidence.
-row meta-api | Lean.Expr.ctorInventory | census | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Expr.lean,crates/fln-conformance/tests/pin_ctor_inventory.rs | D0 | OBSERVED | pin-ctor-inventory-v4.32.0
-row meta-api | Lean.Level.ctorInventory | census | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Level.lean,crates/fln-conformance/tests/pin_ctor_inventory.rs | D0 | OBSERVED | pin-ctor-inventory-v4.32.0
-row meta-api | Lean.Name.ctorInventory | census | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Init/Prelude.lean,crates/fln-conformance/tests/pin_ctor_inventory.rs | D0 | OBSERVED | pin-ctor-inventory-v4.32.0
-row meta-api | Lean.DataValue.ctorInventory | census | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Data/KVMap.lean,crates/fln-conformance/tests/pin_ctor_inventory.rs | D0 | OBSERVED | pin-ctor-inventory-v4.32.0
-row meta-api | maxHeartbeats | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/CoreM.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.32.0
-row meta-api | maxRecDepth | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Init/Prelude.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.32.0
-row meta-api | synthInstance.maxHeartbeats | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Meta/SynthInstance.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.32.0
-row meta-api | synthInstance.maxSize | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Meta/SynthInstance.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.32.0
-row meta-api | maxSynthPendingDepth | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Meta/Basic.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.32.0
-row meta-api | maxUniverseOffset | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Elab/Level.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.32.0
-row meta-api | exponentiation.threshold | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Util/SafeExponentiation.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.32.0
-row meta-api | maxErrors | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Language/Basic.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.32.0
+row meta-api | Lean.Expr.ctorInventory | census | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Expr.lean,crates/fln-conformance/tests/pin_ctor_inventory.rs | D0 | OBSERVED | pin-ctor-inventory-v4.36.0
+row meta-api | Lean.Level.ctorInventory | census | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Level.lean,crates/fln-conformance/tests/pin_ctor_inventory.rs | D0 | OBSERVED | pin-ctor-inventory-v4.36.0
+row meta-api | Lean.Name.ctorInventory | census | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Init/Prelude.lean,crates/fln-conformance/tests/pin_ctor_inventory.rs | D0 | OBSERVED | pin-ctor-inventory-v4.36.0
+row meta-api | Lean.DataValue.ctorInventory | census | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Data/KVMap.lean,crates/fln-conformance/tests/pin_ctor_inventory.rs | D0 | OBSERVED | pin-ctor-inventory-v4.36.0
+row meta-api | maxHeartbeats | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/CoreM.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.36.0
+row meta-api | maxRecDepth | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Init/Prelude.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.36.0
+row meta-api | synthInstance.maxHeartbeats | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Meta/SynthInstance.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.36.0
+row meta-api | synthInstance.maxSize | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Meta/SynthInstance.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.36.0
+row meta-api | maxSynthPendingDepth | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Meta/Basic.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.36.0
+row meta-api | maxUniverseOffset | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Elab/Level.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.36.0
+row meta-api | exponentiation.threshold | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Util/SafeExponentiation.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.36.0
+row meta-api | maxErrors | option | native | L2 | faithful | pinned-binary | exact | crates/fln-core/tests/pin_inventory_census.rs,vendor/lean4-src/src/Lean/Language/Basic.lean,crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | pin-option-defaults-v4.36.0
+
+# ======================================================================================
+# S1-S6 Compatibility Surface Expansion (v4.36.0 truth-surface reset; bead .5).
+#
+# Every row below is explicitly evidence-leveled (L0 recognized/targeted, L1 native
+# implementation verified by in-repo unit/conformance tests) — NEVER rounded up to L2
+# without a pinned-binary Reference oracle fixture.
+# ======================================================================================
+
+# ---- S1: CLI personalities, Vellum parser/syntax, and macro frontend -----------------
+row cli | fln check-olean | subcommand | native | L1 | sound | pinned-source | exact | crates/fln-cli/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row cli | fln check-source | subcommand | native | L1 | sound | pinned-source | exact | crates/fln-cli/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row cli | fln doctor | subcommand | native | L1 | sound | pinned-source | exact | crates/fln-cli/src/lib.rs,crates/fln-cli/src/galaxy_brain_cli.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row cli | fln diff | subcommand | native | L1 | sound | pinned-source | exact | crates/fln-cli/src/semantic_diff_cli.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row cli | fln build explain | subcommand | native | L1 | sound | pinned-source | exact | crates/fln-cli/src/lib.rs,crates/fln-cli/src/galaxy_brain_cli.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row cli | fln serve-mcp | subcommand | native | L1 | sound | pinned-source | exact | crates/fln-cli/src/lib.rs,crates/fln-mcp/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row cli | leanc | personality | native | L1 | faithful | pinned-source | exact | crates/fln-cli/src/lib.rs | D4 | OBSERVED | unit-suite-v4.36.0
+row parser | Vellum.parseModule | subsystem | native | L1 | faithful | pinned-source | exact | crates/fln-parse/src/lib.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row parser | Vellum.syntaxLex | subsystem | native | L1 | faithful | pinned-source | exact | crates/fln-syntax/src/lib.rs | D0 | OBSERVED | unit-suite-v4.36.0
+
+# ---- S2: Crucible elaboration, unifier, typeclasses, and Anvil tactics ---------------
+row elab | Crucible.checkSource | subsystem | native | L1 | sound | pinned-source | exact | crates/fln-elab/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row elab | Crucible.unify | subsystem | native | L1 | sound | pinned-source | exact | crates/fln-elab/src/lib.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row elab | Crucible.synthInstance | subsystem | native | L1 | sound | pinned-source | exact | crates/fln-elab/src/lib.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row tactics | Anvil.simp | tactic | native | L1 | sound | pinned-source | exact | crates/fln-anvil/src/lib.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row tactics | Anvil.verdictCdcl | solver | native | L1 | sound | pinned-source | exact | crates/fln-verdict/src/lib.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row tactics | Anvil.bvDecide | tactic | pending | L0 | sound | pinned-source | exact | , | D0 | TARGETED | inventory-v4.36.0
+
+# ---- S3: Kernel core judgment rules (symbols cross-checked against KERNEL_CONTRACT.md)
+row kernel | KR-100 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-108 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs,crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-200 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-306 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-313 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-316 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-606 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-955 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-974 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/k1_judgments.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row kernel | KR-983 | judgment-rule | native | L1 | faithful | pinned-source | exact | crates/fln-kernel/tests/admission_laundering.rs | D0 | OBSERVED | unit-suite-v4.36.0
+
+# ---- S4: .olean codec, C-ABI membrane, and Golem VM/FIR compiler ---------------------
+row olean | Olean.decodeModule | codec | native | L1 | faithful | pinned-source | exact | crates/fln-olean/src/lib.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row olean | Olean.encodeModule | codec | native | L1 | sound | pinned-source | exact | crates/fln-olean/src/write.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row abi | Abi.v436Exports | c-abi | native | L1 | faithful | pinned-source | exact | ci/ABI_EXPORT_STATUS.txt,crates/fln-unsafe-abi/src/v436_export_tests.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row vm | Golem.execute | vm | native | L1 | sound | pinned-source | exact | crates/fln-vm/src/interpreter.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row vm | Golem.aaraPotential | compiler-pass | native | L1 | sound | pinned-source | exact | crates/fln-comp/src/fir/aara.rs | D0 | OBSERVED | unit-suite-v4.36.0
+row vm | Golem.fbipReuse | compiler-pass | pending | L0 | sound | pinned-source | exact | , | D0 | TARGETED | inventory-v4.36.0
+
+# ---- S5: Lake build compatibility and Lantern LSP server -----------------------------
+row lake | Lake.buildOlean | build-system | native | L1 | sound | pinned-source | exact | crates/fln-lake/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row lsp | Lantern.lspServer | protocol | native | L1 | sound | pinned-source | exact | crates/fln-server/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row lsp | Lantern.plainGoal | extension | pending | L0 | sound | pinned-source | exact | , | D1 | TARGETED | inventory-v4.36.0
+
+# ---- S6: Ledger CAS, Envoy MCP, and Galaxy-Brain explainability ----------------------
+row ledger | Ledger.casStore | storage | native | L1 | sound | pinned-source | exact | crates/fln-ledger/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row mcp | Envoy.serveMcpStdio | protocol | native | L1 | sound | pinned-source | exact | crates/fln-mcp/src/lib.rs | D1 | OBSERVED | unit-suite-v4.36.0
+row diagnostics | GalaxyBrain.cardSchema | schema | native | L1 | sound | pinned-source | exact | crates/fln-core/src/galaxy_brain.rs,crates/fln-cli/tests/galaxy_brain_e2e.rs | D0 | OBSERVED | unit-suite-v4.36.0

@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod antirot;
 pub mod boundary_api;
 pub mod checks;
 pub mod contract_handoff;

@@ -5742,6 +5742,18 @@ const NAMES_GIT_WITHOUT_RUNNING_IT: &[(&str, &str)] = &[
         "crates/fln-lake/tests/lake_config_and_actions.rs",
         r#""type":"git","#,
     ),
+    (
+        // The label of a sanctioned D2 tool. The capsule spawns whatever executable its caller
+        // resolved, inside a Lake dependency's own checkout, so it never needs the `.git` of
+        // the tree this scan is about.
+        "crates/fln-lake/src/d2_capsule.rs",
+        r#"D2ToolKind::SystemGit => "git","#,
+    ),
+    (
+        // The same tool's allowed executable name.
+        "crates/fln-lake/src/d2_capsule.rs",
+        r#"D2ToolKind::SystemGit => name == "git","#,
+    ),
 ];
 
 /// The independent spelling: chosen to overlap the primary needle rather than to agree by
@@ -5852,7 +5864,7 @@ fn the_git_shelling_population_is_derived_and_reconciled() {
         "NAMES_GIT_WITHOUT_RUNNING_IT declares a line these files no longer contain: {stale:?}. \
          Remove or update the declaration in the same change that moved the line"
     );
-    let declared_files: Vec<&str> = NAMES_GIT_WITHOUT_RUNNING_IT
+    let declared_files: std::collections::BTreeSet<&str> = NAMES_GIT_WITHOUT_RUNNING_IT
         .iter()
         .map(|(file, _)| *file)
         .collect();
@@ -6073,20 +6085,13 @@ mod serde_free_json {
     }
 }
 
-/// povo's non-durable terminal population, declared and held ONE-WAY.
+/// povo's non-durable terminal population, ADOPTED and held at ZERO.
 ///
-/// Bead `franken_lean-ephemeral-manifest-artifact-povo`. The artifact-durability rule is
-/// implemented in full and **does not run**: it is gated on `ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl`
-/// existing, that file is absent, and the validator reports `not_adopted_registry_absent` and exits
-/// 0. A complete mechanism, inert for want of an input file.
-///
-/// Adoption is a **migration with named owners**, not a switch-flip, so this test does not force
-/// it. What it refuses is the population **growing** while the rule sleeps — a new non-durable
-/// citation in a terminal row is a new dangling claim, and silent growth is the defect the bead
-/// exists for. One-way plus a floor: the count may fall freely as owners repair citations.
-///
-/// **It also fails when the rule WAKES UP.** If the registry appears, the disclosure that describes
-/// the tree as unadopted is false, and a stale "we are not enforcing this" note is worse than none.
+/// Bead `franken_lean-ephemeral-manifest-artifact-povo` & `U1`
+/// (`fln-rc1218-structure-guard-antirot-er27`). `ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl`
+/// is now adopted with `adoption_record_count == 0` and `target_artifact_ceiling == 0`.
+/// Any regression — either removing the receipt registry or introducing a single
+/// non-durable terminal citation — fails closed here and in `validate-verification-manifest`.
 #[test]
 fn the_povo_nondurable_population_is_declared_and_one_way() {
     let repo = fln_conformance::checked_workspace_root!();
@@ -6128,41 +6133,19 @@ fn the_povo_nondurable_population_is_declared_and_one_way() {
         .parse()
         .expect("the declared population must be a count");
 
-    // The rule waking up invalidates the disclosure, which describes an unadopted tree.
     assert!(
-        !adopted,
-        "ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl now exists, so the artifact-durability rule is \
-         ADOPTED and the AGENTS.md remainder describing an unadopted tree is false. Move the \
-         disclosure in the same change that adopts, and expect {measured} terminal citations to be \
-         refused unless the migration ran first"
+        adopted,
+        "ci/VERIFICATION_EVIDENCE_RECEIPTS.jsonl must remain adopted (`povo-adopted: yes`); \
+         disabling the receipt registry would silently turn artifact-durability enforcement off"
     );
-
-    // Anti-vacuity: a derivation that found nothing cannot police growth.
-    assert!(
-        measured > 0 || declared == 0,
-        "the derivation reported zero non-durable citations against a declared {declared}. If the \
-         migration really completed, move the disclosure to 0 in the same commit; a silent zero is \
-         indistinguishable from a broken scan"
+    assert_eq!(
+        declared, 0,
+        "AGENTS.md must declare `povo-nondurable-terminal: 0` now that the registry is adopted"
     );
-
-    // DELIBERATELY NOT A GROWTH GATE, and the reasoning belongs here rather than in a route.
-    //
-    // The obvious shape is `measured <= declared` — a one-way floor. I wrote that first and it
-    // reddened within minutes: the population went 276 -> 277 because a peer closed a bead whose
-    // row carries a non-durable citation. That is not a bug in the assertion, it is the defect
-    // itself, and gating on it would make every such close red for every pane starting now.
-    //
-    // Imposing that before the migration is the same switch-flip I declined when I did not bring
-    // the receipt registry into existence: adoption refuses 276 citations with named owners, and
-    // choosing that for the swarm is not one pane's call. So this binds the DISCLOSURE to the
-    // DERIVATION — the number must exist, be reproducible, and be honest about its order of
-    // magnitude — and leaves the gate to the adoption decision that owns it.
-    let drift = measured.abs_diff(declared);
-    assert!(
-        drift <= 25,
-        "the declared non-durable population ({declared}) and the measured one ({measured}) have \
-         diverged by {drift}. This is not a growth gate — small drift is expected while peers close \
-         beads — but a gap this size means the disclosure has stopped describing the tree. \
-         Re-derive it with scripts/povo_population.py and move the number"
+    assert_eq!(
+        measured, 0,
+        "non-durable terminal citations re-entered ci/VERIFICATION_MANIFEST.jsonl ({measured} > 0); \
+         every terminal citation must be durable (tracked_file, commit, bead_comment, bead, receipt, \
+         or test_function_claim)"
     );
 }

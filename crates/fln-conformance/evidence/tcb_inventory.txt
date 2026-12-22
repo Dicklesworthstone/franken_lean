@@ -10,12 +10,12 @@
 # crates/fln-kernel/src does not count. Raising it is a reviewed decision.
 schema fln.tcb-inventory/2
 root fln_kernel::check
-crate fln_bignum items=85
-crate fln_core items=164
-crate fln_env items=87
-crate fln_hash items=64
-crate fln_kernel items=293
-total items=693 adjacent-items=400
+crate fln_bignum items=89
+crate fln_core items=189
+crate fln_env items=121
+crate fln_hash items=83
+crate fln_kernel items=318
+total items=800 adjacent-items=482
 budget adjacent-items<=400
 item fln_bignum <fln_bignum::nat::BigNat as core::clone::Clone>::clone
 item fln_bignum <fln_bignum::nat::BigNat as core::cmp::Ord>::cmp
@@ -85,10 +85,13 @@ item fln_bignum fln_bignum::nat::karatsuba_mul_balanced
 item fln_bignum fln_bignum::nat::karatsuba_mul_limbs
 item fln_bignum fln_bignum::nat::knuth_div_rem_limbs
 item fln_bignum fln_bignum::nat::land_limbs
+item fln_bignum fln_bignum::nat::lehmer_gcd_limbs
+item fln_bignum fln_bignum::nat::lehmer_linear_combine
 item fln_bignum fln_bignum::nat::lor_limbs
 item fln_bignum fln_bignum::nat::lxor_limbs
 item fln_bignum fln_bignum::nat::mul_algorithm
 item fln_bignum fln_bignum::nat::mul_limbs
+item fln_bignum fln_bignum::nat::mul_u64_limbs
 item fln_bignum fln_bignum::nat::normalize
 item fln_bignum fln_bignum::nat::normalized_len
 item fln_bignum fln_bignum::nat::normalized_slice
@@ -96,12 +99,14 @@ item fln_bignum fln_bignum::nat::schoolbook_mul_limbs
 item fln_bignum fln_bignum::nat::shift_left_bits
 item fln_bignum fln_bignum::nat::shift_right_bits
 item fln_bignum fln_bignum::nat::shr_limbs
+item fln_bignum fln_bignum::nat::shr_to_u64
 item fln_bignum fln_bignum::nat::split_three
 item fln_bignum fln_bignum::nat::sub_in_place
 item fln_bignum fln_bignum::nat::sub_limbs
 item fln_bignum fln_bignum::nat::toom3_mul_balanced
 item fln_bignum fln_bignum::nat::toom3_mul_limbs
 item fln_bignum fln_bignum::nat::trailing_zero_bits_limbs
+item fln_core <fln_core::arena::ConversionWitnessLog>::push
 item fln_core <fln_core::diag::ErrorValue as core::fmt::Debug>::fmt
 item fln_core <fln_core::diag::ResourceReason as core::fmt::Debug>::fmt
 item fln_core <fln_core::diag::StructuralUnit as core::fmt::Debug>::fmt
@@ -112,6 +117,7 @@ item fln_core <fln_core::expr::BinderInfo as core::fmt::Debug>::fmt
 item fln_core <fln_core::expr::BinderInfo>::to_u64
 item fln_core <fln_core::expr::Expr as core::clone::Clone>::clone
 item fln_core <fln_core::expr::Expr as core::cmp::PartialEq>::eq
+item fln_core <fln_core::expr::Expr as core::hash::Hash>::hash
 item fln_core <fln_core::expr::Expr as core::ops::drop::Drop>::drop
 item fln_core <fln_core::expr::Expr>::abstract_fvar
 item fln_core <fln_core::expr::Expr>::allocation_identity
@@ -120,6 +126,7 @@ item fln_core <fln_core::expr::Expr>::binder_data
 item fln_core <fln_core::expr::Expr>::bvar
 item fln_core <fln_core::expr::Expr>::const_
 item fln_core <fln_core::expr::Expr>::data
+item fln_core <fln_core::expr::Expr>::expr_eq_impl
 item fln_core <fln_core::expr::Expr>::forall_e
 item fln_core <fln_core::expr::Expr>::fvar
 item fln_core <fln_core::expr::Expr>::has_expr_mvar
@@ -128,6 +135,7 @@ item fln_core <fln_core::expr::Expr>::has_level_mvar
 item fln_core <fln_core::expr::Expr>::has_level_param
 item fln_core <fln_core::expr::Expr>::has_loose_bvar
 item fln_core <fln_core::expr::Expr>::has_loose_bvars
+item fln_core <fln_core::expr::Expr>::is_alpha_equiv
 item fln_core <fln_core::expr::Expr>::lam
 item fln_core <fln_core::expr::Expr>::let_e
 item fln_core <fln_core::expr::Expr>::lift_loose
@@ -139,9 +147,8 @@ item fln_core <fln_core::expr::Expr>::node_arc
 item fln_core <fln_core::expr::Expr>::proj
 item fln_core <fln_core::expr::Expr>::sort
 item fln_core <fln_core::expr::Expr>::subst_loose
-item fln_core <fln_core::expr::Expr>::take_node_for_drop
+item fln_core <fln_core::expr::Expr>::take_inner_for_drop
 item fln_core <fln_core::expr::Expr>::with
-item fln_core <fln_core::expr::ExprData as core::clone::Clone>::clone
 item fln_core <fln_core::expr::ExprData as core::cmp::PartialEq>::eq
 item fln_core <fln_core::expr::ExprData>::approx_depth
 item fln_core <fln_core::expr::ExprData>::approx_depth_u32
@@ -157,6 +164,12 @@ item fln_core <fln_core::expr::FVarId as core::clone::Clone>::clone
 item fln_core <fln_core::expr::FVarId as core::cmp::PartialEq>::eq
 item fln_core <fln_core::expr::FVarId as core::hash::Hash>::hash
 item fln_core <fln_core::expr::FVarId>::hash
+item fln_core <fln_core::expr::FastLocalHasher as core::default::Default>::default
+item fln_core <fln_core::expr::FastLocalHasher as core::hash::Hasher>::finish
+item fln_core <fln_core::expr::FastLocalHasher as core::hash::Hasher>::write_u32
+item fln_core <fln_core::expr::FastLocalHasher as core::hash::Hasher>::write_u64
+item fln_core <fln_core::expr::FastLocalHasher as core::hash::Hasher>::write_usize
+item fln_core <fln_core::expr::FastLocalHasher>::mix
 item fln_core <fln_core::expr::Literal as core::cmp::PartialEq>::eq
 item fln_core <fln_core::expr::Literal>::hash
 item fln_core <fln_core::expr::MVarId as core::cmp::PartialEq>::eq
@@ -176,6 +189,7 @@ item fln_core <fln_core::level::Level>::acc_max
 item fln_core <fln_core::level::Level>::add_offset
 item fln_core <fln_core::level::Level>::append_normed_max_args
 item fln_core <fln_core::level::Level>::ctor_rank
+item fln_core <fln_core::level::Level>::data
 item fln_core <fln_core::level::Level>::finish_max_normalize
 item fln_core <fln_core::level::Level>::get_level_offset
 item fln_core <fln_core::level::Level>::get_offset
@@ -209,12 +223,12 @@ item fln_core <fln_core::level::Level>::raw_max_leaves
 item fln_core <fln_core::level::Level>::skip_explicit
 item fln_core <fln_core::level::Level>::subsumes
 item fln_core <fln_core::level::Level>::succ
-item fln_core <fln_core::level::Level>::take_node_for_drop
+item fln_core <fln_core::level::Level>::take_inner_for_drop
 item fln_core <fln_core::level::Level>::try_kernel_imax
 item fln_core <fln_core::level::Level>::try_smart_max
 item fln_core <fln_core::level::Level>::view
+item fln_core <fln_core::level::Level>::with
 item fln_core <fln_core::level::Level>::zero
-item fln_core <fln_core::level::LevelData as core::clone::Clone>::clone
 item fln_core <fln_core::level::LevelData as core::cmp::PartialEq>::eq
 item fln_core <fln_core::level::LevelData>::depth
 item fln_core <fln_core::level::LevelData>::has_mvar
@@ -230,15 +244,16 @@ item fln_core <fln_core::name::Name as core::fmt::Debug>::fmt
 item fln_core <fln_core::name::Name as core::hash::Hash>::hash
 item fln_core <fln_core::name::Name as core::ops::drop::Drop>::drop
 item fln_core <fln_core::name::Name>::anonymous
+item fln_core <fln_core::name::Name>::cmp_deferred
 item fln_core <fln_core::name::Name>::component_overflowed
 item fln_core <fln_core::name::Name>::hash
 item fln_core <fln_core::name::Name>::is_anonymous
 item fln_core <fln_core::name::Name>::leaf_view
 item fln_core <fln_core::name::Name>::num
 item fln_core <fln_core::name::Name>::parent
+item fln_core <fln_core::name::Name>::parent_ref
 item fln_core <fln_core::name::Name>::str
 item fln_core <fln_core::name::Name>::to_display_string
-item fln_core <fln_core::name::Repr as core::clone::Clone>::clone
 item fln_core <fln_core::options::DataValue as core::clone::Clone>::clone
 item fln_core <fln_core::options::DataValue as core::cmp::PartialEq>::eq
 item fln_core <fln_core::options::KVMap as core::clone::Clone>::clone
@@ -261,12 +276,31 @@ item fln_core <fln_core::outcome::Outcome>::map_complete
 item fln_core <fln_core::outcome::Outcome>::non_answer_for
 item fln_core <fln_core::outcome::ResourceUsage as core::fmt::Debug>::fmt
 item fln_core <fln_core::outcome::ResourceUsage>::is_genuine_exhaustion
+item fln_core fln_core::arena::encoded_step_bytes
+item fln_core fln_core::expr::drop_unique_expr_node
+item fln_core fln_core::expr::drop_unique_expr_node_branching
+item fln_core fln_core::expr::drop_unique_expr_node_branching_impl
+item fln_core fln_core::expr::drop_unique_expr_node_branching_one
 item fln_core fln_core::expr::lifted_child
 item fln_core fln_core::expr::list_level_hash
 item fln_core fln_core::lean_hash::mix_hash
 item fln_core fln_core::lean_hash::murmur_hash_64a
 item fln_core fln_core::lean_hash::string_hash
+item fln_core fln_core::level::drop_unique_level_node
+item fln_core fln_core::name::drop_unique_name_tail
+item fln_core fln_core::term_ops::brief_expr
+item fln_core fln_core::term_ops::brief_level
+item fln_core fln_core::term_ops::first_divergence
+item fln_core fln_core::term_ops::first_divergence::level_shape
+item fln_core fln_core::term_ops::first_divergence::level_shape_fuel
+item fln_core fln_core::term_ops::first_divergence::levels_diff
+item fln_core fln_core::term_ops::node_kind_name
 item fln_env <fln_core::name::Name as fln_env::pmap::PKey>::key_hash
+item fln_env <fln_env::base_layer::BaseLayerOverlay>::const_cell
+item fln_env <fln_env::base_layer::BaseLayerOverlay>::contains
+item fln_env <fln_env::base_layer::BaseLayerOverlay>::find
+item fln_env <fln_env::base_layer::BaseLayerOverlay>::lookup_slot
+item fln_env <fln_env::base_layer::BaseLayerOverlay>::slot_arc
 item fln_env <fln_env::constants::AxiomVal as core::clone::Clone>::clone
 item fln_env <fln_env::constants::ConstantInfo as core::clone::Clone>::clone
 item fln_env <fln_env::constants::ConstantInfo>::constant_val
@@ -286,21 +320,33 @@ item fln_env <fln_env::constants::RecursorRule as core::clone::Clone>::clone
 item fln_env <fln_env::constants::RecursorVal as core::clone::Clone>::clone
 item fln_env <fln_env::constants::ReducibilityHints as core::clone::Clone>::clone
 item fln_env <fln_env::constants::TheoremVal as core::clone::Clone>::clone
+item fln_env <fln_env::environment::DeclLineageToken as core::clone::Clone>::clone
+item fln_env <fln_env::environment::DeclLineageToken>::advance
+item fln_env <fln_env::environment::DeclLineageToken>::next_id
 item fln_env <fln_env::environment::DeclarationBudget>::get
 item fln_env <fln_env::environment::DeclarationCheckpoint as core::fmt::Display>::fmt
+item fln_env <fln_env::environment::DeclarationDigests as core::clone::Clone>::clone
+item fln_env <fln_env::environment::DeclarationDigests>::insert
 item fln_env <fln_env::environment::DeclarationDimension>::as_str
 item fln_env <fln_env::environment::DeclarationDimension>::unit
 item fln_env <fln_env::environment::DeclarationUsage>::get
 item fln_env <fln_env::environment::Environment as core::clone::Clone>::clone
+item fln_env <fln_env::environment::Environment as core::ops::drop::Drop>::drop
 item fln_env <fln_env::environment::Environment>::contains
 item fln_env <fln_env::environment::Environment>::decl_content_digest_and_len
 item fln_env <fln_env::environment::Environment>::find
+item fln_env <fln_env::environment::Environment>::insert_base_merged_digest
 item fln_env <fln_env::environment::Environment>::measure_declaration
 item fln_env <fln_env::environment::Environment>::plan_add_decl
 item fln_env <fln_env::environment::Environment>::plan_measured_decl
 item fln_env <fln_env::environment::Environment>::write_decl_content
+item fln_env <fln_env::environment::EnvironmentBase>::hydrated_digests_if_loaded
+item fln_env <fln_env::environment::MerkleBranchSlot as core::default::Default>::default
 item fln_env <fln_env::environment::NamedDigest as core::clone::Clone>::clone
 item fln_env <fln_env::environment::NamedDigest>::new
+item fln_env <fln_env::environment::NamedDigestMerkle as fln_env::pmap::DigestPolicy>::new_branch_slot
+item fln_env <fln_env::environment::NamedDigestMerkle as fln_env::pmap::DigestPolicy>::new_leaf_slot
+item fln_env <fln_env::environment::NamedDigestMerkle as fln_env::pmap::DigestPolicy>::updated_branch_slot
 item fln_env <fln_env::environment::PreparedDeclarationAdmission>::commit
 item fln_env <fln_env::environment::PreparedDeclarationAdmission>::is_valid_for
 item fln_env <fln_env::pmap::CollisionBucket>::expanded_weight
@@ -313,17 +359,33 @@ item fln_env <fln_env::pmap::CollisionBucket>::tier
 item fln_env <fln_env::pmap::CollisionEntry as core::clone::Clone>::clone
 item fln_env <fln_env::pmap::CollisionResource>::as_str
 item fln_env <fln_env::pmap::CollisionResource>::unit
+item fln_env <fln_env::pmap::Iter as core::iter::traits::iterator::Iterator>::next
 item fln_env <fln_env::pmap::MutationFacts as core::default::Default>::default
+item fln_env <fln_env::pmap::NoDigest as fln_env::pmap::DigestPolicy>::new_branch_slot
+item fln_env <fln_env::pmap::NoDigest as fln_env::pmap::DigestPolicy>::new_leaf_slot
+item fln_env <fln_env::pmap::NoDigest as fln_env::pmap::DigestPolicy>::updated_branch_slot
+item fln_env <fln_env::pmap::Node>::branch
+item fln_env <fln_env::pmap::Node>::branch_updated
+item fln_env <fln_env::pmap::Node>::leaf
 item fln_env <fln_env::pmap::PMap as core::clone::Clone>::clone
+item fln_env <fln_env::pmap::PMap as core::default::Default>::default
 item fln_env <fln_env::pmap::PMap>::contains_key
+item fln_env <fln_env::pmap::PMap>::drop_parallel_if_unique
 item fln_env <fln_env::pmap::PMap>::get
 item fln_env <fln_env::pmap::PMap>::insert
 item fln_env <fln_env::pmap::PMap>::insert_profiled_internal
 item fln_env <fln_env::pmap::PMap>::insertion_preflight
 item fln_env <fln_env::pmap::PMap>::is_same_structure
+item fln_env <fln_env::pmap::PMap>::iter
+item fln_env <fln_env::pmap::PMap>::len
+item fln_env <fln_env::pmap::PMap>::new_with_digest
 item fln_env <fln_env::pmap::PMap>::try_insert_with_budget
+item fln_env <fln_env::terms::PtrBuildHasher as core::hash::BuildHasher>::build_hasher
+item fln_env <fln_env::terms::PtrHasher as core::hash::Hasher>::finish
+item fln_env <fln_env::terms::PtrHasher as core::hash::Hasher>::write_usize
 item fln_env <fln_env::terms::WeightBudget>::new
 item fln_env fln_env::environment::add_expression_usage
+item fln_env fln_env::environment::add_expression_usage_unbounded_weight
 item fln_env fln_env::environment::declaration_expressions
 item fln_env fln_env::environment::declaration_mutual_members
 item fln_env fln_env::environment::definition_safety_tag
@@ -331,6 +393,7 @@ item fln_env fln_env::environment::preflight_declaration_expressions
 item fln_env fln_env::environment::preflight_declaration_measured
 item fln_env fln_env::environment::preflight_declaration_rows_measured
 item fln_env fln_env::environment::quot_kind_tag
+item fln_env fln_env::environment::same_base_layer
 item fln_env fln_env::environment::usize_to_u64
 item fln_env fln_env::environment::write_mutual_membership
 item fln_env fln_env::pmap::chunk
@@ -367,8 +430,12 @@ item fln_hash <fln_hash::blake3::Hasher as core::clone::Clone>::clone
 item fln_hash <fln_hash::blake3::Hasher>::add_chunk_chaining_value
 item fln_hash <fln_hash::blake3::Hasher>::finalize
 item fln_hash <fln_hash::blake3::Hasher>::finalize_xof
-item fln_hash <fln_hash::blake3::Hasher>::new_derive_key
+item fln_hash <fln_hash::blake3::Hasher>::hash_app_derived
+item fln_hash <fln_hash::blake3::Hasher>::hash_batch_n_app_derived
+item fln_hash <fln_hash::blake3::Hasher>::hash_batch_n_single_block_derived
+item fln_hash <fln_hash::blake3::Hasher>::hash_one_shot_derived
 item fln_hash <fln_hash::blake3::Hasher>::new_internal
+item fln_hash <fln_hash::blake3::Hasher>::new_with_derived_key
 item fln_hash <fln_hash::blake3::Hasher>::pop_stack
 item fln_hash <fln_hash::blake3::Hasher>::push_stack
 item fln_hash <fln_hash::blake3::Hasher>::update
@@ -392,36 +459,53 @@ item fln_hash <fln_hash::canon::CanonWriter>::u32
 item fln_hash <fln_hash::canon::CanonWriter>::u64
 item fln_hash <fln_hash::canon::CanonWriter>::u8
 item fln_hash <fln_hash::canon::CanonWriter>::written
+item fln_hash <fln_hash::canon::DigestHasher as core::default::Default>::default
+item fln_hash <fln_hash::canon::DigestHasher as core::hash::Hasher>::finish
+item fln_hash <fln_hash::canon::DigestHasher as core::hash::Hasher>::write
+item fln_hash <fln_hash::canon::ExprMerkle>::flush_app_batch_8
+item fln_hash <fln_hash::canon::ExprMerkle>::flush_app_batch_tail
+item fln_hash <fln_hash::canon::ExprMerkle>::flush_short_batch_8
+item fln_hash <fln_hash::canon::ExprMerkle>::flush_short_batch_tail
 item fln_hash <fln_hash::canon::ExprMerkle>::new
 item fln_hash <fln_hash::canon::ExprMerkle>::node_digest
 item fln_hash <fln_hash::canon::ExprMerkle>::record_bytes
 item fln_hash <fln_hash::canon::ExprMerkle>::root
+item fln_hash <fln_hash::canon::ExprMerkle>::with_distinct_tracking
+item fln_hash <fln_hash::canon::ExprMerkle>::write_non_app_record
+item fln_hash <fln_hash::canon::PtrHasher as core::default::Default>::default
+item fln_hash <fln_hash::canon::PtrHasher as core::hash::Hasher>::finish
+item fln_hash <fln_hash::canon::PtrHasher as core::hash::Hasher>::write_usize
 item fln_hash <fln_hash::domain::Digest as core::clone::Clone>::clone
 item fln_hash <fln_hash::domain::Digest as core::cmp::PartialEq>::eq
 item fln_hash <fln_hash::domain::Digest as core::hash::Hash>::hash
-item fln_hash <fln_hash::domain::Domain>::tag
+item fln_hash <fln_hash::domain::Domain>::key_words
 item fln_hash <fln_hash::domain::DomainHasher as core::clone::Clone>::clone
 item fln_hash <fln_hash::domain::DomainHasher>::finalize
+item fln_hash <fln_hash::domain::DomainHasher>::hash_app_record
+item fln_hash <fln_hash::domain::DomainHasher>::hash_batch_app_records
+item fln_hash <fln_hash::domain::DomainHasher>::hash_batch_single_block
+item fln_hash <fln_hash::domain::DomainHasher>::hash_one_shot
 item fln_hash <fln_hash::domain::DomainHasher>::new
 item fln_hash <fln_hash::domain::DomainHasher>::update
-item fln_hash fln_hash::blake3::compress
+item fln_hash fln_hash::blake3::compress_chunks
+item fln_hash fln_hash::blake3::compress_simd
+item fln_hash fln_hash::blake3::compress_single_chunk
 item fln_hash fln_hash::blake3::first_8_words
-item fln_hash fln_hash::blake3::g
 item fln_hash fln_hash::blake3::parent_cv
 item fln_hash fln_hash::blake3::parent_output
-item fln_hash fln_hash::blake3::permute
-item fln_hash fln_hash::blake3::round
-item fln_hash fln_hash::blake3::words_from_le_block
-item fln_hash fln_hash::blake3::words_from_le_key
 item fln_hash fln_hash::canon::binder_info_tag
+item fln_hash fln_hash::canon::bvar_digests
 item fln_hash fln_hash::canon::merkle_children
+item fln_hash fln_hash::canon::prop_sort_digest
 item fln_hash fln_hash::canon::write_data_value
 item fln_hash fln_hash::domain::hash
+item fln_kernel <fln_kernel::Declaration>::checking_safety
 item fln_kernel <fln_kernel::Declaration>::level_params
 item fln_kernel <fln_kernel::Declaration>::name
 item fln_kernel <fln_kernel::admit::Engine>::block_names
 item fln_kernel <fln_kernel::admit::Engine>::charge
 item fln_kernel <fln_kernel::admit::Engine>::check_constructors
+item fln_kernel <fln_kernel::admit::Engine>::check_fresh_recursor_name
 item fln_kernel <fln_kernel::admit::Engine>::check_inductive_types
 item fln_kernel <fln_kernel::admit::Engine>::check_nested_full
 item fln_kernel <fln_kernel::admit::Engine>::check_positivity
@@ -466,9 +550,12 @@ item fln_kernel <fln_kernel::admit::NestedState>::find_aux_ctor
 item fln_kernel <fln_kernel::admit::NestedState>::is_aux_name
 item fln_kernel <fln_kernel::admit::NestedState>::lookup_aux
 item fln_kernel <fln_kernel::admit::NestedState>::restore_ctor_name
+item fln_kernel <fln_kernel::tc::DeltaPriority as core::cmp::PartialEq>::eq
+item fln_kernel <fln_kernel::tc::DeltaPriority>::cmp_priority
 item fln_kernel <fln_kernel::tc::DependencyScanRefusal>::blocks
+item fln_kernel <fln_kernel::tc::DependencyScanSeen as core::default::Default>::default
 item fln_kernel <fln_kernel::tc::DependencyScanSeen>::admit
-item fln_kernel <fln_kernel::tc::DependencyScanSeen>::new
+item fln_kernel <fln_kernel::tc::DependencyScanSeen>::clear
 item fln_kernel <fln_kernel::tc::DetHashState as core::default::Default>::default
 item fln_kernel <fln_kernel::tc::DetHashState as core::hash::BuildHasher>::build_hasher
 item fln_kernel <fln_kernel::tc::DetHasher as core::hash::Hasher>::finish
@@ -478,6 +565,17 @@ item fln_kernel <fln_kernel::tc::DetHasher as core::hash::Hasher>::write_u64
 item fln_kernel <fln_kernel::tc::DetHasher as core::hash::Hasher>::write_u8
 item fln_kernel <fln_kernel::tc::DetHasher as core::hash::Hasher>::write_usize
 item fln_kernel <fln_kernel::tc::DetHasher>::add
+item fln_kernel <fln_kernel::tc::EquivManager>::are_known_equiv
+item fln_kernel <fln_kernel::tc::EquivManager>::bounded
+item fln_kernel <fln_kernel::tc::EquivManager>::can_congruence_match
+item fln_kernel <fln_kernel::tc::EquivManager>::ensure_node
+item fln_kernel <fln_kernel::tc::EquivManager>::find_existing_node
+item fln_kernel <fln_kernel::tc::EquivManager>::find_live_root
+item fln_kernel <fln_kernel::tc::EquivManager>::insert_equiv
+item fln_kernel <fln_kernel::tc::EquivManager>::is_equiv
+item fln_kernel <fln_kernel::tc::EquivManager>::merge_dep_slices
+item fln_kernel <fln_kernel::tc::EquivManager>::new
+item fln_kernel <fln_kernel::tc::EquivManager>::prune_dead_parent
 item fln_kernel <fln_kernel::tc::ExprResultCache>::bounded
 item fln_kernel <fln_kernel::tc::ExprResultCache>::get
 item fln_kernel <fln_kernel::tc::ExprResultCache>::insert
@@ -509,9 +607,6 @@ item fln_kernel <fln_kernel::tc::InstantiateLParamsCache>::ensure_context
 item fln_kernel <fln_kernel::tc::InstantiateLParamsCache>::get
 item fln_kernel <fln_kernel::tc::InstantiateLParamsCache>::insert
 item fln_kernel <fln_kernel::tc::InstantiateLParamsCache>::new
-item fln_kernel <fln_kernel::tc::InstantiateRevCache>::get
-item fln_kernel <fln_kernel::tc::InstantiateRevCache>::insert
-item fln_kernel <fln_kernel::tc::InstantiateRevCache>::new
 item fln_kernel <fln_kernel::tc::InstantiateRevContextCache>::bounded
 item fln_kernel <fln_kernel::tc::InstantiateRevContextCache>::context_id
 item fln_kernel <fln_kernel::tc::InstantiateRevContextCache>::context_key
@@ -521,23 +616,32 @@ item fln_kernel <fln_kernel::tc::InstantiateRevContextCache>::new
 item fln_kernel <fln_kernel::tc::Interner>::intern
 item fln_kernel <fln_kernel::tc::Interner>::new
 item fln_kernel <fln_kernel::tc::LazyDelta as core::clone::Clone>::clone
+item fln_kernel <fln_kernel::tc::LocalDependency as core::clone::Clone>::clone
 item fln_kernel <fln_kernel::tc::LocalDependency as core::cmp::PartialEq>::eq
 item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::bounded
 item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::contains
 item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::insert
 item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::new
 item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::packed_key
+item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::pair_matches
 item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::reclaim_dead_rows
 item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::record_cross_scope
 item fln_kernel <fln_kernel::tc::PositiveDefEqCache>::scoped_key
 item fln_kernel <fln_kernel::tc::RecursorMajorCache>::get
 item fln_kernel <fln_kernel::tc::RecursorMajorCache>::insert
 item fln_kernel <fln_kernel::tc::RecursorMajorCache>::new
+item fln_kernel <fln_kernel::tc::SmallBucket>::as_mut_slice
+item fln_kernel <fln_kernel::tc::SmallBucket>::as_slice
+item fln_kernel <fln_kernel::tc::SmallBucket>::len
+item fln_kernel <fln_kernel::tc::SmallBucket>::push
 item fln_kernel <fln_kernel::tc::TypeChecker>::abstract_fvar_set
 item fln_kernel <fln_kernel::tc::TypeChecker>::adopt_local
 item fln_kernel <fln_kernel::tc::TypeChecker>::advance_app_stack
 item fln_kernel <fln_kernel::tc::TypeChecker>::cache_positive_defeq
 item fln_kernel <fln_kernel::tc::TypeChecker>::cache_stuck_recursor
+item fln_kernel <fln_kernel::tc::TypeChecker>::cannot_be_proof
+item fln_kernel <fln_kernel::tc::TypeChecker>::chain_cached_core
+item fln_kernel <fln_kernel::tc::TypeChecker>::chain_cached_whnf
 item fln_kernel <fln_kernel::tc::TypeChecker>::charge_bulk
 item fln_kernel <fln_kernel::tc::TypeChecker>::cheap_beta_reduce
 item fln_kernel <fln_kernel::tc::TypeChecker>::check_level
@@ -545,7 +649,7 @@ item fln_kernel <fln_kernel::tc::TypeChecker>::consumption
 item fln_kernel <fln_kernel::tc::TypeChecker>::def_eq_public
 item fln_kernel <fln_kernel::tc::TypeChecker>::defeq_eta_tail
 item fln_kernel <fln_kernel::tc::TypeChecker>::defeq_reduce_pair
-item fln_kernel <fln_kernel::tc::TypeChecker>::definition_height
+item fln_kernel <fln_kernel::tc::TypeChecker>::delta_info
 item fln_kernel <fln_kernel::tc::TypeChecker>::drop_local
 item fln_kernel <fln_kernel::tc::TypeChecker>::ensure_sort_of
 item fln_kernel <fln_kernel::tc::TypeChecker>::ensure_sort_of_mode
@@ -555,6 +659,7 @@ item fln_kernel <fln_kernel::tc::TypeChecker>::finish_inductive_reduction
 item fln_kernel <fln_kernel::tc::TypeChecker>::finish_infer_proj
 item fln_kernel <fln_kernel::tc::TypeChecker>::finish_pending_projs
 item fln_kernel <fln_kernel::tc::TypeChecker>::fresh_fvar
+item fln_kernel <fln_kernel::tc::TypeChecker>::head_is_proj
 item fln_kernel <fln_kernel::tc::TypeChecker>::inductive_reduce_rec
 item fln_kernel <fln_kernel::tc::TypeChecker>::infer
 item fln_kernel <fln_kernel::tc::TypeChecker>::infer_app_check
@@ -572,6 +677,8 @@ item fln_kernel <fln_kernel::tc::TypeChecker>::instantiate
 item fln_kernel <fln_kernel::tc::TypeChecker>::instantiate_lparams
 item fln_kernel <fln_kernel::tc::TypeChecker>::instantiate_rev
 item fln_kernel <fln_kernel::tc::TypeChecker>::instantiate_rev_cached
+item fln_kernel <fln_kernel::tc::TypeChecker>::instantiate_rev_mode
+item fln_kernel <fln_kernel::tc::TypeChecker>::instantiate_rev_uncached
 item fln_kernel <fln_kernel::tc::TypeChecker>::is_def_eq
 item fln_kernel <fln_kernel::tc::TypeChecker>::is_def_eq_binding
 item fln_kernel <fln_kernel::tc::TypeChecker>::is_def_eq_core
@@ -581,26 +688,28 @@ item fln_kernel <fln_kernel::tc::TypeChecker>::is_non_rec_structure
 item fln_kernel <fln_kernel::tc::TypeChecker>::is_prop
 item fln_kernel <fln_kernel::tc::TypeChecker>::lazy_delta
 item fln_kernel <fln_kernel::tc::TypeChecker>::lazy_delta_proj_reduction
+item fln_kernel <fln_kernel::tc::TypeChecker>::lazy_delta_step
 item fln_kernel <fln_kernel::tc::TypeChecker>::lazy_delta_uncached
+item fln_kernel <fln_kernel::tc::TypeChecker>::lower_loose_bvars
 item fln_kernel <fln_kernel::tc::TypeChecker>::major_to_cnstr_when_k
 item fln_kernel <fln_kernel::tc::TypeChecker>::major_to_cnstr_when_k_uncached
 item fln_kernel <fln_kernel::tc::TypeChecker>::major_to_cnstr_when_structure
 item fln_kernel <fln_kernel::tc::TypeChecker>::may_unfold
-item fln_kernel <fln_kernel::tc::TypeChecker>::new
 item fln_kernel <fln_kernel::tc::TypeChecker>::new_with_safety
 item fln_kernel <fln_kernel::tc::TypeChecker>::open_app_congruence
 item fln_kernel <fln_kernel::tc::TypeChecker>::open_checked_app
 item fln_kernel <fln_kernel::tc::TypeChecker>::prepare_inductive_reduction
+item fln_kernel <fln_kernel::tc::TypeChecker>::proj_spine_has_full_cache_hit
 item fln_kernel <fln_kernel::tc::TypeChecker>::proof_irrel_eq
 item fln_kernel <fln_kernel::tc::TypeChecker>::push_local
 item fln_kernel <fln_kernel::tc::TypeChecker>::quick_def_eq_rules
 item fln_kernel <fln_kernel::tc::TypeChecker>::quot_reduce_rec
+item fln_kernel <fln_kernel::tc::TypeChecker>::record_unfold
 item fln_kernel <fln_kernel::tc::TypeChecker>::recursor_major_induct
 item fln_kernel <fln_kernel::tc::TypeChecker>::reduce_nat
 item fln_kernel <fln_kernel::tc::TypeChecker>::reduce_proj
 item fln_kernel <fln_kernel::tc::TypeChecker>::reduce_recursor
 item fln_kernel <fln_kernel::tc::TypeChecker>::regular_same_head_apps_def_eq
-item fln_kernel <fln_kernel::tc::TypeChecker>::replace_fvar
 item fln_kernel <fln_kernel::tc::TypeChecker>::step
 item fln_kernel <fln_kernel::tc::TypeChecker>::take_local_generation
 item fln_kernel <fln_kernel::tc::TypeChecker>::truncate_locals
@@ -609,6 +718,7 @@ item fln_kernel <fln_kernel::tc::TypeChecker>::try_eta_struct
 item fln_kernel <fln_kernel::tc::TypeChecker>::try_string_lit_expansion
 item fln_kernel <fln_kernel::tc::TypeChecker>::try_string_lit_expansion_core
 item fln_kernel <fln_kernel::tc::TypeChecker>::try_unfold_proj_app
+item fln_kernel <fln_kernel::tc::TypeChecker>::unfold_and_log
 item fln_kernel <fln_kernel::tc::TypeChecker>::unfold_definition
 item fln_kernel <fln_kernel::tc::TypeChecker>::whnf
 item fln_kernel <fln_kernel::tc::TypeChecker>::whnf_core
@@ -633,10 +743,6 @@ item fln_kernel <fln_kernel::verdict::Profile>::current
 item fln_kernel <fln_kernel::verdict::StackMeasurement>::engine
 item fln_kernel fln_kernel::add_consumption
 item fln_kernel fln_kernel::admit::abstract_fvar
-item fln_kernel fln_kernel::admit::append_after
-item fln_kernel fln_kernel::admit::append_after::append_base
-item fln_kernel fln_kernel::admit::append_after::rebuild
-item fln_kernel fln_kernel::admit::append_after::split
 item fln_kernel fln_kernel::admit::arrow
 item fln_kernel fln_kernel::admit::check_eq_type
 item fln_kernel fln_kernel::admit::check_inductive_block
@@ -644,28 +750,19 @@ item fln_kernel fln_kernel::admit::check_quotient_init
 item fln_kernel fln_kernel::admit::check_quotient_inner
 item fln_kernel fln_kernel::admit::compare_recursor_sets
 item fln_kernel fln_kernel::admit::compare_recursors
-item fln_kernel fln_kernel::admit::consume_type_annotations
-item fln_kernel fln_kernel::admit::consume_type_annotations::gadget
 item fln_kernel fln_kernel::admit::depth_guard
 item fln_kernel fln_kernel::admit::divergence_note
-item fln_kernel fln_kernel::admit::expr_mentions_any
-item fln_kernel fln_kernel::admit::fold_app
-item fln_kernel fln_kernel::admit::has_loose_bvars_in_domain
-item fln_kernel fln_kernel::admit::has_macro_scopes
 item fln_kernel fln_kernel::admit::infer_implicit_strict
 item fln_kernel fln_kernel::admit::lower_param_expr
 item fln_kernel fln_kernel::admit::mk_lam_locals
 item fln_kernel fln_kernel::admit::mk_pi_locals
 item fln_kernel fln_kernel::admit::mk_rec_name
-item fln_kernel fln_kernel::admit::peel_app
 item fln_kernel fln_kernel::admit::pi
-item fln_kernel fln_kernel::admit::pin_expr_eq
 item fln_kernel fln_kernel::admit::reject
 item fln_kernel fln_kernel::admit::scratch_admit
-item fln_kernel fln_kernel::admit::strip_prefix
-item fln_kernel fln_kernel::admit::strip_prefix::components
 item fln_kernel fln_kernel::admit::subst_loose_bvars
 item fln_kernel fln_kernel::check
+item fln_kernel fln_kernel::check_closed_declaration_expr
 item fln_kernel fln_kernel::check_header
 item fln_kernel fln_kernel::check_inner
 item fln_kernel fln_kernel::check_mutual_definitions
@@ -676,37 +773,47 @@ item fln_kernel fln_kernel::recursive_header
 item fln_kernel fln_kernel::refuse_uncalibrated_budget
 item fln_kernel fln_kernel::remaining_budget
 item fln_kernel fln_kernel::stop_to_outcome
-item fln_kernel fln_kernel::tc::app_spine
-item fln_kernel fln_kernel::tc::app_spine_skipping_mdata
-item fln_kernel fln_kernel::tc::bool_const_expr
-item fln_kernel fln_kernel::tc::brief_expr
-item fln_kernel fln_kernel::tc::brief_level
 item fln_kernel fln_kernel::tc::brief_public
+item fln_kernel fln_kernel::tc::clear_whnf_head
 item fln_kernel fln_kernel::tc::collect_fvar_ids
-item fln_kernel fln_kernel::tc::collect_undeclared_param
 item fln_kernel fln_kernel::tc::constant_is_unsafe
 item fln_kernel fln_kernel::tc::dead_row_reclaim_due
 item fln_kernel fln_kernel::tc::dependencies_are_live
 item fln_kernel fln_kernel::tc::dependencies_are_present
-item fln_kernel fln_kernel::tc::first_divergence
-item fln_kernel fln_kernel::tc::first_divergence::level_shape
-item fln_kernel fln_kernel::tc::first_divergence::level_shape_fuel
-item fln_kernel fln_kernel::tc::first_divergence::levels_diff
 item fln_kernel fln_kernel::tc::first_divergence_public
-item fln_kernel fln_kernel::tc::is_eager_reduce_argument
-item fln_kernel fln_kernel::tc::is_name2
-item fln_kernel fln_kernel::tc::is_nat_zero_expr
+item fln_kernel fln_kernel::tc::has_proj_head
 item fln_kernel fln_kernel::tc::local_dependencies
 item fln_kernel fln_kernel::tc::nat_lit_expr
 item fln_kernel fln_kernel::tc::nat_lit_ext_value
-item fln_kernel fln_kernel::tc::nat_lit_pred
-item fln_kernel fln_kernel::tc::nat_lit_to_constructor
-item fln_kernel fln_kernel::tc::nat_op_leaf
-item fln_kernel fln_kernel::tc::nat_succ_peel
-item fln_kernel fln_kernel::tc::node_kind_name
-item fln_kernel fln_kernel::tc::peels_to_app
 item fln_kernel fln_kernel::tc::reject
 item fln_kernel fln_kernel::tc::remove_dead_rows
-item fln_kernel fln_kernel::tc::string_lit_to_constructor
-item fln_kernel fln_kernel::tc::substitute_level
+item fln_kernel fln_kernel::terms::app_spine
+item fln_kernel fln_kernel::terms::app_spine_skipping_mdata
+item fln_kernel fln_kernel::terms::app_spine_skipping_mdata_flag
+item fln_kernel fln_kernel::terms::bool_const_expr
+item fln_kernel fln_kernel::terms::collect_undeclared_param
+item fln_kernel fln_kernel::terms::consume_type_annotations
+item fln_kernel fln_kernel::terms::consume_type_annotations::gadget
+item fln_kernel fln_kernel::terms::expr_mentions_any
+item fln_kernel fln_kernel::terms::fold_app
+item fln_kernel fln_kernel::terms::has_loose_bvars_in_domain
+item fln_kernel fln_kernel::terms::infer_implicit_strict
+item fln_kernel fln_kernel::terms::is_eager_reduce_argument
+item fln_kernel fln_kernel::terms::is_name2
+item fln_kernel fln_kernel::terms::is_nat_zero_expr
+item fln_kernel fln_kernel::terms::name_append_after
+item fln_kernel fln_kernel::terms::name_append_after::append_base
+item fln_kernel fln_kernel::terms::name_append_after::rebuild
+item fln_kernel fln_kernel::terms::name_append_after::split
+item fln_kernel fln_kernel::terms::name_has_macro_scopes
+item fln_kernel fln_kernel::terms::name_strip_prefix
+item fln_kernel fln_kernel::terms::name_strip_prefix::components
+item fln_kernel fln_kernel::terms::nat_lit_pred
+item fln_kernel fln_kernel::terms::nat_lit_to_constructor
+item fln_kernel fln_kernel::terms::nat_op_leaf
+item fln_kernel fln_kernel::terms::nat_succ_peel
+item fln_kernel fln_kernel::terms::peels_to_app
+item fln_kernel fln_kernel::terms::pin_expr_eq
+item fln_kernel fln_kernel::terms::string_lit_to_constructor
+item fln_kernel fln_kernel::terms::substitute_level
 item fln_kernel fln_kernel::verdict::str_eq

@@ -34,8 +34,9 @@
 //!   builds, and the formatting code on panic paths, so the set over-approximates the dynamic
 //!   call graph.
 //! * Inlined code would be invisible. The measurement is defined at the dev profile
-//!   (opt-level 0), where neither the MIR inliner nor LLVM's inliner runs, and none of the
-//!   counted crates uses `#[inline(always)]`. The test refuses a run without debug assertions,
+//!   (opt-level 0), where neither the MIR inliner nor LLVM's ordinary inliner runs. A function
+//!   marked `#[inline(always)]` is inlined there too, so the few in `fln-core`, `fln-env` and
+//!   `fln-hash` are not items of their own. The test refuses a run without debug assertions,
 //!   its proxy for that profile.
 //! * Compile-time evaluation leaves no function behind, so `const` code that only runs at
 //!   compile time is not counted.

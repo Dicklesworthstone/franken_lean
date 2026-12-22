@@ -1132,3 +1132,293 @@ fn the_l2_split_disclosure_matches_the_measured_ledger() {
     // died at the `ledger-earned` equality instead. A check that cannot fail is decoration,
     // and decoration in a guard is worse than absence because it reads as coverage.
 }
+
+// ---------------------------------------------------------------------------
+// Performance Gate Promotion Enforcement (`PG-1..PG-M`, beads gtxv.47 & .48)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn witness_pg_promotion_enforces_valid_current_epoch_same_invocation_flame_backed_bundle() {
+    use fln_bench::gate_bundle::{
+        ComparatorPosture, GATE_BUNDLE_SCHEMA, GateBundleRecord, GateRunOutput, GateVerdict,
+        build_validated_candidate_from_measurements, write_gate_bundle,
+    };
+    use fln_bench::gates::{PerfGateId, SuiteLockEpoch};
+    use fln_bench::profile::{TrialProfileSample, capture_flame_artifact};
+    use fln_bench::stats::{
+        EProcessDecision, GateCardContext, TailBudgetCertificate, TailBudgetPolicy,
+        build_regime_transition_card, build_robust_risk_card,
+    };
+    use fln_bench::{AttemptStatus, HostProfile, LocalBuildIdentity, OracleToolIdentity};
+    use fln_conformance::witness::{
+        PgClaimPromotionRecord, WitnessPgPromotionFault, verify_pg_claim_promotions,
+    };
+    use fln_hash::domain::{Domain, hash};
+
+    let suite_lock_text = read_doc("SUITE.lock");
+    let current_epoch =
+        SuiteLockEpoch::parse_suite_lock(&suite_lock_text).expect("workspace SUITE.lock parses");
+
+    // 1. TARGETED claim with no bundle is honest and passes cleanly.
+    let targeted_ok = verify_pg_claim_promotions(
+        &[PgClaimPromotionRecord {
+            gate: PerfGateId::Pg1,
+            claimed_state: ClaimState::Targeted,
+            bundle_path: None,
+        }],
+        &suite_lock_text,
+    );
+    assert_eq!(targeted_ok, Ok(0));
+
+    // 2. Claiming OBSERVED without any bundle is mechanically refused.
+    let missing_err = verify_pg_claim_promotions(
+        &[PgClaimPromotionRecord {
+            gate: PerfGateId::Pg1,
+            claimed_state: ClaimState::Observed,
+            bundle_path: None,
+        }],
+        &suite_lock_text,
+    )
+    .expect_err("OBSERVED without bundle must fail");
+    assert!(matches!(
+        missing_err.as_slice(),
+        [WitnessPgPromotionFault::MissingBundleForObserved { .. }]
+    ));
+
+    // 3. Claiming PROVEN for a benchmark is mechanically refused (Plan §20.4).
+    let proven_err = verify_pg_claim_promotions(
+        &[PgClaimPromotionRecord {
+            gate: PerfGateId::Pg1,
+            claimed_state: ClaimState::Proven,
+            bundle_path: None,
+        }],
+        &suite_lock_text,
+    )
+    .expect_err("PROVEN benchmark claim must fail");
+    assert!(matches!(
+        proven_err.as_slice(),
+        [WitnessPgPromotionFault::ForbiddenProvenState { .. }]
+    ));
+
+    // Helper to synthesize a complete cryptographically valid gate bundle for a chosen epoch/gate.
+    let scratch = fln_core::scratch::ScratchRoot::suite("witness-pg").expect("create temp dir");
+    let make_bundle = |tag: &str, gate: PerfGateId, epoch: &SuiteLockEpoch| -> PathBuf {
+        let dir = scratch.join(tag);
+        fs::create_dir(&dir).expect("create bundle dir");
+        let host = HostProfile::capture_local(LocalBuildIdentity {
+            toolchain_manifest: b"witness-pg-test",
+            target_triple: std::env::consts::ARCH,
+            build_profile: "test",
+            enabled_features: &[],
+        })
+        .expect("capture host");
+        let corpus = hash(Domain::OperationalMeta, b"witness-pg-corpus");
+        let cand_h = hash(Domain::OperationalMeta, b"fln-bin");
+        let ref_h = hash(Domain::OperationalMeta, b"ref-bin");
+        let mut tools = vec![
+            OracleToolIdentity {
+                name: "candidate_fln".to_owned(),
+                binary_hash: cand_h,
+            },
+            OracleToolIdentity {
+                name: "reference_leanchecker".to_owned(),
+                binary_hash: ref_h,
+            },
+        ];
+        tools.sort();
+        let cand_b = build_validated_candidate_from_measurements(
+            &format!("{tag}-cand"),
+            gate,
+            "candidate",
+            host.clone(),
+            corpus,
+            tools.clone(),
+            vec![
+                AttemptStatus::Valid {
+                    measurement: 50_000_000,
+                },
+                AttemptStatus::Valid {
+                    measurement: 51_000_000,
+                },
+                AttemptStatus::Valid {
+                    measurement: 49_000_000,
+                },
+            ],
+        )
+        .expect("cand bundle");
+        let ref_b = build_validated_candidate_from_measurements(
+            &format!("{tag}-ref"),
+            gate,
+            "reference",
+            host,
+            corpus,
+            tools,
+            vec![
+                AttemptStatus::Valid {
+                    measurement: 60_000_000,
+                },
+                AttemptStatus::Valid {
+                    measurement: 61_000_000,
+                },
+                AttemptStatus::Valid {
+                    measurement: 59_000_000,
+                },
+            ],
+        )
+        .expect("ref bundle");
+        let flame = capture_flame_artifact(
+            gate,
+            tag,
+            None,
+            &[TrialProfileSample {
+                role: "candidate",
+                ordinal: 0,
+                elapsed_us: 50_000,
+                peak_rss_kib: 32_000,
+                valid: true,
+            }],
+            None,
+            false,
+        );
+        let tail_cert = TailBudgetCertificate::evaluate(
+            &[50.0, 51.0, 49.0],
+            Some(&[60.0, 61.0, 59.0]),
+            TailBudgetPolicy::default(),
+        )
+        .expect("tail cert");
+        let ctx = GateCardContext {
+            gate,
+            run_id: tag.to_owned(),
+            trials: 3,
+            alpha: 0.01,
+            fln_median_ms: 50.0,
+            ref_median_ms: Some(60.0),
+            ratio: Some(50.0 / 60.0),
+            e_value: 0.4,
+            e_decision: EProcessDecision::Continue,
+            tail_cert: tail_cert.clone(),
+            bocpd_changepoint_prob: 0.01,
+            bocpd_tau: 0.5,
+            map_run_length: 3,
+            conformal_recalibrated: false,
+            conformal_quantile: 1.0,
+            regime_epoch: 0,
+            verdict: GateVerdict::ObservedPass.as_str().to_owned(),
+            evidence_links: vec![format!("flame:{}", flame.svg_digest)],
+        };
+        let c1 = build_robust_risk_card(&ctx).expect("robust_risk");
+        let c2 = build_regime_transition_card(&ctx).expect("regime_transition");
+        let mut record = GateBundleRecord {
+            schema: GATE_BUNDLE_SCHEMA.to_owned(),
+            run_id: tag.to_owned(),
+            gate,
+            suite_lock_epoch_tag: epoch.tag.clone(),
+            suite_lock_reference_commit: epoch.commit.clone(),
+            comparator_posture: ComparatorPosture::SameInvocationLiveReference,
+            claim_state: "OBSERVED".to_owned(),
+            verdict: GateVerdict::ObservedPass,
+            host_qualified_strict: false,
+            host_root: cand_b.roots().host.to_string(),
+            corpus_root: corpus.to_string(),
+            candidate_binary_sha256: cand_h.to_string(),
+            reference_binary_sha256: Some(ref_h.to_string()),
+            candidate_semantic_root: cand_b.roots().semantic.to_string(),
+            reference_semantic_root: Some(ref_b.roots().semantic.to_string()),
+            candidate_bundle_file: "candidate.bundle.bin".to_owned(),
+            reference_bundle_file: Some("reference.bundle.bin".to_owned()),
+            attempts_started_candidate: 3,
+            attempts_retained_candidate: 3,
+            valid_attempts_candidate: 3,
+            attempts_started_reference: 3,
+            attempts_retained_reference: 3,
+            valid_attempts_reference: 3,
+            trials: 3,
+            stopped_early: false,
+            alpha: 0.01,
+            fln_median_ms: 50.0,
+            fln_mad_ms: 1.0,
+            fln_p95_ms: 51.0,
+            fln_p99_ms: 51.0,
+            ref_median_ms: Some(60.0),
+            ref_mad_ms: Some(1.0),
+            ref_p95_ms: Some(61.0),
+            ref_p99_ms: Some(61.0),
+            ratio: Some(50.0 / 60.0),
+            e_value: 0.4,
+            e_process_decision: "continue".to_owned(),
+            ci_ratio_low: Some(0.75),
+            ci_ratio_high: Some(0.95),
+            cvar_095_ms: tail_cert.cvar_095_ms,
+            evt_shape_xi: tail_cert.evt_shape_xi,
+            tail_alarm_tripped: false,
+            bocpd_changepoint_prob: 0.01,
+            conformal_recalibrated: false,
+            peak_rss_bytes: 32 * 1024 * 1024,
+            profiler_backend: flame.backend,
+            flame_file: "flamegraph.svg".to_owned(),
+            flame_folded_file: "flamegraph.folded".to_owned(),
+            flame_bytes: flame.svg_bytes,
+            flame_sha256: flame.svg_digest.to_string(),
+            galaxy_brain_cards: vec![c1, c2],
+            bundle_digest: String::new(),
+        };
+        record.bundle_digest = record.compute_bundle_digest();
+        let out = GateRunOutput {
+            record,
+            candidate_bundle: cand_b,
+            reference_bundle: Some(ref_b),
+            flame,
+        };
+        write_gate_bundle(&dir, &out).expect("write bundle")
+    };
+
+    // 4. Valid current-epoch bundle promotes PG-1 to OBSERVED cleanly!
+    let valid_bundle = make_bundle("valid-pg1", PerfGateId::Pg1, &current_epoch);
+    let promoted = verify_pg_claim_promotions(
+        &[PgClaimPromotionRecord {
+            gate: PerfGateId::Pg1,
+            claimed_state: ClaimState::Observed,
+            bundle_path: Some(valid_bundle.clone()),
+        }],
+        &suite_lock_text,
+    );
+    assert_eq!(promoted, Ok(1));
+
+    // 5. Wrong-gate bundle (PG-1 bundle used to claim PG-2) is refused!
+    let mismatch_err = verify_pg_claim_promotions(
+        &[PgClaimPromotionRecord {
+            gate: PerfGateId::Pg2,
+            claimed_state: ClaimState::Observed,
+            bundle_path: Some(valid_bundle),
+        }],
+        &suite_lock_text,
+    )
+    .expect_err("wrong gate bundle must fail");
+    assert!(matches!(
+        mismatch_err.as_slice(),
+        [WitnessPgPromotionFault::GateIdMismatch { .. }]
+    ));
+
+    // 6. Stale epoch pin is refused by witness_claim_matrix!
+    let stale_epoch = SuiteLockEpoch {
+        tag: "v4.34.0-stale".to_owned(),
+        commit: "1111111111111111111111111111111111111111".to_owned(),
+        ..current_epoch
+    };
+    let stale_bundle = make_bundle("stale-pg1", PerfGateId::Pg1, &stale_epoch);
+    let stale_err = verify_pg_claim_promotions(
+        &[PgClaimPromotionRecord {
+            gate: PerfGateId::Pg1,
+            claimed_state: ClaimState::Observed,
+            bundle_path: Some(stale_bundle),
+        }],
+        &suite_lock_text,
+    )
+    .expect_err("stale epoch pin must be refused by Witness");
+    assert!(
+        stale_err
+            .iter()
+            .any(|f| matches!(f, WitnessPgPromotionFault::InvalidBundle { detail, .. } if detail.contains("FLN-GATE-STALE-EPOCH"))),
+        "expected FLN-GATE-STALE-EPOCH refusal, got {stale_err:?}"
+    );
+}

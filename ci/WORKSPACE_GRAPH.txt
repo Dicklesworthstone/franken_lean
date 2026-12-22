@@ -65,8 +65,10 @@ crate structure-guard   kind=tool
 
 # ---- acknowledged dependency edges ----------------------------------------------------
 # every future edge lands here in the same change as its Cargo.toml counterpart
+edge fln-conformance -> fln-bench  # Witness claim-matrix PG-* promotion validates fln-bench gate bundles directly (gtxv.47, rank 22 -> 2)
 edge fln-conformance -> fln-core   # C0 core-observable fixture diff harness (franken_lean-p8a)
 edge fln-conformance -> fln        # diagnostic library projection conformance (franken_lean-wlan)
+edge fln-conformance -> fln-anvil  # anvil-verdict-verify compares the compiled rewrite index with DTree and checks certificates (fln-rc1218-bridge-program-gtxv.21)
 edge fln-conformance -> fln-cli    # diagnostic CLI/JSON projection conformance (franken_lean-wlan)
 edge fln-conformance -> fln-parse  # G0-4 syntax fidelity spike drives real Pratt and grammar-epoch surfaces (franken_lean-hly)
 edge fln-conformance -> fln-server # diagnostic LSP projection conformance (franken_lean-wlan)
@@ -105,8 +107,10 @@ edge fln-cli -> fln-server       # serve-lsp verb routes stdio transport through
 edge fln-cli -> fln-syntax       # retain Lake field tokens and exact source spans for checked Lean elaboration (§13.3, rank 21 -> 7)
 edge fln-cli -> fln-trace        # fln replay verb backed by Palimpsest ReplayBundle & CausalProofGraph (§15, rank 21 -> 18)
 edge fln-cli -> fln-tui          # fln goals --tui/--robot-ndjson InfoView panel & ANSI-free NDJSON (§16.4, rank 21 -> 20)
+edge fln-cli -> fln-unsafe-jit   # fln iron verb: Copy-and-Patch CEGIS, zero-cc ELF64, and --backend c emitter (gtxv.33, rank 21 -> 12)
 edge fln-server -> fln-core        # LSP diagnostic adapter (franken_lean-wlan)
 edge fln-hash -> fln-core          # canonical serialization of term-plane values (franken_lean-rps)
+edge fln-bench -> fln-core         # Galaxy-Brain robust_risk & regime_transition transparency cards in gate bundles (gtxv.47, rank 2 -> 0)
 edge fln-bench -> fln-hash         # canonical benchmark evidence records and roots (franken_lean-oy62)
 edge fln-env -> fln-core           # environment holds term-plane constants (fln-amv)
 edge fln-env -> fln-hash           # logical + operational roots over the identity layer (fln-amv)
@@ -164,6 +168,8 @@ edge fln-vm -> fln-core            # shared FL-INV-07 outcomes plus the extern-d
 edge fln-vm -> fln-hash            # inline-cache namespaces bind canonical FLBC and every semantic execution coordinate (franken_lean-zoe)
 edge fln-vm -> fln-libm            # Float/Float32 unary-math and pow/atan2 extern rows execute on the owned deterministic numerics plane (§6.8, D21)
 edge fln-vm -> fln-rt              # every live FLBC register is an owned Marrow Obj handle (franken_lean-zoe prototype handoff)
+edge fln-unsafe-jit -> fln-comp    # Copy-and-Patch stencil lowering & C/ELF backends over validated FLBC (gtxv.33, rank 12 -> 10)
+edge fln-unsafe-jit -> fln-core    # S10 CEGIS RewriteCert Galaxy-Brain cards & FL-INV-07 budgets (gtxv.33, rank 12 -> 0)
 edge fln-anvil -> fln-core         # simp/egraph/grind types reference canonical Name and Expr (§12, rank 14 -> 0)
 edge fln-anvil -> fln-bignum       # arbitrary-precision coefficient arithmetic and certificate checking (fln-7kv)
 edge fln-anvil -> fln-elab         # untrusted arithmetic provider protocol; no upward elaborator dependency (fln-7kv)
@@ -180,6 +186,8 @@ edge fln-doc -> fln-core           # documentation pages reference declaration N
 edge fln-tui -> fln-core           # goal/progress/tribunal panel models reference Name and Expr (§16.4, rank 20 -> 0)
 edge fln-wasm -> fln-core          # capsule format and verdict types reference Name (§16.4b, rank 21 -> 0)
 edge fln-wasm -> fln-hash          # sealed .flnpack CartridgeArchiveV1 and canonical profile decoding (§16.4b, rank 21 -> 1)
+edge fln-wasm -> fln-env           # immutable Environment backing K1 dual-seat WASM Judge (§16.4b, rank 21 -> 4)
+edge fln-wasm -> fln-kernel        # K1 authoritative kernel seat for dual-seat WASM consensus (§16.4b, rank 21 -> 6)
 edge fln-wasm -> fln-checker       # WASM-clean independent .olean decoder and checker seat (§16.4b, rank 21 -> 6)
 edge fln-wasm -> fln               # dev-only: real sealed .flnpack capsule fixtures for WASM Judge verification tests (rank 21 -> 19)
 

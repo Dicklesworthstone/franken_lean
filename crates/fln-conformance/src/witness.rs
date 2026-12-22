@@ -510,7 +510,7 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
                    ci/WORKSPACE_GRAPH.txt, checked on every structure-guard run as \
                    FLN-STRUCT-015, with FLN-STRUCT-024 refusing a larger declared limit. This \
                     clause of B3 is earned; it is Supported so the matrix does not imply \
-                    otherwise. The trusted closure is 7 files under crates/fln-kernel/src, and \
+                    otherwise. The trusted closure is 8 files under crates/fln-kernel/src, and \
                     that cardinality is bound in both directions by \
                    `the_kernel_covenant_disclosure_matches_the_measured_closure` — a module \
                    entering or leaving the TCB is precisely the growth D6 requires be \
@@ -813,8 +813,11 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
                    to it, and the repair had to bind the claim to the CARDINALITY of the thing \
                    it asserts instead. NOT a defect in crates/fln-bench: that crate is a \
                    4281-line evidence substrate whose own module doc opens by saying it does \
-                   not run a product benchmark and owns no target threshold. It is correct and \
-                   unused, which is the right order to build one in.",
+                   not run a product benchmark and owns no target threshold. RE-READ \
+                   2026-12-21: a PG-1 record over Init, Std and Lean now exists \
+                   (evidence/pg1_baseline/v4.36.0.json) and a pg1-bench runner beside it, so \
+                   the README no longer says there are no baselines and states that record's \
+                   result, a wall-time loss. Bench targets and flame artifacts are still zero.",
         enforcement: Enforcement::Enforced,
     },
     // ---- README true-up, bead franken_lean-z8j.1.19 (2026-10-05) ----------------------
@@ -860,16 +863,18 @@ pub const CLAIM_MATRIX: [ClaimRow; 24] = [
         sites: &SITES_README_TRUST_BULLETS,
         claim_type: ClaimType::BoundedModel,
         state: ClaimState::Targeted,
-        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19), reconciled 2026-12-17. \
+        evidence: "REPAIRED 2026-10-05 (bead franken_lean-z8j.1.19), reconciled 2026-12-22. \
                    Two bullets under Determinism, trust & verification previously described a \
                    dual-engine council with live foreign witnesses and a default Merkle \
                    transparency log, plus a shipped browser WASM Judge, as current. Today K1 \
                    plus `fln-checker` guard public publication paths under `Release` policy, \
                    opt-in `ConsensusReceiptV1` / `TransparencyLogStoreV1` exist, and \
                    `crates/fln-wasm` builds the offline `wasm32-wasip1` `fln-wasm-judge.wasm` \
-                   capsule consumer, while K2, default-emitted receipts, live automated \
-                   `Paranoid` foreign witnesses, and CI/browser WASM distribution remain open. \
-                   Each bullet opens with a 1.0-target note reflecting current reality.",
+                   capsule consumer, which `crates/fln-wasm/browser` packages as one HTML page, \
+                   while K2, default-emitted receipts, live automated `Paranoid` foreign \
+                   witnesses, and publication of the browser Judge remain open. Each bullet \
+                   opens by saying what exists today: the council as a 1.0 target, the browser \
+                   Judge as something a reader can build but not download.",
         enforcement: Enforcement::Enforced,
     },
     ClaimRow {
@@ -1209,7 +1214,7 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 31] = [
         "PERF-GATE-BENCH-APPARATUS",
         Citation::OccursExactly {
             path: "README.md",
-            needle: "0 bench targets, 0 committed baselines and 0 flame artifacts",
+            needle: "0 bench targets and 0 flame artifacts",
             count: 1,
         },
     ),
@@ -1236,7 +1241,7 @@ pub const EVIDENCE_CITATIONS: [(&str, Citation); 31] = [
         "README-TRUST-BULLETS-PRESENT-TENSE",
         Citation::OccursExactly {
             path: "README.md",
-            needle: "(1.0 target. Today: `crates/fln-wasm` builds the offline `wasm32-wasip1` `fln-wasm-judge.wasm` proof-capsule consumer",
+            needle: "- **The WASM Judge.** (You can build it today; it is not published anywhere yet.",
             count: 1,
         },
     ),
@@ -1573,4 +1578,131 @@ pub fn governed_occurrences(rows: &[ClaimRow], keyword: &str) -> usize {
         .flat_map(|row| row.sites.iter())
         .map(|site| site.text.matches(keyword).count())
         .sum()
+}
+
+// ---------------------------------------------------------------------------
+// Performance Gate Promotion Enforcement (`PG-1..PG-M`, bead `gtxv.47`)
+// ---------------------------------------------------------------------------
+
+/// A performance-gate claim row attempting to stand at `TARGETED`, `BLOCKED`,
+/// `HYPOTHESIS`, or promote to `OBSERVED`.
+///
+/// Mechanically enforced by [`verify_pg_claim_promotions`]: advancing any `PG-*`
+/// gate to [`ClaimState::Observed`] is refused unless a valid, non-stale,
+/// same-invocation, flame-backed `fln-bench` gate bundle exists for the current
+/// `SUITE.lock` epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgClaimPromotionRecord {
+    pub gate: fln_bench::gates::PerfGateId,
+    pub claimed_state: ClaimState,
+    pub bundle_path: Option<std::path::PathBuf>,
+}
+
+/// Fault emitted when a `PG-*` claim attempts an unsupported or stale promotion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WitnessPgPromotionFault {
+    InvalidSuiteLock(String),
+    MissingBundleForObserved {
+        gate: String,
+    },
+    InvalidBundle {
+        gate: String,
+        detail: String,
+    },
+    GateIdMismatch {
+        claimed_gate: String,
+        bundle_gate: String,
+    },
+    ForbiddenProvenState {
+        gate: String,
+    },
+}
+
+impl fmt::Display for WitnessPgPromotionFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSuiteLock(msg) => write!(f, "SUITE.lock parse failure: {msg}"),
+            Self::MissingBundleForObserved { gate } => write!(
+                f,
+                "{gate}: cannot claim OBSERVED without a validated fln-bench gate bundle for the current SUITE.lock epoch"
+            ),
+            Self::InvalidBundle { gate, detail } => {
+                write!(f, "{gate}: fln-bench gate bundle refused — {detail}")
+            }
+            Self::GateIdMismatch {
+                claimed_gate,
+                bundle_gate,
+            } => write!(
+                f,
+                "{claimed_gate}: bundle certifies `{bundle_gate}`, not `{claimed_gate}`"
+            ),
+            Self::ForbiddenProvenState { gate } => write!(
+                f,
+                "{gate}: benchmark claims may never carry ClaimState::Proven (Plan §20.4: a benchmark is OBSERVED, never PROVEN)"
+            ),
+        }
+    }
+}
+
+/// Verify performance-gate promotion records against `SUITE.lock` and live
+/// `fln_bench::gate_bundle::validate_gate_bundle`.
+///
+/// Returns the number of validly promoted `OBSERVED` gates on success, or every
+/// structured refusal on failure.
+pub fn verify_pg_claim_promotions(
+    records: &[PgClaimPromotionRecord],
+    suite_lock_text: &str,
+) -> Result<usize, Vec<WitnessPgPromotionFault>> {
+    let epoch = match fln_bench::gates::SuiteLockEpoch::parse_suite_lock(suite_lock_text) {
+        Ok(e) => e,
+        Err(msg) => return Err(vec![WitnessPgPromotionFault::InvalidSuiteLock(msg)]),
+    };
+
+    let mut faults = Vec::new();
+    let mut observed_verified = 0usize;
+
+    for rec in records {
+        let gate_name = rec.gate.as_str().to_owned();
+        match rec.claimed_state {
+            ClaimState::Proven => {
+                faults.push(WitnessPgPromotionFault::ForbiddenProvenState { gate: gate_name });
+            }
+            ClaimState::Targeted | ClaimState::Hypothesis | ClaimState::Blocked => {
+                // Honest non-observed states require no ratified bundle.
+            }
+            ClaimState::Observed => match &rec.bundle_path {
+                None => {
+                    faults.push(WitnessPgPromotionFault::MissingBundleForObserved {
+                        gate: gate_name,
+                    });
+                }
+                Some(path) => {
+                    match fln_bench::gate_bundle::validate_gate_bundle(path, Some(&epoch), true) {
+                        Ok(bundle) => {
+                            if bundle.gate != rec.gate {
+                                faults.push(WitnessPgPromotionFault::GateIdMismatch {
+                                    claimed_gate: gate_name,
+                                    bundle_gate: bundle.gate.as_str().to_owned(),
+                                });
+                            } else {
+                                observed_verified += 1;
+                            }
+                        }
+                        Err(refusal) => {
+                            faults.push(WitnessPgPromotionFault::InvalidBundle {
+                                gate: gate_name,
+                                detail: refusal.to_string(),
+                            });
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    if faults.is_empty() {
+        Ok(observed_verified)
+    } else {
+        Err(faults)
+    }
 }

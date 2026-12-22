@@ -488,7 +488,7 @@ fn the_three_field_repair_is_admitted_and_an_unrepaired_row_is_untouched() {
     let three_field = synthetic(&[
         "row meta-api | maxErrors | option | native | L2 | faithful | pinned-binary | exact \
          | crates/fln-conformance/tests/pin_option_defaults.rs | D0 | OBSERVED | \
-         pin-option-defaults-v4.32.0",
+         pin-option-defaults-v4.36.0",
     ]);
     assert!(
         ledger::validate_freshness_names_the_oracle_it_claims(&three_field).is_ok(),
@@ -574,6 +574,31 @@ fn a_known_source_reading_tag_stays_denied_after_no_real_row_carries_it() {
         errors
             .iter()
             .any(|error| error.what.contains("pin-census-v4.32.0")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn the_real_ledger_freshness_tags_match_suite_lock_epoch() {
+    let root = workspace_root();
+    let real_text =
+        std::fs::read_to_string(root.join("ci/PARITY_LEDGER.txt")).expect("ledger exists");
+    let real = ledger::parse(&real_text).expect("ledger parses");
+    ledger::validate_freshness_matches_suite_lock_epoch(&real, root)
+        .expect("every Lean-versioned row in ci/PARITY_LEDGER.txt must match SUITE.lock pin tag");
+
+    // Negative control: planting a stale v4.32.0 row must fail closed.
+    let stale = synthetic(&[
+        "row meta-api | Lean.Stale.probe | function | native | L1 | faithful | pinned-source | \
+         exact | crates/fln-conformance/fixtures/core_observables.txt | D0 | OBSERVED | \
+         unit-suite-v4.32.0",
+    ]);
+    let errors = ledger::validate_freshness_matches_suite_lock_epoch(&stale, root)
+        .expect_err("stale v4.32.0 epoch freshness tag must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.what.contains("Lean.Stale.probe") && error.what.contains("v4.32.0")),
         "{errors:?}"
     );
 }

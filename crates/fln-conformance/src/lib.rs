@@ -54,10 +54,16 @@
 
 pub mod campaign;
 pub mod cli_lake_census;
+pub mod controller_interference;
 pub mod corpus;
 pub mod execution;
 pub mod fuel;
+pub mod fuzz_campaigns;
+pub mod hdd;
+pub mod kernel_contract_fixtures;
+pub mod ldfi_synth;
 pub mod ledger;
+pub mod live_trace_replay;
 pub mod lsp_census;
 pub mod module_adapter;
 pub mod naming;
@@ -78,6 +84,7 @@ pub mod tcb_inventory;
 pub mod trace_replay;
 pub mod tree_identity;
 pub mod unfold_differential;
+pub mod variant_localization;
 pub mod witness;
 
 pub use fln_core::{checked_manifest_dir, checked_workspace_root};

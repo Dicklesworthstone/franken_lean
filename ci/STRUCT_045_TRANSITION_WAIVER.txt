@@ -1,0 +1,15 @@
+# Retired transition waiver for FLN-STRUCT-045 (`KERNEL_CONTRACT.md` legacy
+# closed-bead stub owners).
+#
+# Bead `fln-rc1218-bridge-program-gtxv.39` replaced all 73 legacy
+# `fixtures: stub owner=franken_lean-z6c` bindings with live executable
+# positive + negative/resource fixtures across all 88/88 KR-* rules.
+# The non-increasing ceiling is now ratcheted permanently to `0`:
+#   - `active_waiver` is `None` (zero closed-bead stubs are waived),
+#   - re-introducing even one closed-bead stub fails `FLN-STRUCT-045` immediately,
+#   - kept in-tree as a zero-ceiling retired record per AGENTS.md Rule 1.
+schema fln-struct-045-waiver/1
+legacy_owner franken_lean-z6c
+replacement_bead fln-rc1218-bridge-program-gtxv.39
+max_legacy_stubs 0
+expires_utc 2026-12-26T00:00:00Z

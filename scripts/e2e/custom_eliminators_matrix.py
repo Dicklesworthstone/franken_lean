@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I -S
 """Differential verification matrix for `cases_eliminator`, `induction_eliminator`
 and `elab_as_elim` against the pinned Lean v4.36.0 oracle and both native
 FrankenLean frontends (`fln check-source --json` and `lean`).
